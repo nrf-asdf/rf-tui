@@ -8,6 +8,11 @@ fn version_names_pins() {
         .expect("run rf-tui");
     let stdout = String::from_utf8(out.stdout).unwrap();
     assert!(out.status.success(), "exit status: {:?}", out.status);
-    assert!(stdout.contains("c33a716"), "stdout: {stdout}");
-    assert!(stdout.contains("144fc773"), "stdout: {stdout}");
+    assert_eq!(
+        stdout.trim_end(),
+        format!(
+            "rf-tui {} (web app c33a716, firmware 144fc773)",
+            env!("CARGO_PKG_VERSION")
+        )
+    );
 }

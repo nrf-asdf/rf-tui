@@ -1,6 +1,15 @@
 rf-tui
 Copyright (c) 2026 NRF, MIT licensed (see LICENSE).
 
+rf-tui ports the logic of the DM32 Web CPS & Flasher web app
+(https://github.com/donttellmeimcute/dm32-web-cps-flasher), which is MIT
+licensed:
+
+  Copyright (c) 2026 The RadioFoundry Authors
+  Modifications Copyright (c) 2026 lyra XE1POC
+
+The web app's authors are The RadioFoundry Authors and lyra XE1POC.
+
 This project interoperates with, and pins, the following upstream projects
 (see UPSTREAM.lock for exact revisions):
 
