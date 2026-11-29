@@ -5,4 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+serialport = { version = "4.10.1", default-features = false }
 thiserror = "2"
+
+[features]
+test-util = []

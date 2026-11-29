@@ -12,6 +12,9 @@ fn main() {
             .unwrap_or_else(|| panic!("UPSTREAM.lock: missing [{table}] {key}"))
             .to_string()
     };
-    println!("cargo:rustc-env=DM32_WEBAPP_COMMIT={}", get("web_app", "commit"));
+    println!(
+        "cargo:rustc-env=DM32_WEBAPP_COMMIT={}",
+        get("web_app", "commit")
+    );
     println!("cargo:rustc-env=DM32_FW_GIT={}", get("firmware", "git"));
 }
