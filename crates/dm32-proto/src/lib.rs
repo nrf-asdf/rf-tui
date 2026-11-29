@@ -5,6 +5,7 @@ pub mod cps;
 pub mod crc;
 pub mod debuglink;
 pub mod guard;
+pub mod identify;
 pub mod ports;
 pub mod serial;
 pub mod stock;
