@@ -89,3 +89,41 @@ fn status_from_byte() {
     assert_eq!(Status::from_byte(7), Status::Refused);
     assert_eq!(Status::from_byte(9), Status::Other(9));
 }
+
+#[test]
+fn decode_oversize_then_good() {
+    let mut d = Decoder::new();
+    d.feed(&[0xA5, 0x5A, 0x82, 0x01, 0x01, 0x04]);
+    d.feed(FIXTURE);
+    assert_eq!(d.next_frame(), Some(Err(FrameError::TooLong)));
+    check(&only_frame(&mut d));
+}
+
+#[test]
+fn decode_bad_crc_hides_frame() {
+    let mut d = Decoder::new();
+    d.feed(&[0xA5, 0x5A, 0x82, 0x01, 0x0A, 0x00]);
+    d.feed(FIXTURE);
+    assert_eq!(d.next_frame(), Some(Err(FrameError::BadCrc)));
+    let f = only_frame(&mut d);
+    assert_eq!(f.seq, 0x07);
+    assert_eq!(f.payload.len(), 740);
+}
+
+#[test]
+fn reset_discards_partial() {
+    let mut d = Decoder::new();
+    d.feed(&FIXTURE[..10]);
+    assert!(d.next_frame().is_none());
+    d.reset();
+    d.feed(FIXTURE);
+    check(&only_frame(&mut d));
+}
+
+#[test]
+fn decode_skips_lone_sync_byte() {
+    let mut d = Decoder::new();
+    d.feed(&[0xA5, 0xFC]);
+    d.feed(FIXTURE);
+    check(&only_frame(&mut d));
+}

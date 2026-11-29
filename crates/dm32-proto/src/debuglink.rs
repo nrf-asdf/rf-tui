@@ -89,6 +89,11 @@ impl Decoder {
         self.buf.extend_from_slice(bytes);
     }
 
+    /// Discard any buffered partial data (the junk count is kept).
+    pub fn reset(&mut self) {
+        self.buf.clear();
+    }
+
     /// Bytes dropped so far because they preceded a sync pair.
     pub fn junk(&self) -> usize {
         self.junk
@@ -122,11 +127,14 @@ impl Decoder {
         if self.buf.len() < total {
             return None;
         }
-        let frame_bytes: Vec<u8> = self.buf.drain(..total).collect();
-        let crc_got = u16::from_le_bytes([frame_bytes[total - 2], frame_bytes[total - 1]]);
-        if crc16_ccitt_false(&frame_bytes[2..total - 2]) != crc_got {
+        let crc_got = u16::from_le_bytes([self.buf[total - 2], self.buf[total - 1]]);
+        if crc16_ccitt_false(&self.buf[2..total - 2]) != crc_got {
+            // The header may be corrupt: skip only the sync pair so a valid frame
+            // inside the would-be span is still found.
+            self.buf.drain(..2);
             return Some(Err(FrameError::BadCrc));
         }
+        let frame_bytes: Vec<u8> = self.buf.drain(..total).collect();
         Some(Ok(Frame {
             cmd: frame_bytes[2],
             seq: frame_bytes[3],
