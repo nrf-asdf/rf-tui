@@ -63,6 +63,7 @@ impl SerialTransport {
             .parity(serialport::Parity::None)
             .stop_bits(serialport::StopBits::One)
             .flow_control(serialport::FlowControl::None)
+            .dtr_on_open(false)
             .timeout(Duration::from_millis(50))
             .open()
             .map_err(|e| map_open_error(path, &e))?;
@@ -75,25 +76,42 @@ impl SerialTransport {
     }
 }
 
+/// Pure decision from a `serialport` open error. `serialport` reports an
+/// exclusively-locked port (unix) or an access-denied COM port (Windows) as
+/// `NoDevice`, so existence of the port is what separates Busy from NotFound.
+pub fn classify_serialport_error(
+    os: Os,
+    kind: &serialport::ErrorKind,
+    port_exists: bool,
+) -> OpenErrorKind {
+    match kind {
+        serialport::ErrorKind::NoDevice if port_exists => OpenErrorKind::Busy,
+        serialport::ErrorKind::NoDevice => OpenErrorKind::NotFound,
+        serialport::ErrorKind::Io(k) => classify_open_error_for(os, *k, None),
+        _ => OpenErrorKind::Other,
+    }
+}
+
+fn port_exists(path: &str) -> bool {
+    if cfg!(windows) {
+        serialport::available_ports()
+            .unwrap_or_default()
+            .iter()
+            .any(|p| p.port_name.eq_ignore_ascii_case(path))
+    } else {
+        std::path::Path::new(path).exists()
+    }
+}
+
 fn map_open_error(path: &str, e: &serialport::Error) -> OpenError {
-    let (kind, raw) = match &e.kind {
-        serialport::ErrorKind::NoDevice => (io::ErrorKind::NotFound, None),
-        serialport::ErrorKind::Io(k) => (*k, None),
-        _ => (io::ErrorKind::Other, None),
-    };
-    // serialport erases the raw errno; recover it from the message when it carries one.
-    let raw = raw.or_else(|| errno_from_description(&e.description));
-    match classify_open_error(kind, raw) {
+    let os = if cfg!(windows) { Os::Windows } else { Os::Unix };
+    let exists = matches!(e.kind, serialport::ErrorKind::NoDevice) && port_exists(path);
+    match classify_serialport_error(os, &e.kind, exists) {
         OpenErrorKind::Busy => OpenError::Busy(path.to_string()),
         OpenErrorKind::PermissionDenied => OpenError::PermissionDenied(path.to_string()),
         OpenErrorKind::NotFound => OpenError::NotFound(path.to_string()),
         OpenErrorKind::Other => OpenError::Other(e.to_string()),
     }
-}
-
-fn errno_from_description(d: &str) -> Option<i32> {
-    let l = d.to_ascii_lowercase();
-    if l.contains("busy") { Some(16) } else { None }
 }
 
 impl Transport for SerialTransport {
