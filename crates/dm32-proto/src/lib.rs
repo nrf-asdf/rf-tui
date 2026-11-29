@@ -1,1 +1,2 @@
-//! DM-32UV wire protocol. Populated in later tasks.
+pub mod crc;
+pub mod debuglink;
