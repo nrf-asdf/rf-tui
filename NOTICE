@@ -1,0 +1,12 @@
+rf-tui
+Copyright (c) 2026 NRF, MIT licensed (see LICENSE).
+
+This project interoperates with, and pins, the following upstream projects
+(see UPSTREAM.lock for exact revisions):
+
+- dm32-web-cps-flasher  https://github.com/donttellmeimcute/dm32-web-cps-flasher
+- DM32-nxdn-p25 firmware  https://github.com/donttellmeimcute/DM32-nxdn-p25
+- RadioFoundry  https://github.com/RadioFoundry/RadioFoundry
+
+Each upstream project remains under its own licence; no upstream code is
+relicensed by this repository.

@@ -1,0 +1,10 @@
+[web_app]
+repo = "https://github.com/donttellmeimcute/dm32-web-cps-flasher"
+commit = "c33a716"
+[firmware]
+repo = "https://github.com/donttellmeimcute/DM32-nxdn-p25"
+release = "v2026.11.29-144fc773"
+git = "144fc773"
+[radiofoundry]
+repo = "https://github.com/RadioFoundry/RadioFoundry"
+commit = "e89121e97a314f0ddd0475f848713ba10710d7db"
