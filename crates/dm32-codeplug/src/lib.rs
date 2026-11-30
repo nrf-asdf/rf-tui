@@ -1,5 +1,6 @@
 //! Pure codeplug model for the Baofeng DM-32UV, ported byte-exact from the web CPS.
 
+pub mod csv;
 pub mod fields;
 pub mod image;
 pub mod kv;
