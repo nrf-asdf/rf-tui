@@ -51,8 +51,8 @@ use crate::systems::{
 };
 use crate::tags::{Kind, TAG_BASE_OWN, TAG_FALLBACK, TAG_KEY_BASE, TAG_TX, parse_tag, tag_is_live};
 
-const GENERAL: usize = 0xE0;
-const BOOT_TEXT: usize = 0x7540;
+pub(crate) const GENERAL: usize = 0xE0;
+pub(crate) const BOOT_TEXT: usize = 0x7540;
 const LUCZ: usize = 0x6000;
 /// Tags are keys `0x0400 .. 0x0400 + 1024` (channelmodes.js `MODE_LIMITS.tags`).
 const TAG_KEYS: u16 = 1024;

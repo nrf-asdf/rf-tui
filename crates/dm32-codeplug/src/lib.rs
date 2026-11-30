@@ -11,6 +11,7 @@ pub mod kv;
 pub mod messages;
 pub mod model;
 pub mod modes;
+pub mod plan;
 #[cfg(feature = "test-util")]
 pub mod raw;
 pub mod records;

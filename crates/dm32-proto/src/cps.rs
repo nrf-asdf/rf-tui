@@ -2,6 +2,8 @@
 
 use crate::transport::{Transport, drain_bounded};
 use crate::version::ParseError;
+use dm32_codeplug::image::Image;
+use dm32_codeplug::plan::{Run, SECTOR, write_ranges};
 use std::time::{Duration, Instant};
 
 pub const R9_REQUEST: [u8; 8] = [0x52, 0x09, 0, 0, 0, 0, 0, 0x20];
@@ -503,6 +505,47 @@ pub fn preflight(runs: &[(u32, &[u8])]) -> Result<(), PreflightError> {
         merge_frames(addr, d)?;
     }
     Ok(())
+}
+
+/// The Rust-only post-pass over the web-app-equal plan (`dm32_codeplug::plan::plan`): every run whose start address
+/// cannot start an `X 2` frame ([`frame_start_ok`]) is extended backward, one byte at a time, with the bytes of `want`
+/// in front of it until its start can. Those bytes are unchanged (the plan stopped at the first changed byte), so they
+/// equal what the radio holds and the flash result is identical; only the wire differs from the web app's.
+///
+/// `want` must be the image the plan was made from: with `keep_identity`, [`effective_want`]
+/// (`dm32_codeplug::plan::effective_want`), not the file's own.
+///
+/// A run never grows into another sector, past the edge of its region, into KEEP_OUT, or into the run before it. When
+/// extending is blocked the run is returned as it is and [`preflight`] refuses it: the pass never guesses. A start
+/// outside every write range is left alone too. The order, the count and every other run are unchanged.
+pub fn make_framable(runs: &[Run], want: &Image) -> Vec<Run> {
+    make_framable_with(runs, want, frame_start_ok)
+}
+
+/// [`make_framable`] with the start test given: the seam the tests use to reach the sector, region and KEEP_OUT stops,
+/// which no real hazard address meets.
+pub fn make_framable_with(runs: &[Run], want: &Image, start_ok: impl Fn(u32) -> bool) -> Vec<Run> {
+    let ranges = write_ranges();
+    let mut out: Vec<Run> = Vec::with_capacity(runs.len());
+    for run in runs {
+        let mut r = run.clone();
+        // the run's own region: it cannot grow below its start
+        let floor = ranges
+            .iter()
+            .find(|&&(s, e)| r.addr as usize >= s && (r.addr as usize) < e)
+            .map(|&(s, _)| s as u32);
+        let sector = r.addr / SECTOR * SECTOR;
+        let last_end = out.last().map_or(0, Run::end);
+        if let Some(floor) = floor {
+            let floor = floor.max(sector).max(last_end);
+            while !start_ok(r.addr) && r.addr > floor {
+                r.addr -= 1;
+                r.bytes.insert(0, want.bytes()[r.addr as usize]);
+            }
+        }
+        out.push(r);
+    }
+    out
 }
 
 /// An `X 2` frame's physical address and data, if `frame` is exactly one well-formed `X 2`.

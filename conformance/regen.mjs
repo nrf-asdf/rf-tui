@@ -9,6 +9,8 @@
 //                              see validate-cases.mjs
 //                              and csv-values.json + csv-import-cases.json (csv.js import), see csv-import-cases.mjs
 //                              and keyid-cases.json (the editor's keyring key-ID change), see keyid-cases.mjs
+//                              and plan-cases.json (the write planner: transport.js changes/writeRanges/keepIdentity),
+//                              see plan-cases.mjs
 // usage: node regen.mjs <static/js dir, ?v= stripped> <out dir> <pinned web app commit>
 import { createHash } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
@@ -104,3 +106,5 @@ const { writeCsvCases } = await import("./csv-import-cases.mjs");
 await writeCsvCases(load, join(outDir, "codeplug"), commit);
 const { writeKeyIdCases } = await import("./keyid-cases.mjs");
 await writeKeyIdCases(load, join(outDir, "codeplug"), commit);
+const { writePlanCases } = await import("./plan-cases.mjs");
+await writePlanCases(load, join(outDir, "codeplug"), commit);
