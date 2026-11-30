@@ -444,7 +444,7 @@ fn the_web_apps_nxdn_scrambler_case() {
         .map(|v| v.as_u64().unwrap() as u8)
         .collect();
     assert_eq!(want_params, [4, 0, 0, 2, 0]);
-    assert!(cp.channels[0].params()[..5] == want_params[..]);
+    assert!(tag_params(&cp.channels[0])[..5] == want_params[..]);
     assert_eq!(n["tag_flags_low2"], 1);
     // the three keys of the test, none with a slot, go in at slots 0, 1, 2
     let mut cp = decode(&a);
@@ -474,7 +474,14 @@ fn the_web_apps_nxdn_scrambler_case() {
     // withoutSecrets takes the keys; the channel's key id (a parameter, not a secret) stays
     let clean = decode(&without_secrets(&out));
     assert!(clean.keyring.keys.is_empty());
-    assert!(clean.channels[0].params()[..5] == want_params[..]);
+    assert!(tag_params(&clean.channels[0])[..5] == want_params[..]);
+}
+
+/// The parameter bytes of a channel's tag as stored.
+fn tag_params(e: &dm32_codeplug::model::ChannelEntry) -> Vec<u8> {
+    dm32_codeplug::tags::parse_tag(e.tag().unwrap())
+        .unwrap()
+        .params
 }
 
 // ---- withoutSecrets and redactDmrBasicKeys ----

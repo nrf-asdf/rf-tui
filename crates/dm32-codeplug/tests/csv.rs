@@ -54,14 +54,14 @@ fn csv_channels_fm_dmr_rows_identical() {
     assert_eq!(got.len(), want.len());
     let mut plain = 0;
     for (e, (g, w)) in cp.channels.iter().zip(got[1..].iter().zip(&want[1..])) {
-        if e.kind.is_none() {
+        if e.kind().is_none() {
             assert_eq!(g, w, "channel {}", e.channel.number);
             plain += 1;
         }
     }
     assert!(plain > 0);
     // untagged rows are byte-identical as text too
-    if cp.channels.iter().all(|e| e.kind.is_none()) {
+    if cp.channels.iter().all(|e| e.kind().is_none()) {
         assert_eq!(get(&cp, "channels.csv"), CHANNELS);
     }
 }
@@ -73,7 +73,7 @@ fn csv_channels_tagged_rows_owned_columns() {
     let head = &want[0];
     let mut tagged = 0;
     for (e, (g, w)) in cp.channels.iter().zip(got[1..].iter().zip(&want[1..])) {
-        if e.kind.is_none() {
+        if e.kind().is_none() {
             continue;
         }
         tagged += 1;

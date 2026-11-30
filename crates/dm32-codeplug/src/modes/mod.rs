@@ -178,17 +178,20 @@ pub trait KindCodec: Sync {
     fn own_freqs(&self) -> bool;
     /// A new channel of this kind transmits (JS `defaultTx`).
     fn default_tx(&self) -> bool;
-    /// The tag's TX bit is cleared when the channel is keyed (JS `rxKeyOnly`; applied by `set_kind` and the
-    /// tag writer, Task 6).
+    /// The system type a channel of this kind links on `set_kind` (JS `systemType`): the first system of it.
+    fn system_type(&self) -> Option<u8> {
+        None
+    }
+    /// The tag's TX bit is cleared when the channel is keyed (JS `rxKeyOnly`; applied by the tag writer).
     fn rx_key_only(&self) -> bool {
         false
     }
-    /// The kind's named tag flag bits (JS `flags`; applied by the tag reader and writer, Task 6).
+    /// The kind's named tag flag bits (JS `flags`; applied by the tag reader and writer).
     fn flags(&self) -> KindFlags {
         KindFlags::default()
     }
-    /// The channel record fields the kind owns, JS names verbatim (JS `recordFields`; e.g. `acceptBadCrc`, applied in
-    /// Task 6).
+    /// The channel record fields the kind owns, JS names verbatim (JS `recordFields`; e.g. `acceptBadCrc`). The web
+    /// app reads it in the editor's form only (views.js `recordField`), never in the model.
     fn record_fields(&self) -> &'static [&'static str] {
         &[]
     }

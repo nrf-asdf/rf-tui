@@ -404,8 +404,8 @@ fn channel_rows(cp: &Codeplug) -> Vec<Vec<String>> {
         .iter()
         .map(|e| {
             let c = &e.channel;
-            let mode = match e.kind {
-                Some(k) => k.display_name(&e.params()),
+            let mode = match e.kind() {
+                Some(k) => k.display_name(e.params()),
                 None if c.dmr => "DMR".to_string(),
                 None => "FM".to_string(),
             };

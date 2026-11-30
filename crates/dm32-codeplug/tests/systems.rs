@@ -6,9 +6,10 @@
 use dm32_codeplug::image::Image;
 use dm32_codeplug::keyring::{Key, KeyAlg};
 use dm32_codeplug::kv::get_value;
-use dm32_codeplug::model::{Codeplug, decode, encode};
+use dm32_codeplug::model::{Codeplug, Table, decode, encode};
 use dm32_codeplug::modes::{EntryFields, Secret, SysFields};
 use dm32_codeplug::systems::{Entry, FallbackRef, SecretSlot, System, identity_key};
+use dm32_codeplug::tags::Kind;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -254,6 +255,32 @@ fn apply(cp: &mut Codeplug, op: &Value) {
             sys(cp, n()).number = to;
         }
         "clear_orphans" => cp.orphan_entries.clear(),
+        "renumber" => {
+            let (from, to) = (
+                op["number"].as_u64().unwrap() as u16,
+                op["to"].as_u64().unwrap() as u16,
+            );
+            cp.renumber(table(op), from, to).unwrap();
+        }
+        "remove" => {
+            let n = op["number"].as_u64().unwrap() as u16;
+            match table(op) {
+                Table::Channels => cp.remove_channel(n),
+                Table::Contacts => cp.remove_contact(n),
+                Table::RxLists => cp.remove_rx_list(n as u8),
+                Table::Systems => cp.remove_system(n as u8),
+                Table::Aprs => cp.remove_aprs(n as u8),
+            }
+            .unwrap();
+        }
+        "set_kind" => {
+            let n = op["number"].as_u64().unwrap() as u16;
+            let kind = match op["kind"].as_u64().unwrap() as u8 {
+                0 => None,
+                k => Some(Kind::from_id(k)),
+            };
+            cp.set_kind(n, kind).unwrap();
+        }
         "set_kind_settings" => {
             cp.kind_settings.nxdn.unit_id = op["nxdn_unit_id"].as_u64().unwrap() as u16;
             cp.kind_settings.p25.unit_id = op["p25_unit_id"].as_u64().unwrap() as u32;
@@ -353,6 +380,15 @@ fn alg_of(op: &Value, field: &str) -> KeyAlg {
     KeyAlg::from_token(op[field].as_str().unwrap()).unwrap()
 }
 
+fn table(op: &Value) -> Table {
+    match op["table"].as_str().unwrap() {
+        "channels" => Table::Channels,
+        "contacts" => Table::Contacts,
+        "systems" => Table::Systems,
+        t => panic!("table {t}"),
+    }
+}
+
 /// The explicit `hex` of an op, else its `key_fill` repeated to the algorithm's key length.
 fn key_hex(op: &Value, alg: KeyAlg) -> String {
     match op.get("hex").and_then(Value::as_str) {
@@ -371,7 +407,7 @@ fn key_hex(op: &Value, alg: KeyAlg) -> String {
 fn edits_match_js_patches() {
     let golden: Value = serde_json::from_str(EDITS).unwrap();
     let edits = golden["edits"].as_array().unwrap();
-    assert_eq!(edits.len(), 35);
+    assert_eq!(edits.len(), 42);
     let mut failed = Vec::new();
     for e in edits {
         let img = corpus();

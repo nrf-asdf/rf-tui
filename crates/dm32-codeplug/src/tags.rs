@@ -1,8 +1,9 @@
 //! Channel tags (channelmodes.js `decodeTag`, `tagLive`; modes.js kinds): which kind of channel
-//! (NXDN, P25, YSF ...) a channel is. Only the kind is decoded; `params` are kept raw.
+//! (NXDN, P25, YSF ...) a channel is. The model decodes a live tag's parameters with its kind's codec (`modes`).
 
 use serde::Serialize;
 
+use crate::modes::Params;
 use crate::records::Channel;
 
 /// The channel n tag key is `0x0400 + (n - 1)`.
@@ -12,7 +13,6 @@ const TAG_FB: usize = 4;
 pub const TAG_TX: u8 = 0x01;
 pub const TAG_BASE_OWN: u8 = 0x02;
 pub const TAG_FALLBACK: u8 = 0x04;
-const RATE_4800: u8 = 0x04;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -77,14 +77,22 @@ impl Kind {
         }
     }
 
-    /// csv.js's Mode column for a channel of this kind: NXDN carries its rate from the first
-    /// parameter byte (bit 0x04 = 4800; a missing byte reads 0 = 9600), as does NXDN Scrambler.
-    pub fn display_name(self, params: &[u8]) -> String {
-        let rate = if params.first().copied().unwrap_or(0) & RATE_4800 != 0 {
-            "4800"
-        } else {
-            "9600"
-        };
+    /// csv.js's Mode column for a channel of this kind: NXDN carries its rate (`params.rate9600 === false` is 4800,
+    /// anything else 9600), as does NXDN Scrambler.
+    pub fn display_name(self, params: Option<&Params>) -> String {
+        let r4800 = matches!(
+            params,
+            Some(
+                Params::Nxdn {
+                    rate9600: false,
+                    ..
+                } | Params::NxdnS {
+                    rate9600: false,
+                    ..
+                }
+            )
+        );
+        let rate = if r4800 { "4800" } else { "9600" };
         match self {
             Kind::NxdnS => format!("NXDN {rate} Scrambler"),
             Kind::Nxdn => format!("NXDN {rate}"),

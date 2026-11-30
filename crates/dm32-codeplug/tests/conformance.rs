@@ -175,7 +175,7 @@ fn edits_match_js_patches() {
 #[test]
 fn corpus_covers_the_brief() {
     let cp = decode(&corpus());
-    let kinds: Vec<_> = cp.channels.iter().filter_map(|c| c.kind).collect();
+    let kinds: Vec<_> = cp.channels.iter().filter_map(|c| c.kind()).collect();
     use dm32_codeplug::tags::Kind;
     assert_eq!(
         kinds,

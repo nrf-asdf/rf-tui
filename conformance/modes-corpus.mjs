@@ -52,7 +52,7 @@ export const FAKE_JUNK_KEY = Uint8Array.from({ length: 32 }, (_, i) => (i & 1 ? 
 
 export async function writeModesCorpus(load, outDir, commit) {
 	const { CodeplugImage, CODEPLUG_SPAN } = await load("codeplug/image.js");
-	const { decode, encode, newChannel, newContact, empty } = await load("codeplug/model.js");
+	const { decode, encode, newChannel, newContact, empty, remove } = await load("codeplug/model.js");
 	const { setKind, newSystem, identityKey, withoutSecrets, KEY_BASE, MODE_KEY, decodeTag, validKeyHex, scramblerKeyHex, scramblerSeed } =
 		await load("codeplug/channelmodes.js");
 	const { getValue } = await load("codeplug/kv.js");
@@ -393,6 +393,28 @@ export async function writeModesCorpus(load, outDir, commit) {
 		{ name: "DMR Basic Privacy key of channel 13 changed",
 			op: { type: "set_dmr_privacy_key", number: 13, key: 0x42 },
 			apply: (mm) => { mm.channels.find((c) => c.number === 13).dmrPrivacyKey = 0x42; } },
+		// stage 3b Task 6: renumbering and removal through the web app's own API (references are objects and follow)
+		{ name: "renumber channel 1 to 20 (T3 channel 3's and T3 system 1's fallback follow it)",
+			op: { type: "renumber", table: "channels", number: 1, to: 20 },
+			apply: (mm) => { mm.channels.find((c) => c.number === 1).number = 20; } },
+		{ name: "renumber T3 system 1 to 6 (channels 3 and 4 follow: their tags' system byte)",
+			op: { type: "renumber", table: "systems", number: 1, to: 6 },
+			apply: (mm) => { sysOf(mm, 1).number = 6; } },
+		{ name: "remove T3 system 1 (channels 3 and 4 become plain DMR, receive only)",
+			op: { type: "remove", table: "systems", number: 1 },
+			apply: (mm) => { remove(mm, "systems", [sysOf(mm, 1)]); } },
+		{ name: "remove channel 2 (P25T channel 6's and P25 system 3's fallback goes)",
+			op: { type: "remove", table: "channels", number: 2 },
+			apply: (mm) => { remove(mm, "channels", [mm.channels.find((c) => c.number === 2)]); } },
+		{ name: "remove contact 1 (the TX contact of every channel of a kind)",
+			op: { type: "remove", table: "contacts", number: 1 },
+			apply: (mm) => { remove(mm, "contacts", [mm.contacts.find((c) => c.number === 1)]); } },
+		{ name: "T3 channel 3 setKind 0 (plain DMR; no frequencies of its own: receive only)",
+			op: { type: "set_kind", number: 3, kind: 0 },
+			apply: (mm) => { setKind(mm, mm.channels.find((c) => c.number === 3), 0); } },
+		{ name: "channel 13 (DMR Basic Privacy) setKind P25T (links P25 system 3; the privacy marker goes)",
+			op: { type: "set_kind", number: 13, kind: 3 },
+			apply: (mm) => { setKind(mm, mm.channels.find((c) => c.number === 13), 3); } },
 	];
 	const edits = EDITS.map((e) => {
 		const mm = decode(new CodeplugImage(corpus.slice()));

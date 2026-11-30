@@ -207,12 +207,18 @@ fn kind_names() {
     for id in 1..=9 {
         assert_eq!(Kind::from_id(id).id(), id);
     }
-    assert_eq!(Kind::Nxdn.display_name(&[0]), "NXDN 9600");
-    assert_eq!(Kind::Nxdn.display_name(&[]), "NXDN 9600");
-    assert_eq!(Kind::Nxdn.display_name(&[0x04]), "NXDN 4800");
-    assert_eq!(Kind::NxdnS.display_name(&[0x04]), "NXDN 4800 Scrambler");
-    assert_eq!(Kind::NxdnS.display_name(&[0x01]), "NXDN 9600 Scrambler");
-    assert_eq!(Kind::Ysf.display_name(&[0x04]), "YSF");
+    // the rate from the decoded parameters (csv.js: `params.rate9600 === false` is 4800)
+    let name = |k: Kind, b: &[u8]| {
+        let p = dm32_codeplug::modes::kind_codec(k.id()).map(|c| c.decode(b));
+        k.display_name(p.as_ref())
+    };
+    assert_eq!(name(Kind::Nxdn, &[0]), "NXDN 9600");
+    assert_eq!(name(Kind::Nxdn, &[]), "NXDN 9600");
+    assert_eq!(name(Kind::Nxdn, &[0x04]), "NXDN 4800");
+    assert_eq!(name(Kind::NxdnS, &[0x04]), "NXDN 4800 Scrambler");
+    assert_eq!(name(Kind::NxdnS, &[0x01]), "NXDN 9600 Scrambler");
+    assert_eq!(name(Kind::Ysf, &[0x04]), "YSF");
+    assert_eq!(Kind::Nxdn.display_name(None), "NXDN 9600");
 }
 
 const DMR: &str = "444d522054473931ffffffffffffffff0000854300003543010acb00a1902d88ffffffff4b00cc12d68720020701050009400012a55a0900";

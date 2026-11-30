@@ -113,7 +113,7 @@ fn decode_reads_the_records() {
     let cp = decode(&image_of("settled_unedited"));
     let nums: Vec<u16> = cp.channels.iter().map(|e| e.channel.number).collect();
     assert_eq!(nums, [1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 130]);
-    let kinds: Vec<Option<Kind>> = cp.channels.iter().map(|e| e.kind).collect();
+    let kinds: Vec<Option<Kind>> = cp.channels.iter().map(|e| e.kind()).collect();
     // live tags: NXDN (3), P25T (4), NXDN (9, 10); the unknown kind (7) shows as the base mode;
     // the stale tag on 6 is not live
     assert_eq!(kinds[2], Some(Kind::Nxdn));
@@ -122,7 +122,7 @@ fn decode_reads_the_records() {
     assert_eq!(kinds[5], None);
     assert_eq!(kinds[6], None);
     assert!(
-        cp.channels[6].tag.is_some(),
+        cp.channels[6].tag().is_some(),
         "the unknown kind's tag is kept"
     );
     assert_eq!(kinds[7], Some(Kind::Nxdn));
@@ -433,10 +433,7 @@ fn records_without_a_number_take_the_lowest_free_one() {
 #[test]
 fn a_fallback_whose_target_was_removed_is_dropped() {
     run("fallback_target_removed", |cp| {
-        cp.channels.retain(|e| e.channel.number != 1);
-        for z in &mut cp.zones {
-            z.channels.retain(|&n| n != 1);
-        }
+        cp.remove_channel(1).unwrap()
     });
 }
 
@@ -444,9 +441,15 @@ fn a_fallback_whose_target_was_removed_is_dropped() {
 fn a_live_base_own_tag_of_an_unknown_kind_is_kept() {
     let img = image_of("unknown_kind_baseown");
     let cp = decode(&img);
-    assert_eq!(cp.channels[0].kind, None);
-    assert!(cp.channels[0].tag.is_some());
-    assert_eq!(cp.channels[0].params(), [7, 8]);
+    assert_eq!(cp.channels[0].kind(), None);
+    assert_eq!(cp.channels[0].kind_id(), Some(0x42));
+    let tag = dm32_codeplug::tags::parse_tag(cp.channels[0].tag().unwrap()).unwrap();
+    assert_eq!(tag.params, [7, 8]);
+    assert_eq!(
+        cp.channels[0].params(),
+        None,
+        "an unknown kind has no decoded parameters"
+    );
     run("unknown_kind_baseown", |_| {});
 }
 
@@ -489,9 +492,9 @@ fn every_generated_case_is_exercised_here() {
         "../../../conformance/codeplug/model-cases.json"
     ))
     .unwrap();
-    let src = include_str!("model.rs");
+    let src = [include_str!("model.rs"), include_str!("model_edit.rs")].concat();
     let cases = all["cases"].as_array().unwrap();
-    assert_eq!(cases.len(), 29);
+    assert_eq!(cases.len(), 64);
     for c in cases {
         let name = c["name"].as_str().unwrap();
         assert!(

@@ -8,7 +8,7 @@
 use crate::fields::mhz;
 use crate::model::{ChannelEntry, Codeplug};
 use crate::records::CallType;
-use crate::tags::{Kind, TAG_TX, parse_tag};
+use crate::tags::Kind;
 
 /// One exported file.
 pub struct CsvFile {
@@ -288,22 +288,19 @@ fn coord_text(x: f64) -> String {
 }
 
 fn mode_text(e: &ChannelEntry) -> String {
-    match e.kind {
-        Some(k) => k.display_name(&e.params()),
+    match e.kind() {
+        Some(k) => k.display_name(e.params()),
         None => if e.channel.dmr { "DMR" } else { "FM" }.to_string(),
     }
 }
 
 /// The tag's TX-allowed flag (JS `tagTx`).
 fn tag_tx(e: &ChannelEntry) -> bool {
-    e.tag
-        .as_deref()
-        .and_then(parse_tag)
-        .is_some_and(|t| t.flags & TAG_TX != 0)
+    e.tag_tx()
 }
 
 fn rx_only(e: &ChannelEntry) -> bool {
-    match e.kind {
+    match e.kind() {
         Some(Kind::NxdnS) => true,
         Some(Kind::T3 | Kind::Ysf | Kind::M17 | Kind::Dstar) => !tag_tx(e),
         _ => e.channel.flags.rx_only,
@@ -334,7 +331,7 @@ fn channels(cp: &Codeplug) -> Vec<Vec<String>> {
             blank(), // TX RAN
             blank(), // M17 CAN
             blank(), // M17 Destination
-            if e.kind == Some(Kind::T3) {
+            if e.kind() == Some(Kind::T3) {
                 yes_no(f.accept_bad_crc)
             } else {
                 blank()
@@ -361,7 +358,7 @@ fn channels(cp: &Codeplug) -> Vec<Vec<String>> {
             c.dmr_id_override.map(|v| v.to_string()).unwrap_or_default(),
             yes_no(rx_only(e)),
             blank(), // NXDN Scrambler Key ID
-            if e.kind == Some(Kind::NxdnS) {
+            if e.kind() == Some(Kind::NxdnS) {
                 yes_no(tag_tx(e))
             } else {
                 blank()

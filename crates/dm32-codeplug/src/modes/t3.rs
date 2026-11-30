@@ -101,6 +101,9 @@ impl KindCodec for T3 {
     fn id(&self) -> u8 {
         1
     }
+    fn system_type(&self) -> Option<u8> {
+        Some(1)
+    }
     /// The record holds the system's first control channel.
     fn own_freqs(&self) -> bool {
         false

@@ -4,13 +4,22 @@
 //!
 //! `encode` clones the image the model came from and rewrites only what the model says changed:
 //! a record whose decoded value differs from what is stored, the bank bitmaps, the packed zone
-//! table, and the settings area when an entry changed. Everything the model does not carry (VFO
-//! records, DTMF, APRS, the keyring, boot images) stays exactly as in `base`.
+//! table, the VFOs, and the settings area when an entry changed. Everything the model does not
+//! carry (DTMF, the APRS records but for erasing a removed one, boot images) stays exactly as in
+//! `base`.
 //!
 //! Where the web app is lossy by design, so is this: a set bitmap bit over a record that does not
 //! decode is cleared, sparse zone slots are packed, a 16-channel zone table is rewritten in the
 //! 80-channel layout, a tag that is no longer live is dropped from the settings area, and the
-//! last-used-channel table (`LUCZ`) is clamped.
+//! last-used-channel table (`LUCZ`) is clamped. As in JS, `LUCZ` holds numbers and indices, not
+//! references: a zone's last-used index stays an index into the zone (whose members follow their
+//! channels), and the All Channels last-used channel does not follow a renumbered channel — it is
+//! reset when no channel is at its number (`fixLucz`; the `renumber_lucz` golden).
+//!
+//! Editing (the methods on [`Codeplug`] under "editing"): references are numbers here, where the web
+//! app holds the referenced objects, so `renumber` and `assign_numbers` remap every reference a JS
+//! object reference would follow, and `remove_*` clear them as `remove()` / `removeModes` do. A
+//! reference to a number no record holds (a number as read) stays that number, as in JS.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -22,18 +31,19 @@ use crate::keyring::{self, Keyring};
 use crate::kv::{
     AreaFull, AreaState, KV_ADDR, KV_SIZE, KvArea, dedupe, encode_area, get_value, parse_area,
 };
-use crate::modes::FieldsMismatch;
+use crate::modes::{FieldsMismatch, Params, ParamsMismatch, kind_codec};
 use crate::records::{
     APRS_BASE, APRS_SIZE, CH_SIZE, CONTACT_SIZE, CONTACTS, Channel, Contact, LIST_COUNTS,
-    LIST_SIZE, LISTS, MAX_APRS, MAX_CHANNELS, MAX_CONTACTS, MAX_RX_LISTS, MAX_ZONES, RxList,
+    LIST_SIZE, LISTS, MAX_APRS, MAX_CHANNELS, MAX_CONTACTS, MAX_RX_LISTS, MAX_ZONES, RxList, VFO,
     ZONE_BITMAP, ZONE_DATA, ZONE_LAYOUT, ZONE_RECORD, Zone, channel_offset, decode_aprs_name,
-    decode_channel, decode_contact, decode_rx_list, decode_zone, encode_channel, encode_contact,
-    encode_rx_list, encode_zone, zone_is_80,
+    decode_channel, decode_contact, decode_rx_list, decode_vfo, decode_zone, encode_channel,
+    encode_contact, encode_rx_list, encode_vfo, encode_zone, zone_is_80,
 };
-use crate::systems::{self, Entries, KindSettings, System, check_of, control_channel};
-use crate::tags::{
-    ChannelTag, Kind, TAG_BASE_OWN, TAG_FALLBACK, TAG_KEY_BASE, TAG_TX, parse_tag, tag_is_live,
+use crate::systems::{
+    self, Entries, FallbackRef, KindSettings, System, check_of, control_channel, fallback_out,
+    fallback_ref,
 };
+use crate::tags::{Kind, TAG_BASE_OWN, TAG_FALLBACK, TAG_KEY_BASE, TAG_TX, parse_tag, tag_is_live};
 
 const GENERAL: usize = 0xE0;
 const BOOT_TEXT: usize = 0x7540;
@@ -42,10 +52,6 @@ const LUCZ: usize = 0x6000;
 const TAG_KEYS: u16 = 1024;
 /// Tag flag bits a writer preserves as found: `0xF0 | reserved 0x08`.
 const TAG_KEEP: u8 = 0xF8;
-/// Kinds 1 (T3) and 3 (P25T) own flag bit `noFallback`.
-const TAG_NO_FALLBACK: u8 = 0x10;
-const KIND_P25T: u8 = 3;
-const KIND_T3: u8 = 1;
 
 /// The general settings 3a models (records.js `decodeGeneral`'s record-backed fields).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -60,20 +66,42 @@ pub struct General {
     pub boot_line2: String,
 }
 
-/// A channel and, when the settings area holds a live tag for it, its kind.
+/// A channel and, when the settings area holds a live tag for it, its kind (channelmodes.js's fields on a channel:
+/// `kind`, `system`, `tagTx`, `baseOwn`, `fallback`, the kind's flags, `params`, `tagRaw`).
+///
+/// The kind and its tag are sealed: read them with the accessors, change them through [`Codeplug::set_kind`],
+/// [`Codeplug::set_params`], [`Codeplug::set_system`] and [`Codeplug::set_fallback`], which keep the record the safe
+/// stand-in the web app keeps (`setKind`, `standIn`).
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ChannelEntry {
     #[serde(flatten)]
     pub channel: Channel,
     /// `Some` only for a live tag of a known kind; otherwise `None` and the base mode shows.
-    ///
-    /// Read-only until stage 3b: setting or clearing it does not build a tag with parameters (a
-    /// new kind would be written with empty params and TX off), so do not edit it.
-    pub kind: Option<Kind>,
-    /// The raw stored tag, kept for any live tag (an unknown kind too, which JS keeps as a kind
-    /// and so must `encode`). Not serialised.
+    kind: Option<Kind>,
+    /// The kind's state, for any live tag (an unknown kind too, which JS keeps as a kind). Not serialised.
     #[serde(skip)]
-    pub tag: Option<Vec<u8>>,
+    tag: Option<TagState>,
+}
+
+/// channelmodes.js's per-channel mode fields (`decodeModes` :143-151, `setKind` :186-205).
+#[derive(Clone, Debug, PartialEq)]
+struct TagState {
+    /// JS `c.kind`: the kind id, known or not.
+    id: u8,
+    /// JS `c.system`: a system by its number (1..=255), or a number no system holds (as read); `None` is JS null.
+    system: Option<u8>,
+    /// JS `tagTx`.
+    tx: bool,
+    /// JS `baseOwn`: the record stands on its own (no stand-in).
+    base_own: bool,
+    /// The kind's named flag `noFallback` (JS `module.flags`; T3 and P25T).
+    no_fallback: bool,
+    /// JS `c.fallback`.
+    fallback: Option<FallbackRef>,
+    /// JS `c.params`: the kind's decoded parameters; `None` for a kind this crate does not know.
+    params: Option<Params>,
+    /// JS `tagRaw`: the tag as read (`None` for a kind set here).
+    raw: Option<Vec<u8>>,
 }
 
 impl ChannelEntry {
@@ -86,23 +114,60 @@ impl ChannelEntry {
         }
     }
 
-    /// The tag's parameter bytes (empty for a plain channel).
-    pub fn params(&self) -> Vec<u8> {
-        self.parsed_tag().map(|t| t.params).unwrap_or_default()
+    /// The channel's kind: `Some` for a known kind only (an unknown kind shows its base mode).
+    pub fn kind(&self) -> Option<Kind> {
+        self.kind
     }
 
-    fn parsed_tag(&self) -> Option<ChannelTag> {
-        self.tag.as_deref().and_then(parse_tag)
+    /// JS `c.kind` truthy: the kind id of any live tag (an unknown one included).
+    pub fn kind_id(&self) -> Option<u8> {
+        self.tag.as_ref().map(|t| t.id)
     }
 
-    /// JS `c.kind` truthy: a live tag of any kind (an unknown one included).
-    fn kind_id(&self) -> Option<u8> {
-        match self.kind {
-            Some(k) => Some(k.id()),
-            None => self
-                .parsed_tag()
-                .and_then(|t| matches!(t.kind, Kind::Unknown(_)).then(|| t.kind.id())),
+    /// The tag as stored when the model was decoded (JS `tagRaw`); `None` for a plain channel or a kind set since.
+    pub fn tag(&self) -> Option<&[u8]> {
+        self.tag.as_ref().and_then(|t| t.raw.as_deref())
+    }
+
+    /// The kind's decoded parameters (`None` for a plain channel or an unknown kind).
+    pub fn params(&self) -> Option<&Params> {
+        self.tag.as_ref().and_then(|t| t.params.as_ref())
+    }
+
+    /// JS `tagTx`: a channel of a kind may transmit (false for a plain channel).
+    pub fn tag_tx(&self) -> bool {
+        self.tag.as_ref().is_some_and(|t| t.tx)
+    }
+
+    /// JS `baseOwn`: the base record stands on its own.
+    pub fn base_own(&self) -> bool {
+        self.tag.as_ref().is_some_and(|t| t.base_own)
+    }
+
+    /// JS `noFallback` (T3, P25T).
+    pub fn no_fallback(&self) -> bool {
+        self.tag.as_ref().is_some_and(|t| t.no_fallback)
+    }
+
+    /// JS `c.system`: the system's number (1..=255), which may name no system (a number as read).
+    pub fn system(&self) -> Option<u8> {
+        self.tag.as_ref().and_then(|t| t.system)
+    }
+
+    /// JS `c.fallback`.
+    pub fn fallback(&self) -> Option<FallbackRef> {
+        self.tag.as_ref().and_then(|t| t.fallback)
+    }
+
+    /// channelmodes.js `setKind(m, c, 0, mode)`: the kind's fields dropped; transmit allowed carries over as the
+    /// record's receive-only bit (never for a kind without frequencies of its own, whose record holds its system's).
+    fn clear_kind(&mut self, dmr: bool) {
+        if let Some(t) = self.tag.take() {
+            let no_own = kind_codec(t.id).is_some_and(|c| !c.own_freqs());
+            self.channel.flags.rx_only = !t.tx || (!t.base_own && no_own);
         }
+        self.kind = None;
+        self.channel.dmr = dmr;
     }
 }
 
@@ -122,10 +187,15 @@ pub struct Codeplug {
     pub kind_settings: KindSettings,
     /// The radio's own keyring (JS `m.keyring`); the keys' bytes are private to `Key` and never serialised.
     pub keyring: Keyring,
-    /// APRS configuration numbers and names, read-only (names only until stage 3b); the CSV
-    /// APRS column refers to them. Not serialised and not written by `encode`.
+    /// APRS configuration numbers and names, read-only (names only until Task 8); the CSV
+    /// APRS column refers to them. Not serialised; `encode` erases a record no longer listed (JS
+    /// `remove(m, "aprs", ...)`), and writes no other APRS byte.
     #[serde(skip)]
     pub aprs_names: Vec<(u8, String)>,
+    /// The two VFO records (JS `m.vfo`), `None` when one does not decode. Only their references
+    /// are edited here (by `remove_*` and `renumber`); not serialised.
+    #[serde(skip)]
+    vfo: [Option<Channel>; 2],
     /// The settings area as stored, carried untouched unless an entry changes.
     #[serde(skip)]
     pub kv: KvArea,
@@ -137,6 +207,11 @@ impl Codeplug {
     /// The image this model was decoded from.
     pub fn base(&self) -> &Image {
         &self.base
+    }
+
+    /// The VFO records (JS `m.vfo`).
+    pub fn vfo(&self) -> &[Option<Channel>; 2] {
+        &self.vfo
     }
 }
 
@@ -155,6 +230,7 @@ impl std::fmt::Debug for Codeplug {
             .field("kind_settings", &self.kind_settings)
             .field("keyring", &self.keyring)
             .field("aprs_names", &self.aprs_names)
+            .field("vfo", &self.vfo)
             .field(
                 "kv",
                 &format_args!(
@@ -174,6 +250,8 @@ pub enum EncodeError {
     AreaFull,
     /// A system or entry holds fields of another type or class.
     Fields(FieldsMismatch),
+    /// A channel holds parameters of another kind.
+    Params(ParamsMismatch),
 }
 
 impl std::fmt::Display for EncodeError {
@@ -181,6 +259,7 @@ impl std::fmt::Display for EncodeError {
         match self {
             EncodeError::AreaFull => AreaFull.fmt(f),
             EncodeError::Fields(e) => e.fmt(f),
+            EncodeError::Params(e) => e.fmt(f),
         }
     }
 }
@@ -190,6 +269,12 @@ impl std::error::Error for EncodeError {}
 impl From<AreaFull> for EncodeError {
     fn from(_: AreaFull) -> Self {
         EncodeError::AreaFull
+    }
+}
+
+impl From<ParamsMismatch> for EncodeError {
+    fn from(e: ParamsMismatch) -> Self {
+        EncodeError::Params(e)
     }
 }
 
@@ -268,14 +353,43 @@ pub fn decode(img: &Image) -> Codeplug {
             && let Some(tag) = parse_tag(raw)
             && tag_is_live(&tag, &entry.channel, &arr(&rec, 0))
         {
+            let id = tag.kind.id();
+            let codec = kind_codec(id);
+            let nf = codec.map_or(0, |c| c.flags().no_fallback);
             entry.kind = match tag.kind {
                 Kind::Unknown(_) => None,
                 k => Some(k),
             };
-            entry.tag = Some(raw.to_vec());
+            entry.tag = Some(TagState {
+                id,
+                system: tag.system.map(|s| s + 1),
+                tx: tag.flags & TAG_TX != 0,
+                base_own: tag.flags & TAG_BASE_OWN != 0,
+                no_fallback: nf != 0 && tag.flags & nf != 0,
+                fallback: None,
+                params: codec.map(|c| c.decode(&tag.params)),
+                raw: Some(raw.to_vec()),
+            });
         }
         channels.push(entry);
     }
+    // fallbacks name channels: resolved once every channel has its kind (JS decodeModes)
+    let fallbacks: Vec<Option<FallbackRef>> = {
+        let all: Vec<&Channel> = channels.iter().map(|e| &e.channel).collect();
+        channels
+            .iter()
+            .map(|e| {
+                let (chan, check) = e.tag().and_then(parse_tag)?.fallback?;
+                fallback_ref(chan, check, &all)
+            })
+            .collect()
+    };
+    for (e, fb) in channels.iter_mut().zip(fallbacks) {
+        if let Some(t) = e.tag.as_mut() {
+            t.fallback = fb;
+        }
+    }
+    let vfo = VFO.map(|a| decode_vfo(&arr(b, a)));
 
     let eighty = zone_is_80(b[ZONE_LAYOUT]);
     let stride = 16 + 2 * if eighty { 80 } else { 16 };
@@ -311,6 +425,7 @@ pub fn decode(img: &Image) -> Codeplug {
         kind_settings: modes.kind_settings,
         keyring: keyring::decode_ring(&area),
         aprs_names,
+        vfo,
         kv,
         base: img.clone(),
     }
@@ -320,7 +435,7 @@ pub fn decode(img: &Image) -> Codeplug {
 
 /// model.js `assignNumbers`: a record without a valid, unused number (0 here) gets the lowest free
 /// one; past `max` it gets none (`None`, JS `null`).
-fn assign_numbers(nums: &[u32], max: u32) -> Vec<Option<u32>> {
+fn js_assign_numbers(nums: &[u32], max: u32) -> Vec<Option<u32>> {
     let mut taken = HashSet::new();
     let mut out = vec![None; nums.len()];
     let mut todo = Vec::new();
@@ -396,41 +511,34 @@ fn tag_bytes(
     v
 }
 
-/// What a tag's fallback reference was at decode (channelmodes.js `fallbackRef`).
-enum Fallback {
-    None,
-    /// The channel, found with a matching name check.
-    Channel(u16),
-    /// A number as read (stale: no such channel, or its name no longer matches).
-    Number(u16),
+/// JS `c.params?.aes || c.params?.des`: the parameters name a key.
+fn keyed(p: Option<&Params>) -> bool {
+    matches!(
+        p,
+        Some(
+            Params::Nxdn { aes: true, .. }
+                | Params::P25 { aes: true, .. }
+                | Params::P25 { des: true, .. }
+                | Params::P25t { aes: true, .. }
+                | Params::P25t { des: true, .. }
+        )
+    )
 }
 
-fn fallback_of(tag: Option<&ChannelTag>, base_names: &HashMap<u16, String>) -> Fallback {
-    match tag.and_then(|t| t.fallback) {
-        Some((n, check)) if n != 0 => match base_names.get(&n) {
-            Some(name) if check_of(name) == check => Fallback::Channel(n),
-            _ => Fallback::Number(n),
-        },
-        _ => Fallback::None,
-    }
-}
-
-/// channelmodes.js `modeEntries`, the tags part: one tag for each channel of a kind, at its
-/// number; another goes when no channel is at its number or its check is the name there now or the
-/// name the image had there; else it is stale and kept.
+/// channelmodes.js `modeEntries`, the tags part (:343-367): one tag for each channel of a kind, at
+/// its number; another goes when no channel is at its number, or its check is the name there now or
+/// the name the image had there; else it is stale and kept. `names`: the channels by the number they
+/// are written at, with that number and their name (`fallbackOut` resolves a channel there).
 fn apply_tags(
     out: &mut Entries,
     channels: &[(&ChannelEntry, u16)],
     base_names: &HashMap<u16, String>,
-) {
+    names: &HashMap<u16, (u16, &str)>,
+) -> Result<(), ParamsMismatch> {
     let tagged: BTreeMap<u16, &ChannelEntry> = channels
         .iter()
-        .filter(|(e, _)| e.kind_id().is_some())
+        .filter(|(e, _)| e.tag.is_some())
         .map(|&(e, n)| (TAG_KEY_BASE + n - 1, e))
-        .collect();
-    let names: HashMap<u16, &str> = channels
-        .iter()
-        .map(|&(e, n)| (n, e.channel.name.as_str()))
         .collect();
     let family: Vec<(u16, Vec<u8>)> = out
         .list
@@ -443,69 +551,65 @@ fn apply_tags(
             continue;
         }
         let n = key - TAG_KEY_BASE + 1;
-        let stale = match (names.get(&n), parse_tag(&value)) {
+        let gone = match (names.get(&n), parse_tag(&value)) {
             (None, _) => true,
             (Some(_), None) => false,
-            (Some(cur), Some(t)) => {
+            (Some(&(_, cur)), Some(t)) => {
                 t.check == check_of(cur)
                     || base_names
                         .get(&n)
                         .is_some_and(|was| t.check == check_of(was))
             }
         };
-        if stale {
+        if gone {
             out.del(key);
         }
     }
     // JS Map order: by insertion (channel order); the keys are unique, so any order writes alike
     for &(e, n) in channels {
         let key = TAG_KEY_BASE + n - 1;
-        let Some(kind) = e.kind_id() else { continue };
-        if tagged.get(&key).is_none_or(|t| !std::ptr::eq(*t, e)) {
+        let Some(t) = e.tag.as_ref() else { continue };
+        if tagged.get(&key).is_none_or(|x| !std::ptr::eq(*x, e)) {
             continue;
         }
-        let here = get_value(&out.list, key).and_then(parse_tag);
-        let read = e.parsed_tag();
+        let here = out.get(key).and_then(parse_tag);
+        let read = t.raw.as_deref().and_then(parse_tag);
+        // the tag the channel came with: the one at its number, else the one it had where it was read
         let src = match (&here, &read) {
-            (Some(h), _) if h.kind.id() == kind => Some(h),
-            (_, Some(r)) if r.kind.id() == kind => Some(r),
+            (Some(h), _) if h.kind.id() == t.id => Some(h),
+            (_, Some(r)) if r.kind.id() == t.id => Some(r),
             _ => None,
         };
-        let params = src.map(|t| t.params.clone()).unwrap_or_default();
-        let read_flags = read.as_ref().map_or(0, |t| t.flags);
-        // P25T's rxKeyOnly: a keyed channel never transmits
-        let keyed = kind == KIND_P25T
-            && read
-                .as_ref()
-                .is_some_and(|t| t.params.first().is_some_and(|f| f & 2 != 0));
-        let tx = read_flags & TAG_TX != 0 && !keyed;
-        let mut flags = src.map_or(0, |t| t.flags & TAG_KEEP)
-            | if tx { TAG_TX } else { 0 }
-            | (read_flags & TAG_BASE_OWN);
-        if kind == KIND_T3 || kind == KIND_P25T {
-            flags = (flags & !TAG_NO_FALLBACK) | (read_flags & TAG_NO_FALLBACK);
+        let codec = kind_codec(t.id);
+        let mut params = src.map(|x| x.params.clone()).unwrap_or_default();
+        if let (Some(c), Some(p)) = (codec, t.params.as_ref())
+            && !src.is_some_and(|x| c.decode(&x.params) == *p)
+        {
+            params = c.encode(p, src.map(|x| x.params.as_slice()))?;
         }
-        let fb = match fallback_of(read.as_ref(), base_names) {
-            Fallback::None => (0, 0),
-            Fallback::Channel(c) => match names.get(&c) {
-                Some(name) => (c, check_of(name)),
-                // the channel was removed from the model: the reference goes with it
-                None => (0, 0),
-            },
-            Fallback::Number(c) => {
-                let was = src.and_then(|t| t.fallback).unwrap_or((0, 0));
-                (c, if c == was.0 { was.1 } else { 0 })
-            }
-        };
+        let tx = t.tx && !(codec.is_some_and(|c| c.rx_key_only()) && keyed(t.params.as_ref()));
+        let mut flags = src.map_or(0, |x| x.flags & TAG_KEEP)
+            | if tx { TAG_TX } else { 0 }
+            | if t.base_own { TAG_BASE_OWN } else { 0 };
+        let nf = codec.map_or(0, |c| c.flags().no_fallback);
+        if nf != 0 {
+            flags = if t.no_fallback {
+                flags | nf
+            } else {
+                flags & !nf
+            };
+        }
+        let fb = fallback_out(t.fallback, src.and_then(|x| x.fallback), names);
         if fb.0 != 0 {
             flags |= TAG_FALLBACK;
         }
-        let system = read.as_ref().and_then(|t| t.system).unwrap_or(0xFF);
+        let system = t.system.map_or(0xFF, |s| s.wrapping_sub(1));
         out.set(
             key,
-            tag_bytes(kind, system, check_of(&e.channel.name), flags, fb, &params),
+            tag_bytes(t.id, system, check_of(&e.channel.name), flags, fb, &params),
         );
     }
+    Ok(())
 }
 
 /// The decoded names of the channels an image stores, by number (model.js `channelNames`).
@@ -538,28 +642,55 @@ impl Codeplug {
     }
 }
 
-/// `encode`, and the keyring's slots after it, one per key in order.
+/// channelmodes.js `standIn` written onto a channel record: the safe stand-in (DMR, receive only)
+/// unless the tag says the base stands on its own; a kind without frequencies of its own takes its
+/// system's first control channel's.
+fn stand_in(c: &mut Channel, t: &TagState, systems: &[System]) {
+    if t.base_own {
+        return;
+    }
+    c.dmr = true;
+    c.flags.rx_only = true;
+    if kind_codec(t.id).is_some_and(|k| !k.own_freqs())
+        && let Some((rx, tx)) = t.system.and_then(|s| control_channel(systems, s))
+    {
+        c.rx_hz = rx;
+        c.tx_hz = tx;
+    }
+}
+
+/// `encode`, and the keyring's slots after it, one per key in order. A model with a record to number
+/// is numbered first, its references following (JS `encode`'s `numberAll`, on a copy here).
 fn encode_with_slots(cp: &Codeplug) -> Result<(Image, Vec<Option<u16>>), EncodeError> {
+    if cp.needs_numbers() {
+        let mut owned = cp.clone();
+        owned.assign_numbers();
+        return encode_numbered(&owned);
+    }
+    encode_numbered(cp)
+}
+
+fn encode_numbered(cp: &Codeplug) -> Result<(Image, Vec<Option<u16>>), EncodeError> {
     let mut slots: Vec<Option<u16>> = cp.keyring.keys.iter().map(|k| k.slot).collect();
     let mut img = cp.base.clone();
     let b = img.bytes_mut();
 
     // numberAll, for the tables modelled
-    let ch_nums = assign_numbers(
+    let ch_nums = js_assign_numbers(
         &cp.channels
             .iter()
             .map(|e| e.channel.number as u32)
             .collect::<Vec<_>>(),
         MAX_CHANNELS as u32,
     );
-    let ct_nums = assign_numbers(
+    let ct_nums = js_assign_numbers(
         &cp.contacts
             .iter()
             .map(|c| c.number as u32)
             .collect::<Vec<_>>(),
         MAX_CONTACTS as u32,
     );
-    let ls_nums = assign_numbers(
+    let ls_nums = js_assign_numbers(
         &cp.rx_lists
             .iter()
             .map(|l| l.number as u32)
@@ -577,20 +708,11 @@ fn encode_with_slots(cp: &Codeplug) -> Result<(Image, Vec<Option<u16>>), EncodeE
         };
         numbered.push((e, n));
         bits[(n as usize - 1) >> 3] |= 1 << ((n - 1) & 7);
-        let tagged = e.kind_id().is_some();
+        let tagged = e.tag.is_some();
         let mut flat = e.channel.clone();
         flat.number = n;
-        if tagged && e.parsed_tag().is_none_or(|t| t.flags & TAG_BASE_OWN == 0) {
-            flat.dmr = true;
-            flat.flags.rx_only = true;
-            // a kind without frequencies of its own (T3, P25T) holds its system's first control channel
-            if let (Some(kind), Some(sys)) = (e.kind_id(), e.parsed_tag().and_then(|t| t.system))
-                && (kind == KIND_T3 || kind == KIND_P25T)
-                && let Some((rx, tx)) = control_channel(&cp.systems, sys)
-            {
-                flat.rx_hz = rx;
-                flat.tx_hz = tx;
-            }
+        if let Some(t) = e.tag.as_ref() {
+            stand_in(&mut flat, t, &cp.systems);
         }
         if !flat.dmr || tagged {
             flat.privacy = None;
@@ -604,6 +726,13 @@ fn encode_with_slots(cp: &Codeplug) -> Result<(Image, Vec<Option<u16>>), EncodeE
     for bank in 0..8 {
         let at = channel_offset((bank * 128 + 1) as u16).0;
         b[at..at + 16].copy_from_slice(&bits[bank * 16..bank * 16 + 16]);
+    }
+    for (v, &at) in cp.vfo.iter().zip(&VFO) {
+        let Some(c) = v else { continue };
+        let stored: [u8; CH_SIZE] = arr(b, at);
+        if !decode_vfo(&stored).is_some_and(|d| same_channel(&d, c)) {
+            b[at..at + CH_SIZE].copy_from_slice(&encode_vfo(c, &stored));
+        }
     }
 
     // Zones: packed into slots 0..n-1 in model order, the 80-channel layout. A 16-channel table is
@@ -703,6 +832,14 @@ fn encode_with_slots(cp: &Codeplug) -> Result<(Image, Vec<Option<u16>>), EncodeE
         }
     }
 
+    // APRS: a configuration the model no longer has is erased, as the radio deletes one
+    for n in 1..=MAX_APRS {
+        let off = APRS_BASE + (n as usize - 1) * APRS_SIZE;
+        if !cp.aprs_names.iter().any(|(a, _)| *a == n) && decode_aprs_name(&arr(b, off)).is_some() {
+            b[off] = 0xFF;
+        }
+    }
+
     encode_general(&cp.general, b);
 
     // The settings area: tags, and any entry the model's `kv` changed. Never over a newer area.
@@ -723,7 +860,7 @@ fn encode_with_slots(cp: &Codeplug) -> Result<(Image, Vec<Option<u16>>), EncodeE
         // the keyring sits between the systems and the entries, as in `modeEntries`
         slots = keyring::apply_keyring(&mut out, &cp.keyring);
         systems::apply_entries(&mut out, &numbered_systems, &cp.orphan_entries)?;
-        apply_tags(&mut out, &numbered, &base_names);
+        apply_tags(&mut out, &numbered, &base_names, &names)?;
         systems::apply_kind_settings(&mut out, &cp.kind_settings);
         if out.changed {
             let next = KvArea {
@@ -785,5 +922,622 @@ fn fix_lucz(b: &mut [u8], zones: &[Zone], channels: &[(&ChannelEntry, u16)]) {
     if !channels.iter().any(|&(_, n)| n == all.wrapping_add(1)) {
         b[LUCZ + 72] = 0;
         b[LUCZ + 73] = 0;
+    }
+}
+
+// --- editing (model.js `remove`, `assignNumbers`; channelmodes.js `setKind`, `removeModes`) ---
+
+/// A numbered table of the model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Table {
+    Channels,
+    Contacts,
+    RxLists,
+    Aprs,
+    Systems,
+}
+
+impl Table {
+    /// The highest number a record of the table is written at (model.js `LIMITS`, `MODE_LIMITS`).
+    pub fn max(self) -> u16 {
+        match self {
+            Table::Channels => MAX_CHANNELS,
+            Table::Contacts => MAX_CONTACTS,
+            Table::RxLists => MAX_RX_LISTS as u16,
+            Table::Aprs => MAX_APRS as u16,
+            Table::Systems => systems::MAX_SYSTEMS as u16,
+        }
+    }
+
+    /// The highest value a reference to the table can hold (its field's width).
+    fn ref_max(self) -> u16 {
+        match self {
+            Table::Channels | Table::Contacts => u16::MAX,
+            Table::RxLists | Table::Aprs | Table::Systems => u8::MAX as u16,
+        }
+    }
+}
+
+/// An edit the model refused; the model is left as it was.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EditError {
+    /// No record of the table has this number.
+    NoRecord { table: Table, number: u16 },
+    /// Not a number a record of the table can be written at.
+    OutOfRange { table: Table, number: u16 },
+    /// Another record has this number: a number is never shared.
+    Occupied { table: Table, number: u16 },
+    /// A reference that names no record (a number as read) names this number: a record moved
+    /// onto it would silently take that reference.
+    Dangling { table: Table, number: u16 },
+    /// No provisional number is left for a record without one.
+    NoFreeNumber { table: Table },
+    /// A kind id this crate has no codec for (JS `kindRow` is null).
+    UnknownKind(u8),
+    /// The channel is plain: it has no kind, parameters, system or fallback.
+    NotAKind { channel: u16 },
+    /// Parameters of another kind.
+    Params(ParamsMismatch),
+    /// Not modelled yet (APRS records are written by Task 8).
+    Unsupported { table: Table },
+}
+
+impl std::fmt::Display for EditError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            EditError::NoRecord { table, number } => write!(f, "no {table:?} record {number}"),
+            EditError::OutOfRange { table, number } => {
+                write!(
+                    f,
+                    "{number} is not a {table:?} number (1..={})",
+                    table.max()
+                )
+            }
+            EditError::Occupied { table, number } => write!(f, "{table:?} {number} is taken"),
+            EditError::Dangling { table, number } => write!(
+                f,
+                "a reference to a {table:?} record that is not stored names {number}"
+            ),
+            EditError::NoFreeNumber { table } => write!(f, "no free {table:?} number"),
+            EditError::UnknownKind(id) => write!(f, "unknown kind {id}"),
+            EditError::NotAKind { channel } => write!(f, "channel {channel} has no kind"),
+            EditError::Params(e) => e.fmt(f),
+            EditError::Unsupported { table } => write!(f, "{table:?} cannot be renumbered yet"),
+        }
+    }
+}
+
+impl std::error::Error for EditError {}
+
+/// model.js `assignNumbers` over a table's numbers: each record's new number (0 = none, JS null),
+/// and the references to remap, old number to new. A record that keeps its number, a duplicate of a
+/// kept number (references to that number mean the record that kept it) and a record with number 0
+/// (nothing can refer to it) add no remap.
+fn number_table(nums: &[u16], max: u16) -> (Vec<u16>, HashMap<u16, u16>) {
+    let new: Vec<u16> = js_assign_numbers(
+        &nums.iter().map(|&n| n as u32).collect::<Vec<_>>(),
+        max as u32,
+    )
+    .into_iter()
+    .map(|n| n.map_or(0, |n| n as u16))
+    .collect();
+    let kept: HashSet<u16> = nums
+        .iter()
+        .zip(&new)
+        .filter(|(o, n)| o == n)
+        .map(|(o, _)| *o)
+        .collect();
+    let mut map = HashMap::new();
+    for (&o, &n) in nums.iter().zip(&new) {
+        if o != n && o != 0 && !kept.contains(&o) {
+            map.entry(o).or_insert(n);
+        }
+    }
+    (new, map)
+}
+
+impl Codeplug {
+    /// The first channel with number `n` (a reference by number names it).
+    pub fn channel(&self, n: u16) -> Option<&ChannelEntry> {
+        (n != 0)
+            .then(|| self.channels.iter().find(|e| e.channel.number == n))
+            .flatten()
+    }
+
+    fn chan_index(&self, n: u16) -> Result<usize, EditError> {
+        self.channels
+            .iter()
+            .position(|e| n != 0 && e.channel.number == n)
+            .ok_or(EditError::NoRecord {
+                table: Table::Channels,
+                number: n,
+            })
+    }
+
+    fn tag_mut(&mut self, n: u16) -> Result<&mut TagState, EditError> {
+        let i = self.chan_index(n)?;
+        self.channels[i]
+            .tag
+            .as_mut()
+            .ok_or(EditError::NotAKind { channel: n })
+    }
+
+    /// channelmodes.js `standIn` onto channel `i`'s record, as `syncModes` does.
+    fn sync_stand_in(&mut self, i: usize) {
+        let e = &mut self.channels[i];
+        if let Some(t) = e.tag.as_ref() {
+            stand_in(&mut e.channel, t, &self.systems);
+        }
+    }
+
+    /// channelmodes.js `setKind(m, c, kind)`. `None` is `setKind(m, c, 0)`: plain, mode DMR (the
+    /// JS default; [`Codeplug::set_plain`] picks the mode). A kind the channel already has changes
+    /// nothing. A new kind drops the old one's fields and takes the module's new parameters; it
+    /// transmits when the module does by default and the channel did (`tagTx`, or for a plain
+    /// channel not receive-only); T3 and P25T link the first system of their type; the record is
+    /// then the safe stand-in (DMR, receive only; the system's control channel for a kind without
+    /// frequencies of its own).
+    pub fn set_kind(&mut self, n: u16, kind: Option<Kind>) -> Result<(), EditError> {
+        let Some(kind) = kind else {
+            return self.set_plain(n, true);
+        };
+        let id = kind.id();
+        let codec = kind_codec(id).ok_or(EditError::UnknownKind(id))?;
+        let i = self.chan_index(n)?;
+        let system = codec.system_type().and_then(|ty| {
+            self.systems
+                .iter()
+                .find(|s| s.type_id == ty)
+                .map(|s| s.number)
+        });
+        let e = &mut self.channels[i];
+        if e.kind_id() == Some(id) {
+            return Ok(());
+        }
+        let tx = match e.tag.as_ref() {
+            Some(t) => t.tx,
+            None => !e.channel.flags.rx_only,
+        };
+        e.clear_kind(true);
+        e.kind = Some(Kind::from_id(id));
+        e.tag = Some(TagState {
+            id,
+            system,
+            tx: codec.default_tx() && tx,
+            base_own: false,
+            no_fallback: false,
+            fallback: None,
+            params: Some(codec.new_params()),
+            raw: None,
+        });
+        self.sync_stand_in(i);
+        Ok(())
+    }
+
+    /// channelmodes.js `setKind(m, c, 0, mode)`: plain, DMR or FM. A channel that had a kind keeps
+    /// its transmit allowed as the record's receive-only bit (always receive-only for a kind without
+    /// frequencies of its own, unless its base stood on its own).
+    pub fn set_plain(&mut self, n: u16, dmr: bool) -> Result<(), EditError> {
+        let i = self.chan_index(n)?;
+        self.channels[i].clear_kind(dmr);
+        Ok(())
+    }
+
+    /// The parameters of channel `n`'s kind (`None` for a plain channel, an unknown kind, or no such channel).
+    pub fn params(&self, n: u16) -> Option<&Params> {
+        self.channel(n).and_then(ChannelEntry::params)
+    }
+
+    /// Set channel `n`'s kind parameters; another kind's are refused.
+    pub fn set_params(&mut self, n: u16, p: Params) -> Result<(), EditError> {
+        let t = self.tag_mut(n)?;
+        let codec = kind_codec(t.id).ok_or(EditError::UnknownKind(t.id))?;
+        if codec.new_params().name() != p.name() {
+            return Err(EditError::Params(ParamsMismatch::new(t.id, &p)));
+        }
+        t.params = Some(p);
+        Ok(())
+    }
+
+    /// Link channel `n` (of a kind) to system number `system` (JS `c.system`; a number no system
+    /// holds is kept as one). The record follows the system's control channel, as `syncModes` would.
+    pub fn set_system(&mut self, n: u16, system: Option<u8>) -> Result<(), EditError> {
+        self.tag_mut(n)?.system = system;
+        let i = self.chan_index(n)?;
+        self.sync_stand_in(i);
+        Ok(())
+    }
+
+    /// Set channel `n`'s (of a kind) fallback (JS `c.fallback`).
+    pub fn set_fallback(&mut self, n: u16, fb: Option<FallbackRef>) -> Result<(), EditError> {
+        self.tag_mut(n)?.fallback = fb;
+        Ok(())
+    }
+
+    /// model.js `remove(m, "channels", [c])`: the channel leaves the zones, and every fallback to it
+    /// (a channel's or a system's) goes (channelmodes.js `removeModes`).
+    pub fn remove_channel(&mut self, n: u16) -> Result<(), EditError> {
+        let i = self.chan_index(n)?;
+        self.channels.remove(i);
+        for z in &mut self.zones {
+            z.channels.retain(|&c| c != n);
+        }
+        let gone = |f: &mut Option<FallbackRef>| {
+            if *f == Some(FallbackRef::Channel(n)) {
+                *f = None;
+            }
+        };
+        for e in &mut self.channels {
+            if let Some(t) = e.tag.as_mut() {
+                gone(&mut t.fallback);
+            }
+        }
+        for s in &mut self.systems {
+            gone(&mut s.fallback);
+        }
+        Ok(())
+    }
+
+    /// model.js `remove(m, "contacts", [c])`: no channel or VFO keeps it as its contact, and it
+    /// leaves every rx list.
+    pub fn remove_contact(&mut self, n: u16) -> Result<(), EditError> {
+        let i = self.contact_index(n)?;
+        self.contacts.remove(i);
+        for c in self.records_mut() {
+            if c.tx_contact == n {
+                c.tx_contact = 0;
+            }
+        }
+        for l in &mut self.rx_lists {
+            l.members.retain(|&c| c != n);
+        }
+        Ok(())
+    }
+
+    /// model.js `remove(m, "rxLists", [l])`: no channel or VFO keeps it.
+    pub fn remove_rx_list(&mut self, n: u8) -> Result<(), EditError> {
+        let i = self
+            .rx_lists
+            .iter()
+            .position(|l| n != 0 && l.number == n)
+            .ok_or(EditError::NoRecord {
+                table: Table::RxLists,
+                number: n as u16,
+            })?;
+        self.rx_lists.remove(i);
+        for c in self.records_mut() {
+            if c.rx_list == n {
+                c.rx_list = 0;
+            }
+        }
+        Ok(())
+    }
+
+    /// model.js `remove(m, "aprs", [a])`: no channel or VFO keeps it; `encode` erases its record.
+    pub fn remove_aprs(&mut self, n: u8) -> Result<(), EditError> {
+        let i = self
+            .aprs_names
+            .iter()
+            .position(|(a, _)| n != 0 && *a == n)
+            .ok_or(EditError::NoRecord {
+                table: Table::Aprs,
+                number: n as u16,
+            })?;
+        self.aprs_names.remove(i);
+        for c in self.records_mut() {
+            if c.aprs == n {
+                c.aprs = 0;
+            }
+        }
+        Ok(())
+    }
+
+    /// model.js `remove(m, "systems", [s])` (channelmodes.js `removeModes`): each channel of a kind
+    /// on it becomes plain DMR, receive only (its record holds the system's frequencies, where it
+    /// must not transmit). Its secret and entries go with it.
+    pub fn remove_system(&mut self, n: u8) -> Result<(), EditError> {
+        let i = self
+            .systems
+            .iter()
+            .position(|s| n != 0 && s.number == n)
+            .ok_or(EditError::NoRecord {
+                table: Table::Systems,
+                number: n as u16,
+            })?;
+        self.systems.remove(i);
+        for e in &mut self.channels {
+            if e.system() == Some(n) {
+                e.clear_kind(true);
+                e.channel.flags.rx_only = true;
+            }
+        }
+        Ok(())
+    }
+
+    fn contact_index(&self, n: u16) -> Result<usize, EditError> {
+        self.contacts
+            .iter()
+            .position(|c| n != 0 && c.number == n)
+            .ok_or(EditError::NoRecord {
+                table: Table::Contacts,
+                number: n,
+            })
+    }
+
+    /// Every channel record and VFO (the holders of contact, rx list and APRS references).
+    fn records_mut(&mut self) -> impl Iterator<Item = &mut Channel> {
+        self.channels
+            .iter_mut()
+            .map(|e| &mut e.channel)
+            .chain(self.vfo.iter_mut().flatten())
+    }
+
+    /// The numbers of a table's records, in model order.
+    fn numbers(&self, t: Table) -> Vec<u16> {
+        match t {
+            Table::Channels => self.channels.iter().map(|e| e.channel.number).collect(),
+            Table::Contacts => self.contacts.iter().map(|c| c.number).collect(),
+            Table::RxLists => self.rx_lists.iter().map(|l| l.number as u16).collect(),
+            Table::Aprs => self.aprs_names.iter().map(|(n, _)| *n as u16).collect(),
+            Table::Systems => self.systems.iter().map(|s| s.number as u16).collect(),
+        }
+    }
+
+    fn set_number(&mut self, t: Table, i: usize, n: u16) {
+        match t {
+            Table::Channels => self.channels[i].channel.number = n,
+            Table::Contacts => self.contacts[i].number = n,
+            Table::RxLists => self.rx_lists[i].number = n as u8,
+            Table::Aprs => self.aprs_names[i].0 = n as u8,
+            Table::Systems => self.systems[i].number = n as u8,
+        }
+    }
+
+    /// Every reference to a record of table `t`, as the number it holds (0: none).
+    fn refs(&self, t: Table) -> Vec<u16> {
+        let recs = self
+            .channels
+            .iter()
+            .map(|e| &e.channel)
+            .chain(self.vfo.iter().flatten());
+        match t {
+            Table::Channels => {
+                let fb = self
+                    .channels
+                    .iter()
+                    .filter_map(ChannelEntry::fallback)
+                    .chain(self.systems.iter().filter_map(|s| s.fallback))
+                    .map(|f| match f {
+                        FallbackRef::Channel(n) | FallbackRef::Number(n) => n,
+                    });
+                self.zones
+                    .iter()
+                    .flat_map(|z| z.channels.iter().copied())
+                    .chain(fb)
+                    .collect()
+            }
+            Table::Contacts => recs
+                .map(|c| c.tx_contact)
+                .chain(self.rx_lists.iter().flat_map(|l| l.members.iter().copied()))
+                .collect(),
+            Table::RxLists => recs.map(|c| c.rx_list as u16).collect(),
+            Table::Aprs => recs.map(|c| c.aprs as u16).collect(),
+            Table::Systems => self
+                .channels
+                .iter()
+                .filter_map(|e| e.system().map(u16::from))
+                .collect(),
+        }
+    }
+
+    /// The numbers that references to table `t` hold but no record has (numbers as read), and a
+    /// channel fallback's `Number`, which never follows a channel.
+    fn dangling(&self, t: Table) -> HashSet<u16> {
+        let held: HashSet<u16> = self.numbers(t).into_iter().collect();
+        let mut out: HashSet<u16> = self
+            .refs(t)
+            .into_iter()
+            .filter(|n| *n != 0 && !held.contains(n))
+            .collect();
+        if t == Table::Channels {
+            for f in self
+                .channels
+                .iter()
+                .filter_map(ChannelEntry::fallback)
+                .chain(self.systems.iter().filter_map(|s| s.fallback))
+            {
+                if let FallbackRef::Number(n) = f {
+                    out.insert(n);
+                }
+            }
+        }
+        out
+    }
+
+    /// Every reference to a record of table `t` that holds an old number of `map` now holds the new
+    /// one (0: the record has none, JS `refNumber` of an unnumbered record). These are exactly the
+    /// references the web app holds as objects.
+    fn remap(&mut self, t: Table, map: &HashMap<u16, u16>) {
+        if map.is_empty() {
+            return;
+        }
+        let to = |n: u16| map.get(&n).copied();
+        match t {
+            Table::Channels => {
+                for z in &mut self.zones {
+                    for c in &mut z.channels {
+                        if let Some(n) = to(*c) {
+                            *c = n;
+                        }
+                    }
+                }
+                let fb = |f: &mut Option<FallbackRef>| {
+                    if let Some(FallbackRef::Channel(c)) = *f
+                        && let Some(n) = to(c)
+                    {
+                        *f = (n != 0).then_some(FallbackRef::Channel(n));
+                    }
+                };
+                for e in &mut self.channels {
+                    if let Some(t) = e.tag.as_mut() {
+                        fb(&mut t.fallback);
+                    }
+                }
+                for s in &mut self.systems {
+                    fb(&mut s.fallback);
+                }
+            }
+            Table::Contacts => {
+                for c in self.records_mut() {
+                    if let Some(n) = to(c.tx_contact) {
+                        c.tx_contact = n;
+                    }
+                }
+                for l in &mut self.rx_lists {
+                    for c in &mut l.members {
+                        if let Some(n) = to(*c) {
+                            *c = n;
+                        }
+                    }
+                }
+            }
+            Table::RxLists => {
+                for c in self.records_mut() {
+                    if let Some(n) = to(c.rx_list as u16) {
+                        c.rx_list = n as u8;
+                    }
+                }
+            }
+            Table::Aprs => {
+                for c in self.records_mut() {
+                    if let Some(n) = to(c.aprs as u16) {
+                        c.aprs = n as u8;
+                    }
+                }
+            }
+            Table::Systems => {
+                for e in &mut self.channels {
+                    if let Some(t) = e.tag.as_mut()
+                        && let Some(s) = t.system
+                        && let Some(n) = to(s as u16)
+                    {
+                        t.system = (n != 0).then_some(n as u8);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Move the record numbered `from` to `to`, every reference following it (as the web app's object
+    /// references do when the editor sets `.number`): for a channel its zone slots, the fallbacks that
+    /// name it and its tag (written at its number); for a contact the channels' and VFOs' contact and
+    /// the rx lists' members; for an rx list the channels' and VFOs'; for a system the channels' system
+    /// (their tags' system byte and stand-in). Refused, the model unchanged, when `to` is out of range,
+    /// another record's, or named by a reference to no record (it would silently take that reference).
+    pub fn renumber(&mut self, t: Table, from: u16, to: u16) -> Result<(), EditError> {
+        if t == Table::Aprs {
+            return Err(EditError::Unsupported { table: t });
+        }
+        let nums = self.numbers(t);
+        let i = nums
+            .iter()
+            .position(|&n| from != 0 && n == from)
+            .ok_or(EditError::NoRecord {
+                table: t,
+                number: from,
+            })?;
+        if !(1..=t.max()).contains(&to) {
+            return Err(EditError::OutOfRange {
+                table: t,
+                number: to,
+            });
+        }
+        if from == to {
+            return Ok(());
+        }
+        if nums.contains(&to) {
+            return Err(EditError::Occupied {
+                table: t,
+                number: to,
+            });
+        }
+        if self.dangling(t).contains(&to) {
+            return Err(EditError::Dangling {
+                table: t,
+                number: to,
+            });
+        }
+        self.set_number(t, i, to);
+        self.remap(t, &HashMap::from([(from, to)]));
+        Ok(())
+    }
+
+    /// Take the number from the record numbered `n` (JS `x.number = null`, as CSV import does for a
+    /// row matched by name with a blank Number), its references kept: until [`Codeplug::assign_numbers`]
+    /// (or `encode`, which numbers a copy) it holds a provisional number above the table's maximum, which
+    /// `is_numbered` reports false for and JS `assignNumbers` treats as none.
+    pub fn unnumber(&mut self, t: Table, n: u16) -> Result<(), EditError> {
+        if matches!(t, Table::Aprs | Table::Systems) {
+            return Err(EditError::Unsupported { table: t });
+        }
+        let nums = self.numbers(t);
+        let i = nums
+            .iter()
+            .position(|&x| n != 0 && x == n)
+            .ok_or(EditError::NoRecord {
+                table: t,
+                number: n,
+            })?;
+        if !self.is_numbered(t, n) {
+            return Ok(());
+        }
+        let used: HashSet<u16> = nums.into_iter().chain(self.refs(t)).collect();
+        let p = (t.max() + 1..=t.ref_max())
+            .find(|p| !used.contains(p))
+            .ok_or(EditError::NoFreeNumber { table: t })?;
+        self.set_number(t, i, p);
+        self.remap(t, &HashMap::from([(n, p)]));
+        Ok(())
+    }
+
+    /// Whether `number` is one a record of table `t` is written at (1..=max); a record whose number is
+    /// not has none yet (JS null).
+    pub fn is_numbered(&self, t: Table, number: u16) -> bool {
+        (1..=t.max()).contains(&number)
+    }
+
+    /// Whether `encode` must number the model first (JS `numberAll` would change a number).
+    fn needs_numbers(&self) -> bool {
+        [
+            Table::Channels,
+            Table::Contacts,
+            Table::RxLists,
+            Table::Systems,
+        ]
+        .into_iter()
+        .any(|t| {
+            let nums = self.numbers(t);
+            let mut seen = HashSet::new();
+            nums.iter()
+                .any(|&n| !self.is_numbered(t, n) || !seen.insert(n))
+        })
+    }
+
+    /// model.js `numberAll`: every record without a number, or with one an earlier record has, takes
+    /// the lowest free one (none past the table's maximum), and every reference to it follows.
+    pub fn assign_numbers(&mut self) {
+        for t in [
+            Table::Channels,
+            Table::Contacts,
+            Table::RxLists,
+            Table::Systems,
+        ] {
+            let (new, map) = number_table(&self.numbers(t), t.max());
+            for (i, n) in new.into_iter().enumerate() {
+                self.set_number(t, i, n);
+            }
+            self.remap(t, &map);
+        }
     }
 }

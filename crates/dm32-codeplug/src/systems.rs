@@ -42,7 +42,8 @@ const ENTRY_HDR: usize = 4;
 
 /// A fallback reference as decoded (channelmodes.js `fallbackRef`): the channel it names, found
 /// with a matching name check, or a number as read (no such channel, or the name no longer
-/// matches). Task 6 adds remapping on renumber and removal.
+/// matches). `Channel(n)` follows its channel as a JS object reference does: `Codeplug::renumber`
+/// and `assign_numbers` remap it, `remove_channel` clears it; `Number(n)` never moves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FallbackRef {
@@ -413,10 +414,9 @@ impl Entries {
 /// channelmodes.js `fallbackOut`: a channel reference as stored (number and check). `names` are
 /// the model's channels keyed by the number they are written at (after `assignNumbers`), with
 /// that number and their name: a reference to a number no channel is written at goes (as
-/// model.js `remove` drops a reference to a removed channel).
-// Task 6: `FallbackRef::Channel(c)` resolves to whatever channel is now written at `c`, so after
-// a renumber it can name a different channel; JS follows the object. Remap on renumber there.
-fn fallback_out(
+/// model.js `remove` drops a reference to a removed channel). `Channel(c)` always holds the
+/// number its channel has now: the model's edits remap it when the channel moves.
+pub(crate) fn fallback_out(
     r: Option<FallbackRef>,
     was: Option<(u16, u16)>,
     names: &HashMap<u16, (u16, &str)>,
@@ -676,11 +676,11 @@ pub(crate) fn apply_kind_settings(out: &mut Entries, s: &KindSettings) {
     );
 }
 
-/// channelmodes.js `standIn`'s control channel: the first entry of system `sys` (the tag's
-/// system byte) of class 0 with the control bit and a receive frequency, as (rx, tx); tx falls
-/// back to rx.
+/// channelmodes.js `standIn`'s control channel: the first entry of system number `sys` of class 0
+/// with the control bit and a receive frequency, as (rx, tx); tx falls back to rx. `None` when no
+/// system has that number (JS: the reference is a number as read, not a system).
 pub(crate) fn control_channel(systems: &[System], sys: u8) -> Option<(u32, u32)> {
-    let s = systems.iter().find(|s| s.number as u16 == sys as u16 + 1)?;
+    let s = systems.iter().find(|s| s.number == sys)?;
     s.entries.iter().find_map(|e| {
         let f = e.freq?;
         (e.cls == 0 && e.control && f.rx_hz != 0)

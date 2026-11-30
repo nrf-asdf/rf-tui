@@ -1,4 +1,4 @@
-// The model conformance cases: 29 scenarios run through the web app's own model.js (called by regen.mjs, written to
+// The model conformance cases: 64 scenarios run through the web app's own model.js (called by regen.mjs, written to
 // codeplug/model-cases.json). Each case is an input image given as a patch against CodeplugImage.blank() (a list of
 // [offset, hex] runs), a named edit applied after decode(), and the bytes encode() then changed, again as runs against
 // the input. The Rust tests (crates/dm32-codeplug/tests/model.rs) rebuild the image, apply the same edit by name and
@@ -39,15 +39,51 @@ const EDITS = {
   unknown_kind_baseown: "none (a live base-own tag of kind 0x42)",
   banks_unedited: "none (channels in every bank and 1024)",
   banks_edit: "channel 1024 renamed LAST, channel 385 rx 146 MHz, channel 641 removed",
+  // ---- stage 3b Task 6: kinds, removal and renumbering, through the web app's own API ----
+  kind_set_plain: "channel 5 (plain FM) setKind NXDN",
+  kind_set_then_clear: "channel 5 (plain FM) setKind NXDN, then setKind 0 (mode dmr, the default)",
+  kind_clear_fm: "channel 3 (NXDN, transmit) setKind 0 with mode fm",
+  kind_switch: "channel 3 (NXDN) setKind YSF",
+  kind_from_unknown: "channel 7 (a live tag of unknown kind 0x42) setKind NXDN",
+  kind_each_1: "channel 5 (plain FM) setKind 1 (T3: links T3 system 1, its control channel's frequencies)",
+  kind_each_2: "channel 5 (plain FM) setKind 2 (P25)",
+  kind_each_3: "channel 5 (plain FM) setKind 3 (P25T: links P25 system 2, not transmitting by default)",
+  kind_each_4: "channel 5 (plain FM) setKind 4 (NXDN)",
+  kind_each_5: "channel 5 (plain FM) setKind 5 (AM, not transmitting by default)",
+  kind_each_6: "channel 5 (plain FM) setKind 6 (YSF)",
+  kind_each_7: "channel 5 (plain FM) setKind 7 (M17)",
+  kind_each_8: "channel 5 (plain FM) setKind 8 (NXDN scrambler)",
+  kind_each_9: "channel 5 (plain FM) setKind 9 (D-STAR)",
+  kind_set_rxonly: "channel 6 (plain FM, receive only) setKind NXDN",
+  kind_clear_t3: "channel 1 (T3, transmit, no frequencies of its own) setKind 0",
+  params_p25t_keyed: "channel 2 (P25T, transmit) params.aes set true",
+  remove_contact_used: "remove contact 1 (channel 2's TX contact, a member of rx list 1)",
+  remove_rxlist: "remove rx list 1 (channel 2's)",
+  remove_system: "remove system 1 (T3: channels 1 and 3 become plain DMR, receive only)",
+  sys_fallback_target_removed: "remove channel 1 (system 1's fallback)",
+  remove_aprs: "remove APRS configuration 1 (channel 1's)",
+  renumber_fallback_target: "channel 1 (zone ZA, channel 4's fallback) number 12",
+  renumber_tagged: "channel 4 (P25T tag, zone ZB) number 14",
+  renumber_sys_fallback: "channel 1 (system 1's fallback) number 5",
+  renumber_lucz: "channel 2 (zone Z1, the All Channels last used) number 9",
+  renumber_contact: "contact 1 (channel 2's TX contact, in rx list 1) number 9",
+  renumber_rxlist: "rx list 1 (channel 2's) number 5",
+  renumber_system: "system 1 (T3: channels 1 and 3) number 7",
+  swap_channels: "channels 1 and 2 swap numbers (the editor's move)",
+  assign_blank_number: "channel 130 (zone ZB) number null, then assignNumbers",
+  vfo_remove_contact: "remove contact 1 (VFO A's contact and channel 2's)",
+  vfo_renumber_refs: "contact 1 number 9, rx list 1 number 5, contact 2 number 3 (the VFOs' references follow)",
+  stale_tags: "channel 2 renamed NEWNAME: its tag (the check of OLDNAME, the image's name there) goes; channel 1's stale tag stays",
+  assign_blank_tagged: "channel 10 (NXDN tag, its base its own) number null, then assignNumbers (it takes 8)",
 };
 
 export async function writeModelCases(load, outDir, commit) {
   const { CodeplugImage } = await load("codeplug/image.js");
-  const { decode, encode, remove, newContact } = await load("codeplug/model.js");
-  const { blankChannel, encodeChannel, channelAddr, bankBitmap, CH_SIZE, encodeZone, ZONE_DATA, ZONE_BITMAP, ZONE_RECORD, encodeContact, CONTACTS, CONTACT_SIZE, encodeList, LISTS, LIST_SIZE, LIST_COUNTS, LUCZ, GENERAL, BOOT_TEXT } = await load("codeplug/records.js");
+  const { decode, encode, remove, newContact, assignNumbers } = await load("codeplug/model.js");
+  const { blankChannel, encodeChannel, channelAddr, bankBitmap, CH_SIZE, encodeZone, ZONE_DATA, ZONE_BITMAP, ZONE_RECORD, encodeContact, CONTACTS, CONTACT_SIZE, encodeList, LISTS, LIST_SIZE, LIST_COUNTS, LUCZ, GENERAL, BOOT_TEXT, encodeAprs, APRS_BASE, APRS_SIZE, LIMITS, VFO } = await load("codeplug/records.js");
   const { putName, putBcdId } = await load("codeplug/fields.js");
   const { encodeArea, KV_ADDR, KV_SIZE } = await load("codeplug/kv.js");
-  const { encodeTag } = await load("codeplug/channelmodes.js");
+  const { encodeTag, setKind } = await load("codeplug/channelmodes.js");
   const { nameCheck } = await load("codeplug/modebytes.js");
   const { crc32 } = await load("flasher/bytes.js");
   const { t3System } = await load("codeplug/mode_t3.js");
@@ -258,6 +294,87 @@ export async function writeModelCases(load, outDir, commit) {
   function banks() { const img = blank(); for (const n of [129, 257, 385, 513, 641, 769, 897, 1024]) setChan(img, n, { name: "CH" + n, rxHz: 145000000 + n * 5000, txHz: 145000000 + n * 5000 }); return img; }
   scenario("banks_unedited", banks());
   scenario("banks_edit", banks(), (m) => { chan(m, 1024).name = "LAST"; chan(m, 385).rxHz = 146000000; m.channels = m.channels.filter((c) => c.number !== 641); });
+
+  // ---- stage 3b Task 6: kinds, removal and renumbering, through the web app's own API ----
+  const sysN = (m, n) => m.systems.find((x) => x.number === n);
+  scenario("kind_set_plain", S, (m) => { setKind(m, chan(m, 5), 4); });
+  scenario("kind_set_then_clear", S, (m) => { setKind(m, chan(m, 5), 4); setKind(m, chan(m, 5), 0); });
+  scenario("kind_clear_fm", S, (m) => { setKind(m, chan(m, 3), 0, "fm"); });
+  scenario("kind_switch", S, (m) => { setKind(m, chan(m, 3), 6); });
+  scenario("kind_from_unknown", S, (m) => { setKind(m, chan(m, 7), 4); });
+  function kinds() { // the stand-in image (T3 system 1, P25 system 2, each with a control channel) and two plain channels
+    const img = standIn();
+    setChan(img, 5, { name: "PLAINFM", rxHz: 145000000, txHz: 145600000 });
+    setChan(img, 6, { name: "RXONLY", rxHz: 145100000, txHz: 145100000, rxOnly: true });
+    return img;
+  }
+  for (let k = 1; k <= 9; k++) scenario(`kind_each_${k}`, kinds(), (m) => { setKind(m, chan(m, 5), k); });
+  scenario("kind_set_rxonly", kinds(), (m) => { setKind(m, chan(m, 6), 4); });
+  scenario("kind_clear_t3", kinds(), (m) => { setKind(m, chan(m, 1), 0); });
+  scenario("params_p25t_keyed", kinds(), (m) => { chan(m, 2).params.aes = true; });
+  scenario("remove_contact_used", S, (m) => { remove(m, "contacts", [m.contacts.find((c) => c.number === 1)]); });
+  scenario("remove_rxlist", S, (m) => { remove(m, "rxLists", [m.rxLists.find((l) => l.number === 1)]); });
+  scenario("remove_system", kinds(), (m) => { remove(m, "systems", [sysN(m, 1)]); });
+  { const mk = () => { const img = blank(); setChan(img, 1, { name: "FBCH" }); setChan(img, 2, { name: "OTHER" });
+      img.bytes.set(encodeArea([{ key: 0x0100, value: t3rec("SYS0", 1, nameCheck("FBCH")) }, { key: 0x0101, value: p25rec("SYS1", 2, 0x4242) }]), KV_ADDR); return img; };
+    scenario("sys_fallback_target_removed", mk(), (m) => { remove(m, "channels", [chan(m, 1)]); });
+    scenario("renumber_sys_fallback", mk(), (m) => { chan(m, 1).number = 5; });
+  }
+  scenario("remove_aprs", (() => {
+    const img = blank();
+    setChan(img, 1, { name: "APRSCH", rxHz: 144390000, txHz: 144390000, aprs: 1 });
+    setChan(img, 2, { name: "OTHERAP", rxHz: 144800000, txHz: 144800000, aprs: 2 });
+    const a = (n, name) => encodeAprs({ name, ssid: 9, lat: 0, lon: 0, path1: "WIDE1-1", path2: "", symTable: "/", symCode: ">",
+      comment: "FAKE", txHz: 144390000, baud300: false, useFixed: false, qsy: false, silent: false, ambiguity: 0 },
+      img.bytes.subarray(APRS_BASE + (n - 1) * APRS_SIZE, APRS_BASE + n * APRS_SIZE));
+    a(1, "APRS1"); a(2, "APRS2");
+    return img;
+  })(), (m) => { remove(m, "aprs", [m.aprs.find((x) => x.number === 1)]); });
+  scenario("renumber_fallback_target", S, (m) => { chan(m, 1).number = 12; });
+  scenario("renumber_tagged", S, (m) => { chan(m, 4).number = 14; });
+  scenario("renumber_lucz", (() => {
+    const img = blank(), b = img.bytes;
+    setChan(img, 1, { name: "L1" }); setChan(img, 2, { name: "L2" }); setChan(img, 3, { name: "L3" });
+    encodeZone({ name: "Z1", channels: [1, 2, 3] }, b.subarray(ZONE_DATA, ZONE_DATA + ZONE_RECORD));
+    b[ZONE_BITMAP] |= 1;
+    b.set([0x4C, 0x55, 0x43, 0x5A], LUCZ);
+    b[LUCZ + 4] = 1; b[LUCZ + 72] = 1; b[LUCZ + 73] = 0;
+    return img;
+  })(), (m) => { chan(m, 2).number = 9; });
+  scenario("renumber_contact", S, (m) => { m.contacts.find((c) => c.number === 1).number = 9; });
+  scenario("renumber_rxlist", S, (m) => { m.rxLists.find((l) => l.number === 1).number = 5; });
+  scenario("renumber_system", kinds(), (m) => { sysN(m, 1).number = 7; });
+  scenario("swap_channels", S, (m) => { const a = chan(m, 1), c = chan(m, 2); [a.number, c.number] = [c.number, a.number]; });
+  function vfos() { // the settled rich image with both VFOs referring to contacts and rx lists
+    const img = new CodeplugImage(settled.slice()), b = img.bytes;
+    const v = (i, f) => {
+      const r = b.subarray(VFO[i], VFO[i] + CH_SIZE);
+      r.set(blankChannel());
+      encodeChannel({ name: "", rxHz: 438100000, txHz: 431500000, mode: "dmr", power: 0, tot: 0, rxTone: "", txTone: "", bw: 12.5,
+        rxOnly: false, allSkip: false, zoneSkip: false, vox: false, squelch: 0, colorCode: 1, timeslot: 1, contact: 0, rxList: 0, aprs: 0,
+        dmrId: 0, noBeep: false, noEco: false, dmo: false, roam: false, aliasTs1: 0, aliasTs2: 0, useLocation: false, lat: 0, lon: 0,
+        sfr: false, sfrA: 0, sfrB: 0, toneBurst: false, acceptBadCrc: false, ...f }, r);
+      return r;
+    };
+    const a = v(0, { contact: 1, rxList: 1 });
+    a[0x34] = 0xA6; a[0x35] = 0x5A; a[0x36] = 5;	// VFO offset / step bytes that look like a privacy marker
+    v(1, { contact: 2, rxList: 3, mode: "fm", rxHz: 145500000, txHz: 145500000 });
+    return img;
+  }
+  scenario("vfo_remove_contact", vfos(), (m) => { remove(m, "contacts", [m.contacts.find((c) => c.number === 1)]); });
+  scenario("vfo_renumber_refs", vfos(), (m) => {
+    m.contacts.find((c) => c.number === 1).number = 9;
+    m.rxLists.find((l) => l.number === 1).number = 5;
+    m.contacts.find((c) => c.number === 2).number = 3;
+  });
+  scenario("stale_tags", (() => {
+    const img = blank();
+    setChan(img, 1, { name: "KEEPME" }); setChan(img, 2, { name: "OLDNAME" });
+    img.bytes.set(encodeArea([{ key: tagKey(1), value: mkTag(4, "OTHER", 1, [0x04, 0, 0]) }, { key: tagKey(2), value: mkTag(4, "OLDNAME", 1, [0x04, 0, 0]) }]), KV_ADDR);
+    return img;
+  })(), (m) => { chan(m, 2).name = "NEWNAME"; });
+  scenario("assign_blank_number", S, (m) => { chan(m, 130).number = null; assignNumbers(m.channels, LIMITS.channels); });
+  scenario("assign_blank_tagged", S, (m) => { chan(m, 10).number = null; assignNumbers(m.channels, LIMITS.channels); });
 
   if (out.length !== Object.keys(EDITS).length) throw new Error("scenario count differs from EDITS");
   writeFileSync(join(outDir, "model-cases.json"), JSON.stringify({ webapp_commit: commit, cases: out }, null, 1) + "\n");

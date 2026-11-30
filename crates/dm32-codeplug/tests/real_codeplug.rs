@@ -141,7 +141,7 @@ fn check(bytes: &[u8], js_dir: &Path) {
         .channels
         .iter()
         .enumerate()
-        .filter(|(_, e)| e.kind.is_some())
+        .filter(|(_, e)| e.kind().is_some())
         .map(|(i, _)| i + 1)
         .collect();
     // Untagged rows must match whole; tagged rows on every column but PARAM_COLUMNS.

@@ -140,6 +140,9 @@ impl KindCodec for P25Trunk {
     fn id(&self) -> u8 {
         3
     }
+    fn system_type(&self) -> Option<u8> {
+        Some(3)
+    }
     fn own_freqs(&self) -> bool {
         false
     }

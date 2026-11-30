@@ -19,6 +19,8 @@ pub const FM_SQUELCH_OPEN: u8 = 22;
 const BANK0: usize = 0x3780;
 const BANK1: usize = FLASH_IMAGE_BASE + 0x7B1B0;
 const BANK_STRIDE: usize = 16 + CH_PER_BANK * CH_SIZE;
+/// The two VFO records (records.js `VFO`): channel records without the DMR memory extension.
+pub const VFO: [usize; 2] = [0x7590, 0x75C8];
 const DMR_PRIV_BASE: u16 = 0x5AA4;
 const DMR_AES128_TX: u16 = 0x5AAA;
 
@@ -209,6 +211,16 @@ pub(crate) fn privacy_kind(r: &[u8]) -> Option<PrivacyKind> {
 
 /// `None` when either frequency fails to decode (an erased or broken record).
 pub fn decode_channel(number: u16, r: &[u8; CH_SIZE]) -> Option<Channel> {
+    decode_record(number, r, true)
+}
+
+/// A VFO record (records.js `decodeChannel(r)`, `memory` false): no DMR privacy, and the receive-only bit as
+/// stored (bytes 0x34..0x37 hold the VFO's offset and step). Its number is 0.
+pub fn decode_vfo(r: &[u8; CH_SIZE]) -> Option<Channel> {
+    decode_record(0, r, false)
+}
+
+fn decode_record(number: u16, r: &[u8; CH_SIZE], memory: bool) -> Option<Channel> {
     let rx_hz = freq_at(r, 0x10)?;
     let tx_hz = freq_at(r, 0x14)?;
     let (l1, f1, f4) = (r[0x26], r[0x30], r[0x33]);
@@ -246,7 +258,7 @@ pub fn decode_channel(number: u16, r: &[u8; CH_SIZE]) -> Option<Channel> {
             vox: f4 & 0x40 != 0,
             zone_skip: f4 & 0x20 != 0,
             all_skip: f4 & 0x10 != 0,
-            rx_only: f4 & 0x04 != 0 && !(dmr && u16le(r, 0x34) == DMR_AES128_TX),
+            rx_only: f4 & 0x04 != 0 && !(memory && dmr && u16le(r, 0x34) == DMR_AES128_TX),
             wide_25k: f4 & 0x02 != 0,
             tone_burst: b2a != 0xFF && b2a & 0x40 != 0,
             accept_bad_crc: b2a & 0x30 == 0x20,
@@ -263,7 +275,7 @@ pub fn decode_channel(number: u16, r: &[u8; CH_SIZE]) -> Option<Channel> {
             None
         },
         privacy: match kind {
-            Some(kind) if dmr => Some(Privacy { kind, key: r[0x36] }),
+            Some(kind) if memory && dmr => Some(Privacy { kind, key: r[0x36] }),
             _ => None,
         },
     })
@@ -272,6 +284,16 @@ pub fn decode_channel(number: u16, r: &[u8; CH_SIZE]) -> Option<Channel> {
 /// Write a channel's fields onto its stored record (a blank one if the stored record does not
 /// decode). Bits no field owns survive. records.js encodeChannel(c, r, memory = true).
 pub fn encode_channel(c: &Channel, stored: &[u8; CH_SIZE]) -> [u8; CH_SIZE] {
+    encode_record(c, stored, true)
+}
+
+/// A VFO record written over `stored` (records.js `encodeChannel(c, r)`, `memory` false): bytes 0x34..0x37 (the
+/// VFO's offset and step) are never touched, and `privacy` is ignored.
+pub fn encode_vfo(c: &Channel, stored: &[u8; CH_SIZE]) -> [u8; CH_SIZE] {
+    encode_record(c, stored, false)
+}
+
+fn encode_record(c: &Channel, stored: &[u8; CH_SIZE], memory: bool) -> [u8; CH_SIZE] {
     let mut r = *stored;
     if freq_at(&r, 0x10).is_none() {
         r = blank_channel();
@@ -282,7 +304,8 @@ pub fn encode_channel(c: &Channel, stored: &[u8; CH_SIZE]) -> [u8; CH_SIZE] {
     r[0x14..0x18].copy_from_slice(&freq_encode(c.tx_hz));
     r[0x18] = c.dmr as u8;
     // DMR memory extension: the privacy marker and key (the VFO uses these bytes for offset/step)
-    let aes128 = c.dmr
+    let aes128 = memory
+        && c.dmr
         && matches!(
             c.privacy,
             Some(Privacy {
@@ -291,6 +314,7 @@ pub fn encode_channel(c: &Channel, stored: &[u8; CH_SIZE]) -> [u8; CH_SIZE] {
             })
         );
     match c.privacy {
+        _ if !memory => {}
         Some(p) if c.dmr => {
             let marker = if aes128 && !f.rx_only {
                 DMR_AES128_TX
