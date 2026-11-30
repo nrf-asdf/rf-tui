@@ -87,7 +87,7 @@ export async function writeCorpus(load, outDir, commit) {
 	fm(200, "Bank One", 145500000, 145500000);	// bank 1 (numbers 129..256)
 	fm(9, "Café 1", 145600000, 145600000);	// Latin-1
 	fm(10, "SIXTEENCHARNAME!", 145700000, 145700000);	// 16 characters
-	fm(11, "Pos Skip", 145800000, 145800000, { lat: -41.2865, lon: 174.7762, allSkip: true, zoneSkip: true, vox: true, squelch: 5, tot: 60 });
+	fm(11, "Pos Skip", 145800000, 145800000, { lat: 12.3456, lon: 65.4321, allSkip: true, zoneSkip: true, vox: true, squelch: 5, tot: 60 });
 	// filler to give the 20-channel zone something to hold
 	for (let i = 0; i < 5; i++) fm(12 + i, `Fill ${12 + i}`, 144000000 + i * 25000, 144000000 + i * 25000);
 	// 3 tagged channels, the kind set through channelmodes.js so the tag bytes are real
@@ -141,6 +141,8 @@ export async function writeCorpus(load, outDir, commit) {
 			apply: (mm) => { const c = chanOf(mm, 7); c.timeslot = c.timeslot === 1 ? 2 : 1; } },
 		{ name: "delete contact 2", op: { type: "delete_contact", number: 2 },
 			apply: (mm) => remove(mm, "contacts", [mm.contacts.find((c) => c.number === 2)]) },
+		{ name: "delete contact 1 (TX contact of channel 7, member of RX list 2)", op: { type: "delete_contact", number: 1 },
+			apply: (mm) => remove(mm, "contacts", [mm.contacts.find((c) => c.number === 1)]) },
 		{ name: "add channel 300", op: { type: "add_channel", number: 300, name: "New 300", rx_hz: 146580000, tx_hz: 146580000 },
 			apply: (mm) => { mm.channels.push(newChannel({ number: 300, name: "New 300", rxHz: 146580000, txHz: 146580000 })); } },
 		{ name: "rename tagged channel 20", op: { type: "rename_channel", number: 20, name: "NXDN Renamed" },

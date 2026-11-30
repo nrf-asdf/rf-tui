@@ -9,7 +9,7 @@
 8,DMR TS2,DMR,438.200,431.600,Default,0,12.5,,,0,3,2,,,,,,,,,,,,,,Test Private,Local Net,,5300003,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0
 9,Café 1,FM,145.600,145.600,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0
 10,SIXTEENCHARNAME!,FM,145.700,145.700,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0
-11,Pos Skip,FM,145.800,145.800,Default,60,12.5,,,5,1,1,,,,,,,,,,,,,,,,,,No,,,Yes,Yes,Yes,No,No,No,No,No,0,0,No,-41.2865,174.7762,No,0,0
+11,Pos Skip,FM,145.800,145.800,Default,60,12.5,,,5,1,1,,,,,,,,,,,,,,,,,,No,,,Yes,Yes,Yes,No,No,No,No,No,0,0,No,12.3456,65.4321,No,0,0
 12,Fill 12,FM,144.000,144.000,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0
 13,Fill 13,FM,144.025,144.025,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0
 14,Fill 14,FM,144.050,144.050,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0

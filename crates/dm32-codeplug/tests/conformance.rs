@@ -177,6 +177,7 @@ fn edits_match_js_patches() {
             .iter()
             .map(|r| (r[0].as_u64().unwrap(), r[1].as_str().unwrap().to_string()))
             .collect();
+        assert!(!want.is_empty(), "edit {name} is a no-op in JS");
         assert_eq!(got, want, "edit {name}");
     }
 }

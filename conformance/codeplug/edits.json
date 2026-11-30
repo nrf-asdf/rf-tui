@@ -74,6 +74,39 @@
   ]
  },
  {
+  "name": "delete contact 1 (TX contact of channel 7, member of RX list 2)",
+  "op": {
+   "type": "delete_contact",
+   "number": 1
+  },
+  "expect_patch": [
+   [
+    14606,
+    "00"
+   ],
+   [
+    685600,
+    "ffffffffffffffffffff"
+   ],
+   [
+    685616,
+    "ffffffffffffffff"
+   ],
+   [
+    710177,
+    "02"
+   ],
+   [
+    710400,
+    "05"
+   ],
+   [
+    710402,
+    "00"
+   ]
+  ]
+ },
+ {
   "name": "add channel 300",
   "op": {
    "type": "add_channel",

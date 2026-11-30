@@ -1,6 +1,6 @@
 {
  "webapp_commit": "c33a716",
- "corpus_sha256": "601933955b70a7df766fe8b5772e03ecd590cce6e61033f3bf47d39ef5263a1b",
+ "corpus_sha256": "4f6d8079927b3b6b235796d719ab0da28ecf013ef04f107718d43cb435eab2a2",
  "codeplug": {
   "general": {
    "callsign": "ZL0TST",
@@ -480,8 +480,8 @@
      "sfr_a": 0,
      "sfr_b": 0
     },
-    "lat": -41.2865,
-    "lon": 174.7762,
+    "lat": 12.3456,
+    "lon": 65.4321,
     "dmr_id_override": null,
     "privacy": null,
     "kind": null
