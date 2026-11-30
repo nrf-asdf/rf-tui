@@ -24,8 +24,33 @@ fn fakes() -> Vec<(&'static str, Vec<u8>)> {
         ("dmr128", rep(&[0x6F, 0xF6], 16)),
         ("arc4", vec![0x8B, 0xB8, 0x8B, 0xB8, 0x8B]),
         ("scrambler", vec![0x5D, 0x6E]),
+        // the T3 PSN 0x123456 (hex, and decimal 1193046) and the scrambler seed 0x6E5D in decimal
+        ("t3 psn hex", vec![0x12, 0x34, 0x56]),
+        ("t3 psn decimal", b"1193046".to_vec()),
+        ("scrambler seed decimal", b"28253".to_vec()),
         ("undecodable record", rep(&[0xC4, 0x4C], 32)),
     ]
+}
+
+/// A bare "123456" is also the front of the corpus' own_id 1234567, so the PSN's hex is looked for only in the
+/// spellings that cannot be a decimal number.
+fn needles_of(name: &str, b: &[u8]) -> Vec<Vec<u8>> {
+    if name == "t3 psn hex" {
+        let mut v: Vec<Vec<u8>> = [
+            "0x123456",
+            "0X123456",
+            "12 34 56",
+            "12:34:56",
+            "18, 52, 86",
+            "18,52,86",
+        ]
+        .iter()
+        .map(|s| s.as_bytes().to_vec())
+        .collect();
+        v.push(b.to_vec());
+        return v;
+    }
+    needles(b)
 }
 
 fn needles(b: &[u8]) -> Vec<Vec<u8>> {
@@ -54,8 +79,8 @@ fn needles(b: &[u8]) -> Vec<Vec<u8>> {
 fn leaks(hay: &[u8]) -> Vec<&'static str> {
     fakes()
         .into_iter()
-        .filter(|(_, b)| {
-            needles(b)
+        .filter(|(name, b)| {
+            needles_of(name, b)
                 .iter()
                 .any(|n| hay.windows(n.len()).any(|w| w == n.as_slice()))
         })
@@ -89,6 +114,10 @@ fn run(args: &[&str]) -> (i32, Vec<u8>, Vec<u8>) {
 fn the_image_holds_the_secrets_this_test_looks_for() {
     let found = leaks(CORPUS);
     for (name, _) in fakes() {
+        // the decimal spellings (PSN, scrambler seed) are what a display would print, not what an image holds
+        if name.ends_with("decimal") {
+            continue;
+        }
         assert!(found.contains(&name), "{name} is not in the corpus image");
     }
 }

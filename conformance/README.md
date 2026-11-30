@@ -26,7 +26,7 @@ image as a patch against `CodeplugImage.blank()`, a named edit and the bytes `en
 them. `codeplug/modes-corpus.{bin,json}` and `modes-edits.json` (from `modes-corpus.mjs`) are a second fake codeplug built
 through the same model API with trunking systems (two T3 with FAKE keys, one P25 with every entry class, one of a type
 the editor does not know), orphan entries, channels of every kind and the kinds' settings; the JSON is the decoded
-model with no secret in it, and each edit carries the web app's byte patch (raw bytes, so a patch over a repacked
+model with no secret in it (bar the web test's own fake keys, in `nxdn_scrambler.keyed_patch`), and each edit carries the web app's byte patch (raw bytes, so a patch over a repacked
 settings area carries the fake keys as `modes-corpus.bin` does). `tests/systems.rs` holds the crate to it.
 The modes corpus also holds the keyring (a FAKE key of every algorithm, trailing bytes, records the editor cannot
 decode), two channels with DMR privacy and two channel records no bitmap bit claims (a deleted channel's Basic key,

@@ -548,10 +548,16 @@ fn the_secret_families_are_exactly_0300_x_100_and_1900_x_400() {
     // ... and once a secret goes the rest is rewritten deduped (the first of each key)
     let img = image_with_raw(&[(0x0100, vec![1]), (0x0100, vec![2]), (0x0300, vec![3])]);
     let out = area_of(&without_secrets(&img));
-    assert_eq!(out.entries, [(0x0100, vec![1])]);
+    assert!(
+        out.entries == [(0x0100, vec![1])],
+        "entries after the rewrite differ"
+    );
     // a secret that is only a duplicate of another secret still counts: both go
     let img = image_with_raw(&[(0x1900, vec![1]), (0x1900, vec![2]), (0x0100, vec![9])]);
-    assert_eq!(area_of(&without_secrets(&img)).entries, [(0x0100, vec![9])]);
+    assert!(
+        area_of(&without_secrets(&img)).entries == [(0x0100, vec![9])],
+        "entries after dropping a duplicated secret differ"
+    );
 }
 
 #[test]
@@ -738,7 +744,7 @@ fn a_key_never_shows_its_bytes() {
     let cp = decode(&corpus());
     let k = ring_key(&cp, KeyAlg::P25);
     let d = format!("{k:?}");
-    assert!(d.contains("<redacted>"), "{d}");
+    assert!(d.contains("<redacted>"), "Key Debug lacks <redacted>");
     for needle in ["B11B", "b11b", "[177, 27"] {
         assert!(!d.contains(needle), "Debug carries a key pattern");
     }
@@ -747,4 +753,23 @@ fn a_key_never_shows_its_bytes() {
     let ring = format!("{:?}", cp.keyring);
     assert!(!ring.to_lowercase().contains("b11b") && !ring.contains("[177, 27"));
     // Key and KeyBytes implement no Display, so `{}` cannot print a key: that is a compile-time fact, not a test
+}
+
+#[test]
+fn a_keyless_key_before_an_explicit_slot_is_overwritten_as_in_js() {
+    // Node (the edit "a key with no slot before a key whose slot is the first free one" in modes-edits.json): the
+    // first key picks slot 10 and is written back as 10, then the second, explicitly at 10, overwrites it
+    let img = corpus();
+    let mut cp = decode(&img);
+    cp.keyring
+        .keys
+        .push(Key::new(KeyAlg::Dmr, 50, 0, &"3CC3".repeat(16)));
+    cp.keyring
+        .keys
+        .push(Key::new(KeyAlg::Dmr, 51, 0, &"3CC3".repeat(16)).with_slot(10));
+    cp.assign_key_slots().unwrap();
+    let n = cp.keyring.keys.len();
+    assert_eq!(cp.keyring.keys[n - 2].slot, Some(10));
+    let out = encode(&cp).unwrap();
+    assert!(value_at(&out, KEY_BASE + 10).unwrap()[2] == 51);
 }

@@ -32,12 +32,37 @@ fn fakes() -> Vec<(&'static str, Vec<u8>)> {
         ("dmr128", rep(&[0x6F, 0xF6], 16)),
         ("arc4", vec![0x8B, 0xB8, 0x8B, 0xB8, 0x8B]),
         ("scrambler", vec![0x5D, 0x6E]),
+        // the T3 PSN 0x123456 (hex, and decimal 1193046) and the scrambler seed 0x6E5D in decimal
+        ("t3 psn hex", vec![0x12, 0x34, 0x56]),
+        ("t3 psn decimal", b"1193046".to_vec()),
+        ("scrambler seed decimal", b"28253".to_vec()),
         ("added dmr", rep(&[0x3C, 0xC3], 32)),
         ("undecodable record", rep(&[0xC4, 0x4C], 32)),
     ]
 }
 
 /// Every spelling of the first (up to) 8 bytes of a pattern that an output could carry.
+/// A bare "123456" is also the front of the corpus' own_id 1234567, so the PSN's hex is looked for only in the
+/// spellings that cannot be a decimal number.
+fn needles_of(name: &str, b: &[u8]) -> Vec<Vec<u8>> {
+    if name == "t3 psn hex" {
+        let mut v: Vec<Vec<u8>> = [
+            "0x123456",
+            "0X123456",
+            "12 34 56",
+            "12:34:56",
+            "18, 52, 86",
+            "18,52,86",
+        ]
+        .iter()
+        .map(|s| s.as_bytes().to_vec())
+        .collect();
+        v.push(b.to_vec());
+        return v;
+    }
+    needles(b)
+}
+
 fn needles(b: &[u8]) -> Vec<Vec<u8>> {
     let b = &b[..b.len().min(8)];
     let join =
@@ -71,7 +96,7 @@ fn contains(hay: &[u8], needle: &[u8]) -> bool {
 fn leaks(hay: &[u8]) -> Vec<&'static str> {
     fakes()
         .into_iter()
-        .filter(|(_, b)| needles(b).iter().any(|n| contains(hay, n)))
+        .filter(|(name, b)| needles_of(name, b).iter().any(|n| contains(hay, n)))
         .map(|(name, _)| name)
         .collect()
 }
@@ -91,8 +116,8 @@ fn the_scan_finds_a_pattern_where_it_is() {
     // the patterns are in the image the model came from, and in the model's keys (positive control)
     let found = leaks(cp.base().bytes());
     for (name, _) in fakes() {
-        // "added dmr" is a key only the model holds
-        if name != "added dmr" {
+        // "added dmr" is a key only the model holds; the decimal spellings are not in an image
+        if name != "added dmr" && !name.ends_with("decimal") {
             assert!(found.contains(&name), "{name} is not in the corpus image");
         }
     }

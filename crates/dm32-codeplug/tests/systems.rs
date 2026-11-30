@@ -296,6 +296,23 @@ fn apply(cp: &mut Codeplug, op: &Value) {
             );
             cp.keyring.keys.push(k);
         }
+        "add_slot_quirk_keys" => {
+            let first = Key::new(
+                KeyAlg::Dmr,
+                op["first_id"].as_u64().unwrap() as u16,
+                0,
+                &key_hex(op, KeyAlg::Dmr),
+            );
+            let second = Key::new(
+                KeyAlg::Dmr,
+                op["second_id"].as_u64().unwrap() as u16,
+                0,
+                &key_hex(op, KeyAlg::Dmr),
+            )
+            .with_slot(op["slot"].as_u64().unwrap() as u16);
+            cp.keyring.keys.push(first);
+            cp.keyring.keys.push(second);
+        }
         "clear_slot" => {
             let alg = alg_of(op, "alg");
             cp.keyring
@@ -354,7 +371,7 @@ fn key_hex(op: &Value, alg: KeyAlg) -> String {
 fn edits_match_js_patches() {
     let golden: Value = serde_json::from_str(EDITS).unwrap();
     let edits = golden["edits"].as_array().unwrap();
-    assert_eq!(edits.len(), 34);
+    assert_eq!(edits.len(), 35);
     let mut failed = Vec::new();
     for e in edits {
         let img = corpus();

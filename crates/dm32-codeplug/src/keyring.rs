@@ -195,7 +195,8 @@ fn bytes_to_hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02X}")).collect()
 }
 
-/// `scramblerSeed`: the first two bytes of the key, little-endian.
+/// `scramblerSeed`: the first two bytes of the key, little-endian. For valid hex only (check `valid_key_hex` first);
+/// JS `parseInt` prefix parsing of malformed pairs is not ported.
 pub fn scrambler_seed(hex: &str) -> u16 {
     let b = hex_to_bytes(hex);
     u16::from(b.first().copied().unwrap_or(0)) | u16::from(b.get(1).copied().unwrap_or(0)) << 8
@@ -269,8 +270,9 @@ pub(crate) fn decode_ring(entries: &[(u16, Vec<u8>)]) -> Keyring {
 /// Returns each key's slot after the pass: its own, or the first free one picked for a key with none (JS
 /// `k.slot = n`); a key that was skipped (invalid hex, no free slot) keeps what it had.
 ///
-/// One deviation, for a model the editor never builds: a key whose slot is past the family (>= 0x400) is skipped,
-/// where JS would write a record outside it. Slots are picked in key order against the area as it is at that
+/// One deviation, for a model the editor never builds: a key whose slot is past the family (>= 0x400) is skipped.
+/// JS writes it at 0x1D00 and up, outside `SECRET_FAMILIES`, so `withoutSecrets` would not strip it; skipping is safer,
+/// and neither decode nor CSV can reach such a key (ruling recorded in the SDD ledger). Slots are picked in key order against the area as it is at that
 /// point, as JS does: a key without a slot in front of a later key with an explicit slot can pick the slot that
 /// key then overwrites.
 pub(crate) fn apply_keyring(out: &mut Entries, ring: &Keyring) -> Vec<Option<u16>> {

@@ -8,7 +8,7 @@
 // into the settings area afterwards, and the image is then passed through encode(decode()) once more: the corpus is a
 // fixed point of the web app's own round trip.
 //
-// Secrets are FAKE, with distinctive patterns. modes-corpus.json is the decoded model with no secret in it (the shared
+// Secrets are FAKE, with distinctive patterns. modes-corpus.json is the decoded model with no secret in it, bar the web test's own fake keys in nxdn_scrambler (the shared
 // normalize() never emits one). The byte patches in modes-edits.json are raw image bytes: where an edit repacks the
 // settings area they carry the fake keys' bytes, as corpus.bin does.
 //
@@ -278,6 +278,8 @@ export async function writeModesCorpus(load, outDir, commit) {
 		without_secrets: { sha256: createHash("sha256").update(redacted).digest("hex"), patch: runs(corpus, redacted) },
 	};
 	const text = JSON.stringify(json, null, 1);
+	// FAKE_PSN is a secret too; "AB"x32 (the web test's own fake key) is deliberately not scanned for: it is in
+	// nxdn_scrambler.keyed_patch and valid_cases by design
 	for (const k of [FAKE_KEY_1, FAKE_KEY_2, hex(FAKE_RAW_SECRET).toUpperCase(), ...Object.values(FAKE_RING), FAKE_NEW_KEY,
 		FAKE_CHANGED_KEY, hex(FAKE_JUNK_KEY).toUpperCase()]) {
 		if (text.toUpperCase().includes(k)) throw new Error("a secret reached modes-corpus.json");
@@ -380,6 +382,14 @@ export async function writeModesCorpus(load, outDir, commit) {
 		{ name: "keyring: a key whose slot is a free slot of its own (written there, the old record goes)",
 			op: { type: "set_slot", alg: "p25", slot: 40 },
 			apply: (mm) => { ringKey(mm, 0).slot = 40; } },
+		{ name: "keyring: a key with no slot before a key whose slot is the first free one (the later key overwrites; slot 10 holds id 51)",
+			op: { type: "add_slot_quirk_keys", first_id: 50, second_id: 51, slot: 10, key_fill: "3CC3" },
+			apply: (mm) => {
+				mm.keyring.push({ slot: null, alg: 0x25, id: 50, flags: 0, key: FAKE_NEW_KEY });
+				mm.keyring.push({ slot: 10, alg: 0x25, id: 51, flags: 0, key: FAKE_NEW_KEY });
+				encode(mm);
+				if (mm.keyring[mm.keyring.length - 2].slot !== 10) throw new Error("the slot-order quirk did not reproduce");
+			} },
 		{ name: "DMR Basic Privacy key of channel 13 changed",
 			op: { type: "set_dmr_privacy_key", number: 13, key: 0x42 },
 			apply: (mm) => { mm.channels.find((c) => c.number === 13).dmrPrivacyKey = 0x42; } },

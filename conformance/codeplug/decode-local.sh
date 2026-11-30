@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # decode-local.sh IMAGE OUTDIR: decode a local codeplug image with the web app's own JS (the pinned checkout, as
-# regen.sh uses) and write OUTDIR/decoded.json (with kv_state), OUTDIR/encoded.bin (the JS encode(decode(image))), OUTDIR/redacted.bin and redacted-encoded.bin (the JS withoutSecrets of the image and of encoded.bin)
-# and OUTDIR/{contacts,rx-group-lists,zones,channels}.csv, for
+# regen.sh uses) and write OUTDIR/decoded.json (with kv_state), OUTDIR/encoded.bin (the JS
+# encode(decode(image))), OUTDIR/redacted.bin and redacted-encoded.bin (the JS withoutSecrets of the image and of
+# encoded.bin) and OUTDIR/{contacts,rx-group-lists,zones,channels}.csv, for
 # crates/dm32-codeplug/tests/real_codeplug.rs. The image is a real person's data: it is read in place, never copied,
 # and OUTDIR must be empty (or absent) and outside this repo.
 set -euo pipefail
