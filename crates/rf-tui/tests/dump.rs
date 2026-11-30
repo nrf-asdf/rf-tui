@@ -8,7 +8,10 @@ use rf_tui::safe_write::{CommitOps, commit_no_replace, commit_with, failure_mess
 use sha2::{Digest, Sha256};
 
 fn scratch(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("dm32-dump-{}-{name}", std::process::id()));
+    // one directory per call: tests run in parallel and must never share (or delete) each other's
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let d = std::env::temp_dir().join(format!("dm32-dump-{}-{n}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     d
