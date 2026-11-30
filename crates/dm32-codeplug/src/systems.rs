@@ -535,13 +535,12 @@ pub(crate) fn numbered(systems: &[System]) -> Vec<(&System, u8)> {
         .collect()
 }
 
-/// channelmodes.js `modeEntries`, the systems, secrets and entries parts. `names`: the model's
-/// channels by the number they are written at, with that number and their name. A system's
-/// secret is written at the number the system is written at.
+/// channelmodes.js `modeEntries`, the systems and secrets parts. `names`: the model's channels by
+/// the number they are written at, with that number and their name. A system's secret is written
+/// at the number the system is written at.
 pub(crate) fn apply_systems(
     out: &mut Entries,
     systems: &[(&System, u8)],
-    orphans: &[Vec<u8>],
     names: &HashMap<u16, (u16, &str)>,
 ) -> Result<(), FieldsMismatch> {
     for n in 0..MAX_SYSTEMS {
@@ -582,7 +581,16 @@ pub(crate) fn apply_systems(
         }
     }
 
-    // Entries: the family rewritten from 0x0200 up, in system order, when any record changed
+    Ok(())
+}
+
+/// channelmodes.js `modeEntries`, the entries part: the family rewritten from 0x0200 up, in system
+/// order, when any record changed. Runs after the keyring (JS order: systems, keyring, entries).
+pub(crate) fn apply_entries(
+    out: &mut Entries,
+    systems: &[(&System, u8)],
+    orphans: &[Vec<u8>],
+) -> Result<(), FieldsMismatch> {
     let mut order: Vec<&(&System, u8)> = systems.iter().collect();
     order.sort_by_key(|(_, n)| *n);
     let mut want = Vec::new();

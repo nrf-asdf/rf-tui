@@ -1,0 +1,178 @@
+//! No key leaves the CLI: `rf-tui codeplug show` (text and JSON) and `export-csv`, run as the binary over an image
+//! made from the modes corpus (FAKE keys in distinctive patterns, see crates/dm32-codeplug/tests/leak.rs for the model's
+//! own half of this), print and write no key, system secret or DMR Basic Privacy key, in hex, as decimal bytes or as
+//! raw bytes.
+use std::path::PathBuf;
+use std::process::Command;
+
+const CORPUS: &[u8] = include_bytes!("../../../conformance/codeplug/modes-corpus.bin");
+
+/// (name, bytes) of every fake secret in the corpus; each is repeated to its key's length.
+fn fakes() -> Vec<(&'static str, Vec<u8>)> {
+    let rep = |p: &[u8], n: usize| p.iter().cycle().take(n).copied().collect::<Vec<u8>>();
+    vec![
+        ("t3 key 1", rep(&[0xA5, 0x5A], 16)),
+        ("t3 key 2", rep(&[0x5A, 0xA5], 16)),
+        (
+            "raw secret",
+            vec![0xA5, 0x5A, 0xC3, 0x3C, 0xA5, 0x5A, 0xC3, 0x3C],
+        ),
+        ("p25", rep(&[0xB1, 0x1B], 32)),
+        ("p25des", rep(&[0xD3, 0x3D], 8)),
+        ("nxdn", rep(&[0xE7, 0x7E], 32)),
+        ("dmr", rep(&[0x9C, 0xC9], 32)),
+        ("dmr128", rep(&[0x6F, 0xF6], 16)),
+        ("arc4", vec![0x8B, 0xB8, 0x8B, 0xB8, 0x8B]),
+        ("scrambler", vec![0x5D, 0x6E]),
+        ("undecodable record", rep(&[0xC4, 0x4C], 32)),
+    ]
+}
+
+fn needles(b: &[u8]) -> Vec<Vec<u8>> {
+    let b = &b[..b.len().min(8)];
+    let join =
+        |f: &dyn Fn(u8) -> String, sep: &str| b.iter().map(|&x| f(x)).collect::<Vec<_>>().join(sep);
+    let mut out: Vec<Vec<u8>> = vec![
+        join(&|x| format!("{x:02x}"), ""),
+        join(&|x| format!("{x:02X}"), ""),
+        join(&|x| format!("{x:02x}"), " "),
+        join(&|x| format!("{x:02X}"), " "),
+        join(&|x| format!("{x:02x}"), ":"),
+        join(&|x| format!("{x:#04x}"), ", "),
+        join(&|x| format!("{x:#04X}"), ", "),
+        join(&|x| x.to_string(), ", "),
+        join(&|x| x.to_string(), ","),
+        join(&|x| x.to_string(), " "),
+    ]
+    .into_iter()
+    .map(String::into_bytes)
+    .collect();
+    out.push(b.to_vec());
+    out
+}
+
+fn leaks(hay: &[u8]) -> Vec<&'static str> {
+    fakes()
+        .into_iter()
+        .filter(|(_, b)| {
+            needles(b)
+                .iter()
+                .any(|n| hay.windows(n.len()).any(|w| w == n.as_slice()))
+        })
+        .map(|(name, _)| name)
+        .collect()
+}
+
+fn scratch(name: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("dm32-leak-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn image() -> PathBuf {
+    let p = scratch("img").join("modes.bin");
+    std::fs::write(&p, CORPUS).unwrap();
+    p
+}
+
+/// Runs the binary; returns (exit code, stdout, stderr) as bytes.
+fn run(args: &[&str]) -> (i32, Vec<u8>, Vec<u8>) {
+    let o = Command::new(env!("CARGO_BIN_EXE_rf-tui"))
+        .args(args)
+        .output()
+        .unwrap();
+    (o.status.code().unwrap(), o.stdout, o.stderr)
+}
+
+#[test]
+fn the_image_holds_the_secrets_this_test_looks_for() {
+    let found = leaks(CORPUS);
+    for (name, _) in fakes() {
+        assert!(found.contains(&name), "{name} is not in the corpus image");
+    }
+}
+
+#[test]
+fn show_json_carries_the_keyring_but_none_of_its_keys() {
+    let f = image();
+    let (code, out, err) = run(&["codeplug", "show", "--file", f.to_str().unwrap(), "--json"]);
+    assert_eq!(code, 0);
+    assert!(leaks(&out).is_empty(), "stdout carries {:?}", leaks(&out));
+    assert!(leaks(&err).is_empty(), "stderr carries {:?}", leaks(&err));
+    // the scan ran over a full model: the keyring's keys are listed (slot, alg, id, flags) without bytes
+    let j: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    let keys = j["keyring"]["keys"].as_array().unwrap();
+    assert_eq!(keys.len(), 7);
+    assert!(keys.iter().all(|k| k.as_object().unwrap().len() == 4));
+    assert_eq!(j["systems"].as_array().unwrap().len(), 4);
+    // the Basic Privacy channel shows its kind and no key
+    let basic: Vec<_> = j["channels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["privacy"]["kind"] == "basic")
+        .collect();
+    assert_eq!(basic.len(), 1);
+    assert!(basic[0]["privacy"]["key"] == 0);
+    // and the redacted image's own bytes carry none (the model the CLI shows is the redacted one)
+    let text = String::from_utf8(out).unwrap();
+    assert!(!text.contains("167"), "the Basic key's value");
+}
+
+#[test]
+fn show_text_in_every_form_carries_no_key() {
+    let f = image();
+    for what in ["channels", "zones", "contacts", "rx-lists", "general"] {
+        let (code, out, err) = run(&[
+            "codeplug",
+            "show",
+            "--file",
+            f.to_str().unwrap(),
+            "--what",
+            what,
+        ]);
+        assert_eq!(code, 0, "{what}");
+        assert!(!out.is_empty(), "{what}");
+        assert!(
+            leaks(&out).is_empty(),
+            "show --what {what} carries {:?}",
+            leaks(&out)
+        );
+        assert!(
+            leaks(&err).is_empty(),
+            "show --what {what} stderr carries {:?}",
+            leaks(&err)
+        );
+    }
+}
+
+#[test]
+fn export_csv_carries_no_key() {
+    let f = image();
+    let dir = scratch("csv").join("out");
+    let (code, out, err) = run(&[
+        "codeplug",
+        "export-csv",
+        "--file",
+        f.to_str().unwrap(),
+        "--out",
+        dir.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0);
+    assert!(leaks(&out).is_empty() && leaks(&err).is_empty());
+    let mut n = 0;
+    for e in std::fs::read_dir(&dir).unwrap() {
+        let e = e.unwrap();
+        let bytes = std::fs::read(e.path()).unwrap();
+        assert!(!bytes.is_empty());
+        assert!(
+            leaks(&bytes).is_empty(),
+            "{:?} carries {:?}",
+            e.file_name(),
+            leaks(&bytes)
+        );
+        n += 1;
+    }
+    assert_eq!(n, 4);
+}

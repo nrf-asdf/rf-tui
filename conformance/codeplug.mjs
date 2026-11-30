@@ -25,6 +25,8 @@ function runs(a, b) {
 
 const KIND_NAMES = { 1: "t3", 2: "p25", 3: "p25_t", 4: "nxdn", 5: "am", 6: "ysf", 7: "m17", 8: "nxdn_s", 9: "dstar" };
 const PRIV_NAMES = { 1: "aes", 2: "basic", 3: "enhanced", 4: "off", 5: "aes128" };
+// The Rust KeyAlg serde names, by algorithm byte (channelmodes.js KEY_ALGS tokens)
+const KEY_TOKENS = { 0x84: "p25", 0x81: "p25des", 3: "nxdn", 0x25: "dmr", 0x24: "dmr128", 0x21: "arc4", 1: "nxdn_scrambler" };
 
 function tone(t) {
 	if (!t) return "none";
@@ -81,7 +83,8 @@ export async function loadNormalize(load) {
 					talker_alias_ts2: c.aliasTs2, sfr_a: c.sfrA, sfr_b: c.sfrB,
 				},
 				lat: c.lat, lon: c.lon, dmr_id_override: c.dmrId || null,
-				privacy: pr ? { kind: PRIV_NAMES[pr], key: c.dmrPrivacyKey ?? c.dmrAesKid ?? 0 } : null,
+				// a Basic Privacy key is a secret: the Rust model never serialises it (key 0), and neither does this
+				privacy: pr ? { kind: PRIV_NAMES[pr], key: pr === 2 ? 0 : c.dmrPrivacyKey ?? c.dmrAesKid ?? 0 } : null,
 				kind: c.kind ? KIND_NAMES[c.kind] ?? null : null,
 			};
 		};
@@ -103,6 +106,8 @@ export async function loadNormalize(load) {
 			rx_lists: mm.rxLists.map((l) => ({ number: l.number, name: l.name, members: l.contacts.map(num) })),
 			systems: mm.systems.map(system),
 			orphan_entries: mm.orphanEntries.map((v) => [...v]),
+			// the keyring REDACTED: slot, algorithm, id and flags; never the key (the Rust Key serialises no bytes)
+			keyring: { keys: (mm.keyring ?? []).map((k) => ({ slot: k.slot ?? null, alg: KEY_TOKENS[k.alg], id: k.id, flags: k.flags ?? 0 })) },
 			kind_settings: {
 				p25: snakeKeys(mm.modeSettings[2]), nxdn: snakeKeys(mm.modeSettings[4]),
 				ysf: snakeKeys(mm.modeSettings[6]), m17: snakeKeys(mm.modeSettings[7]),

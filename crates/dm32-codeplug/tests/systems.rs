@@ -4,6 +4,7 @@
 //!
 //! The corpus holds FAKE secrets. Nothing here prints one: comparisons that could involve key bytes use `assert!`.
 use dm32_codeplug::image::Image;
+use dm32_codeplug::keyring::{Key, KeyAlg};
 use dm32_codeplug::kv::get_value;
 use dm32_codeplug::model::{Codeplug, decode, encode};
 use dm32_codeplug::modes::{EntryFields, Secret, SysFields};
@@ -258,7 +259,94 @@ fn apply(cp: &mut Codeplug, op: &Value) {
             cp.kind_settings.p25.unit_id = op["p25_unit_id"].as_u64().unwrap() as u32;
             cp.kind_settings.m17.src = op["m17_src"].as_str().unwrap().into();
         }
+        // the keyring: key bytes are FAKE fills ("7AA7" repeated to the algorithm's length) or an explicit bad hex
+        "set_key" => {
+            let alg = alg_of(op, "alg");
+            let k = cp.keyring.keys.iter_mut().find(|k| k.alg == alg).unwrap();
+            let to = op.get("to_alg").map_or(alg, |_| alg_of(op, "to_alg"));
+            k.alg = to;
+            k.id = op["id"].as_u64().unwrap() as u16;
+            k.flags = op["flags"].as_u64().unwrap() as u8;
+            k.set_hex(&key_hex(op, to));
+        }
+        "delete_key" => {
+            let alg = alg_of(op, "alg");
+            cp.keyring.keys.retain(|k| k.alg != alg);
+        }
+        "clear_keyring" => cp.keyring.keys.clear(),
+        "add_key" => {
+            let alg = alg_of(op, "alg");
+            let k = Key::new(
+                alg,
+                op["id"].as_u64().unwrap() as u16,
+                op["flags"].as_u64().unwrap() as u8,
+                &key_hex(op, alg),
+            );
+            cp.keyring.keys.push(k);
+        }
+        "delete_and_add_key" => {
+            let gone = alg_of(op, "delete_alg");
+            cp.keyring.keys.retain(|k| k.alg != gone);
+            let alg = alg_of(op, "alg");
+            let k = Key::new(
+                alg,
+                op["id"].as_u64().unwrap() as u16,
+                op["flags"].as_u64().unwrap() as u8,
+                &key_hex(op, alg),
+            );
+            cp.keyring.keys.push(k);
+        }
+        "clear_slot" => {
+            let alg = alg_of(op, "alg");
+            cp.keyring
+                .keys
+                .iter_mut()
+                .find(|k| k.alg == alg)
+                .unwrap()
+                .slot = None;
+        }
+        "set_slot" => {
+            let alg = alg_of(op, "alg");
+            cp.keyring
+                .keys
+                .iter_mut()
+                .find(|k| k.alg == alg)
+                .unwrap()
+                .slot = Some(op["slot"].as_u64().unwrap() as u16);
+        }
+        "set_key_hex" => {
+            let alg = alg_of(op, "alg");
+            let k = cp.keyring.keys.iter_mut().find(|k| k.alg == alg).unwrap();
+            k.set_hex(op["hex"].as_str().unwrap());
+        }
+        "set_dmr_privacy_key" => {
+            let n = n() as u16;
+            let e = cp
+                .channels
+                .iter_mut()
+                .find(|e| e.channel.number == n)
+                .unwrap();
+            e.channel.privacy.as_mut().unwrap().key = op["key"].as_u64().unwrap() as u8;
+        }
         other => panic!("unknown op {other}"),
+    }
+}
+
+fn alg_of(op: &Value, field: &str) -> KeyAlg {
+    KeyAlg::from_token(op[field].as_str().unwrap()).unwrap()
+}
+
+/// The explicit `hex` of an op, else its `key_fill` repeated to the algorithm's key length.
+fn key_hex(op: &Value, alg: KeyAlg) -> String {
+    match op.get("hex").and_then(Value::as_str) {
+        Some(h) => h.to_string(),
+        None => op["key_fill"]
+            .as_str()
+            .unwrap()
+            .repeat(alg.key_len() * 2)
+            .chars()
+            .take(alg.key_len() * 2)
+            .collect(),
     }
 }
 
@@ -266,7 +354,7 @@ fn apply(cp: &mut Codeplug, op: &Value) {
 fn edits_match_js_patches() {
     let golden: Value = serde_json::from_str(EDITS).unwrap();
     let edits = golden["edits"].as_array().unwrap();
-    assert_eq!(edits.len(), 19);
+    assert_eq!(edits.len(), 34);
     let mut failed = Vec::new();
     for e in edits {
         let img = corpus();

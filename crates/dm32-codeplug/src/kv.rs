@@ -24,13 +24,27 @@ pub enum AreaState {
     Newer,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// `Debug` is a summary (state, header length, entry count): the entries hold the radio's secrets (system
+/// secrets, traffic keys) as stored, and a derived `Debug` would print every byte of them.
+#[derive(Clone, PartialEq, Eq)]
 pub struct KvArea {
     pub state: AreaState,
     /// The header bytes as found (`hdr` of them); empty unless the area is `Valid`.
     pub header: Vec<u8>,
     /// Entries in stored order, duplicates kept; only a `Valid` area has any.
     pub entries: Vec<(u16, Vec<u8>)>,
+}
+
+impl std::fmt::Debug for KvArea {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "KvArea {{ state: {:?}, header: {} bytes, entries: {} }}",
+            self.state,
+            self.header.len(),
+            self.entries.len()
+        )
+    }
 }
 
 /// The sector is full: the entries do not fit.

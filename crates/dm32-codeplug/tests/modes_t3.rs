@@ -141,14 +141,17 @@ fn replays_every_secret_vector() {
                 match (&v["decoded"], got) {
                     (Value::Null, None) => {}
                     (w, Some(s)) => {
-                        assert_eq!(
-                            hex(s.expose_key()),
-                            w["key"].as_str().unwrap().to_lowercase(),
-                            "{ctx}"
+                        // a bool, never the pair: a failure must not print the key
+                        assert!(
+                            hex(s.expose_key()) == w["key"].as_str().unwrap().to_lowercase(),
+                            "{ctx}: the decoded key differs"
                         );
-                        assert_eq!(u64::from(s.psn()), w["psn"].as_u64().unwrap(), "{ctx}");
+                        assert!(
+                            u64::from(s.psn()) == w["psn"].as_u64().unwrap(),
+                            "{ctx}: the decoded PSN differs"
+                        );
                     }
-                    (w, g) => panic!("{ctx}: want {w} got some={}", g.is_some()),
+                    (w, g) => panic!("{ctx}: want some={} got some={}", !w.is_null(), g.is_some()),
                 }
             }
             "encode" => {
@@ -157,7 +160,10 @@ fn replays_every_secret_vector() {
                 let s = codec.parse(k, psn).expect(&ctx);
                 let prev = opt_bytes(&v["prev_hex"]);
                 let got = hex(&codec.encode(&s, prev.as_deref()));
-                assert_eq!(Some(got.as_str()), v["encoded_hex"].as_str(), "{ctx}");
+                assert!(
+                    Some(got.as_str()) == v["encoded_hex"].as_str(),
+                    "{ctx}: the encoded record differs"
+                );
             }
             "valid" => {
                 let k = v["decoded"]["key"].as_str().unwrap();
@@ -454,7 +460,7 @@ fn secret_psn_zero_is_exactly_16_bytes() {
     let codec = t3sys().secret().unwrap();
     let long = [0x77u8; 30];
     let zero = Secret::new(FAKE_K, 0).unwrap();
-    assert_eq!(codec.encode(&zero, Some(&long)), FAKE_K);
+    assert!(codec.encode(&zero, Some(&long)) == FAKE_K);
     assert_eq!(codec.encode(&zero, None).len(), 16);
     let with = Secret::new(FAKE_K, FAKE_PSN).unwrap();
     let b = codec.encode(&with, None);
@@ -468,7 +474,7 @@ fn secret_psn_zero_is_exactly_16_bytes() {
     assert!(codec.decode(&FAKE_K[..15]).is_none());
     assert_eq!(codec.decode(&FAKE_K).unwrap().psn(), 0);
     assert_eq!(codec.decode(&b).unwrap().psn(), FAKE_PSN);
-    assert_eq!(codec.decode(&b).unwrap().expose_key(), &FAKE_K);
+    assert!(codec.decode(&b).unwrap().expose_key() == &FAKE_K);
     // a PSN over 24 bits is not a secret
     assert!(Secret::new(FAKE_K, 0x100_0000).is_none());
     assert!(Secret::new(FAKE_K, 0xFF_FFFF).is_some());
@@ -498,11 +504,7 @@ fn key_bytes_never_reach_debug() {
         }
     }
     assert!(texts[0].contains("<redacted>"));
-    // and no Display
-    fn no_display<T>(_: &T) -> bool {
-        true
-    }
-    assert!(no_display(&s));
+    // `Secret` has no `Display` either: `format!("{s}")` does not compile, which is the check (a test cannot assert it)
 }
 
 fn err_codes(out: &[Problem]) -> Vec<(Level, &'static str, &'static str)> {
@@ -625,7 +627,7 @@ fn text_key_validity() {
     assert!(!c.valid(k, 0x100_0000));
     assert!(!c.valid("", 0));
     let s = c.parse("A5:5A-a5 5a a55aa55aa55aa55aa55aa55a", 9).unwrap();
-    assert_eq!(s.expose_key(), &FAKE_K);
+    assert!(s.expose_key() == &FAKE_K);
     assert!(c.parse("nope", 0).is_none());
 }
 

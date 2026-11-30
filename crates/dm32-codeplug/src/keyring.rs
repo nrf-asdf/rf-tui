@@ -1,0 +1,403 @@
+//! The radio's keyring and the secrets' redaction (channelmodes.js 519-570 and `modeEntries` 306-327, records.js
+//! `redactDmrBasicKeys` 175-181).
+//!
+//! A traffic key is a record at `0x1900 + slot` of the settings area: `[0xFF, alg, id lo, id hi, flags, key..]`
+//! (docs/spec/air-encryption.md 4). The model holds the keys the editor can decode; every other record there (an
+//! algorithm it does not know, a known one too short for its key, a key of another system) stays in the area as it
+//! is, and `encode` never deletes or moves it.
+//!
+//! # Secrecy
+//!
+//! A key's bytes are private to [`Key`]: its `Debug` shows `<redacted>`, it has no `Display`, and serde does not
+//! emit them (the field is skipped, so a serialised key is `slot`, `alg`, `id` and `flags` only). Only
+//! [`Key::expose_hex`] and [`Key::expose_bytes`] return them, and only the encoder and the tests that hold a fake
+//! key call those.
+//!
+//! [`without_secrets`] and [`redacted`] are what every output of the model goes through: the first on an image
+//! (a file export without keys), the second on a model (`show --json`, the CSV).
+//!
+//! # Slots
+//!
+//! `encode` takes `&Codeplug` and stays pure. JS's `encode` writes the slot it picked for a key without one back to
+//! the model; here [`Codeplug::assign_key_slots`] does that, by running the same code `encode` runs (one
+//! implementation, [`apply_keyring`]), so the slot it writes back is the slot `encode` wrote the record at.
+
+use serde::Serialize;
+
+use crate::image::Image;
+use crate::kv::{AreaState, KV_ADDR, KV_SIZE, KvArea, dedupe, encode_area, parse_area};
+use crate::model::Codeplug;
+use crate::records::{CH_SIZE, MAX_CHANNELS, PrivacyKind, channel_offset, privacy_kind};
+use crate::systems::{Entries, SECRET_KEY};
+
+/// `KEY_BASE` and `KEY_MAX`: the keyring is the keys `0x1900 .. 0x1900 + 0x400`.
+pub const KEY_BASE: u16 = 0x1900;
+pub const KEY_MAX: u16 = 0x400;
+/// `KEY_RING_SYSTEM`: "no system", the radio's own keyring.
+pub const KEY_RING_SYSTEM: u8 = 0xFF;
+/// `SCRAMBLER_ALG` and `SCRAMBLER_SEED_MAX` (mode_nxdn.js): an NXDN scrambler key is a 15-bit seed.
+pub const SCRAMBLER_SEED_MAX: u32 = 32767;
+/// The record's header: system byte, algorithm, id (2), flags.
+const KEY_HDR: usize = 5;
+/// `SECRET_FAMILIES`: the system secrets `0x0300 + 0x100` and the traffic keys.
+const SECRET_COUNT: u16 = 0x100;
+
+/// The algorithms the editor knows (channelmodes.js `KEY_ALGS`): P25's ALGID and NXDN's cipher type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
+pub enum KeyAlg {
+    #[serde(rename = "p25")]
+    P25,
+    #[serde(rename = "p25des")]
+    P25Des,
+    #[serde(rename = "nxdn")]
+    Nxdn,
+    /// DMR AES-256, Motorola layout.
+    #[serde(rename = "dmr")]
+    Dmr,
+    #[serde(rename = "dmr128")]
+    Dmr128,
+    #[serde(rename = "arc4")]
+    Arc4,
+    /// The scrambler of NXDN kind 8: a two-byte seed.
+    #[serde(rename = "nxdn_scrambler")]
+    NxdnScrambler,
+}
+
+/// (algorithm, byte, token, key length in bytes), channelmodes.js `KEY_ALGS` and `keyBytes`.
+const ALGS: [(KeyAlg, u8, &str, usize); 7] = [
+    (KeyAlg::P25, 0x84, "p25", 32),
+    (KeyAlg::P25Des, 0x81, "p25des", 8),
+    (KeyAlg::Nxdn, 3, "nxdn", 32),
+    (KeyAlg::Dmr, 0x25, "dmr", 32),
+    (KeyAlg::Dmr128, 0x24, "dmr128", 16),
+    (KeyAlg::Arc4, 0x21, "arc4", 5),
+    (KeyAlg::NxdnScrambler, 1, "nxdn_scrambler", 2),
+];
+
+impl KeyAlg {
+    fn row(self) -> &'static (KeyAlg, u8, &'static str, usize) {
+        ALGS.iter()
+            .find(|r| r.0 == self)
+            .expect("every algorithm has a row")
+    }
+
+    /// The algorithm byte of the record.
+    pub fn byte(self) -> u8 {
+        self.row().1
+    }
+
+    /// The algorithm of a record's byte; `None` for one the editor does not know.
+    pub fn from_byte(b: u8) -> Option<KeyAlg> {
+        ALGS.iter().find(|r| r.1 == b).map(|r| r.0)
+    }
+
+    /// The editor's token (and the serde name).
+    pub fn token(self) -> &'static str {
+        self.row().2
+    }
+
+    pub fn from_token(t: &str) -> Option<KeyAlg> {
+        ALGS.iter().find(|r| r.2 == t).map(|r| r.0)
+    }
+
+    /// The key's length in bytes (`keyBytes`).
+    pub fn key_len(self) -> usize {
+        self.row().3
+    }
+}
+
+/// A key's hex as the editor holds it, which may be wrong: JS keeps whatever was typed and `encode` skips a key that
+/// `validKeyHex` refuses. Private; `Debug` is `<redacted>`; no `Display`; never serialised.
+#[derive(Clone, Default, PartialEq, Eq)]
+struct KeyBytes(String);
+
+impl std::fmt::Debug for KeyBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
+/// A traffic key of the keyring (JS `{slot, alg, id, flags, key}`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Key {
+    /// The record's slot (`0x1900 + slot`); `None` for a new key, which `encode` puts at the first free one.
+    pub slot: Option<u16>,
+    pub alg: KeyAlg,
+    pub id: u16,
+    pub flags: u8,
+    /// Skipped by serde: a serialised key has no bytes in it, redacted or otherwise.
+    #[serde(skip)]
+    bytes: KeyBytes,
+}
+
+impl Key {
+    /// A new key (no slot) of `alg` and `id`, its key as hex (any case; wrong hex is kept and skipped by
+    /// `encode`, as in the editor).
+    pub fn new(alg: KeyAlg, id: u16, flags: u8, hex: &str) -> Key {
+        Key {
+            slot: None,
+            alg,
+            id,
+            flags,
+            bytes: KeyBytes(hex.to_string()),
+        }
+    }
+
+    /// The same key at a slot.
+    pub fn with_slot(mut self, slot: u16) -> Key {
+        self.slot = Some(slot);
+        self
+    }
+
+    /// Replace the key's hex (wrong hex is kept and skipped by `encode`).
+    pub fn set_hex(&mut self, hex: &str) {
+        self.bytes = KeyBytes(hex.to_string());
+    }
+
+    /// Empty the key (what [`redacted`] does): the key is then invalid, so `encode` skips it.
+    pub fn clear_bytes(&mut self) {
+        self.bytes = KeyBytes::default();
+    }
+
+    /// `validKeyHex`: the right length for the algorithm, hex digits only, and for the scrambler a seed of
+    /// 1..=32767.
+    pub fn is_valid(&self) -> bool {
+        valid_key_hex(self.alg.byte(), &self.bytes.0)
+    }
+
+    /// The key as hex. **A secret**: callers are the encoder and tests holding fake keys.
+    pub fn expose_hex(&self) -> &str {
+        &self.bytes.0
+    }
+
+    /// The key's bytes, when it is valid. **A secret**, as [`Key::expose_hex`].
+    pub fn expose_bytes(&self) -> Option<Vec<u8>> {
+        self.is_valid().then(|| hex_to_bytes(&self.bytes.0))
+    }
+}
+
+/// The keys of the radio's own keyring, in the order the settings area lists them (JS `m.keyring`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Keyring {
+    pub keys: Vec<Key>,
+}
+
+/// channelmodes.js `hexToBytes`, for a string `valid_key_hex` accepted: pairs of digits.
+fn hex_to_bytes(s: &str) -> Vec<u8> {
+    let nib = |c: u8| (c as char).to_digit(16).unwrap_or(0) as u8;
+    s.as_bytes()
+        .chunks_exact(2)
+        .map(|p| nib(p[0]) << 4 | nib(p[1]))
+        .collect()
+}
+
+fn bytes_to_hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02X}")).collect()
+}
+
+/// `scramblerSeed`: the first two bytes of the key, little-endian.
+pub fn scrambler_seed(hex: &str) -> u16 {
+    let b = hex_to_bytes(hex);
+    u16::from(b.first().copied().unwrap_or(0)) | u16::from(b.get(1).copied().unwrap_or(0)) << 8
+}
+
+/// `scramblerKeyHex`: a seed as the key's hex, `""` outside 1..=32767.
+pub fn scrambler_key_hex(seed: u32) -> String {
+    if !(1..=SCRAMBLER_SEED_MAX).contains(&seed) {
+        return String::new();
+    }
+    bytes_to_hex(&[seed as u8, (seed >> 8) as u8])
+}
+
+/// `validKeyHex`: a known algorithm, a string of exactly the key's length in hex digits and, for the scrambler, a
+/// seed `scrambler_key_hex` accepts.
+pub fn valid_key_hex(alg: u8, s: &str) -> bool {
+    let Some(a) = KeyAlg::from_byte(alg) else {
+        return false;
+    };
+    s.len() == 2 * a.key_len()
+        && s.bytes().all(|c| c.is_ascii_hexdigit())
+        && (a != KeyAlg::NxdnScrambler || !scrambler_key_hex(scrambler_seed(s).into()).is_empty())
+}
+
+fn in_family(key: u16, base: u16, n: u16) -> bool {
+    (base..base + n).contains(&key)
+}
+
+/// A key of the keyring family.
+fn in_ring(key: u16) -> bool {
+    in_family(key, KEY_BASE, KEY_MAX)
+}
+
+/// `isSecret`: a system secret or a traffic key.
+pub fn is_secret_key(key: u16) -> bool {
+    in_family(key, SECRET_KEY, SECRET_COUNT) || in_ring(key)
+}
+
+/// `decodeKey`: a traffic key record of the keyring with an algorithm the editor knows, long enough for its key.
+fn decode_key(key: u16, v: &[u8]) -> Option<Key> {
+    if v.first() != Some(&KEY_RING_SYSTEM) {
+        return None;
+    }
+    let alg = KeyAlg::from_byte(*v.get(1)?)?;
+    if v.len() < KEY_HDR + alg.key_len() {
+        return None;
+    }
+    Some(Key {
+        slot: Some(key - KEY_BASE),
+        alg,
+        id: u16::from(v[2]) | u16::from(v[3]) << 8,
+        flags: v[4],
+        bytes: KeyBytes(bytes_to_hex(&v[KEY_HDR..KEY_HDR + alg.key_len()])),
+    })
+}
+
+/// The model's keyring from the settings area's (deduped) entries, in their order (`decodeModes`).
+pub(crate) fn decode_ring(entries: &[(u16, Vec<u8>)]) -> Keyring {
+    Keyring {
+        keys: entries
+            .iter()
+            .filter(|(k, _)| in_ring(*k))
+            .filter_map(|(k, v)| decode_key(*k, v))
+            .collect(),
+    }
+}
+
+/// channelmodes.js `modeEntries` 306-327: a key of the model at its record, a new one at the first free slot; a
+/// record of a known algorithm the model no longer has goes, any other traffic key stays as it is.
+///
+/// Returns each key's slot after the pass: its own, or the first free one picked for a key with none (JS
+/// `k.slot = n`); a key that was skipped (invalid hex, no free slot) keeps what it had.
+///
+/// One deviation, for a model the editor never builds: a key whose slot is past the family (>= 0x400) is skipped,
+/// where JS would write a record outside it. Slots are picked in key order against the area as it is at that
+/// point, as JS does: a key without a slot in front of a later key with an explicit slot can pick the slot that
+/// key then overwrites.
+pub(crate) fn apply_keyring(out: &mut Entries, ring: &Keyring) -> Vec<Option<u16>> {
+    let mut slots: Vec<Option<u16>> = ring.keys.iter().map(|k| k.slot).collect();
+    let stale: Vec<u16> = out
+        .list
+        .iter()
+        .filter(|(k, v)| in_ring(*k) && decode_key(*k, v).is_some())
+        .filter(|(k, _)| !ring.keys.iter().any(|x| x.slot == Some(k - KEY_BASE)))
+        .map(|(k, _)| *k)
+        .collect();
+    for k in stale {
+        out.del(k);
+    }
+    for (i, k) in ring.keys.iter().enumerate() {
+        let Some(key_bytes) = k.expose_bytes() else {
+            continue;
+        };
+        let slot = match k.slot {
+            Some(s) => s,
+            None => {
+                let mut n = 0;
+                while n < KEY_MAX && out.get(KEY_BASE + n).is_some() {
+                    n += 1;
+                }
+                if n >= KEY_MAX {
+                    continue;
+                }
+                slots[i] = Some(n);
+                n
+            }
+        };
+        if slot >= KEY_MAX {
+            continue;
+        }
+        let at = KEY_BASE + slot;
+        let mut v = vec![
+            KEY_RING_SYSTEM,
+            k.alg.byte(),
+            k.id as u8,
+            (k.id >> 8) as u8,
+            k.flags,
+        ];
+        v.extend_from_slice(&key_bytes);
+        if let Some(prev) = out.get(at)
+            && prev.get(1) == Some(&k.alg.byte())
+            && prev.len() > v.len()
+        {
+            let keep = prev[v.len()..].to_vec();
+            v.extend_from_slice(&keep);
+        }
+        out.set(at, v);
+    }
+    slots
+}
+
+/// records.js `redactDmrBasicKeys`: the key byte of every digital channel record whose privacy marker says Basic is
+/// zeroed, deleted channels' records included (a record keeps its key after the channel is deleted).
+fn redact_dmr_basic_keys(b: &mut [u8]) {
+    for n in 1..=MAX_CHANNELS {
+        let at = channel_offset(n).2;
+        let Some(r) = b.get_mut(at..at + CH_SIZE) else {
+            continue;
+        };
+        if r[0x18] == 1 && privacy_kind(r) == Some(PrivacyKind::Basic) {
+            r[0x36] = 0;
+        }
+    }
+}
+
+/// channelmodes.js `withoutSecrets`: a copy of the image with every secret taken out: the DMR Basic Privacy keys
+/// zeroed, and every system secret and traffic key removed from a valid settings area (the rest of the area
+/// deduped, the first of each key). An area that is not valid, or is of a newer version, is left alone.
+pub fn without_secrets(img: &Image) -> Image {
+    let mut out = img.clone();
+    redact_dmr_basic_keys(out.bytes_mut());
+    let Some(sector) = out.bytes().get(KV_ADDR..KV_ADDR + KV_SIZE) else {
+        return out;
+    };
+    let sector: [u8; KV_SIZE] = sector.try_into().expect("a sector");
+    let area = parse_area(&sector);
+    if area.state != AreaState::Valid {
+        return out;
+    }
+    let entries = dedupe(&area.entries);
+    let kept: Vec<_> = entries
+        .iter()
+        .filter(|(k, _)| !is_secret_key(*k))
+        .cloned()
+        .collect();
+    if kept.len() != entries.len() {
+        let next = KvArea {
+            state: AreaState::Valid,
+            header: Vec::new(),
+            entries: kept,
+        };
+        // fewer entries than were there: they fit
+        if let Ok(s) = encode_area(&next, &sector) {
+            out.bytes_mut()[KV_ADDR..KV_ADDR + KV_SIZE].copy_from_slice(&s);
+        }
+    }
+    out
+}
+
+/// A model with no secret in it: the keyring's keys emptied (slot, algorithm, id and flags stay), every system's
+/// secret cleared, every DMR Basic Privacy key zeroed, and the image and settings area it was decoded from stripped
+/// as [`without_secrets`] strips them. Encoding it gives the web app's `withoutSecrets` bytes.
+///
+/// `show --json` and every export go through this.
+pub fn redacted(cp: &Codeplug) -> Codeplug {
+    let mut r = cp.clone();
+    for k in &mut r.keyring.keys {
+        k.clear_bytes();
+    }
+    for s in &mut r.systems {
+        s.clear_secret();
+    }
+    for e in &mut r.channels {
+        if let Some(p) = e.channel.privacy.as_mut()
+            && p.kind == PrivacyKind::Basic
+        {
+            p.key = 0;
+        }
+    }
+    r.base = without_secrets(&cp.base);
+    if r.kv.state == AreaState::Valid {
+        r.kv.entries.retain(|(k, _)| !is_secret_key(*k));
+    }
+    r
+}

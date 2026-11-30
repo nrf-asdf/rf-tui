@@ -39,11 +39,24 @@ export const FAKE_KEY_1 = "A55AA55AA55AA55AA55AA55AA55AA55A";
 export const FAKE_KEY_2 = "5AA55AA55AA55AA55AA55AA55AA55AA5";
 export const FAKE_RAW_SECRET = Uint8Array.of(0xA5, 0x5A, 0xC3, 0x3C, 0xA5, 0x5A, 0xC3, 0x3C);
 export const FAKE_PSN = 0x123456;
+// The fake keyring keys (one per algorithm, each with its own distinctive pattern, none the T3 pattern above), the
+// fake DMR Basic Privacy key of a channel, and the fake key of a record the editor cannot decode
+export const FAKE_RING = {
+	p25: "B11B".repeat(16), p25des: "D33D".repeat(4), nxdn: "E77E".repeat(16), dmr: "9CC9".repeat(16),
+	dmr128: "6FF6".repeat(8), arc4: "8BB88BB88B", scrambler: "5D6E",
+};
+export const FAKE_NEW_KEY = "3CC3".repeat(16);
+export const FAKE_CHANGED_KEY = "7AA7".repeat(16);
+export const FAKE_DMR_BASIC_KEY = 0xA7;
+export const FAKE_JUNK_KEY = Uint8Array.from({ length: 32 }, (_, i) => (i & 1 ? 0x4C : 0xC4));
 
 export async function writeModesCorpus(load, outDir, commit) {
 	const { CodeplugImage, CODEPLUG_SPAN } = await load("codeplug/image.js");
-	const { decode, encode, newChannel, newContact } = await load("codeplug/model.js");
-	const { setKind, newSystem, identityKey } = await load("codeplug/channelmodes.js");
+	const { decode, encode, newChannel, newContact, empty } = await load("codeplug/model.js");
+	const { setKind, newSystem, identityKey, withoutSecrets, KEY_BASE, MODE_KEY, decodeTag, validKeyHex, scramblerKeyHex, scramblerSeed } =
+		await load("codeplug/channelmodes.js");
+	const { getValue } = await load("codeplug/kv.js");
+	const { channelAddr, CH_SIZE } = await load("codeplug/records.js");
 	const { decodeArea, dedupe, putArea } = await load("codeplug/kv.js");
 	const normalize = await loadNormalize(load);
 
@@ -108,9 +121,20 @@ export async function writeModesCorpus(load, outDir, commit) {
 	kinded(10, "M17 Chan", 7, 441400000);
 	kinded(11, "NXDN Scr", 8, 441500000);
 	kinded(12, "DSTAR Chan", 9, 441600000);
+	// DMR privacy: a Basic Privacy key (a secret) and an AES key id (not one)
+	ch(13, { name: "DMR Basic", mode: "dmr", rxHz: 438300000, txHz: 431700000, contact: tg, dmrPrivacy: 2, dmrPrivacyKey: FAKE_DMR_BASIC_KEY });
+	ch(14, { name: "DMR AES", mode: "dmr", rxHz: 438400000, txHz: 431800000, contact: tg, dmrPrivacy: 1, dmrPrivacyKey: 7 });
 	p25.fallback = fbB;
 	t3a.fallback = fbA;
 	t3b.fallback = 77;	// a number the image does not hold
+
+	// the keyring: every algorithm, at slots 0, 1, 3-6; the last has no slot and takes the first free one (2)
+	const key = (slot, alg, id, flags, k) => ({ slot, alg, id, flags, key: k });
+	m.keyring = [
+		key(0, 0x84, 0x1234, 0, FAKE_RING.p25), key(1, 0x81, 0xAA, 1, FAKE_RING.p25des), key(3, 3, 5, 0, FAKE_RING.nxdn),
+		key(4, 0x25, 7, 0, FAKE_RING.dmr), key(5, 0x24, 8, 0, FAKE_RING.dmr128), key(6, 0x21, 9, 1, FAKE_RING.arc4),
+		key(null, 1, 3, 0, FAKE_RING.scrambler),
+	];
 
 	m.modeSettings[4] = { unitId: 4321 };
 	m.modeSettings[6] = { src: "ZL0MDS", down: "DOWN1", up: "UP1" };
@@ -150,6 +174,10 @@ export async function writeModesCorpus(load, outDir, commit) {
 		for (let i = 0; i < name.length; i++) v[12 + i] = name.charCodeAt(i);
 		return v;
 	};
+	{ // trailing bytes after the NXDN key (slot 3): kept while the algorithm is the same
+		const e = at(KEY_BASE + 3);
+		e.value = Uint8Array.from([...e.value, 0xC0, 0xDE, 0x77]);
+	}
 	const unknownSys = Uint8Array.from([...sysHdr(0x42, "Unknown Sys"), 0xDE, 0xAD, 0x01, 0x02]);
 	const extra = [
 		{ key: 0x0104, value: unknownSys },	// system 5: a type the editor does not know
@@ -160,32 +188,105 @@ export async function writeModesCorpus(load, outDir, commit) {
 		{ key: 0x02F0, value: Uint8Array.of(4, 0, 0xFF, 0, 0xEE, 0xEE) },	// an entry of system 5
 		{ key: 0x02F1, value: Uint8Array.of(9, 0, 0xFF, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) },	// orphan: no system 10
 		{ key: 0x02F2, value: Uint8Array.of(0x20, 0x01) },	// orphan: too short for an entry
+		// traffic-key records the editor cannot decode, so never deleted and never moved: a known algorithm too short
+		// for its key (stale), an algorithm it does not know, and a key of system 0 rather than the radio's own ring
+		{ key: KEY_BASE + 7, value: Uint8Array.of(0xFF, 0x84, 1, 0, 0, 0xAB, 0xAB, 0xAB, 0xAB, 0xAB) },
+		{ key: KEY_BASE + 8, value: Uint8Array.of(0xFF, 0x7E, 1, 0, 0, 1, 2, 3, 4) },
+		{ key: KEY_BASE + 9, value: Uint8Array.from([0x00, 0x84, 2, 0, 0, ...FAKE_JUNK_KEY]) },
 	];
 	if (!putArea(b, [...entries, ...extra])) throw new Error("putArea refused");
 
 	// one pass of the web app's own round trip settles the entry family; the result must then be a fixed point
+	// Residue in two channel records no bitmap bit claims (a deleted channel keeps its record): a digital one with a
+	// Basic Privacy key, and an analog one whose bytes at 0x34..0x36 read as a Basic Privacy marker and key
+	{
+		const c13 = channelAddr(13);
+		b.set(b.slice(c13, c13 + CH_SIZE), channelAddr(100));
+		const an = channelAddr(101), c1 = channelAddr(1);
+		b.set(b.slice(c1, c1 + CH_SIZE), an);
+		b[an + 0x34] = 0xA6; b[an + 0x35] = 0x5A; b[an + 0x36] = 0x55;
+		if (b[an + 0x18] === 1) throw new Error("the analog residue record must be analog");
+	}
 	const corpus = encode(decode(new CodeplugImage(b.slice()))).bytes;
 	if (corpus.length !== CODEPLUG_SPAN) throw new Error("corpus length");
 	const again = encode(decode(new CodeplugImage(corpus.slice()))).bytes;
 	if (runs(corpus, again).length) throw new Error("modes corpus is not a fixed point of encode(decode())");
 
 	const cm = decode(new CodeplugImage(corpus.slice()));
-	const want = { systems: 4, orphans: 2 };
-	if (cm.systems.length !== want.systems || cm.orphanEntries.length !== want.orphans) throw new Error("corpus shape");
+	const want = { systems: 4, orphans: 2, keys: 7 };
+	if (cm.systems.length !== want.systems || cm.orphanEntries.length !== want.orphans || cm.keyring.length !== want.keys) throw new Error("corpus shape");
+	// withoutSecrets in place on a copy, as the web app's file export does; the golden is the patch over the corpus
+	const redacted = corpus.slice();
+	withoutSecrets(redacted);
+	// ---- the web app's generator/nxdn-scrambler.test.mjs, first case: the keyring part and the tag it needs ----
+	// A is the image of the model with its two channels (a scrambler and an AES NXDN one) and no keys, B what the web
+	// app's encode gives for decode(A) with the three keys the test sets (none has a slot) added: the same records as
+	// the test's own encode of the model over a blank image (checked below), after A's tags. Patches are over
+	// CodeplugImage.blank() and A respectively.
+	const nxdnScrambler = (() => {
+		const mm = empty();
+		const memory = (name) => newChannel({ name, mode: "dmr", rxHz: 433000000, txHz: 433000000, rxOnly: false });
+		const scrambled = memory("Scrambled"), aes = memory("AES");
+		mm.channels.push(scrambled, aes);
+		setKind(mm, scrambled, 8);
+		setKind(mm, aes, 4);
+		scrambled.params.keyId = 0;	// the form's k8.keyId set
+		aes.params.aes = true;	// and k4.aes
+		aes.params.keyId = 0;
+		scrambled.params.rate9600 = false;
+		const A = encode(mm).bytes.slice();
+		mm.keyring = [{ alg: 1, id: 0, key: scramblerKeyHex(4660) }, { alg: 1, id: 63, key: scramblerKeyHex(32767) },
+			{ alg: 3, id: 0, key: "AB".repeat(32) }];
+		const image = encode(mm);	// the test's own: keys and tags over a blank image
+		const own = decodeArea(image.bytes).entries;
+		const tag = decodeTag(getValue(own, MODE_KEY.tag + scrambled.number - 1));
+		const rec = [...getValue(own, KEY_BASE)];
+		const m2 = decode(new CodeplugImage(A.slice()));
+		m2.keyring = mm.keyring.map((k) => ({ ...k }));
+		const B = encode(m2).bytes.slice();
+		if (rec.join() !== [...getValue(decodeArea(B).entries, KEY_BASE)].join()) throw new Error("the keyed image's first key");
+		if (tag.kind !== 8 || (tag.flags & 3) !== 1 || [...tag.params.slice(0, 5)].join() !== "4,0,0,2,0" || rec.join() !== "255,1,0,0,0,52,18") {
+			throw new Error("the NXDN scrambler scenario does not reproduce the web app's own test");
+		}
+		const [scr, old] = decode(new CodeplugImage(B.slice())).channels;
+		if (!scr.rxOnly || !scr.tagTx || scr.params.keyId !== 0 || old.kind !== 4 || !old.params.aes || old.params.keyId !== 0) throw new Error("decode");
+		const clean = B.slice();
+		withoutSecrets(clean);
+		const after = decode(new CodeplugImage(clean));
+		if (after.keyring.length !== 0 || after.channels[0].params.keyId !== 0) throw new Error("withoutSecrets");
+		return {
+			base_patch: runs(CodeplugImage.blank().bytes, A),
+			keyed_patch: runs(A, B),
+			// the records at slots 0..2: scrambler seed 4660, scrambler seed 32767, NXDN AES (the key is FAKE)
+			slot0_hex: hex(rec),
+			tag_params5: [...tag.params.slice(0, 5)],
+			tag_flags_low2: tag.flags & 3,
+			seed_cases: { key_hex_4660: scramblerKeyHex(4660), seed_ff7f: scramblerSeed("FF7F"), key_hex_0: scramblerKeyHex(0), key_hex_32768: scramblerKeyHex(32768) },
+			valid_cases: [[1, "0000"], [1, "0080"], [1, "3412"], [3, "AB".repeat(32)], [3, "AB".repeat(31)], [1, "FF7F"], [0x21, "A5A5A5A5A5"], [0x99, "00"]]
+				.map(([alg, k]) => ({ alg, key: k, valid: validKeyHex(alg, k) })),
+		};
+	})();
 	const json = {
 		webapp_commit: commit,
 		corpus_sha256: createHash("sha256").update(corpus).digest("hex"),
 		codeplug: normalize(cm, corpus),
 		// channelmodes.js identityKey of each system (null: a type the editor does not know)
 		identity_keys: cm.systems.map((s) => ({ number: s.number, key: identityKey(s) })),
+		// withoutSecrets(corpus): the bytes it leaves, as a patch over the corpus (it holds no secret: the patch is the
+		// repacked settings area and the zeroed Basic Privacy keys)
+		nxdn_scrambler: nxdnScrambler,
+		without_secrets: { sha256: createHash("sha256").update(redacted).digest("hex"), patch: runs(corpus, redacted) },
 	};
 	const text = JSON.stringify(json, null, 1);
-	for (const k of [FAKE_KEY_1, FAKE_KEY_2, hex(FAKE_RAW_SECRET).toUpperCase()]) {
+	for (const k of [FAKE_KEY_1, FAKE_KEY_2, hex(FAKE_RAW_SECRET).toUpperCase(), ...Object.values(FAKE_RING), FAKE_NEW_KEY,
+		FAKE_CHANGED_KEY, hex(FAKE_JUNK_KEY).toUpperCase()]) {
 		if (text.toUpperCase().includes(k)) throw new Error("a secret reached modes-corpus.json");
 	}
 
+
 	// ---- edits ----
 	const sysOf = (mm, n) => mm.systems.find((s) => s.number === n);
+	const ringKey = (mm, slot) => mm.keyring.find((k) => k.slot === slot);
 	const EDITS = [
 		{ name: "unedited", op: { type: "none" }, apply: () => {} },
 		{ name: "delete T3 system 2 (its secret, entries and own records go too)", op: { type: "delete_system", number: 2 },
@@ -233,6 +334,55 @@ export async function writeModesCorpus(load, outDir, commit) {
 		{ name: "kind settings: NXDN unit cleared (record deleted), P25 unit set (record added), M17 source changed",
 			op: { type: "set_kind_settings", nxdn_unit_id: 0, p25_unit_id: 777, m17_src: "ZL0NEW" },
 			apply: (mm) => { mm.modeSettings[4].unitId = 0; mm.modeSettings[2].unitId = 777; mm.modeSettings[7].src = "ZL0NEW"; } },
+		// the keyring (channelmodes.js 308-327)
+		{ name: "keyring: the NXDN key's id, flags and key changed (same algorithm: the trailing bytes are kept)",
+			op: { type: "set_key", alg: "nxdn", id: 6, flags: 2, key_fill: "7AA7" },
+			apply: (mm) => { Object.assign(ringKey(mm, 3), { id: 6, flags: 2, key: FAKE_CHANGED_KEY }); } },
+		{ name: "keyring: the NXDN key becomes a DMR AES-256 key (the algorithm differs: the trailing bytes go)",
+			op: { type: "set_key", alg: "nxdn", to_alg: "dmr", id: 3, flags: 0, key_fill: "7AA7" },
+			apply: (mm) => { Object.assign(ringKey(mm, 3), { alg: 0x25, id: 3, flags: 0, key: FAKE_CHANGED_KEY }); } },
+		{ name: "keyring: the P25 DES key deleted (its record goes; the undecodable records stay)",
+			op: { type: "delete_key", alg: "p25des" },
+			apply: (mm) => { mm.keyring = mm.keyring.filter((k) => k.alg !== 0x81); } },
+		{ name: "keyring: every key deleted (the records of an unknown algorithm, a short one and another system's stay)",
+			op: { type: "clear_keyring" },
+			apply: (mm) => { mm.keyring = []; } },
+		{ name: "keyring: a DMR key with no slot added (the first free slot, past the undecodable records)",
+			op: { type: "add_key", alg: "dmr", id: 20, flags: 0, key_fill: "3CC3" },
+			apply: (mm) => { mm.keyring.push({ slot: null, alg: 0x25, id: 20, flags: 0, key: FAKE_NEW_KEY }); } },
+		{ name: "keyring: the P25 DES key deleted and a DMR key with no slot added (it takes the freed slot)",
+			op: { type: "delete_and_add_key", delete_alg: "p25des", alg: "dmr", id: 20, flags: 0, key_fill: "3CC3" },
+			apply: (mm) => {
+				mm.keyring = mm.keyring.filter((k) => k.alg !== 0x81);
+				mm.keyring.push({ slot: null, alg: 0x25, id: 20, flags: 0, key: FAKE_NEW_KEY });
+			} },
+		{ name: "keyring: the first key's slot cleared (it is found a free slot, the first)",
+			op: { type: "clear_slot", alg: "p25" },
+			apply: (mm) => { ringKey(mm, 0).slot = null; } },
+		{ name: "keyring: a key with invalid hex (wrong length) is skipped and its record kept",
+			op: { type: "set_key_hex", alg: "arc4", hex: "A5A5" },
+			apply: (mm) => { ringKey(mm, 6).key = "A5A5"; } },
+		{ name: "keyring: a key with invalid hex (not hex digits) is skipped and its record kept",
+			op: { type: "set_key_hex", alg: "p25", hex: "G".repeat(64) },
+			apply: (mm) => { ringKey(mm, 0).key = "G".repeat(64); } },
+		{ name: "keyring: a scrambler key with seed 0 is skipped and its record kept",
+			op: { type: "set_key_hex", alg: "nxdn_scrambler", hex: "0000" },
+			apply: (mm) => { ringKey(mm, 2).key = "0000"; } },
+		{ name: "keyring: a new key with invalid hex and no slot is skipped (no slot is taken)",
+			op: { type: "add_key", alg: "dmr128", id: 30, flags: 0, key_fill: null, hex: "00" },
+			apply: (mm) => { mm.keyring.push({ slot: null, alg: 0x24, id: 30, flags: 0, key: "00" }); } },
+		{ name: "keyring: a new scrambler key with seed 0x7FFF, no slot (the first free slot, past the undecodable records)",
+			op: { type: "add_key", alg: "nxdn_scrambler", id: 9, flags: 0, key_fill: null, hex: "FF7F" },
+			apply: (mm) => { mm.keyring.push({ slot: null, alg: 1, id: 9, flags: 0, key: "FF7F" }); } },
+		{ name: "keyring: a key moved to another slot (the old record is no longer the model's: it goes)",
+			op: { type: "set_slot", alg: "dmr128", slot: 12 },
+			apply: (mm) => { ringKey(mm, 5).slot = 12; } },
+		{ name: "keyring: a key whose slot is a free slot of its own (written there, the old record goes)",
+			op: { type: "set_slot", alg: "p25", slot: 40 },
+			apply: (mm) => { ringKey(mm, 0).slot = 40; } },
+		{ name: "DMR Basic Privacy key of channel 13 changed",
+			op: { type: "set_dmr_privacy_key", number: 13, key: 0x42 },
+			apply: (mm) => { mm.channels.find((c) => c.number === 13).dmrPrivacyKey = 0x42; } },
 	];
 	const edits = EDITS.map((e) => {
 		const mm = decode(new CodeplugImage(corpus.slice()));

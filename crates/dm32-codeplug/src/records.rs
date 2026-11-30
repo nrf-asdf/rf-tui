@@ -88,10 +88,44 @@ impl PrivacyKind {
 }
 
 /// `dmrPrivacy` / `dmrPrivacyKey`: the marker at 0x34-0x35 and the key byte at 0x36.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+///
+/// A Basic Privacy key is a secret (an AES kind's `key` is a keyring id, which is not): its `Debug` shows
+/// `<redacted>` and it serialises as 0, so no output of the model carries one. `key` itself stays readable for
+/// the encoder.
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Privacy {
     pub kind: PrivacyKind,
     pub key: u8,
+}
+
+impl std::fmt::Debug for Privacy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut d = f.debug_struct("Privacy");
+        d.field("kind", &self.kind);
+        if self.kind == PrivacyKind::Basic {
+            d.field("key", &format_args!("<redacted>"));
+        } else {
+            d.field("key", &self.key);
+        }
+        d.finish()
+    }
+}
+
+impl Serialize for Privacy {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut st = s.serialize_struct("Privacy", 2)?;
+        st.serialize_field("kind", &self.kind)?;
+        st.serialize_field(
+            "key",
+            &if self.kind == PrivacyKind::Basic {
+                0
+            } else {
+                self.key
+            },
+        )?;
+        st.end()
+    }
 }
 
 /// Flag bits and small fields of a channel. `bw` is `wide_25k`; `rx_only` already accounts for
@@ -165,7 +199,7 @@ fn freq_at(r: &[u8], off: usize) -> Option<u32> {
 }
 
 /// The marker's privacy kind, `None` for default / unknown markers.
-fn privacy_kind(r: &[u8]) -> Option<PrivacyKind> {
+pub(crate) fn privacy_kind(r: &[u8]) -> Option<PrivacyKind> {
     let marker = u16le(r, 0x34);
     if marker == DMR_AES128_TX {
         return Some(PrivacyKind::Aes128);

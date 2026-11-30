@@ -8,6 +8,7 @@ use clap::{Args, Subcommand, ValueEnum};
 use dm32_codeplug::csv::export_all;
 use dm32_codeplug::fields::mhz;
 use dm32_codeplug::image::{CODEPLUG_SPAN, DM32_PHYS_BASE, EDITOR_REGIONS, Image};
+use dm32_codeplug::keyring::redacted;
 use dm32_codeplug::kv::AreaState;
 use dm32_codeplug::model::{Codeplug, decode};
 use dm32_codeplug::records::CallType;
@@ -310,6 +311,10 @@ fn abandon(file: std::fs::File, partial: &Path, detail: &str, err: &mut dyn Writ
 }
 
 /// Loads the codeplug from `src`, writing warnings to `err`. `Err` is the exit code.
+///
+/// The model comes back **redacted** (`dm32_codeplug::keyring::redacted`: no traffic key, system secret or DMR Basic
+/// Privacy key in it), and `show` and `export-csv` only ever see this one, so no key reaches their output. The
+/// files `read` and `dump` write are the radio's own bytes and are not touched.
 fn load(src: Source, err: &mut dyn Write) -> Result<Codeplug, i32> {
     let image = match src {
         Source::File(p) => {
@@ -350,7 +355,7 @@ fn load(src: Source, err: &mut dyn Write) -> Result<Codeplug, i32> {
             }
         }
     };
-    Ok(decode(&image))
+    Ok(redacted(&decode(&image)))
 }
 
 fn kv_condition(s: AreaState) -> &'static str {
@@ -618,5 +623,35 @@ pub fn run(cmd: CodeplugCmd, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         ),
         CodeplugCmd::Show(a) => run_show_with(real_source(a.source), a.what, a.json, out, err),
         CodeplugCmd::ExportCsv(a) => run_export_csv_with(real_source(a.source), &a.out, out, err),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `show` and `export-csv` only ever see the redacted model (the serde and `Debug` output hide keys on their own, so
+    /// this is the one place that notices `load` handing out the model as decoded).
+    #[test]
+    fn load_hands_out_the_redacted_model() {
+        const MODES: &[u8] = include_bytes!("../../../conformance/codeplug/modes-corpus.bin");
+        let dir = std::env::temp_dir().join(format!("dm32-load-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("modes.bin");
+        std::fs::write(&p, MODES).unwrap();
+        let mut err = Vec::new();
+        let cp = load(Source::File(p), &mut err).unwrap_or_else(|c| panic!("load failed ({c})"));
+        assert!(!cp.keyring.keys.is_empty());
+        assert!(cp.keyring.keys.iter().all(|k| !k.is_valid()));
+        assert!(cp.systems.iter().all(|s| !s.has_secret()));
+        assert!(
+            cp.channels
+                .iter()
+                .filter_map(|e| e.channel.privacy)
+                .filter(|p| p.kind == dm32_codeplug::records::PrivacyKind::Basic)
+                .all(|p| p.key == 0)
+        );
+        assert!(cp.base() == &dm32_codeplug::keyring::without_secrets(&Image::from_bytes(MODES)));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

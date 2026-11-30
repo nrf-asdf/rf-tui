@@ -3,6 +3,7 @@
 pub mod csv;
 pub mod fields;
 pub mod image;
+pub mod keyring;
 pub mod kv;
 pub mod model;
 pub mod modes;

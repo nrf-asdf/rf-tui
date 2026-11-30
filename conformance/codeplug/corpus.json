@@ -1324,6 +1324,9 @@
   ],
   "systems": [],
   "orphan_entries": [],
+  "keyring": {
+   "keys": []
+  },
   "kind_settings": {
    "p25": {
     "unit_id": 0

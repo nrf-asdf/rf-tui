@@ -2,7 +2,8 @@
 //! own JS does. Gated on two env vars, so a normal `cargo test` skips it:
 //!   DM32_CODEPLUG_FILE     the image (`rf-tui codeplug read --out`)
 //!   DM32_CODEPLUG_JS_DIR   the output of `conformance/codeplug/decode-local.sh IMAGE DIR`: decoded.json (with the
-//!                          settings area's `kv_state`), encoded.bin (the JS `encode(decode(image))`) and four CSVs
+//!                          settings area's `kv_state`), encoded.bin (the JS `encode(decode(image))`), redacted.bin and
+//!                          redacted-encoded.bin (the JS `withoutSecrets` of the image and of encoded.bin) and four CSVs
 //! The round trip is compared with the JS's own encode, not with the image: a codeplug the web app itself rewrites
 //! (a packed zone table, a cleared stale bit) must match what the web app writes, not what was read.
 //! `harness_self_test` runs the same check on the corpus when Node and the pinned web app are available.
@@ -10,6 +11,7 @@
 //! row and column, or a byte offset, never a value.
 use dm32_codeplug::csv::export_all;
 use dm32_codeplug::image::Image;
+use dm32_codeplug::keyring::{redacted, without_secrets};
 use dm32_codeplug::model::{decode, encode};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -179,6 +181,40 @@ fn check(bytes: &[u8], js_dir: &Path) {
             .map(|(i, _)| format!("byte offset {i:#x}")),
     );
     report("encode(decode(image)) vs the JS encoded.bin", found);
+
+    // 4. the secrets taken out, byte for byte as the web app's withoutSecrets does: of the image, of the re-encoded
+    // image, and of the model (the redacted model encodes to the same)
+    let offsets = |got: &[u8], name: &str| {
+        let want = std::fs::read(js_dir.join(name)).unwrap_or_else(|_| panic!("read {name}"));
+        let mut found = vec![];
+        if got.len() != want.len() {
+            found.push(format!("length {} vs {}", got.len(), want.len()));
+        }
+        found.extend(
+            got.iter()
+                .zip(&want)
+                .enumerate()
+                .filter(|(_, (a, b))| a != b)
+                .take(MAX_REPORTED)
+                .map(|(i, _)| format!("byte offset {i:#x}")),
+        );
+        found
+    };
+    report(
+        "without_secrets(image) vs the JS redacted.bin",
+        offsets(without_secrets(&img).bytes(), "redacted.bin"),
+    );
+    report(
+        "without_secrets(encode(decode(image))) vs the JS redacted-encoded.bin",
+        offsets(without_secrets(&out).bytes(), "redacted-encoded.bin"),
+    );
+    report(
+        "encode(redacted(decode(image))) vs the JS redacted-encoded.bin",
+        offsets(
+            encode(&redacted(&cp)).expect("encode(redacted)").bytes(),
+            "redacted-encoded.bin",
+        ),
+    );
     eprintln!(
         "real codeplug OK: {} channels ({} tagged), {} zones, {} contacts, {} rx lists",
         cp.channels.len(),
@@ -208,6 +244,7 @@ fn real_codeplug_matches_the_web_apps_decoder() {
 }
 
 const CORPUS: &[u8] = include_bytes!("../../../conformance/codeplug/corpus.bin");
+const MODES: &[u8] = include_bytes!("../../../conformance/codeplug/modes-corpus.bin");
 
 /// Runs decode-local.sh on the corpus and the check on its output, then breaks encoded.bin and decoded.json's
 /// kv_state and expects the check to fail naming offsets or pointers only. Skipped without Node
@@ -245,6 +282,23 @@ fn harness_self_test() {
         String::from_utf8_lossy(&run.stderr)
     );
     check(CORPUS, &js);
+
+    // the modes corpus holds a keyring, system secrets and Basic Privacy keys (FAKE): the same check over it holds the
+    // secrets' redaction to the web app's too
+    let modes = dir.join("modes.bin");
+    std::fs::write(&modes, MODES).unwrap();
+    let js_modes = dir.join("js-modes");
+    let run = std::process::Command::new(root.join("conformance/codeplug/decode-local.sh"))
+        .arg(&modes)
+        .arg(&js_modes)
+        .output()
+        .expect("run decode-local.sh on the modes corpus");
+    assert!(
+        run.status.success(),
+        "decode-local.sh failed on the modes corpus: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    check(MODES, &js_modes);
 
     // a broken encoded.bin must be reported by byte offset, and only by offset
     let mut enc = std::fs::read(js.join("encoded.bin")).unwrap();

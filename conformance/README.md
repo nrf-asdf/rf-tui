@@ -28,6 +28,11 @@ through the same model API with trunking systems (two T3 with FAKE keys, one P25
 the editor does not know), orphan entries, channels of every kind and the kinds' settings; the JSON is the decoded
 model with no secret in it, and each edit carries the web app's byte patch (raw bytes, so a patch over a repacked
 settings area carries the fake keys as `modes-corpus.bin` does). `tests/systems.rs` holds the crate to it.
+The modes corpus also holds the keyring (a FAKE key of every algorithm, trailing bytes, records the editor cannot
+decode), two channels with DMR privacy and two channel records no bitmap bit claims (a deleted channel's Basic key,
+an analog record that merely looks like one), the web app's own NXDN-scrambler test, and `withoutSecrets(corpus)` as a
+patch; its `keyring` serialises redacted (slot, algorithm, id, flags; never a key), and a DMR Basic Privacy key
+serialises as 0 on both sides. `tests/keyring.rs` and `tests/leak.rs` hold the crate to it.
 `regen.sh --check` covers the trace, the corpus, the model cases and the modes corpus.
 
 ## Local decode (real radio)

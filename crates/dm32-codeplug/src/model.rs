@@ -18,6 +18,7 @@ use serde::Serialize;
 
 use crate::fields::{bcd_id_decode, bcd_id_encode, name_decode, name_encode};
 use crate::image::Image;
+use crate::keyring::{self, Keyring};
 use crate::kv::{
     AreaFull, AreaState, KV_ADDR, KV_SIZE, KvArea, dedupe, encode_area, get_value, parse_area,
 };
@@ -119,6 +120,8 @@ pub struct Codeplug {
     pub orphan_entries: Vec<Vec<u8>>,
     /// The kinds' radio-wide settings records (JS `m.modeSettings`).
     pub kind_settings: KindSettings,
+    /// The radio's own keyring (JS `m.keyring`); the keys' bytes are private to `Key` and never serialised.
+    pub keyring: Keyring,
     /// APRS configuration numbers and names, read-only (names only until stage 3b); the CSV
     /// APRS column refers to them. Not serialised and not written by `encode`.
     #[serde(skip)]
@@ -127,7 +130,7 @@ pub struct Codeplug {
     #[serde(skip)]
     pub kv: KvArea,
     #[serde(skip)]
-    base: Image,
+    pub(crate) base: Image,
 }
 
 impl Codeplug {
@@ -150,6 +153,7 @@ impl std::fmt::Debug for Codeplug {
             .field("systems", &self.systems)
             .field("orphan_entries", &self.orphan_entries)
             .field("kind_settings", &self.kind_settings)
+            .field("keyring", &self.keyring)
             .field("aprs_names", &self.aprs_names)
             .field(
                 "kv",
@@ -305,6 +309,7 @@ pub fn decode(img: &Image) -> Codeplug {
         systems: modes.systems,
         orphan_entries: modes.orphan_entries,
         kind_settings: modes.kind_settings,
+        keyring: keyring::decode_ring(&area),
         aprs_names,
         kv,
         base: img.clone(),
@@ -513,7 +518,29 @@ fn channel_names(b: &[u8]) -> HashMap<u16, String> {
 
 /// model.js `encode`. `AreaFull` when the settings area's entries no longer fit (JS throws);
 /// `Fields` when a system or entry holds fields of another type or class.
+///
+/// Pure: a key of the keyring with no slot is written at the first free one, but its slot in `cp` stays `None`
+/// (JS's `encode` writes it back; [`Codeplug::assign_key_slots`] does that here).
 pub fn encode(cp: &Codeplug) -> Result<Image, EncodeError> {
+    encode_with_slots(cp).map(|(img, _)| img)
+}
+
+impl Codeplug {
+    /// What JS's `encode` does to the model besides returning an image: each key of the keyring with no slot takes
+    /// the slot `encode` writes it at (the first free one). A key `encode` skips (invalid hex, no free slot) keeps
+    /// none. It runs the encoder, so it fails as `encode` does.
+    pub fn assign_key_slots(&mut self) -> Result<(), EncodeError> {
+        let (_, slots) = encode_with_slots(self)?;
+        for (k, s) in self.keyring.keys.iter_mut().zip(slots) {
+            k.slot = s;
+        }
+        Ok(())
+    }
+}
+
+/// `encode`, and the keyring's slots after it, one per key in order.
+fn encode_with_slots(cp: &Codeplug) -> Result<(Image, Vec<Option<u16>>), EncodeError> {
+    let mut slots: Vec<Option<u16>> = cp.keyring.keys.iter().map(|k| k.slot).collect();
     let mut img = cp.base.clone();
     let b = img.bytes_mut();
 
@@ -691,12 +718,11 @@ pub fn encode(cp: &Codeplug) -> Result<Image, EncodeError> {
             .iter()
             .map(|&(e, n)| (n, (n, e.channel.name.as_str())))
             .collect();
-        systems::apply_systems(
-            &mut out,
-            &systems::numbered(&cp.systems),
-            &cp.orphan_entries,
-            &names,
-        )?;
+        let numbered_systems = systems::numbered(&cp.systems);
+        systems::apply_systems(&mut out, &numbered_systems, &names)?;
+        // the keyring sits between the systems and the entries, as in `modeEntries`
+        slots = keyring::apply_keyring(&mut out, &cp.keyring);
+        systems::apply_entries(&mut out, &numbered_systems, &cp.orphan_entries)?;
         apply_tags(&mut out, &numbered, &base_names);
         systems::apply_kind_settings(&mut out, &cp.kind_settings);
         if out.changed {
@@ -713,7 +739,7 @@ pub fn encode(cp: &Codeplug) -> Result<Image, EncodeError> {
     }
 
     fix_lucz(b, &cp.zones, &numbered);
-    Ok(img)
+    Ok((img, slots))
 }
 
 /// records.js `encodeGeneral`, the fields modelled: each written only when it differs.

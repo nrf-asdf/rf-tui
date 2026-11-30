@@ -1,6 +1,6 @@
 {
  "webapp_commit": "c33a716",
- "corpus_sha256": "80e9f9764ac7e5179c22f8c28d6568861ff39b6cae540771869a51f3627ab8a7",
+ "corpus_sha256": "1cfc91116b5c1ddb925887a677c69f186594ad36c0fdeb9ad32f9734c2dbeb26",
  "codeplug": {
   "general": {
    "callsign": "ZL0MDS",
@@ -502,6 +502,94 @@
     "dmr_id_override": null,
     "privacy": null,
     "kind": "dstar"
+   },
+   {
+    "number": 13,
+    "name": "DMR Basic",
+    "rx_hz": 438300000,
+    "tx_hz": 431700000,
+    "dmr": true,
+    "power": 0,
+    "tot_15s": 0,
+    "rx_tone": "none",
+    "tx_tone": "none",
+    "color_code": 1,
+    "ts2": false,
+    "rx_list": 0,
+    "tx_contact": 1,
+    "aprs": 0,
+    "squelch": 0,
+    "flags": {
+     "no_beep": false,
+     "no_eco": false,
+     "use_location": false,
+     "dmo": false,
+     "sfr": false,
+     "roam": false,
+     "vox": false,
+     "zone_skip": false,
+     "all_skip": false,
+     "rx_only": false,
+     "wide_25k": false,
+     "tone_burst": false,
+     "accept_bad_crc": false,
+     "talker_alias_ts1": 0,
+     "talker_alias_ts2": 0,
+     "sfr_a": 0,
+     "sfr_b": 0
+    },
+    "lat": 0,
+    "lon": 0,
+    "dmr_id_override": null,
+    "privacy": {
+     "kind": "basic",
+     "key": 0
+    },
+    "kind": null
+   },
+   {
+    "number": 14,
+    "name": "DMR AES",
+    "rx_hz": 438400000,
+    "tx_hz": 431800000,
+    "dmr": true,
+    "power": 0,
+    "tot_15s": 0,
+    "rx_tone": "none",
+    "tx_tone": "none",
+    "color_code": 1,
+    "ts2": false,
+    "rx_list": 0,
+    "tx_contact": 1,
+    "aprs": 0,
+    "squelch": 0,
+    "flags": {
+     "no_beep": false,
+     "no_eco": false,
+     "use_location": false,
+     "dmo": false,
+     "sfr": false,
+     "roam": false,
+     "vox": false,
+     "zone_skip": false,
+     "all_skip": false,
+     "rx_only": false,
+     "wide_25k": false,
+     "tone_burst": false,
+     "accept_bad_crc": false,
+     "talker_alias_ts1": 0,
+     "talker_alias_ts2": 0,
+     "sfr_a": 0,
+     "sfr_b": 0
+    },
+    "lat": 0,
+    "lon": 0,
+    "dmr_id_override": null,
+    "privacy": {
+     "kind": "aes",
+     "key": 7
+    },
+    "kind": null
    }
   ],
   "zones": [],
@@ -796,6 +884,52 @@
     1
    ]
   ],
+  "keyring": {
+   "keys": [
+    {
+     "slot": 0,
+     "alg": "p25",
+     "id": 4660,
+     "flags": 0
+    },
+    {
+     "slot": 1,
+     "alg": "p25des",
+     "id": 170,
+     "flags": 1
+    },
+    {
+     "slot": 3,
+     "alg": "nxdn",
+     "id": 5,
+     "flags": 0
+    },
+    {
+     "slot": 4,
+     "alg": "dmr",
+     "id": 7,
+     "flags": 0
+    },
+    {
+     "slot": 5,
+     "alg": "dmr128",
+     "id": 8,
+     "flags": 0
+    },
+    {
+     "slot": 6,
+     "alg": "arc4",
+     "id": 9,
+     "flags": 1
+    },
+    {
+     "slot": 2,
+     "alg": "nxdn_scrambler",
+     "id": 3,
+     "flags": 0
+    }
+   ]
+  },
   "kind_settings": {
    "p25": {
     "unit_id": 0
@@ -830,5 +964,293 @@
    "number": 5,
    "key": null
   }
- ]
+ ],
+ "nxdn_scrambler": {
+  "base_patch": [
+   [
+    14208,
+    "03"
+   ],
+   [
+    14224,
+    "536372616d626c6564"
+   ],
+   [
+    14240,
+    "00003043000030430100000000000000"
+   ],
+   [
+    14260,
+    "0000000016000000010000000000000400000000414553"
+   ],
+   [
+    14296,
+    "00003043000030430100000000000000"
+   ],
+   [
+    14316,
+    "0000000016000000010000000000000400000000"
+   ],
+   [
+    57344,
+    "52464b5601101c0009356be60000000000040a0008"
+   ],
+   [
+    57366,
+    "6fd201040000020001040a0004"
+   ],
+   [
+    57380,
+    "f894010000000100"
+   ]
+  ],
+  "keyed_patch": [
+   [
+    57350,
+    "5b"
+   ],
+   [
+    57352,
+    "dcf88b6a"
+   ],
+   [
+    57388,
+    "00190700"
+   ],
+   [
+    57393,
+    "01000000341201190700"
+   ],
+   [
+    57404,
+    "013f0000"
+   ],
+   [
+    57409,
+    "7f02192500"
+   ],
+   [
+    57415,
+    "03000000abababababababababababababababababababababababababababababababab"
+   ]
+  ],
+  "slot0_hex": "ff010000003412",
+  "tag_params5": [
+   4,
+   0,
+   0,
+   2,
+   0
+  ],
+  "tag_flags_low2": 1,
+  "seed_cases": {
+   "key_hex_4660": "3412",
+   "seed_ff7f": 32767,
+   "key_hex_0": "",
+   "key_hex_32768": ""
+  },
+  "valid_cases": [
+   {
+    "alg": 1,
+    "key": "0000",
+    "valid": false
+   },
+   {
+    "alg": 1,
+    "key": "0080",
+    "valid": false
+   },
+   {
+    "alg": 1,
+    "key": "3412",
+    "valid": true
+   },
+   {
+    "alg": 3,
+    "key": "ABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABAB",
+    "valid": true
+   },
+   {
+    "alg": 3,
+    "key": "ABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABAB",
+    "valid": false
+   },
+   {
+    "alg": 1,
+    "key": "FF7F",
+    "valid": true
+   },
+   {
+    "alg": 33,
+    "key": "A5A5A5A5A5",
+    "valid": true
+   },
+   {
+    "alg": 153,
+    "key": "00",
+    "valid": false
+   }
+  ]
+ },
+ "without_secrets": {
+  "sha256": "a9102320b8a43637a697cb00ff3348206d635e4d3512df23ab99bc15ed3215ba",
+  "patch": [
+   [
+    14950,
+    "00"
+   ],
+   [
+    19822,
+    "00"
+   ],
+   [
+    57350,
+    "7302969f2cf2"
+   ],
+   [
+    57431,
+    "010145"
+   ],
+   [
+    57435,
+    "01420104b1cb74004d000000543320427261766fffffffffffffffff0000"
+   ],
+   [
+    57466,
+    "0201208000000000000000000000000000000900"
+   ],
+   [
+    57489,
+    "00000000"
+   ],
+   [
+    57502,
+    "c0de0201260003020105"
+   ],
+   [
+    57516,
+    "02"
+   ],
+   [
+    57518,
+    "abba503235204d6574726fffffffffffffff00ee0b230193820105a60204090001006f61"
+   ],
+   [
+    57555,
+    "01"
+   ],
+   [
+    57557,
+    "44e303040500010095011104040d0002"
+   ],
+   [
+    57574,
+    "8e"
+   ],
+   [
+    57576,
+    "010000"
+   ],
+   [
+    57580,
+    "000000000005040a0003028b0a040200abba0106040a0004fffa490100000000000704050005ff2241000804160006ff3197056300"
+   ],
+   [
+    57634,
+    "000400"
+   ],
+   [
+    57638,
+    "414c4c2020202020202009040f0007ff63b10100414c4c2020202020200a040a0008ffa5c40100000000000b04050009ffa71801040a0200e110060a1e"
+   ],
+   [
+    57700,
+    "5a4c304d445320202020444f574e31202020202055503120202020202020070a09005a4c304d445320202004012000420201030000000000000000556e6b6e6f776e20537973ffffffffffdead010201080200010201090300030405"
+   ],
+   [
+    57793,
+    "0801000a00020f"
+   ],
+   [
+    57801,
+    "0000ff010100c0b6e11a00022e1bff01020f"
+   ],
+   [
+    57821,
+    "00ff01020094e7e11ad4322e1b3502020f"
+   ],
+   [
+    57839,
+    "0000ff0003"
+   ],
+   [
+    57845,
+    "6818e21a000000"
+   ],
+   [
+    57853,
+    "ff03020f"
+   ],
+   [
+    57858,
+    "0100ff01070000f9f01a40443d1bff0402060002010100010205020e00020001016410946bb93254c60a3006021600020201002a53b9326a18"
+   ],
+   [
+    57917,
+    "c05a51fdd4300000000307"
+   ],
+   [
+    57929,
+    "160002020200ea4a6b2dd430000080c3c9016a1800000102080206000400ff00eeee09020e000900ff01000000000000000000000a0202002001ffffffffffffffffffffffffffffffffffffff"
+   ],
+   [
+    58011,
+    "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+   ],
+   [
+    58050,
+    "ffffffffffffffffffffffffff"
+   ],
+   [
+    58064,
+    "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+   ],
+   [
+    58120,
+    "ffffffffffffffffffffff"
+   ],
+   [
+    58132,
+    "ffffffffffff"
+   ],
+   [
+    58139,
+    "ffffffffffffffffffffffffffffffffffff"
+   ],
+   [
+    58158,
+    "ffffffffffffffffffffff"
+   ],
+   [
+    58170,
+    "ffffffffffff"
+   ],
+   [
+    58177,
+    "ffffffffffffffffffffff"
+   ],
+   [
+    58189,
+    "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+   ],
+   [
+    58276,
+    "ffffffffffffffffff"
+   ],
+   [
+    58286,
+    "ffffffffffffffffffffffffffffffffff"
+   ]
+  ]
+ }
 }
