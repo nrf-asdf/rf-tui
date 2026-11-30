@@ -9,7 +9,7 @@ use dm32_codeplug::image::Image;
 use dm32_codeplug::kv::{AreaState, KV_ADDR, KV_SIZE, KvArea, crc32, encode_area, parse_area};
 use dm32_codeplug::kvmerge::{
     AreaChoice, AreaConflict, AreaOrigin, apply_area, area_for_write, choose_area,
-    firmware_would_keep, forced_tags, image_would_keep, stock_aes_area_for_write,
+    firmware_would_keep, forced_tags, image_would_keep, key_changes, stock_aes_area_for_write,
 };
 use dm32_codeplug::model::decode;
 use serde_json::Value;
@@ -492,9 +492,11 @@ fn a_slice_that_is_not_a_sector_is_refused_as_kept() {
 }
 
 #[test]
-fn the_choices_never_make_the_firmware_keep_except_over_a_newer_area() {
-    // what a write sends must be written: only a radio area the firmware will not touch (newer) is kept, and that is the
-    // one the merge leaves as it is
+fn no_merge_output_is_a_commit_the_firmware_would_decline() {
+    // After the merge the 0xE000 sector is sent only when it differs from the radio's, and then it is valid over a radio
+    // area that is not (File) or a valid merge (Merged): the firmware writes it. A newer radio area gets Radio, whose
+    // sector is the radio's: not sent, so not predicted as kept (the case that made the first predicate a false positive).
+    let (mut newer, mut sent) = (0, 0);
     for g in cases() {
         if g["outcome"] != "ok" {
             continue;
@@ -502,14 +504,149 @@ fn the_choices_never_make_the_firmware_keep_except_over_a_newer_area() {
         let c = load(&g);
         let mut want = c.file.clone();
         apply_area(&mut want, &run(&c).unwrap(), &c.radio);
-        let newer = parse_area(sector(&c.radio)[..].try_into().unwrap()).state == AreaState::Newer;
-        assert!(
-            image_would_keep(&c.radio, &want) == newer,
-            "case {}: keep {} but the radio's area newer is {newer}",
-            c.name,
-            image_would_keep(&c.radio, &want)
-        );
+        let is_newer =
+            parse_area(sector(&c.radio)[..].try_into().unwrap()).state == AreaState::Newer;
+        let is_sent = sector(&want) != sector(&c.radio);
+        newer += usize::from(is_newer);
+        sent += usize::from(is_sent);
+        assert!(!image_would_keep(&c.radio, &want), "case {}", c.name);
+        // the raw rule still sees a newer radio area as kept, which is why the sector must not be sent
+        if is_newer {
+            assert!(
+                !is_sent,
+                "case {}: a newer radio area's sector is sent",
+                c.name
+            );
+            assert!(firmware_would_keep(&sector(&c.radio), &sector(&want)));
+        }
     }
+    assert!(newer >= 2 && sent >= 15, "newer {newer}, sent {sent}");
+}
+
+#[test]
+fn a_sector_that_is_sent_and_declined_is_predicted() {
+    // the positive case no merge makes: the file's own invalid area sent over a valid radio area
+    let g = cases()
+        .into_iter()
+        .find(|c| c["name"] == "file_area_bad")
+        .unwrap();
+    let c = load(&g);
+    assert!(sector(&c.file) != sector(&c.radio));
+    assert!(image_would_keep(&c.radio, &c.file));
+    // and a newer radio area with a different valid sector sent over it
+    let g = cases()
+        .into_iter()
+        .find(|c| c["name"] == "radio_newer")
+        .unwrap();
+    let c = load(&g);
+    assert!(image_would_keep(&c.radio, &c.file));
+    // the same sector as the radio's is not sent: no prediction
+    assert!(!image_would_keep(&c.radio, &c.radio));
+}
+
+fn ring(entries: &[(u16, Vec<u8>)]) -> Image {
+    let mut img = Image::blank();
+    let a = KvArea {
+        state: AreaState::Valid,
+        header: Vec::new(),
+        entries: entries.to_vec(),
+    };
+    let s = encode_area(&a, &[0xFF; KV_SIZE]).unwrap();
+    img.bytes_mut()[KV_ADDR..KV_ADDR + KV_SIZE].copy_from_slice(&s);
+    img
+}
+
+fn rec(alg: u8, id: u16, fill: u8) -> Vec<u8> {
+    let mut v = vec![0xFF, alg, id as u8, (id >> 8) as u8, 0];
+    v.extend(std::iter::repeat_n(fill, 32));
+    v
+}
+
+#[test]
+fn key_changes_names_what_the_merge_deletes_replaces_and_adds() {
+    let radio = ring(&[
+        (1, vec![1]),
+        (0x1900, rec(0x25, 7, 0x3C)),
+        (0x1901, rec(0x84, 9, 0x3C)),
+        (0x1902, rec(0x25, 8, 0x3C)),
+    ]);
+    let merged = ring(&[
+        (1, vec![2]),
+        (0x1900, rec(0x25, 7, 0x3C)),  // kept
+        (0x1901, rec(0x84, 9, 0xC3)),  // another key at the slot
+        (0x1903, rec(0x25, 12, 0xC3)), // new; 0x1902 gone
+    ]);
+    let got = key_changes(&radio, &merged.bytes()[KV_ADDR..KV_ADDR + KV_SIZE]);
+    use dm32_codeplug::kvmerge::{KeyChange as K, KeyChangeKind as T};
+    assert_eq!(
+        got,
+        vec![
+            K {
+                alg: 0x84,
+                id: 9,
+                kind: T::Replaced
+            },
+            K {
+                alg: 0x25,
+                id: 8,
+                kind: T::Deleted
+            },
+            K {
+                alg: 0x25,
+                id: 12,
+                kind: T::Added
+            },
+        ]
+    );
+    // nothing changes: nothing listed; a changed flags byte is a replace; a non-ring key is not listed
+    assert!(key_changes(&radio, &radio.bytes()[KV_ADDR..KV_ADDR + KV_SIZE]).is_empty());
+    let mut flagged = rec(0x25, 7, 0x3C);
+    flagged[4] = 1;
+    let m = ring(&[
+        (0x1900, flagged),
+        (0x1901, rec(0x84, 9, 0x3C)),
+        (0x1902, rec(0x25, 8, 0x3C)),
+    ]);
+    assert_eq!(
+        key_changes(&radio, &m.bytes()[KV_ADDR..KV_ADDR + KV_SIZE]).len(),
+        1
+    );
+    // a merged sector that is not valid (or not a sector) deletes every radio key
+    assert_eq!(key_changes(&radio, &[0xFF; 100]).len(), 3);
+    assert_eq!(key_changes(&radio, &[0u8; KV_SIZE]).len(), 3);
+    // a radio without a valid area has none to change; the merged keys are added
+    assert_eq!(
+        key_changes(&Image::blank(), &merged.bytes()[KV_ADDR..KV_ADDR + KV_SIZE]).len(),
+        3
+    );
+    // no key bytes in what it prints
+    let shown = format!("{got:?}");
+    assert!(!shown.to_lowercase().contains("3c") && !shown.to_lowercase().contains("c3"));
+}
+
+#[test]
+fn the_goldens_key_changes_are_the_aes_the_file_brought() {
+    use dm32_codeplug::kvmerge::KeyChangeKind::Added;
+    let g = cases()
+        .into_iter()
+        .find(|c| c["name"] == "stock_aes_new_id")
+        .unwrap();
+    let c = load(&g);
+    let AreaChoice::Merged(m) = run(&c).unwrap() else {
+        panic!()
+    };
+    let ch = key_changes(&c.radio, &m);
+    assert!(ch.len() == 1 && ch[0].kind == Added && ch[0].id == 9 && ch[0].alg == 0x25);
+    // the same key as the radio's: nothing changes
+    let g = cases()
+        .into_iter()
+        .find(|c| c["name"] == "stock_aes_same_key")
+        .unwrap();
+    let c = load(&g);
+    let AreaChoice::Merged(m) = run(&c).unwrap() else {
+        panic!()
+    };
+    assert!(key_changes(&c.radio, &m).is_empty());
 }
 
 #[test]

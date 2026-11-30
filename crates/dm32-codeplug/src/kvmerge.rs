@@ -314,13 +314,14 @@ pub fn stock_aes_area_for_write(
     let mut slot = KEY_BASE;
     for e in add {
         while used.contains(&slot) {
-            slot += 1;
+            // unreachable in practice: a 4 KB area holds fewer than KEY_MAX entries, so a free slot is found first
+            slot = slot.checked_add(1).ok_or(AreaConflict::RadioArea)?;
         }
         if slot >= KEY_BASE + KEY_MAX {
             return Err(AreaConflict::RadioArea);
         }
         merged.push((slot, e.1.clone()));
-        slot += 1;
+        slot = slot.checked_add(1).ok_or(AreaConflict::RadioArea)?; // as above, unreachable
     }
     put_area(&mut staged, &merged)?;
     Ok(AreaChoice::Merged(staged.to_vec()))
@@ -342,7 +343,9 @@ pub fn forced_tags(model: &Codeplug) -> Vec<u16> {
     model
         .channels()
         .iter()
-        .filter(|c| c.kind_id().is_some() && c.channel.number() != 0 && c.system().is_none())
+        .filter(|c| {
+            c.kind_id().is_some_and(|k| k != 0) && c.channel.number() != 0 && c.system().is_none()
+        })
         .map(|c| TAG_KEY_BASE + c.channel.number() - 1)
         .collect()
 }
@@ -452,10 +455,78 @@ pub fn firmware_would_keep(radio_area: &[u8], new_area: &[u8]) -> bool {
     radio == FwState::Newer || (radio == FwState::Valid && fw_check(new_area) != FwState::Valid)
 }
 
-/// [`firmware_would_keep`] for two images: the settings sector of the radio's read against the one `want` would commit.
+/// Whether a write that sends `want` over `radio` would have the firmware ACK its settings-sector commit and not write
+/// it. The firmware only judges a sector that is committed (`codeplug_kv_commit`), so a sector `want` holds as the radio
+/// does is not sent, and nothing is predicted for it: `false`. Otherwise [`firmware_would_keep`].
+///
+/// Call it with the image the plan is made from, after [`apply_area`]. Then the plan includes the 0xE000 sector exactly
+/// when its bytes differ (the whole sector is an editor region, outside `KEEP_OUT`), which is what this tests. No
+/// output of the merge can be kept: `Radio` leaves the sector as the radio's (not sent), `File` is chosen only over a
+/// radio area that is not valid, and `Merged` is a valid area; so this is a backstop for a want that did not go through
+/// the merge.
 pub fn image_would_keep(radio: &Image, want: &Image) -> bool {
-    firmware_would_keep(
+    let (r, w) = (
         &radio.bytes()[KV_ADDR..KV_ADDR + KV_SIZE],
         &want.bytes()[KV_ADDR..KV_ADDR + KV_SIZE],
-    )
+    );
+    r != w && firmware_would_keep(r, w)
+}
+
+/// How a write changes one of the radio's traffic keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyChangeKind {
+    /// The radio holds the key and the merged area does not.
+    Deleted,
+    /// The record at the slot is different in the merged area (another key, ID, algorithm or flags).
+    Replaced,
+    /// The merged area holds a key record where the radio had none.
+    Added,
+}
+
+/// A traffic key a write adds, deletes or replaces, named by its algorithm byte and encryption ID. No key bytes.
+/// `Deleted` and `Replaced` name the radio's key; `Added` the new one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeyChange {
+    /// The record's algorithm byte (0x25 DMR AES-256, 0x84 P25 AES, ...; see [`crate::keyring::KeyAlg`]).
+    pub alg: u8,
+    pub id: u16,
+    pub kind: KeyChangeKind,
+}
+
+/// The keyring records of the radio's area that `merged_area` (a settings sector) deletes or replaces, and the ones it
+/// adds, by slot. Records are the keyring family (`KEY_BASE..+KEY_MAX`) with a 5-byte header (`FF alg id flags`); the
+/// first entry of a key counts, as everywhere. A radio area that is not valid has no records; a `merged_area` that is
+/// not one sector or not valid reads as none, so every radio key is `Deleted`.
+pub fn key_changes(radio: &Image, merged_area: &[u8]) -> Vec<KeyChange> {
+    let ring = |a: KvArea| -> Entries {
+        dedupe(&a.entries)
+            .into_iter()
+            .filter(|(k, v)| (KEY_BASE..KEY_BASE + KEY_MAX).contains(k) && v.len() >= KEY_HDR)
+            .collect()
+    };
+    let before = ring(parse_area(&sector_of(radio)));
+    let after = match <&Sector>::try_from(merged_area) {
+        Ok(s) => ring(parse_area(s)),
+        Err(_) => Vec::new(),
+    };
+    let named = |v: &[u8], kind| KeyChange {
+        alg: v[1],
+        id: u16::from(v[2]) | u16::from(v[3]) << 8,
+        kind,
+    };
+    let mut out: Vec<(u16, KeyChange)> = Vec::new();
+    for (k, v) in &before {
+        match after.iter().find(|(a, _)| a == k) {
+            None => out.push((*k, named(v, KeyChangeKind::Deleted))),
+            Some((_, w)) if w != v => out.push((*k, named(v, KeyChangeKind::Replaced))),
+            Some(_) => {}
+        }
+    }
+    for (k, w) in &after {
+        if !before.iter().any(|(b, _)| b == k) {
+            out.push((*k, named(w, KeyChangeKind::Added)));
+        }
+    }
+    out.sort_by_key(|(k, _)| *k);
+    out.into_iter().map(|(_, c)| c).collect()
 }
