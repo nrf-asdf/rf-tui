@@ -17,8 +17,8 @@ use dm32_proto::identify::Timing;
 use dm32_proto::transport::Transport;
 use dm32_sim::{SimConfig, SimHandle, SimRadio, VfoSettings};
 use rf_tui::gates::{
-    DONT_TOUCH, EXIT_NOT_CONFIRMED, EXIT_REFUSED, EXIT_USAGE, NOTHING_TO_WRITE, Simulated,
-    WriteEnv, WriteRequest, WriteWhat, run_write_with,
+    DONT_TOUCH, EXIT_NOT_CONFIRMED, EXIT_REFUSED, EXIT_USAGE, NOTHING_TO_WRITE, WriteEnv,
+    WriteRequest, WriteWhat, run_write_with,
 };
 use rf_tui::safe_write::CommitOps;
 use rf_tui::write::Pacing;
@@ -90,6 +90,8 @@ fn req(what: WriteWhat, backup: &Path) -> WriteRequest {
         dry_run: false,
         yes: true,
         allow_scripted: false,
+        expect_plan: None,
+        replace_keys: false,
     }
 }
 
@@ -109,7 +111,7 @@ impl Done {
 }
 
 /// Runs the command over `t` with `answer` typed at the prompt.
-fn run_on<T: Transport + Simulated>(t: T, r: &WriteRequest, answer: &str) -> Done {
+fn run_on<T: Transport + rf_tui::gates::Simulated>(t: T, r: &WriteRequest, answer: &str) -> Done {
     let (mut o, mut e) = (Vec::new(), Vec::new());
     let mut confirm = Cursor::new(answer.as_bytes().to_vec());
     let code = run_write_with(
@@ -177,63 +179,9 @@ fn no_journal(img: &[u8]) -> Vec<u8> {
     f
 }
 
-/// A transport over the sim that calls `f(n, handle)` before the radio sees its nth INFO_CHIP (chip UID) request:
-/// the cable's other end changes.
-struct Swap<F: FnMut(u32, &SimHandle)> {
-    inner: SimRadio,
-    h: SimHandle,
-    n: u32,
-    f: F,
-}
-
-impl<F: FnMut(u32, &SimHandle)> Swap<F> {
-    fn new(cfg: SimConfig, f: F) -> (Self, SimHandle) {
-        let inner = SimRadio::new(cfg);
-        let h = inner.handle();
-        (
-            Self {
-                inner,
-                h: h.clone(),
-                n: 0,
-                f,
-            },
-            h,
-        )
-    }
-}
-
-impl<F: FnMut(u32, &SimHandle)> Transport for Swap<F> {
-    fn write_all(&mut self, b: &[u8]) -> std::io::Result<()> {
-        if b.len() > 3 && b[..3] == [0xA5, 0x5A, 0x0B] {
-            self.n += 1;
-            (self.f)(self.n, &self.h);
-        }
-        self.inner.write_all(b)
-    }
-    fn read(&mut self, buf: &mut [u8], timeout: Duration) -> std::io::Result<usize> {
-        self.inner.read(buf, timeout)
-    }
-}
-
-impl<F: FnMut(u32, &SimHandle)> Simulated for Swap<F> {
-    const SIMULATED: bool = true;
-}
-
-/// The sim's radio, claiming to be a real port: what `--yes` must refuse.
-struct NotSim(SimRadio);
-
-impl Transport for NotSim {
-    fn write_all(&mut self, b: &[u8]) -> std::io::Result<()> {
-        self.0.write_all(b)
-    }
-    fn read(&mut self, buf: &mut [u8], timeout: Duration) -> std::io::Result<usize> {
-        self.0.read(buf, timeout)
-    }
-}
-
-impl Simulated for NotSim {
-    const SIMULATED: bool = false;
-}
+#[path = "common/sim_ports.rs"]
+mod sim_ports;
+use sim_ports::{NotSim, Swap, on_uid};
 
 fn hotspot_file(d: &Path) -> PathBuf {
     file(d, &corpus_at(F432775))
@@ -296,11 +244,7 @@ fn no_typed_answer_is_a_dry_run() {
         let h = radio.handle();
         let done = run_on(radio, &r, answer);
         assert_eq!(done.code, 0, "{}", done.text());
-        assert!(
-            done.err.contains("Type 1 (the number of sectors)"),
-            "{}",
-            done.text()
-        );
+        assert!(done.err.contains("Type `write 1`"), "{}", done.text());
         assert!(done.out.contains("nothing was sent"), "{}", done.text());
         assert_nothing_sent(&done, &h);
         assert!(backup.exists());
@@ -312,8 +256,8 @@ fn a_wrong_typed_answer_refuses_with_5_and_sends_nothing() {
     let d = scratch("wrong");
     let mut r = req(WriteWhat::File(hotspot_file(&d)), &d.join("backup.bin"));
     r.yes = false;
-    for answer in ["2\n", "yes\n", "01\n"] {
-        r.backup = Some(d.join(format!("b-{}.bin", answer.trim())));
+    for answer in ["1\n", "write 2\n", "yes\n", "write\n"] {
+        r.backup = Some(d.join(format!("b-{}.bin", answer.trim().replace(' ', "_"))));
         let radio = SimRadio::new(radio_cfg());
         let h = radio.handle();
         let done = run_on(radio, &r, answer);
@@ -329,7 +273,7 @@ fn the_typed_sector_count_writes_and_verifies() {
     r.yes = false;
     let radio = SimRadio::new(radio_cfg());
     let h = radio.handle();
-    let done = run_on(radio, &r, "1\n");
+    let done = run_on(radio, &r, "write 1\n");
     assert_eq!(done.code, 0, "{}", done.text());
     assert!(
         done.out.contains("written and verified: 1 sector, 6 bytes"),
@@ -447,8 +391,9 @@ fn the_hotspot_edit_from_csv_to_radio() {
 fn a_failed_write_says_the_radio_loads_what_it_holds() {
     let d = scratch("fails");
     let mut cfg = radio_cfg();
-    // the first X 1's reply is lost: the retry's X 1 is refused (the sector was pending), the write stops
-    cfg.faults.lose_reply_on_x = Some(1);
+    // the X 2's reply is lost: the retry's X 1 is refused (the sector was pending), the write stops; the X 2 may
+    // have been taken, so nothing is claimed about what the radio holds
+    cfg.faults.lose_reply_on_x = Some(2);
     let (done, h) = run(
         cfg,
         &req(WriteWhat::File(hotspot_file(&d)), &d.join("backup.bin")),
@@ -465,7 +410,37 @@ fn a_failed_write_says_the_radio_loads_what_it_holds() {
         done.text()
     );
     assert!(!done.err.contains("unchanged"), "{}", done.text());
+    assert!(
+        !done.err.contains(rf_tui::gates::NOTHING_COMMITTED),
+        "{}",
+        done.text()
+    );
     assert_eq!(h.reloads(), 0, "no C 5 after a failed write");
+}
+
+/// A lost X 1 reply, then the retry's X 1 refused: the write stopped at X 1 on both attempts, so nothing was committed,
+/// and the message says so.
+#[test]
+fn a_write_stopped_at_its_first_x1_says_nothing_was_committed() {
+    let d = scratch("x1");
+    let mut cfg = radio_cfg();
+    cfg.faults.lose_reply_on_x = Some(1);
+    let (done, h) = run(
+        cfg,
+        &req(WriteWhat::File(hotspot_file(&d)), &d.join("backup.bin")),
+    );
+    assert_eq!(
+        done.code,
+        rf_tui::gates::EXIT_WRITE_FAILED,
+        "{}",
+        done.text()
+    );
+    assert!(
+        done.err.contains(rf_tui::gates::NOTHING_COMMITTED),
+        "{}",
+        done.text()
+    );
+    assert_eq!(h.commits(), 0);
 }
 
 // --- gate 1: encode_checked ---
@@ -600,7 +575,7 @@ fn gate_4_a_uid_change_during_the_read_forces_a_re_read() {
     let d = scratch("uid");
     let backup = d.join("backup.bin");
     // between the first UID and the second, another radio is on the cable: one that already holds the new channel
-    let (t, h) = Swap::new(radio_cfg(), |n, h| {
+    let (t, h) = on_uid(radio_cfg(), |n, h| {
         if n == 2 {
             h.configure(|c| c.uid = [0xAAAA_AAAA, 0xBBBB_BBBB, 0xCCCC_CCCC]);
             h.poke(0x70_37A1, &[0x75, 0x27, 0x43, 0x00, 0x75, 0x27]);
@@ -629,7 +604,7 @@ fn gate_4_a_uid_change_during_the_read_forces_a_re_read() {
 fn gate_4_a_uid_that_keeps_changing_refuses() {
     let d = scratch("uid2");
     let backup = d.join("backup.bin");
-    let (t, h) = Swap::new(radio_cfg(), |n, h| {
+    let (t, h) = on_uid(radio_cfg(), |n, h| {
         h.configure(|c| c.uid = [n, n, n]);
     });
     let done = run_on(t, &req(WriteWhat::File(hotspot_file(&d)), &backup), "");
@@ -644,7 +619,7 @@ fn gate_8_a_radio_swapped_at_the_prompt_refuses() {
     let d = scratch("uid3");
     let backup = d.join("backup.bin");
     // UIDs 1 and 2 bracket the read; the third is read after the confirmation
-    let (t, h) = Swap::new(radio_cfg(), |n, h| {
+    let (t, h) = on_uid(radio_cfg(), |n, h| {
         if n == 3 {
             h.configure(|c| c.uid = [9, 9, 9]);
         }
@@ -857,12 +832,77 @@ fn yes_is_refused_on_a_port_that_is_not_the_sim() {
     );
     assert!(h.written().is_empty(), "refused before the port was used");
     assert!(!backup.exists());
-    // with the variable set, it goes on (here to an empty plan)
-    let mut r = req(WriteWhat::File(file(&d, &corpus_at(F438600))), &backup);
+    // the variable alone is not enough: a scripted write on a real port is bound to a plan hash too
+    let mut r = req(WriteWhat::File(hotspot_file(&d)), &backup);
     r.allow_scripted = true;
-    let done = run_on(NotSim(SimRadio::new(radio_cfg())), &r, "");
+    let radio = SimRadio::new(radio_cfg());
+    let h = radio.handle();
+    let done = run_on(NotSim(radio), &r, "");
+    assert_eq!(done.code, EXIT_USAGE, "{}", done.text());
+    assert!(done.err.contains("--expect-plan"), "{}", done.text());
+    assert!(h.written().is_empty());
+}
+
+/// The plan hash a dry run prints.
+fn hash_of(d: &Done) -> String {
+    d.out
+        .lines()
+        .find_map(|l| l.strip_prefix("plan hash: "))
+        .unwrap_or_else(|| panic!("no plan hash:\n{}", d.text()))
+        .to_string()
+}
+
+/// The controller workflow: a dry run shows the hash, the operator approves it, a scripted write with
+/// `--expect-plan` of that hash writes; any other hash is refused with nothing sent.
+#[test]
+fn a_scripted_write_on_a_real_port_is_bound_to_the_dry_runs_plan_hash() {
+    let d = scratch("hash");
+    let f = hotspot_file(&d);
+    let mut dry = req(WriteWhat::File(f.clone()), &d.join("b0.bin"));
+    dry.dry_run = true;
+    dry.yes = false;
+    let (done, _) = run(radio_cfg(), &dry);
     assert_eq!(done.code, 0, "{}", done.text());
-    assert!(done.out.contains(NOTHING_TO_WRITE));
+    let hash = hash_of(&done);
+    assert_eq!(hash.len(), 64);
+
+    // a different hash: refused, nothing sent
+    let mut r = req(WriteWhat::File(f.clone()), &d.join("b1.bin"));
+    r.allow_scripted = true;
+    r.expect_plan = Some("0".repeat(64));
+    let radio = SimRadio::new(radio_cfg());
+    let h = radio.handle();
+    let done = run_on(NotSim(radio), &r, "");
+    assert_eq!(done.code, EXIT_REFUSED, "{}", done.text());
+    assert!(
+        done.err.contains(&format!("the plan's hash is {hash}")),
+        "{}",
+        done.text()
+    );
+    assert_nothing_sent(&done, &h);
+
+    // a different radio (another UID), same file and codeplug: another hash
+    let mut other = radio_cfg();
+    other.uid = [7, 7, 7];
+    r.expect_plan = Some(hash.clone());
+    r.backup = Some(d.join("b2.bin"));
+    let radio = SimRadio::new(other);
+    let h = radio.handle();
+    let done = run_on(NotSim(radio), &r, "");
+    assert_eq!(done.code, EXIT_REFUSED, "{}", done.text());
+    assert_nothing_sent(&done, &h);
+
+    // the hash the dry run showed: written
+    r.backup = Some(d.join("b3.bin"));
+    let radio = SimRadio::new(radio_cfg());
+    let h = radio.handle();
+    let done = run_on(NotSim(radio), &r, "");
+    assert_eq!(done.code, 0, "{}", done.text());
+    assert!(done.out.contains("written and verified"), "{}", done.text());
+    assert_eq!(
+        &h.image()[0x37A1..0x37A7],
+        &[0x75, 0x27, 0x43, 0x00, 0x75, 0x27]
+    );
 }
 
 fn bin(args: &[&str]) -> (i32, String, String) {
@@ -933,6 +973,9 @@ fn write_help_documents_the_exit_codes_and_hides_touch() {
         "--dry-run",
         "--yes",
         "DM32_ALLOW_SCRIPTED_WRITE=1",
+        "--expect-plan",
+        "--replace-keys",
+        "`write N`",
     ] {
         assert!(out.contains(want), "{want:?} missing:\n{out}");
     }
@@ -992,4 +1035,308 @@ fn touch_refuses_the_special_sectors_before_the_port() {
         assert_eq!(done.code, EXIT_REFUSED, "0x{s:X}: {}", done.text());
         assert!(h.written().is_empty(), "0x{s:X}");
     }
+}
+
+// --- the review's probes: the radio changes while the prompt waits ---
+
+/// After the confirmation (the third UID request), something on the radio changes before anything is sent.
+fn changed_at_prompt(cfg: SimConfig, r: &WriteRequest, change: impl Fn(&SimHandle) + 'static) {
+    let (t, h) = on_uid(cfg, move |n, h| {
+        if n == 3 {
+            change(h);
+        }
+    });
+    let done = run_on(t, r, "");
+    assert_eq!(done.code, EXIT_REFUSED, "{}", done.text());
+    assert!(
+        done.err.contains(rf_tui::gates::CHANGED_AT_PROMPT),
+        "{}",
+        done.text()
+    );
+    assert_nothing_sent(&done, &h);
+}
+
+/// P1: a byte of a planned sector outside every run changes (an edit on the keypad).
+#[test]
+fn p1_a_non_run_byte_of_a_planned_sector_changing_at_the_prompt_refuses() {
+    let d = scratch("p1");
+    let r = req(WriteWhat::File(hotspot_file(&d)), &d.join("b.bin"));
+    changed_at_prompt(radio_cfg(), &r, |h| h.poke(0x70_3800, &[0x5A]));
+}
+
+fn corpus_key(base: &[u8], id: u16, hex: &str) -> Vec<u8> {
+    use dm32_codeplug::keyring::{Key, KeyAlg};
+    let mut cp = decode(&Image::from_bytes(base));
+    cp.add_key(Key::new(KeyAlg::Dmr, id, 0, hex)).unwrap();
+    cp.encode_in_place().unwrap().bytes().to_vec()
+}
+
+/// P2: a key added on the keypad while the prompt waits. Without the re-read the write deleted it, exited 0 and said
+/// "written and verified" (its verify compared against the stale read).
+#[test]
+fn p2_a_key_added_on_the_keypad_at_the_prompt_refuses() {
+    let d = scratch("p2");
+    let radio = corpus_key(&corpus_at(F438600), 201, &"7aa7".repeat(16));
+    let keypad = corpus_key(&corpus_at(F438600), 202, &"1bb1".repeat(16));
+    let mut r = req(
+        WriteWhat::File(file(&d, &corpus_at(F438600))),
+        &d.join("b.bin"),
+    );
+    r.replace_keys = true; // the file drops key 201: allowed, so the run reaches the prompt
+    changed_at_prompt(
+        SimConfig::firmware_dm32().with_codeplug(&radio),
+        &r,
+        move |h| {
+            h.poke(0x70_E000, &keypad[0xE000..0xF000]);
+        },
+    );
+}
+
+/// P4: the VFO tuned while the prompt waits, with sector 0x7000 in the plan (its window would revert the tune).
+#[test]
+fn p4_a_vfo_tune_at_the_prompt_refuses() {
+    let d = scratch("p4");
+    let mut want = corpus_at(F438600);
+    want[0x7540] = b'Q';
+    let r = req(WriteWhat::File(file(&d, &want)), &d.join("b.bin"));
+    changed_at_prompt(radio_cfg(), &r, |h| {
+        h.tune_vfo(VfoSettings {
+            rx_hz: 146_000_000,
+            tx_hz: 146_000_000,
+            ..VfoSettings::default()
+        });
+    });
+}
+
+// --- keys ---
+
+#[test]
+fn deleting_or_replacing_a_radio_key_needs_replace_keys() {
+    let k = "7aa7".repeat(16);
+    let radio = corpus_key(&corpus_at(F438600), 201, &k);
+    let d = scratch("keys");
+    // the file lacks the radio's key 201: deleted
+    let mut r = req(
+        WriteWhat::File(file(&d, &corpus_at(F432775))),
+        &d.join("b0.bin"),
+    );
+    let (done, h) = run(SimConfig::firmware_dm32().with_codeplug(&radio), &r);
+    assert_eq!(done.code, EXIT_REFUSED, "{}", done.text());
+    assert!(
+        done.err.contains("deleted: dmr key, ID 201"),
+        "{}",
+        done.text()
+    );
+    assert!(done.err.contains("--replace-keys"), "{}", done.text());
+    assert_nothing_sent(&done, &h);
+    assert!(!d.join("b0.bin").exists());
+    // with the flag: written, and the confirmation names it
+    r.replace_keys = true;
+    r.backup = Some(d.join("b1.bin"));
+    let (done, _) = run(SimConfig::firmware_dm32().with_codeplug(&radio), &r);
+    assert_eq!(done.code, 0, "{}", done.text());
+    assert!(
+        done.out.contains("key changes (--replace-keys"),
+        "{}",
+        done.text()
+    );
+    assert!(
+        done.out.contains("  deleted: dmr key, ID 201"),
+        "{}",
+        done.text()
+    );
+    // another key in its slot: replaced, refused the same way without the flag
+    let d2 = scratch("keys2");
+    let other = corpus_key(&corpus_at(F432775), 77, &"3cc3".repeat(16));
+    let (done, h) = run(
+        SimConfig::firmware_dm32().with_codeplug(&radio),
+        &req(WriteWhat::File(file(&d2, &other)), &d2.join("b.bin")),
+    );
+    assert_eq!(done.code, EXIT_REFUSED, "{}", done.text());
+    assert!(
+        done.err.contains("replaced: dmr key, ID 201"),
+        "{}",
+        done.text()
+    );
+    assert_nothing_sent(&done, &h);
+}
+
+#[test]
+fn adding_a_key_needs_no_flag() {
+    let d = scratch("addkey");
+    let want = corpus_key(&corpus_at(F432775), 77, &"3cc3".repeat(16));
+    let (done, _) = run(
+        radio_cfg(),
+        &req(WriteWhat::File(file(&d, &want)), &d.join("b.bin")),
+    );
+    assert_eq!(done.code, 0, "{}", done.text());
+    assert!(
+        done.out.contains("  added: dmr key, ID 77"),
+        "{}",
+        done.text()
+    );
+    assert!(done.out.contains("written and verified"), "{}", done.text());
+}
+
+// --- what the confirmation shows ---
+
+#[test]
+fn the_confirmation_names_the_radio_file_identity_and_what_each_run_touches() {
+    let d = scratch("show");
+    let f = hotspot_file(&d);
+    let mut r = req(WriteWhat::File(f.clone()), &d.join("b.bin"));
+    r.dry_run = true;
+    let (done, _) = run(radio_cfg(), &r);
+    assert_eq!(done.code, 0, "{}", done.text());
+    for want in [
+        "radio: DM-32UV, chip UID ...3333".to_string(),
+        format!("file: {}", f.display()),
+        "keep identity: off".to_string(),
+        "    0x037A1 +6: channel 1 (RX frequency, TX frequency)".to_string(),
+        "plan hash: ".to_string(),
+    ] {
+        assert!(
+            done.out.contains(&want),
+            "{want:?} missing:\n{}",
+            done.text()
+        );
+    }
+    // an interactive prompt repeats the summary on stderr, with the answer it wants
+    let mut r = req(WriteWhat::File(f), &d.join("b2.bin"));
+    r.yes = false;
+    let done = run_on(SimRadio::new(radio_cfg()), &r, "");
+    assert!(
+        done.err.contains(&format!(
+            "plan hash {}: 1 sector on DM-32UV (UID ...3333)",
+            hash_of(&done)
+        )),
+        "{}",
+        done.text()
+    );
+    assert!(done.err.contains("Type `write 1`"), "{}", done.text());
+}
+
+#[test]
+fn run_targets_name_records_and_fields() {
+    use rf_tui::gates::run_targets;
+    let t = |a, n| run_targets(a, n, 0x04);
+    assert_eq!(t(0x37A1, 6), "channel 1 (RX frequency, TX frequency)");
+    assert_eq!(t(0x3790, 16), "channel 1 (name)");
+    assert_eq!(
+        t(0x37C6, 0x16),
+        "channel 1 (other fields), channel 2 (name, RX frequency)"
+    );
+    assert_eq!(t(0xE008, 4), "settings area");
+    assert_eq!(t(0x7590, 0x70), "the VFO window (the live VFO as read)");
+    assert_eq!(t(0x7540, 1), "boot text");
+    assert_eq!(t(0x5800, 2), "other bytes");
+    // zones: 0xB0 bytes each with 80 channels a zone, 0x30 with 16
+    assert_eq!(t(0x8030 + 0xB0, 1), "zone 2");
+    assert_eq!(run_targets(0x8030 + 0xB0, 1, 0x05), "zone 4");
+}
+
+// --- a lock at the first X 1 ---
+
+/// Programming locked between the confirmation and the write (the identify said unlocked): the first X 1 is refused,
+/// and the message says that nothing was committed.
+#[test]
+fn a_lock_at_the_first_x1_says_nothing_was_committed() {
+    for touch in [false, true] {
+        let d = scratch("lock");
+        let backup = d.join("b.bin");
+        let (t, h) = Swap::new(radio_cfg(), |b, h| {
+            if b.first() == Some(&b'X') {
+                h.configure(|c| c.programming_locked = true);
+            }
+        });
+        let what = if touch {
+            WriteWhat::Touch(0x3000)
+        } else {
+            WriteWhat::File(hotspot_file(&d))
+        };
+        let done = run_on(t, &req(what, &backup), "");
+        assert_eq!(
+            done.code,
+            rf_tui::gates::EXIT_WRITE_FAILED,
+            "touch={touch}\n{}",
+            done.text()
+        );
+        assert!(
+            done.err.contains(rf_tui::gates::NOTHING_COMMITTED),
+            "touch={touch}\n{}",
+            done.text()
+        );
+        assert!(
+            !done.err.contains(rf_tui::gates::AFTER_FAILURE),
+            "touch={touch}\n{}",
+            done.text()
+        );
+        assert!(
+            done.err.contains(&format!(
+                "the backup of what it held before is {}",
+                backup.display()
+            )),
+            "{}",
+            done.text()
+        );
+        assert_eq!(h.commits(), 0);
+        assert_eq!(h.reloads(), 0);
+    }
+}
+
+#[test]
+fn touch_failures_name_the_backup() {
+    let d = scratch("touchfail");
+    let backup = d.join("b.bin");
+    let mut cfg = radio_cfg();
+    cfg.faults.refuse_x = Some(2); // the X 3 is refused
+    let (done, _) = run(cfg, &req(WriteWhat::Touch(0x3000), &backup));
+    assert_eq!(
+        done.code,
+        rf_tui::gates::EXIT_WRITE_FAILED,
+        "{}",
+        done.text()
+    );
+    assert!(
+        done.err.contains(rf_tui::gates::AFTER_FAILURE),
+        "{}",
+        done.text()
+    );
+    assert!(
+        done.err.contains(&format!(
+            "the backup of what it held before is {}",
+            backup.display()
+        )),
+        "{}",
+        done.text()
+    );
+}
+
+#[test]
+fn the_binary_wants_a_plan_hash_with_yes_on_a_real_port() {
+    let d = scratch("bin3");
+    let f = hotspot_file(&d);
+    let backup = d.join("b.bin");
+    let o = Command::new(env!("CARGO_BIN_EXE_rf-tui"))
+        .args([
+            "codeplug",
+            "write",
+            "--port",
+            "/nonexistent/port",
+            "--file",
+            f.to_str().unwrap(),
+            "--backup",
+            backup.to_str().unwrap(),
+            "--yes",
+        ])
+        .env("DM32_ALLOW_SCRIPTED_WRITE", "1")
+        .output()
+        .unwrap();
+    let err = String::from_utf8(o.stderr).unwrap();
+    assert_eq!(o.status.code(), Some(2), "{err}");
+    assert!(err.contains("--expect-plan"), "{err}");
+    assert!(
+        !err.contains("no such port"),
+        "refused before the port: {err}"
+    );
 }

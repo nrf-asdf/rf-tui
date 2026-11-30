@@ -19,7 +19,7 @@ Upstream revisions are pinned in `UPSTREAM.lock`.
     rf-tui codeplug export-csv (--port PATH | --file FILE) --out DIR
     rf-tui codeplug validate (--port PATH | --file FILE) [--json]
     rf-tui codeplug import-csv --file IMG --csv DIR|FILE... --out NEW.bin [--json] [--strict]
-    rf-tui codeplug write --port PATH --file NEW.bin [--keep-identity] [--backup PATH] [--dry-run] [--yes]
+    rf-tui codeplug write --port PATH --file NEW.bin [--keep-identity] [--backup PATH] [--dry-run] [--replace-keys] [--yes --expect-plan SHA256]
 
 `--sim` only applies to the TUI; combining it with a subcommand is a usage error. In the
 TUI, `q` or Ctrl-C quits, `Esc` goes back, `r` refreshes the port list.
@@ -188,7 +188,7 @@ and reads nothing.
 
 ### `codeplug write`
 
-    rf-tui codeplug write --port PATH --file NEW.bin [--keep-identity] [--backup PATH] [--dry-run] [--yes]
+    rf-tui codeplug write --port PATH --file NEW.bin [--keep-identity] [--backup PATH] [--dry-run] [--replace-keys] [--yes --expect-plan SHA256]
 
 Writes a full codeplug image (from `codeplug read`, or from `import-csv` on one) to the radio, sending only the
 bytes that differ from what the radio holds. Before anything is sent, in this order (the file is read and checked,
@@ -204,36 +204,59 @@ and the backup path checked free, before the port is opened):
 4. **a fresh read**: the chip UID, the editor regions, the chip UID again (a change means another radio: it reads
    again, and refuses on a second change);
 5. **the settings area** (0xE000) merged as the web app merges it for a file sent as it is; a conflict refuses, and
-   so does an area the radio would acknowledge and silently not write;
+   so does an area the radio would acknowledge and silently not write. A write that would delete or replace a
+   traffic key the radio holds is refused unless `--replace-keys` is given (adding a key needs no flag);
 6. **the plan**: the sectors and runs that differ. The radio's live VFO (0x7590-0x7600) as read is kept, never the
    file's, and goes with any write of sector 0x7000. If nothing differs: `the radio already holds this codeplug`,
    exit 0, nothing sent;
 7. **the backup**: the fresh read, saved through the same safe writer as `read` (never overwrites, 0600), to
    `--backup PATH` or `~/.local/share/rf-tui/backups/codeplug-before-write-<UTC time>.bin`. If it cannot be saved,
    nothing is sent;
-8. **the typed confirmation**: the plan (sectors, bytes, each run's address and length), the estimated time (about
+8. **the typed confirmation**: the radio (board and the last four hex digits of its chip UID), the file, whether
+   `--keep-identity` is on, the plan (sectors, bytes, each run's address and length and what it touches, such as
+   `channel 1 (RX frequency, TX frequency)`, `zone 2`, `settings area`), the plan hash, the estimated time (about
    0.85 s for a one-sector edit, about 1.8 KB/s for a large write), the traffic keys the write adds, deletes or
    replaces (algorithm and ID, never key bytes), a warning if the radio's settings area is unreadable and will be
    replaced, and `Don't touch the radio until the write finishes (a VFO change in that window is reverted). Keep it
-   connected and on.` You type the number of sectors to go on. With `--dry-run`, with no answer, or when stdin is
-   not a terminal, it stops there: a dry run, exit 0, nothing sent. The chip UID is read once more after the answer:
-   a radio swapped while the prompt waited refuses.
+   connected and on.` You type `write N` (N the number of sectors) to go on. With `--dry-run`, with no answer, or
+   when stdin is not a terminal, it stops there: a dry run, exit 0, nothing sent. An interactive confirmation needs
+   stdout on the terminal too (that is where the plan is printed); otherwise exit 2. After the answer the chip UID
+   is read once more (a radio swapped while the prompt waited refuses) and every planned sector is read again whole:
+   if anything in it changed (an edit on the keypad, a VFO tune), `the radio changed while the prompt waited;
+   nothing was sent; run the write again`, exit 3.
+
+An empty plan stops at gate 6, before the backup: `the radio already holds this codeplug`, no backup file, exit 0.
 
 The write then sends each sector (`X 1`, `X 2` frames, `X 3`; one retry per sector as the web app does), reads every
 written sector back whole and compares it, and only then ends the session (`C 5`). If the write or the verify
 fails, the message says so plainly: the radio will load what it now holds when its session ends; write it again
-(each sector is wholly old or wholly new, and a new run plans from a fresh read, so it converges).
+(each sector is wholly old or wholly new, and a new run plans from a fresh read, so it converges). If the radio
+refused the first `X 1` (programming locked, say), it says that nothing was committed.
+
+#### Scripted writes: the plan hash
+
+Every dry run and confirmation prints `plan hash: <sha256>`: SHA-256 over the runs (each address, length and bytes,
+in order) and the radio's chip UID. The same radio, holding the same codeplug, written with the same file and flags,
+gives the same hash; anything else gives another. `--expect-plan SHA256` refuses (exit 3, nothing sent) unless the
+freshly built plan's hash is that one.
 
 `--yes` skips the typed confirmation. It exists for scripted tests against the simulated radio; on a real port it is
-refused (exit 2) unless `DM32_ALLOW_SCRIPTED_WRITE=1` is set in the environment.
+refused (exit 2) unless `DM32_ALLOW_SCRIPTED_WRITE=1` is set in the environment **and** `--expect-plan` is given. The
+workflow for a controller driving a write on the operator's behalf:
+
+1. `rf-tui codeplug write --port PATH --file NEW.bin --dry-run` (this saves a backup too);
+2. show the operator the plan and its hash, and get their approval of exactly that plan;
+3. `DM32_ALLOW_SCRIPTED_WRITE=1 rf-tui codeplug write --port PATH --file NEW.bin --yes --expect-plan HASH`.
+
+If the radio or the file changed in between, step 3 builds another plan, its hash differs, and nothing is sent.
 
 | code | meaning |
 |------|---------|
 | 0 | written and verified; or nothing sent: a dry run, no confirmation, or the radio already holds the codeplug |
-| 2 | usage error (bad flags, or `--yes` on a real port without `DM32_ALLOW_SCRIPTED_WRITE=1`); nothing sent |
-| 3 | refused or failed before anything was sent: a gate (identify, validation errors, storage, chip UID, settings area, plan), the file, the port, the read, or the backup |
+| 2 | usage error (bad flags, `--yes` on a real port without `DM32_ALLOW_SCRIPTED_WRITE=1` and `--expect-plan`, or an interactive confirmation with stdout not a terminal); nothing sent |
+| 3 | refused or failed before anything was sent: a gate (identify, validation errors, storage, chip UID, settings area and keys, plan), the file, the port, the read, the backup, a plan hash other than `--expect-plan`, or the radio changed while the prompt waited |
 | 4 | the codeplug passed validation but a safety check or the encoder refused it (as `import-csv`); nothing sent |
-| 5 | the typed answer was not the number of sectors; nothing sent |
+| 5 | the typed answer was not `write N`; nothing sent |
 | 6 | the write or its read-back verify failed after sending: the radio will load what it now holds when its session ends; write it again (the backup holds what it held before) |
 | 7 | written and verified, but ending the session (`C 5`) failed: the radio loads the new codeplug when its session ends or it restarts |
 

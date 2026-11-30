@@ -175,6 +175,10 @@ pub struct WriteError {
     pub step: Option<Step>,
     /// The guard's or the chunker's own words.
     pub detail: String,
+    /// Nothing was committed by this write: it stopped at the first sector, and every attempt at that sector failed at
+    /// its `X 1` (or it stopped before anything was sent). Then the radio has no sector of this write, and its session
+    /// end loads nothing new. False whenever an `X 2` or `X 3` of this write may have been taken.
+    pub nothing_committed: bool,
 }
 
 impl fmt::Display for WriteError {
@@ -279,6 +283,7 @@ fn frame_plan(runs: &[Run]) -> Result<SectorFrames, WriteError> {
         last_committed: None,
         step: None,
         detail,
+        nothing_committed: true,
     };
     let pairs: Vec<(u32, &[u8])> = runs.iter().map(|r| (r.addr, &r.bytes[..])).collect();
     if let Err(e) = cps::preflight(&pairs) {
@@ -367,7 +372,9 @@ pub fn write_runs_with<T: Transport>(
     let bytes_total: usize = plan.iter().map(|(_, _, n)| n).sum();
     let mut report = WriteReport::default();
     for (i, (sector, frames, n)) in plan.iter().enumerate() {
-        let fail = |e: &GuardError, report: &WriteReport| {
+        let at_prepare = |e: &GuardError| matches!(classify(e).1, Some(Step::Prepare { .. }));
+        // `earlier`: every attempt before this one at this sector failed at its X 1
+        let fail = |e: &GuardError, report: &WriteReport, earlier: bool| {
             let (class, step) = classify(e);
             WriteError {
                 class,
@@ -375,14 +382,16 @@ pub fn write_runs_with<T: Transport>(
                 last_committed: report.sectors.last().copied(),
                 step,
                 detail: e.to_string(),
+                nothing_committed: i == 0 && earlier && at_prepare(e),
             }
         };
         if let Err(first) = send_sector(guard, *sector, frames, &mut report.frames) {
             let (class, _) = classify(&first);
+            let first_at_prepare = at_prepare(&first);
             let wait = match class {
                 FailClass::NoAnswer => RETRY_WAIT_NO_ANSWER,
                 FailClass::Refused | FailClass::EchoMismatch => RETRY_WAIT_REFUSED,
-                _ => return Err(fail(&first, &report)),
+                _ => return Err(fail(&first, &report, true)),
             };
             report.retries += 1;
             (pacing.delay)(wait);
@@ -394,10 +403,11 @@ pub fn write_runs_with<T: Transport>(
                     last_committed: report.sectors.last().copied(),
                     step: None,
                     detail: e.to_string(),
+                    nothing_committed: i == 0 && first_at_prepare,
                 },
             )?;
             send_sector(guard, *sector, frames, &mut report.frames)
-                .map_err(|e| fail(&e, &report))?;
+                .map_err(|e| fail(&e, &report, first_at_prepare))?;
         }
         report.sectors.push(*sector);
         report.bytes += n;

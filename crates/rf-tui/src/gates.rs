@@ -2,9 +2,9 @@
 //!
 //! # The gates, as built
 //!
-//! Before the port is opened, the flags are checked (`--yes` on a real port needs `DM32_ALLOW_SCRIPTED_WRITE=1`;
-//! `--touch`'s sector) and the file is read, size-checked and decoded, and the backup path is checked to be free: a
-//! wrong file or flag never touches the radio. Then, over one port:
+//! Before the port is opened, the flags are checked (`--yes` on a real port needs `DM32_ALLOW_SCRIPTED_WRITE=1` and
+//! `--expect-plan`; `--touch`'s sector) and the file is read, size-checked and decoded, and the backup path is checked
+//! to be free: a wrong file or flag never touches the radio. Then, over one port:
 //!
 //! 2. **Identify.** Open firmware over the debug link, at a firmware this build knows (`compat`), programming lock
 //!    not closed, and a board in the web app's DM-32 list (radios.json `codeplug.names`).
@@ -19,23 +19,37 @@
 //! 5. **Settings-area merge** (not for `--touch`, which never sends 0xE000): `area_for_write` with no base (a file
 //!    sent as it is, the Task 4 note) and the file's channel-mode tags forced; any [`AreaConflict`] refuses, naming
 //!    the key ID where it has one; `apply_area`; then `image_would_keep` refuses a settings sector the firmware would
-//!    ACK and silently not write. `key_changes` and a Bad radio area being replaced go to the confirmation.
+//!    ACK and silently not write. `key_changes` go to the confirmation, and a key the write would delete or replace
+//!    refuses unless `--replace-keys` is given; a Bad radio area being replaced is warned about.
 //! 6. **Plan.** *have*'s VFO window 0x7590..0x7600 overlaid on *want* (migrate.js :79/:132), `plan`, *have*'s VFO
 //!    window added as a run whenever sector 0x7000 is written (`X 1` loads the stored bytes, which would revert the
 //!    live VFO), `make_framable`, `cps::preflight`. An empty plan says "the radio already holds this codeplug" and
 //!    exits 0 having sent nothing.
 //! 7. **Backup**: *have*, the full image, through the safe writer (never overwrites, 0600). A failure sends nothing.
-//! 8. **Typed confirmation**: the plan, the time, the key changes, the warnings; the user types the number of
-//!    sectors. Without it (`--dry-run`, no answer, stdin not a terminal) the command is a dry run: exit 0, no `X`.
-//!    Then the chip UID is read once more: a radio swapped while the prompt waited refuses.
+//! 8. **Typed confirmation**: the radio (board, the last four hex digits of its chip UID), the file, `--keep-identity`,
+//!    the plan with what each run touches (channel 1's RX and TX frequency, the settings area, ...), its hash, the
+//!    time, the key changes, the warnings; the user types `write N`, N the number of sectors. Without it
+//!    (`--dry-run`, no answer, stdin not a terminal) the command is a dry run: exit 0, no `X`. `--yes` takes the
+//!    place of the answer, and `--expect-plan HASH` refuses unless the plan's hash ([`plan_hash`]: the runs and the
+//!    chip UID) is HASH. Then the chip UID is read once more (a radio swapped while the prompt waited refuses), and
+//!    every planned sector is read again whole: a byte that differs from *have* (an edit on the keypad, a VFO tune,
+//!    while the prompt waited) refuses, without re-planning.
 //!
-//! Only then is the permit minted ([`Passed`], private to this file, is the one `GatesPassed`; [`permit`] takes every
-//! gate's token by value) and the [`WriteGuard`] opened over the same port, with the plan's ranges.
+//! Only then is the permit minted and the [`WriteGuard`] opened over the same port, with the plan's ranges.
+//!
+//! # What makes the permit hard to mint
+//!
+//! The one `GatesPassed` is `Passed`, private to this file, and the one place it is built is `permit`, which takes
+//! one token per gate (the gates' result types, also private here). Outside this file nothing can build a token, a
+//! `Passed` or a permit. Inside it, nothing enforces that a token is built only by its gate: that is this file's own
+//! discipline (each token type is constructed in exactly one place, its gate's function), held by review and by
+//! `dm32-proto/tests/permit_callers.rs` (no other file mints a permit or implements `GatesPassed`).
 //!
 //! # Exit codes
 //!
 //! 0 written and verified, or nothing sent (a dry run, no confirmation, or the radio already holds the codeplug);
-//! 2 usage (`--yes` refused); 3 refused before anything was sent (any gate, I/O, the backup); 4 the encoder refused;
+//! 2 usage (`--yes` refused); 3 refused before anything was sent (any gate, I/O, the backup, a plan hash that is not
+//! the expected one, the radio changed while the prompt waited); 4 the encoder refused;
 //! 5 the typed answer was not the sector count, nothing sent; 6 the write or its verify failed after sending (write it
 //! again); 7 written and verified, but `C 5` failed.
 
@@ -51,9 +65,11 @@ use dm32_codeplug::kvmerge::{
     image_would_keep, key_changes,
 };
 use dm32_codeplug::model::{Codeplug, decode};
-use dm32_codeplug::plan::{PlanOpts, Run, SECTOR, VFOS, effective_want, plan, sectors};
+use dm32_codeplug::plan::{
+    PlanOpts, Run, SECTOR, VFOS, effective_want, plan, sectors, write_ranges,
+};
 use dm32_codeplug::validate::{ValidateOpts, encode_checked};
-use dm32_proto::cps::{self, CpsTiming, DM32_FLASH_BASE};
+use dm32_proto::cps::{self, CpsReader, CpsTiming, DM32_FLASH_BASE};
 use dm32_proto::guard::{GatesPassed, ReadOnlyGuard, WriteGuard, WritePermit};
 use dm32_proto::identify::{Firmware, IdentifyError, Link, Timing, identify};
 use dm32_proto::memory::ReadError;
@@ -61,7 +77,6 @@ use dm32_proto::serial::{OpenError, SerialTransport};
 use dm32_proto::session::{DebugLink, LinkError};
 use dm32_proto::storage::Region;
 use dm32_proto::transport::Transport;
-use dm32_sim::SimRadio;
 use sha2::{Digest, Sha256};
 
 use crate::codeplug_cmd::{EXIT_ENCODE_REFUSED, classify_file, read_regions, refusal_exit};
@@ -117,22 +132,26 @@ pub const DONT_TOUCH: &str = "Don't touch the radio until the write finishes (a 
 /// What a failed write or verify leaves (Task 6: the radio's session end loads what it holds, `C 5` or not).
 pub const AFTER_FAILURE: &str =
     "the radio will load what it now holds when its session ends; write it again";
+/// A write that stopped at its first `X 1` (programming locked, the storage busy, ...): no sector of it was committed.
+pub const NOTHING_COMMITTED: &str = "the radio refused the write at its first X 1 (is programming locked?): nothing was \
+     committed";
+/// Gate 8's re-read found the radio changed after the read (an edit on the keypad, a VFO tune).
+pub const CHANGED_AT_PROMPT: &str =
+    "the radio changed while the prompt waited; nothing was sent; run the write again";
 /// The Task 4 carry: a Bad radio area that the write replaces.
 pub const BAD_AREA_WARNING: &str = "the radio's settings area is unreadable and will be replaced; any keys in it are \
      lost";
 
 /// Whether a port's transport is the simulated radio: the only kind `--yes` may drive without
-/// `DM32_ALLOW_SCRIPTED_WRITE=1`. A property of the type, so a port path can never claim it.
+/// `DM32_ALLOW_SCRIPTED_WRITE=1` and `--expect-plan`. A property of the type, so a port path can never claim it.
+/// `SimRadio`'s (true) is in `sim.rs`; `dm32-proto/tests/permit_callers.rs` allows `impl Simulated for` only there,
+/// here (`SerialTransport`, false) and in the tests' shared sim ports.
 pub trait Simulated {
     const SIMULATED: bool;
 }
 
 impl Simulated for SerialTransport {
     const SIMULATED: bool = false;
-}
-
-impl Simulated for SimRadio {
-    const SIMULATED: bool = true;
 }
 
 /// What to write.
@@ -154,8 +173,12 @@ pub struct WriteRequest {
     pub dry_run: bool,
     /// Confirmed without the typed answer.
     pub yes: bool,
-    /// `DM32_ALLOW_SCRIPTED_WRITE=1` was set: `--yes` may drive a real port.
+    /// `DM32_ALLOW_SCRIPTED_WRITE=1` was set: `--yes` may drive a real port (with `expect_plan`).
     pub allow_scripted: bool,
+    /// `--expect-plan`: the [`plan_hash`] a dry run showed; the write refuses unless the fresh plan's is the same.
+    pub expect_plan: Option<String>,
+    /// `--replace-keys`: a write may delete or replace keys the radio holds.
+    pub replace_keys: bool,
 }
 
 /// Timings and waits: the defaults are the real ones; tests shorten them and move the sim's clock.
@@ -229,16 +252,18 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (yoe + era * 400 + i64::from(m <= 2), m, d)
 }
 
-// --- the gates' tokens: each made by its gate only, all taken by `permit` ---
+// --- the gates' tokens: each constructed in one place, its gate's function (see the module docs); all taken by
+// `permit` ---
 
 /// Gate 1: *want*, from `encode_checked`.
 struct Checked {
     want: Image,
     model: Option<Codeplug>,
 }
-/// Gate 2: the radio's features.
+/// Gate 2: the radio's features and board.
 struct Identified {
     features: String,
+    board: String,
 }
 /// Gate 3.
 struct StorageOk;
@@ -260,7 +285,7 @@ struct Planned {
 }
 /// Gate 7.
 struct BackedUp;
-/// Gate 8 (and the chip UID unchanged since gate 4).
+/// Gate 8 (and the chip UID and every planned sector unchanged since gate 4).
 struct Confirmed;
 
 /// The one `GatesPassed`: private to this file, made only in [`permit`].
@@ -268,8 +293,9 @@ struct Passed {
     _sealed: (),
 }
 
-// SAFETY (the trait's contract): a `Passed` is made only in `permit`, which takes every gate's token by value, and
-// each token is made only by its gate, after that gate passed.
+// SAFETY (the trait's contract): a `Passed` is made only in `permit`, which takes one token per gate. Nothing outside
+// this file can make a token; inside it, each token type is constructed in one place, its gate's function, after
+// that gate passed (this file's discipline, not something the compiler checks).
 #[allow(unsafe_code)]
 unsafe impl GatesPassed for Passed {}
 
@@ -424,11 +450,25 @@ pub fn run_write_with<T: Transport + Simulated>(
     err: &mut dyn Write,
 ) -> i32 {
     // --- before the port is opened ---
-    if req.yes && !req.dry_run && !T::SIMULATED && !req.allow_scripted {
+    if let Some(h) = &req.expect_plan
+        && !(h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        let _ = writeln!(
+            err,
+            "--expect-plan takes the 64 hex digits of a plan hash, as a dry run prints it"
+        );
+        return EXIT_USAGE;
+    }
+    if req.yes
+        && !req.dry_run
+        && !T::SIMULATED
+        && !(req.allow_scripted && req.expect_plan.is_some())
+    {
         let _ = writeln!(
             err,
             "--yes skips the typed confirmation and is for the simulated radio only; on a real port it needs \
-             {ALLOW_SCRIPTED_WRITE}=1 in the environment. Nothing was sent"
+             {ALLOW_SCRIPTED_WRITE}=1 in the environment and --expect-plan with the hash a dry run showed. Nothing \
+             was sent"
         );
         return EXIT_USAGE;
     }
@@ -516,7 +556,7 @@ pub fn run_write_with<T: Transport + Simulated>(
     };
     // --- gate 5: the settings area ---
     let merged = match &req.what {
-        WriteWhat::File(_) => match gate_merge(&checked, &fresh, err) {
+        WriteWhat::File(_) => match gate_merge(&checked, &fresh, req.replace_keys, err) {
             Ok(m) => m,
             Err(c) => return c,
         },
@@ -552,11 +592,38 @@ pub fn run_write_with<T: Transport + Simulated>(
         Err(c) => return c,
     };
     // --- gate 8: the typed confirmation ---
-    let n_sectors = match planned.touch {
-        Some(_) => 1,
-        None => sectors(&planned.runs).len(),
+    let n_sectors = sectors_of(&planned);
+    let hash = plan_hash(&fresh.uid, &planned);
+    let shown = Shown {
+        board: &identified.board,
+        uid: &fresh.uid,
+        what: &req.what,
+        keep_identity: req.keep_identity,
+        replace_keys: req.replace_keys,
+        hash: &hash,
     };
-    print_plan(&planned, &merged, out);
+    print_plan(&planned, &merged, &shown, out);
+    if !req.yes && !req.dry_run {
+        // the plan goes to stdout; the prompt to stderr, with the plan's summary again, so a confirmation never
+        // happens blind
+        let _ = writeln!(
+            err,
+            "plan hash {hash}: {} on {} (UID ...{:04X})",
+            plural(sectors_of(&planned), "sector", "sectors"),
+            identified.board,
+            fresh.uid[2] & 0xFFFF
+        );
+    }
+    if let Some(want) = &req.expect_plan
+        && !want.eq_ignore_ascii_case(&hash)
+    {
+        return refuse(
+            err,
+            &format!(
+                "the plan's hash is {hash}, not the expected {want}: the radio or the file changed since the dry run"
+            ),
+        );
+    }
     if req.dry_run {
         let _ = writeln!(out, "dry run: nothing was sent");
         return 0;
@@ -564,7 +631,7 @@ pub fn run_write_with<T: Transport + Simulated>(
     if !req.yes {
         let _ = write!(
             err,
-            "Type {n_sectors} (the number of sectors) to write them, anything else to stop: "
+            "Type `write {n_sectors}` ({n_sectors} = the number of sectors) to write them, anything else to stop: "
         );
         let _ = err.flush();
         let mut answer = String::new();
@@ -583,10 +650,10 @@ pub fn run_write_with<T: Transport + Simulated>(
                 let _ = writeln!(out, "no confirmation: a dry run, nothing was sent");
                 return 0;
             }
-            Ok(_) if answer != n_sectors.to_string() => {
+            Ok(_) if answer != format!("write {n_sectors}") => {
                 let _ = writeln!(
                     err,
-                    "the answer was not {n_sectors}: not confirmed, nothing was sent"
+                    "the answer was not `write {n_sectors}`: not confirmed, nothing was sent"
                 );
                 return EXIT_NOT_CONFIRMED;
             }
@@ -603,6 +670,10 @@ pub fn run_write_with<T: Transport + Simulated>(
             );
         }
         Err(e) => return refuse(err, &format!("cannot read the chip UID again: {e}")),
+    }
+    // ... and must still hold what was read: every planned sector again, whole, through the same read path
+    if let Err(c) = recheck(t, &fresh.have, &planned, env.read, err) {
+        return c;
     }
     let confirmed = Confirmed;
 
@@ -626,7 +697,7 @@ pub fn run_write_with<T: Transport + Simulated>(
         Err(e) => return refuse(err, &format!("the write guard refused the plan: {e}")),
     };
     match touch {
-        Some(s) => run_touch(&mut guard, &have, s, env, out, err),
+        Some(s) => run_touch(&mut guard, &have, s, env, &backup, out, err),
         None => {
             let r = write_verify_close(
                 &mut guard,
@@ -665,6 +736,16 @@ fn report(
             );
             0
         }
+        Err(WriteFailure::Write(e)) if e.nothing_committed => {
+            let _ = writeln!(err, "{e}");
+            let _ = writeln!(err, "{NOTHING_COMMITTED}");
+            let _ = writeln!(
+                err,
+                "the backup of what it held before is {}",
+                backup.display()
+            );
+            EXIT_WRITE_FAILED
+        }
         Err(WriteFailure::Write(e)) => {
             let _ = writeln!(err, "{e}");
             let _ = writeln!(err, "{AFTER_FAILURE}");
@@ -699,19 +780,31 @@ fn run_touch<T: Transport>(
     have: &Image,
     sector: u32,
     env: &WriteEnv<'_>,
+    backup: &Path,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> i32 {
+    let bk = |err: &mut dyn Write| {
+        let _ = writeln!(
+            err,
+            "the backup of what it held before is {}",
+            backup.display()
+        );
+    };
     let before = match counters(guard, env.link_timeout) {
         Ok(c) => c,
         Err(e) => return refuse(err, &format!("--touch: {e}")),
     };
-    if let Err(e) = guard
-        .prepare(sector)
-        .and_then(|()| guard.commit().map(|_| ()))
-    {
+    if let Err(e) = guard.prepare(sector) {
+        let _ = writeln!(err, "--touch: sector 0x{sector:05X}: {e}");
+        let _ = writeln!(err, "{NOTHING_COMMITTED}");
+        bk(err);
+        return EXIT_WRITE_FAILED;
+    }
+    if let Err(e) = guard.commit() {
         let _ = writeln!(err, "--touch: sector 0x{sector:05X}: {e}");
         let _ = writeln!(err, "{AFTER_FAILURE}");
+        bk(err);
         return EXIT_WRITE_FAILED;
     }
     // a run of the sector's own bytes: verify reads the whole sector back and compares it with `have`
@@ -723,11 +816,13 @@ fn run_touch<T: Transport>(
         Ok(v) => v,
         Err(e) => {
             let _ = writeln!(err, "--touch: {e}");
+            bk(err);
             return EXIT_WRITE_FAILED;
         }
     };
     if let Err(e) = close(guard, ok) {
         let _ = writeln!(err, "--touch: rewritten and verified, but C 5 failed: {e}");
+        bk(err);
         return EXIT_CLOSE_FAILED;
     }
     let after = match counters(guard, env.link_timeout) {
@@ -830,6 +925,7 @@ fn gate_identify(
     let _ = writeln!(err, "radio: {}, firmware {}", version.board, version.git);
     Ok(Identified {
         features: version.features.join(","),
+        board: version.board.clone(),
     })
 }
 
@@ -934,7 +1030,12 @@ fn gate_fresh(
     Ok(Fresh { uid: now, have })
 }
 
-fn gate_merge(c: &Checked, f: &Fresh, err: &mut dyn Write) -> Result<Merged, i32> {
+fn gate_merge(
+    c: &Checked,
+    f: &Fresh,
+    replace_keys: bool,
+    err: &mut dyn Write,
+) -> Result<Merged, i32> {
     let model = c.model.as_ref().expect("a file's gate 1 keeps its model");
     let mut want = c.want.clone();
     // a file sent as it is: no base (Task 4), and its channel-mode tags travel with it (app.js :1155)
@@ -965,6 +1066,20 @@ fn gate_merge(c: &Checked, f: &Fresh, err: &mut dyn Write) -> Result<Merged, i32
     } else {
         key_changes(&f.have, sector)
     };
+    let lost: Vec<String> = keys
+        .iter()
+        .filter(|k| k.kind != KeyChangeKind::Added)
+        .map(key_line)
+        .collect();
+    if !lost.is_empty() && !replace_keys {
+        return Err(refuse(
+            err,
+            &format!(
+                "the write would delete or replace keys the radio holds ({}); give --replace-keys to allow it",
+                lost.join("; ")
+            ),
+        ));
+    }
     Ok(Merged {
         want,
         keys,
@@ -1062,7 +1177,233 @@ fn gate_backup(
     Ok(BackedUp)
 }
 
-fn print_plan(p: &Planned, m: &Merged, out: &mut dyn Write) {
+/// What the confirmation shows besides the plan.
+struct Shown<'a> {
+    board: &'a str,
+    uid: &'a [u32; 3],
+    what: &'a WriteWhat,
+    keep_identity: bool,
+    replace_keys: bool,
+    hash: &'a str,
+}
+
+fn sectors_of(p: &Planned) -> usize {
+    match p.touch {
+        Some(_) => 1,
+        None => sectors(&p.runs).len(),
+    }
+}
+
+/// The plan's hash: SHA-256 over `dm32-tui plan v1\n`, the chip UID (three u32, little-endian), then for a write each
+/// run as `R`, its address and length (u32 LE each) and its bytes, in order; for `--touch`, `T` and the sector (u32
+/// LE). The same radio, holding the same codeplug, with the same file and flags, gives the same hash.
+pub fn plan_hash_of(uid: &[u32; 3], runs: &[Run], touch: Option<u32>) -> String {
+    let mut h = Sha256::new();
+    h.update(b"dm32-tui plan v1\n");
+    for w in uid {
+        h.update(w.to_le_bytes());
+    }
+    match touch {
+        Some(s) => {
+            h.update(b"T");
+            h.update(s.to_le_bytes());
+        }
+        None => {
+            for r in runs {
+                h.update(b"R");
+                h.update(r.addr.to_le_bytes());
+                h.update((r.bytes.len() as u32).to_le_bytes());
+                h.update(&r.bytes);
+            }
+        }
+    }
+    hex(&h.finalize())
+}
+
+fn plan_hash(uid: &[u32; 3], p: &Planned) -> String {
+    plan_hash_of(uid, &p.runs, p.touch)
+}
+
+/// Gate 8's second half: every planned sector read again whole (`R 1`, as verify reads it: the radio overlays the live
+/// VFO as on the first read) and compared with *have* over the write ranges. Nothing is re-planned.
+fn recheck(
+    t: &mut dyn Transport,
+    have: &Image,
+    p: &Planned,
+    timing: CpsTiming,
+    err: &mut dyn Write,
+) -> Result<(), i32> {
+    let secs = match p.touch {
+        Some(s) => vec![s],
+        None => sectors(&p.runs),
+    };
+    let ranges = write_ranges();
+    let mut reader = CpsReader::new(t, timing);
+    for s in secs {
+        let got = reader
+            .read_range(
+                1,
+                DM32_FLASH_BASE + s,
+                SECTOR,
+                SECTOR as u16,
+                &mut |_, _| {},
+            )
+            .map_err(|e| refuse(err, &format!("cannot read sector 0x{s:05X} again: {e}")))?;
+        if got.len() != SECTOR as usize {
+            return Err(refuse(
+                err,
+                &format!("sector 0x{s:05X} read again came short"),
+            ));
+        }
+        let lo = s as usize;
+        let differs = (lo..lo + SECTOR as usize).find(|&a| {
+            ranges.iter().any(|&(x, y)| (x..y).contains(&a)) && got[a - lo] != have.bytes()[a]
+        });
+        if let Some(a) = differs {
+            let _ = writeln!(err, "{CHANGED_AT_PROMPT} (first at 0x{a:05X})");
+            return Err(EXIT_REFUSED);
+        }
+    }
+    Ok(())
+}
+
+/// What the byte at image address `a` is, in the codeplug's terms: (record, field), or `None` where this does not
+/// know (the address alone is shown then). Numbers only, never a name: a name is the user's.
+fn what_at(a: usize, zone_layout: u8) -> Option<(String, Option<&'static str>)> {
+    use dm32_codeplug::records::{
+        APRS_BASE, APRS_SIZE, CH_PER_BANK, CH_SIZE, CONTACT_SIZE, CONTACTS, DTMF_CONTACTS,
+        DTMF_SIZE, LIST_COUNTS, LIST_SIZE, LISTS, MAX_APRS, MAX_CONTACTS, MAX_DTMF, MAX_RX_LISTS,
+        MAX_ZONES, ZONE_BITMAP, ZONE_DATA, ZONE_LAYOUT, channel_offset, zone_is_80,
+    };
+    // plan.rs IDENTITY: the radio's name and DMR ID (model.rs GENERAL, 0xE0..0xEC) and the boot text (BOOT_TEXT,
+    // 0x7540..0x7560); the constants are crate-private there
+    const IDENTITY: (usize, usize) = (0xE0, 0xEC);
+    const BOOT_TEXT: (usize, usize) = (0x7540, 0x7560);
+    let within = |lo: usize, n: usize, size: usize| {
+        (a >= lo && a < lo + n * size).then(|| ((a - lo) / size, (a - lo) % size))
+    };
+    for bank in 0..8usize {
+        let (bitmap, _, first) = channel_offset((bank * CH_PER_BANK + 1) as u16);
+        if (bitmap..bitmap + 16).contains(&a) {
+            return Some((format!("channel bank {bank} in-use bits"), None));
+        }
+        if let Some((k, off)) = within(first, CH_PER_BANK, CH_SIZE) {
+            let field = match off {
+                0x00..0x10 => "name",
+                0x10..0x14 => "RX frequency",
+                0x14..0x18 => "TX frequency",
+                0x18 => "mode",
+                0x19 => "power",
+                _ => "other fields",
+            };
+            return Some((
+                format!("channel {}", bank * CH_PER_BANK + k + 1),
+                Some(field),
+            ));
+        }
+    }
+    if (ZONE_BITMAP..ZONE_DATA).contains(&a) {
+        return Some(("zone in-use bits".into(), None));
+    }
+    if a == ZONE_LAYOUT {
+        return Some(("zone layout byte".into(), None));
+    }
+    // the record size follows the layout byte of the image written (80 or 16 channels a zone)
+    let stride = 16 + 2 * if zone_is_80(zone_layout) { 80 } else { 16 };
+    if let Some((k, _)) = within(ZONE_DATA, MAX_ZONES, stride) {
+        return Some((format!("zone {}", k + 1), None));
+    }
+    if let Some((k, _)) = within(CONTACTS, MAX_CONTACTS as usize, CONTACT_SIZE) {
+        return Some((format!("contact {}", k + 1), None));
+    }
+    if (LIST_COUNTS..LIST_COUNTS + MAX_RX_LISTS as usize).contains(&a) {
+        return Some(("RX list sizes".into(), None));
+    }
+    if let Some((k, _)) = within(LISTS, MAX_RX_LISTS as usize, LIST_SIZE) {
+        return Some((format!("RX list {}", k + 1), None));
+    }
+    if let Some((k, _)) = within(DTMF_CONTACTS, MAX_DTMF as usize, DTMF_SIZE) {
+        return Some((format!("DTMF contact {}", k + 1), None));
+    }
+    if let Some((k, _)) = within(APRS_BASE, MAX_APRS as usize, APRS_SIZE) {
+        return Some((format!("APRS configuration {}", k + 1), None));
+    }
+    if (IDENTITY.0..IDENTITY.1).contains(&a) {
+        return Some(("radio name and DMR ID".into(), None));
+    }
+    if (BOOT_TEXT.0..BOOT_TEXT.1).contains(&a) {
+        return Some(("boot text".into(), None));
+    }
+    if (VFOS.0..VFOS.1).contains(&a) {
+        return Some(("the VFO window (the live VFO as read)".into(), None));
+    }
+    if (KV_ADDR..KV_ADDR + KV_SIZE).contains(&a) {
+        return Some(("settings area".into(), None));
+    }
+    None
+}
+
+/// What a run touches: `channel 1 (RX frequency, TX frequency)`, `settings area`, ... in address order; bytes this
+/// cannot name are shown as `other bytes`. `zone_layout` is the written image's byte at `ZONE_LAYOUT`.
+pub fn run_targets(addr: u32, len: usize, zone_layout: u8) -> String {
+    let mut out: Vec<(String, Vec<&'static str>)> = Vec::new();
+    let mut unknown = false;
+    for a in addr as usize..addr as usize + len {
+        match what_at(a, zone_layout) {
+            Some((rec, field)) => {
+                if out.last().is_none_or(|(r, _)| *r != rec) {
+                    out.push((rec, Vec::new()));
+                }
+                let fields = &mut out.last_mut().expect("pushed").1;
+                if let Some(f) = field
+                    && !fields.contains(&f)
+                {
+                    fields.push(f);
+                }
+            }
+            None => unknown = true,
+        }
+    }
+    let mut parts: Vec<String> = out
+        .into_iter()
+        .map(|(r, f)| {
+            if f.is_empty() {
+                r
+            } else {
+                format!("{r} ({})", f.join(", "))
+            }
+        })
+        .collect();
+    if unknown {
+        parts.push("other bytes".into());
+    }
+    parts.join(", ")
+}
+
+fn print_plan(p: &Planned, m: &Merged, sh: &Shown<'_>, out: &mut dyn Write) {
+    let _ = writeln!(
+        out,
+        "radio: {}, chip UID ...{:04X}",
+        sh.board,
+        sh.uid[2] & 0xFFFF
+    );
+    match sh.what {
+        WriteWhat::File(f) => {
+            let _ = writeln!(out, "file: {}", f.display());
+        }
+        WriteWhat::Touch(_) => {
+            let _ = writeln!(out, "file: none (--touch rewrites the radio's own bytes)");
+        }
+    }
+    let _ = writeln!(
+        out,
+        "keep identity: {}",
+        if sh.keep_identity {
+            "on (the radio's name, DMR ID and boot text are kept)"
+        } else {
+            "off"
+        }
+    );
     match p.touch {
         Some(s) => {
             let _ = writeln!(
@@ -1083,13 +1424,29 @@ fn print_plan(p: &Planned, m: &Merged, out: &mut dyn Write) {
                 plural(p.runs.len(), "run", "runs")
             );
             for s in &secs {
-                let runs: Vec<String> = p
+                let runs: Vec<&Run> = p
                     .runs
                     .iter()
                     .filter(|r| r.addr - r.addr % SECTOR == *s)
+                    .collect();
+                let list: Vec<String> = runs
+                    .iter()
                     .map(|r| format!("0x{:05X} +{}", r.addr, r.bytes.len()))
                     .collect();
-                let _ = writeln!(out, "  sector 0x{s:05X}: {}", runs.join(", "));
+                let _ = writeln!(out, "  sector 0x{s:05X}: {}", list.join(", "));
+                for r in runs {
+                    let _ = writeln!(
+                        out,
+                        "    0x{:05X} +{}: {}",
+                        r.addr,
+                        r.bytes.len(),
+                        run_targets(
+                            r.addr,
+                            r.bytes.len(),
+                            m.want.bytes()[dm32_codeplug::records::ZONE_LAYOUT]
+                        )
+                    );
+                }
             }
             let _ = writeln!(
                 out,
@@ -1098,10 +1455,19 @@ fn print_plan(p: &Planned, m: &Merged, out: &mut dyn Write) {
             );
         }
     }
+    let _ = writeln!(out, "plan hash: {}", sh.hash);
     if m.keys.is_empty() {
         let _ = writeln!(out, "key changes: none");
     } else {
-        let _ = writeln!(out, "key changes:");
+        let _ = writeln!(
+            out,
+            "key changes{}:",
+            if sh.replace_keys && m.keys.iter().any(|k| k.kind != KeyChangeKind::Added) {
+                " (--replace-keys: keys the radio holds are deleted or replaced)"
+            } else {
+                ""
+            }
+        );
         for k in &m.keys {
             let _ = writeln!(out, "  {}", key_line(k));
         }

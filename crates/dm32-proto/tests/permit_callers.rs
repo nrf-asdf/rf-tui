@@ -226,6 +226,45 @@ fn no_target_holds_the_test_token_and_a_port() {
     }
 }
 
+/// The files that may say a transport is (or is not) the simulated radio, which decides whether `--yes` may drive it
+/// without `DM32_ALLOW_SCRIPTED_WRITE=1` and `--expect-plan`: the sim's own impl, the gate file's (`SerialTransport`,
+/// false), and the tests' shared sim ports.
+const SIMULATED_IMPLS: [&str; 3] = [
+    "crates/rf-tui/src/sim.rs",
+    GATES,
+    "crates/rf-tui/tests/common/sim_ports.rs",
+];
+/// Of those, the ones that may say true: never the gate file.
+const SIMULATED_TRUE: [&str; 2] = [
+    "crates/rf-tui/src/sim.rs",
+    "crates/rf-tui/tests/common/sim_ports.rs",
+];
+
+#[test]
+fn only_the_sim_files_claim_a_simulated_port() {
+    let impls = users("Simulated for");
+    for f in &impls {
+        assert!(
+            SIMULATED_IMPLS.contains(&f.as_str()),
+            "{f} implements Simulated: only {SIMULATED_IMPLS:?} may (a port that claims to be the sim may be driven by \
+             --yes)"
+        );
+    }
+    for f in users("SIMULATED: bool = true") {
+        assert!(
+            SIMULATED_TRUE.contains(&f.as_str()),
+            "{f} claims SIMULATED = true: only {SIMULATED_TRUE:?} may"
+        );
+    }
+    // the scan finds what it allows
+    for f in SIMULATED_IMPLS {
+        assert!(
+            impls.iter().any(|g| g == f),
+            "{f} no longer implements Simulated, or the scan misses it"
+        );
+    }
+}
+
 /// The write command's library entry builds a real permit once its gates pass, and the gates trust the transport's
 /// `Simulated` to allow `--yes`: a test or example that calls it must never name a real port either.
 #[test]

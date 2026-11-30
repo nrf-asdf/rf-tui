@@ -388,6 +388,9 @@ fn write_on_sim(radio: &[u8], file: &[u8], dry_run: bool) -> (i32, Vec<u8>, Vec<
         dry_run,
         yes: true,
         allow_scripted: false,
+        expect_plan: None,
+        // the key changes are the point here: let deletions and replacements through to the confirmation
+        replace_keys: true,
     };
     let sim = dm32_sim::SimRadio::new(dm32_sim::SimConfig::firmware_dm32().with_codeplug(radio));
     let mut env = WriteEnv {
@@ -434,10 +437,7 @@ fn write_prints_no_key_and_names_key_changes_by_id_only() {
             "dry={dry}\n{text}\n{}",
             String::from_utf8_lossy(&err)
         );
-        assert!(
-            text.contains("key changes:\n  replaced: dmr key, ID 201\n"),
-            "{text}"
-        );
+        assert!(text.contains("  replaced: dmr key, ID 201\n"), "{text}");
         assert!(
             write_leaks(&out).is_empty(),
             "dry={dry}: stdout carries {:?}",

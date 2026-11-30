@@ -65,19 +65,29 @@ and encode the file with the radio's features, check the radio's storage (ours, 
 0x700000), read the chip UID and the radio's codeplug afresh, merge the settings area, plan the sectors, and save
 the fresh read as a backup (never overwrites; mode 0600; default ~/.local/share/rf-tui/backups/). Then the plan,
 the estimated time and any key changes (algorithm and ID only) are shown and you type the number of sectors to
-write. Without that answer (--dry-run, no answer, or stdin not a terminal) it is a dry run: nothing is sent.
-After the write every written sector is read back and compared; only then is the session closed (C 5).
+write, as `write N`. Without that answer (--dry-run, no answer, or stdin not a terminal) it is a dry run: nothing
+is sent. An interactive confirmation needs stdout on the terminal too (the plan is printed there). After the answer
+the chip UID and every planned sector are read again: if the radio changed while the prompt waited, nothing is
+sent. After the write every written sector is read back and compared; only then is the session closed (C 5).
+
+Every dry run and confirmation prints a plan hash (SHA-256 of the runs and the radio's chip UID). --expect-plan
+HASH refuses, sending nothing, unless the fresh plan's hash is HASH.
+
+A write that would delete or replace a traffic key the radio holds is refused unless --replace-keys is given.
 
 --yes skips the typed answer. It is for the simulated radio; on a real port it is refused unless
-DM32_ALLOW_SCRIPTED_WRITE=1 is set in the environment.
+DM32_ALLOW_SCRIPTED_WRITE=1 is set in the environment and --expect-plan is given: run with --dry-run, show the
+operator the plan and its hash, then run again with --yes --expect-plan HASH.
 
 Exit codes:
   0  written and verified; or nothing sent: a dry run, no confirmation, or the radio already holds this codeplug
-  2  usage error (bad flags, or --yes on a real port without DM32_ALLOW_SCRIPTED_WRITE=1); nothing sent
+  2  usage error (bad flags, --yes on a real port without DM32_ALLOW_SCRIPTED_WRITE=1 and --expect-plan, or an
+     interactive confirmation with stdout not a terminal); nothing sent
   3  refused or failed before anything was sent: a gate (identify, validation errors, storage, chip UID, settings
-     area, plan), the file, the port, the read, or the backup; nothing sent
+     area and keys, plan), the file, the port, the read, the backup, a plan hash other than --expect-plan, or the
+     radio changed while the prompt waited; nothing sent
   4  the codeplug passed validation but a safety check or the encoder refused it (as import-csv); nothing sent
-  5  the typed answer was not the number of sectors; nothing sent
+  5  the typed answer was not `write N`; nothing sent
   6  the write or its read-back verify failed after sending: the radio will load what it now holds when its session
      ends; write it again (the backup holds what it held before)
   7  written and verified, but closing the session (C 5) failed: the radio loads the new codeplug when its session
@@ -102,6 +112,12 @@ pub struct WriteArgs {
     /// Skip the typed confirmation (the simulated radio only; see below).
     #[arg(long)]
     pub yes: bool,
+    /// Refuse, sending nothing, unless the plan's hash is this one (from a dry run).
+    #[arg(long, value_name = "SHA256")]
+    pub expect_plan: Option<String>,
+    /// Allow the write to delete or replace traffic keys the radio holds.
+    #[arg(long)]
+    pub replace_keys: bool,
     /// Developer: rewrite one sector as it is (X 1, X 3, read-back, C 5), through the same gates and backup.
     #[arg(long, hide = true, value_name = "SECTOR", value_parser = parse_sector)]
     pub touch: Option<u32>,
@@ -1410,7 +1426,18 @@ fn run_write(a: WriteArgs, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         dry_run: a.dry_run,
         yes: a.yes,
         allow_scripted: std::env::var(crate::gates::ALLOW_SCRIPTED_WRITE).is_ok_and(|v| v == "1"),
+        expect_plan: a.expect_plan,
+        replace_keys: a.replace_keys,
     };
+    let interactive = std::io::stdin().is_terminal() && !req.yes && !req.dry_run;
+    if interactive && !std::io::stdout().is_terminal() {
+        let _ = writeln!(
+            err,
+            "the plan is printed on stdout, which is not a terminal: a confirmation would be blind. Run with stdout \
+             on the terminal, or use --dry-run. Nothing was sent"
+        );
+        return crate::gates::EXIT_USAGE;
+    }
     let stdin = std::io::stdin();
     let mut none = std::io::empty();
     let mut tty;
