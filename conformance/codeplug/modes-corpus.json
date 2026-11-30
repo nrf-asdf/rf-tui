@@ -1,0 +1,1258 @@
+{
+ "webapp_commit": "c33a716",
+ "corpus_sha256": "1cfc91116b5c1ddb925887a677c69f186594ad36c0fdeb9ad32f9734c2dbeb26",
+ "codeplug": {
+  "general": {
+   "callsign": "ZL0MDS",
+   "dmr_id": 9990101,
+   "group_hang": 0,
+   "private_hang": 0,
+   "boot_line1": "",
+   "boot_line2": ""
+  },
+  "channels": [
+   {
+    "number": 1,
+    "name": "FB Analog",
+    "rx_hz": 146520000,
+    "tx_hz": 146520000,
+    "dmr": false,
+    "power": 0,
+    "tot_15s": 0,
+    "rx_tone": "none",
+    "tx_tone": "none",
+    "color_code": 1,
+    "ts2": false,
+    "rx_list": 0,
+    "tx_contact": 0,
+    "aprs": 0,
+    "squelch": 0,
+    "flags": {
+     "no_beep": false,
+     "no_eco": false,
+     "use_location": false,
+     "dmo": false,
+     "sfr": false,
+     "roam": false,
+     "vox": false,
+     "zone_skip": false,
+     "all_skip": false,
+     "rx_only": false,
+     "wide_25k": false,
+     "tone_burst": false,
+     "accept_bad_crc": false,
+     "talker_alias_ts1": 0,
+     "talker_alias_ts2": 0,
+     "sfr_a": 0,
+     "sfr_b": 0
+    },
+    "lat": 0,
+    "lon": 0,
+    "dmr_id_override": null,
+    "privacy": null,
+    "kind": null
+   },
+   {
+    "number": 2,
+    "name": "FB Second",
+    "rx_hz": 146540000,
+    "tx_hz": 146540000,
+    "dmr": false,
+    "power": 0,
+    "tot_15s": 0,
+    "rx_tone": "none",
+    "tx_tone": "none",
+    "color_code": 1,
+    "ts2": false,
+    "rx_list": 0,
+    "tx_contact": 0,
+    "aprs": 0,
+    "squelch": 0,
+    "flags": {
+     "no_beep": false,
+     "no_eco": false,
+     "use_location": false,
+     "dmo": false,
+     "sfr": false,
+     "roam": false,
+     "vox": false,
+     "zone_skip": false,
+     "all_skip": false,
+     "rx_only": false,
+     "wide_25k": false,
+     "tone_burst": false,
+     "accept_bad_crc": false,
+     "talker_alias_ts1": 0,
+     "talker_alias_ts2": 0,
+     "sfr_a": 0,
+     "sfr_b": 0
+    },
+    "lat": 0,
+    "lon": 0,
+    "dmr_id_override": null,
+    "privacy": null,
+    "kind": null
+   },
+   {
+    "number": 3,
+    "name": "T3 Chan",
+    "rx_hz": 451000000,
+    "tx_hz": 456000000,
+    "dmr": true,
+    "power": 0,
+    "tot_15s": 0,
+    "rx_tone": "none",
+    "tx_tone": "none",
+    "color_code": 1,
+    "ts2": false,
+    "rx_list": 0,
+    "tx_contact": 1,
+    "aprs": 0,
+    "squelch": 0,
+    "flags": {
+     "no_beep": false,
+     "no_eco": false,
+     "use_location": false,
+     "dmo": false,
+     "sfr": false,
+     "roam": false,
+     "vox": false,
+     "zone_skip": false,
+     "all_skip": false,
+     "rx_only": true,
+     "wide_25k": false,
+     "tone_burst": false,
+     "accept_bad_crc": false,
+     "talker_alias_ts1": 0,
+     "talker_alias_ts2": 0,
+     "sfr_a": 0,
+     "sfr_b": 0
+    },
+    "lat": 0,
+    "lon": 0,
+    "dmr_id_override": null,
+    "privacy": null,
+    "kind": "t3"
+   },
+   {
+    "number": 4,
+    "name": "T3 NoFB",
+    "rx_hz": 451000000,
+    "tx_hz": 456000000,
+    "dmr": true,
+    "power": 0,
+    "tot_15s": 0,
+    "rx_tone": "none",
+    "tx_tone": "none",
+    "color_code": 1,
+    "ts2": false,
+    "rx_list": 0,
+    "tx_contact": 1,
+    "aprs": 0,
+    "squelch": 0,
+    "flags": {
+     "no_beep": false,
+     "no_eco": false,
+     "use_location": false,
+     "dmo": false,
+     "sfr": false,
+     "roam": false,
+     "vox": false,
+     "zone_skip": false,
+     "all_skip": false,
+     "rx_only": true,
+     "wide_25k": false,
+     "tone_burst": false,
+     "accept_bad_crc": false,
+     "talker_alias_ts1": 0,
+     "talker_alias_ts2": 0,
+     "sfr_a": 0,
+     "sfr_b": 0
+    },
+    "lat": 0,
+    "lon": 0,
+    "dmr_id_override": null,
+    "privacy": null,
+    "kind": "t3"
+   },
+   {
+    "number": 5,
+    "name": "P25 Conv",
+    "rx_hz": 441000000,
+    "tx_hz": 441000000,
+    "dmr": true,
+    "power": 0,
+    "tot_15s": 0,
+    "rx_tone": "none",
+    "tx_tone": "none",
+    "color_code": 1,
+    "ts2": false,
+    "rx_list": 0,
+    "tx_contact": 1,
+    "aprs": 0,
+    "squelch": 0,
+    "flags": {
+     "no_beep": false,
+     "no_eco": false,
+     "use_location": false,
+     "dmo": false,
+     "sfr": false,
+     "roam": false,
+     "vox": false,
+     "zone_skip": false,
+     "all_skip": false,
+     "rx_only": true,
+     "wide_25k": false,
+     "tone_burst": false,
+     "accept_bad_crc": false,
+     "talker_alias_ts1": 0,
+     "talker_alias_ts2": 0,
+     "sfr_a": 0,
+     "sfr_b": 0
+    },
+    "lat": 0,
+    "lon": 0,
+    "dmr_id_override": null,
+    "privacy": null,
+    "kind": "p25"
+   },
+   {
+    "number": 6,
+    "name": "P25T Chan",
+    "rx_hz": 851012500,
+    "tx_hz": 806012500,
+    "dmr": true,
+    "power": 0,
+    "tot_15s": 0,
+    "rx_tone": "none",
+    "tx_tone": "none",
+    "color_code": 1,
+    "ts2": false,
+    "rx_list": 0,
+    "tx_contact": 1,
+    "aprs": 0,
+    "squelch": 0,
+    "flags": {
+     "no_beep": false,
+     "no_eco": false,
+     "use_location": false,
+     "dmo": false,
+     "sfr": false,
+     "roam": false,
+     "vox": false,
+     "zone_skip": false,
+     "all_skip": false,
+     "rx_only": true,
+     "wide_25k": false,
+     "tone_burst": false,
+     "accept_bad_crc": false,
+     "talker_alias_ts1": 0,
+     "talker_alias_ts2": 0,
+     "sfr_a": 0,
+     "sfr_b": 0
+    },
+    "lat": 0,
+    "lon": 0,
+    "dmr_id_override": null,
+    "privacy": null,
+    "kind": "p25_t"
+   },
+   {
+    "number": 7,
+    "name": "NXDN Chan",
+    "rx_hz": 441200000,
+    "tx_hz": 441200000,
+    "dmr": true,
+    "power": 0,
+    "tot_15s": 0,
+    "rx_tone": "none",
+    "tx_tone": "none",
+    "color_code": 1,
+    "ts2": false,
+    "rx_list": 0,
+    "tx_contact": 1,
+    "aprs": 0,
+    "squelch": 0,
+    "flags": {
+     "no_beep": false,
+     "no_eco": false,
+     "use_location": false,
+     "dmo": false,
+     "sfr": false,
+     "roam": false,
+     "vox": false,
+     "zone_skip": false,
+     "all_skip": false,
+     "rx_only": true,
+     "wide_25k": false,
+     "tone_burst": false,
+     "accept_bad_crc": false,
+     "talker_alias_ts1": 0,
+     "talker_alias_ts2": 0,
+     "sfr_a": 0,
+     "sfr_b": 0
+    },
+    "lat": 0,
+    "lon": 0,
+    "dmr_id_override": null,
+    "privacy": null,
+    "kind": "nxdn"
+   },
+   {
+    "number": 8,
+    "name": "AM Air",
+    "rx_hz": 125000000,
+    "tx_hz": 125000000,
+    "dmr": true,
+    "power": 0,
+    "tot_15s": 0,
+    "rx_tone": "none",
+    "tx_tone": "none",
+    "color_code": 1,
+    "ts2": false,
+    "rx_list": 0,
+    "tx_contact": 1,
+    "aprs": 0,
+    "squelch": 0,
+    "flags": {
+     "no_beep": false,
+     "no_eco": false,
+     "use_location": false,
+     "dmo": false,
+     "sfr": false,
+     "roam": false,
+     "vox": false,
+     "zone_skip": false,
+     "all_skip": false,
+     "rx_only": true,
+     "wide_25k": false,
+     "tone_burst": false,
+     "accept_bad_crc": false,
+     "talker_alias_ts1": 0,
+     "talker_alias_ts2": 0,
+     "sfr_a": 0,
+     "sfr_b": 0
+    },
+    "lat": 0,
+    "lon": 0,
+    "dmr_id_override": null,
+    "privacy": null,
+    "kind": "am"
+   },
+   {
+    "number": 9,
+    "name": "YSF Chan",
+    "rx_hz": 441300000,
+    "tx_hz": 441300000,
+    "dmr": true,
+    "power": 0,
+    "tot_15s": 0,
+    "rx_tone": "none",
+    "tx_tone": "none",
+    "color_code": 1,
+    "ts2": false,
+    "rx_list": 0,
+    "tx_contact": 1,
+    "aprs": 0,
+    "squelch": 0,
+    "flags": {
+     "no_beep": false,
+     "no_eco": false,
+     "use_location": false,
+     "dmo": false,
+     "sfr": false,
+     "roam": false,
+     "vox": false,
+     "zone_skip": false,
+     "all_skip": false,
+     "rx_only": true,
+     "wide_25k": false,
+     "tone_burst": false,
+     "accept_bad_crc": false,
+     "talker_alias_ts1": 0,
+     "talker_alias_ts2": 0,
+     "sfr_a": 0,
+     "sfr_b": 0
+    },
+    "lat": 0,
+    "lon": 0,
+    "dmr_id_override": null,
+    "privacy": null,
+    "kind": "ysf"
+   },
+   {
+    "number": 10,
+    "name": "M17 Chan",
+    "rx_hz": 441400000,
+    "tx_hz": 441400000,
+    "dmr": true,
+    "power": 0,
+    "tot_15s": 0,
+    "rx_tone": "none",
+    "tx_tone": "none",
+    "color_code": 1,
+    "ts2": false,
+    "rx_list": 0,
+    "tx_contact": 1,
+    "aprs": 0,
+    "squelch": 0,
+    "flags": {
+     "no_beep": false,
+     "no_eco": false,
+     "use_location": false,
+     "dmo": false,
+     "sfr": false,
+     "roam": false,
+     "vox": false,
+     "zone_skip": false,
+     "all_skip": false,
+     "rx_only": true,
+     "wide_25k": false,
+     "tone_burst": false,
+     "accept_bad_crc": false,
+     "talker_alias_ts1": 0,
+     "talker_alias_ts2": 0,
+     "sfr_a": 0,
+     "sfr_b": 0
+    },
+    "lat": 0,
+    "lon": 0,
+    "dmr_id_override": null,
+    "privacy": null,
+    "kind": "m17"
+   },
+   {
+    "number": 11,
+    "name": "NXDN Scr",
+    "rx_hz": 441500000,
+    "tx_hz": 441500000,
+    "dmr": true,
+    "power": 0,
+    "tot_15s": 0,
+    "rx_tone": "none",
+    "tx_tone": "none",
+    "color_code": 1,
+    "ts2": false,
+    "rx_list": 0,
+    "tx_contact": 1,
+    "aprs": 0,
+    "squelch": 0,
+    "flags": {
+     "no_beep": false,
+     "no_eco": false,
+     "use_location": false,
+     "dmo": false,
+     "sfr": false,
+     "roam": false,
+     "vox": false,
+     "zone_skip": false,
+     "all_skip": false,
+     "rx_only": true,
+     "wide_25k": false,
+     "tone_burst": false,
+     "accept_bad_crc": false,
+     "talker_alias_ts1": 0,
+     "talker_alias_ts2": 0,
+     "sfr_a": 0,
+     "sfr_b": 0
+    },
+    "lat": 0,
+    "lon": 0,
+    "dmr_id_override": null,
+    "privacy": null,
+    "kind": "nxdn_s"
+   },
+   {
+    "number": 12,
+    "name": "DSTAR Chan",
+    "rx_hz": 441600000,
+    "tx_hz": 441600000,
+    "dmr": true,
+    "power": 0,
+    "tot_15s": 0,
+    "rx_tone": "none",
+    "tx_tone": "none",
+    "color_code": 1,
+    "ts2": false,
+    "rx_list": 0,
+    "tx_contact": 1,
+    "aprs": 0,
+    "squelch": 0,
+    "flags": {
+     "no_beep": false,
+     "no_eco": false,
+     "use_location": false,
+     "dmo": false,
+     "sfr": false,
+     "roam": false,
+     "vox": false,
+     "zone_skip": false,
+     "all_skip": false,
+     "rx_only": true,
+     "wide_25k": false,
+     "tone_burst": false,
+     "accept_bad_crc": false,
+     "talker_alias_ts1": 0,
+     "talker_alias_ts2": 0,
+     "sfr_a": 0,
+     "sfr_b": 0
+    },
+    "lat": 0,
+    "lon": 0,
+    "dmr_id_override": null,
+    "privacy": null,
+    "kind": "dstar"
+   },
+   {
+    "number": 13,
+    "name": "DMR Basic",
+    "rx_hz": 438300000,
+    "tx_hz": 431700000,
+    "dmr": true,
+    "power": 0,
+    "tot_15s": 0,
+    "rx_tone": "none",
+    "tx_tone": "none",
+    "color_code": 1,
+    "ts2": false,
+    "rx_list": 0,
+    "tx_contact": 1,
+    "aprs": 0,
+    "squelch": 0,
+    "flags": {
+     "no_beep": false,
+     "no_eco": false,
+     "use_location": false,
+     "dmo": false,
+     "sfr": false,
+     "roam": false,
+     "vox": false,
+     "zone_skip": false,
+     "all_skip": false,
+     "rx_only": false,
+     "wide_25k": false,
+     "tone_burst": false,
+     "accept_bad_crc": false,
+     "talker_alias_ts1": 0,
+     "talker_alias_ts2": 0,
+     "sfr_a": 0,
+     "sfr_b": 0
+    },
+    "lat": 0,
+    "lon": 0,
+    "dmr_id_override": null,
+    "privacy": {
+     "kind": "basic",
+     "key": 0
+    },
+    "kind": null
+   },
+   {
+    "number": 14,
+    "name": "DMR AES",
+    "rx_hz": 438400000,
+    "tx_hz": 431800000,
+    "dmr": true,
+    "power": 0,
+    "tot_15s": 0,
+    "rx_tone": "none",
+    "tx_tone": "none",
+    "color_code": 1,
+    "ts2": false,
+    "rx_list": 0,
+    "tx_contact": 1,
+    "aprs": 0,
+    "squelch": 0,
+    "flags": {
+     "no_beep": false,
+     "no_eco": false,
+     "use_location": false,
+     "dmo": false,
+     "sfr": false,
+     "roam": false,
+     "vox": false,
+     "zone_skip": false,
+     "all_skip": false,
+     "rx_only": false,
+     "wide_25k": false,
+     "tone_burst": false,
+     "accept_bad_crc": false,
+     "talker_alias_ts1": 0,
+     "talker_alias_ts2": 0,
+     "sfr_a": 0,
+     "sfr_b": 0
+    },
+    "lat": 0,
+    "lon": 0,
+    "dmr_id_override": null,
+    "privacy": {
+     "kind": "aes",
+     "key": 7
+    },
+    "kind": null
+   }
+  ],
+  "zones": [],
+  "contacts": [
+   {
+    "number": 1,
+    "name": "TG Trunk",
+    "id": 1001,
+    "call": "group",
+    "ts": null,
+    "raw_ring": [
+     0,
+     0
+    ]
+   }
+  ],
+  "rx_lists": [],
+  "dtmf_contacts": [],
+  "aprs": [],
+  "systems": [
+   {
+    "number": 1,
+    "type_id": 1,
+    "flags": 3,
+    "sharing": 2,
+    "own_id": 1234567,
+    "name": "T3 Alpha",
+    "fallback": {
+     "channel": 1
+    },
+    "fields": {
+     "system": "t3",
+     "model": 1,
+     "net": 5,
+     "category": "a",
+     "color_code": 3,
+     "fallback_hold": 0,
+     "plan_base_hz": 450000000,
+     "plan_first_lcn": 0,
+     "plan_sep": 0,
+     "plan_tx_low": false,
+     "plan_no_learn": false,
+     "plan_split_hz": 0,
+     "leave_dbm": -100,
+     "power_save": 0,
+     "sites": [
+      1,
+      2
+     ],
+     "all_calls": false,
+     "emergency_any": false,
+     "follow_all": false,
+     "learn_system": true,
+     "private_calls": true,
+     "register_talkgroups": false,
+     "accept_als": false,
+     "accept_kill": false,
+     "no_roaming": false,
+     "accept_stun": false,
+     "ip_gateway": false
+    },
+    "entries": [
+     {
+      "cls": 0,
+      "group": 255,
+      "control": true,
+      "flags": 0,
+      "freq": {
+       "chan": 1,
+       "rx_hz": 451000000,
+       "tx_hz": 456000000
+      },
+      "fields": {
+       "entry": "t3_channel",
+       "cc": null
+      }
+     },
+     {
+      "cls": 0,
+      "group": 255,
+      "control": true,
+      "flags": 0,
+      "freq": {
+       "chan": 2,
+       "rx_hz": 451012500,
+       "tx_hz": 456012500
+      },
+      "fields": {
+       "entry": "t3_channel",
+       "cc": 5
+      }
+     },
+     {
+      "cls": 0,
+      "group": 255,
+      "control": false,
+      "flags": 0,
+      "freq": {
+       "chan": 3,
+       "rx_hz": 451025000,
+       "tx_hz": 0
+      },
+      "fields": {
+       "entry": "t3_channel",
+       "cc": null
+      }
+     }
+    ]
+   },
+   {
+    "number": 2,
+    "type_id": 1,
+    "flags": 66,
+    "sharing": 1,
+    "own_id": 7654321,
+    "name": "T3 Bravo",
+    "fallback": {
+     "number": 77
+    },
+    "fields": {
+     "system": "t3",
+     "model": 0,
+     "net": 0,
+     "category": "b",
+     "color_code": 1,
+     "fallback_hold": 0,
+     "plan_base_hz": 0,
+     "plan_first_lcn": 0,
+     "plan_sep": 0,
+     "plan_tx_low": false,
+     "plan_no_learn": false,
+     "plan_split_hz": 0,
+     "leave_dbm": 0,
+     "power_save": 0,
+     "sites": [],
+     "all_calls": false,
+     "emergency_any": false,
+     "follow_all": false,
+     "learn_system": false,
+     "private_calls": true,
+     "register_talkgroups": false,
+     "accept_als": false,
+     "accept_kill": false,
+     "no_roaming": false,
+     "accept_stun": false,
+     "ip_gateway": false
+    },
+    "entries": [
+     {
+      "cls": 0,
+      "group": 255,
+      "control": true,
+      "flags": 0,
+      "freq": {
+       "chan": 7,
+       "rx_hz": 452000000,
+       "tx_hz": 457000000
+      },
+      "fields": {
+       "entry": "t3_channel",
+       "cc": null
+      }
+     }
+    ]
+   },
+   {
+    "number": 3,
+    "type_id": 3,
+    "flags": 2,
+    "sharing": 1,
+    "own_id": 0,
+    "name": "P25 Metro",
+    "fallback": {
+     "channel": 2
+    },
+    "fields": {
+     "system": "p25",
+     "wacn": 781824,
+     "sysid": 291,
+     "cc_nac": 659,
+     "skip_enc": true,
+     "plan_only": false,
+     "no_reg": false,
+     "hold_s": 5,
+     "roam_dbm": -90
+    },
+    "entries": [
+     {
+      "cls": 1,
+      "group": 1,
+      "control": false,
+      "flags": 0,
+      "freq": null,
+      "fields": {
+       "entry": "p25_site",
+       "rfss": 1,
+       "site": 2
+      }
+     },
+     {
+      "cls": 0,
+      "group": 1,
+      "control": true,
+      "flags": 0,
+      "freq": {
+       "chan": 4196,
+       "rx_hz": 851012500,
+       "tx_hz": 806012500
+      },
+      "fields": {
+       "entry": "p25_control",
+       "iden": 1,
+       "chan_no": 100
+      }
+     },
+     {
+      "cls": 2,
+      "group": 1,
+      "control": false,
+      "flags": 0,
+      "freq": null,
+      "fields": {
+       "entry": "p25_plan",
+       "base_hz": 851006250,
+       "spacing_hz": 6250,
+       "tx_offset_hz": -45000000,
+       "bw_hz": 12500,
+       "tdma": false,
+       "slots": 2
+      }
+     },
+     {
+      "cls": 2,
+      "group": 2,
+      "control": false,
+      "flags": 0,
+      "freq": null,
+      "fields": {
+       "entry": "p25_plan",
+       "base_hz": 762006250,
+       "spacing_hz": 12500,
+       "tx_offset_hz": 30000000,
+       "bw_hz": 6250,
+       "tdma": true,
+       "slots": 2
+      }
+     }
+    ]
+   },
+   {
+    "number": 5,
+    "type_id": 66,
+    "flags": 2,
+    "sharing": 1,
+    "own_id": 0,
+    "name": "Unknown Sys",
+    "fallback": null,
+    "fields": null,
+    "entries": [
+     {
+      "cls": 0,
+      "group": 255,
+      "control": false,
+      "flags": 0,
+      "freq": {
+       "chan": 61166,
+       "rx_hz": 0,
+       "tx_hz": 0
+      },
+      "fields": null
+     }
+    ]
+   }
+  ],
+  "orphan_entries": [
+   [
+    9,
+    0,
+    255,
+    1,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   [
+    32,
+    1
+   ]
+  ],
+  "keyring": {
+   "keys": [
+    {
+     "slot": 0,
+     "alg": "p25",
+     "id": 4660,
+     "flags": 0
+    },
+    {
+     "slot": 1,
+     "alg": "p25des",
+     "id": 170,
+     "flags": 1
+    },
+    {
+     "slot": 3,
+     "alg": "nxdn",
+     "id": 5,
+     "flags": 0
+    },
+    {
+     "slot": 4,
+     "alg": "dmr",
+     "id": 7,
+     "flags": 0
+    },
+    {
+     "slot": 5,
+     "alg": "dmr128",
+     "id": 8,
+     "flags": 0
+    },
+    {
+     "slot": 6,
+     "alg": "arc4",
+     "id": 9,
+     "flags": 1
+    },
+    {
+     "slot": 2,
+     "alg": "nxdn_scrambler",
+     "id": 3,
+     "flags": 0
+    }
+   ]
+  },
+  "kind_settings": {
+   "p25": {
+    "unit_id": 0
+   },
+   "nxdn": {
+    "unit_id": 4321
+   },
+   "ysf": {
+    "src": "ZL0MDS",
+    "down": "DOWN1",
+    "up": "UP1"
+   },
+   "m17": {
+    "src": "ZL0MDS"
+   }
+  }
+ },
+ "identity_keys": [
+  {
+   "number": 1,
+   "key": "1:1,5,0,1"
+  },
+  {
+   "number": 2,
+   "key": "1:0,0,0,2"
+  },
+  {
+   "number": 3,
+   "key": "3:0,238,11,35,1"
+  },
+  {
+   "number": 5,
+   "key": null
+  }
+ ],
+ "nxdn_scrambler": {
+  "base_patch": [
+   [
+    14208,
+    "03"
+   ],
+   [
+    14224,
+    "536372616d626c6564"
+   ],
+   [
+    14240,
+    "00003043000030430100000000000000"
+   ],
+   [
+    14260,
+    "0000000016000000010000000000000400000000414553"
+   ],
+   [
+    14296,
+    "00003043000030430100000000000000"
+   ],
+   [
+    14316,
+    "0000000016000000010000000000000400000000"
+   ],
+   [
+    57344,
+    "52464b5601101c0009356be60000000000040a0008"
+   ],
+   [
+    57366,
+    "6fd201040000020001040a0004"
+   ],
+   [
+    57380,
+    "f894010000000100"
+   ]
+  ],
+  "keyed_patch": [
+   [
+    57350,
+    "5b"
+   ],
+   [
+    57352,
+    "dcf88b6a"
+   ],
+   [
+    57388,
+    "00190700"
+   ],
+   [
+    57393,
+    "01000000341201190700"
+   ],
+   [
+    57404,
+    "013f0000"
+   ],
+   [
+    57409,
+    "7f02192500"
+   ],
+   [
+    57415,
+    "03000000abababababababababababababababababababababababababababababababab"
+   ]
+  ],
+  "slot0_hex": "ff010000003412",
+  "tag_params5": [
+   4,
+   0,
+   0,
+   2,
+   0
+  ],
+  "tag_flags_low2": 1,
+  "seed_cases": {
+   "key_hex_4660": "3412",
+   "seed_ff7f": 32767,
+   "key_hex_0": "",
+   "key_hex_32768": ""
+  },
+  "valid_cases": [
+   {
+    "alg": 1,
+    "key": "0000",
+    "valid": false
+   },
+   {
+    "alg": 1,
+    "key": "0080",
+    "valid": false
+   },
+   {
+    "alg": 1,
+    "key": "3412",
+    "valid": true
+   },
+   {
+    "alg": 3,
+    "key": "ABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABAB",
+    "valid": true
+   },
+   {
+    "alg": 3,
+    "key": "ABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABAB",
+    "valid": false
+   },
+   {
+    "alg": 1,
+    "key": "FF7F",
+    "valid": true
+   },
+   {
+    "alg": 33,
+    "key": "A5A5A5A5A5",
+    "valid": true
+   },
+   {
+    "alg": 153,
+    "key": "00",
+    "valid": false
+   }
+  ]
+ },
+ "without_secrets": {
+  "sha256": "a9102320b8a43637a697cb00ff3348206d635e4d3512df23ab99bc15ed3215ba",
+  "patch": [
+   [
+    14950,
+    "00"
+   ],
+   [
+    19822,
+    "00"
+   ],
+   [
+    57350,
+    "7302969f2cf2"
+   ],
+   [
+    57431,
+    "010145"
+   ],
+   [
+    57435,
+    "01420104b1cb74004d000000543320427261766fffffffffffffffff0000"
+   ],
+   [
+    57466,
+    "0201208000000000000000000000000000000900"
+   ],
+   [
+    57489,
+    "00000000"
+   ],
+   [
+    57502,
+    "c0de0201260003020105"
+   ],
+   [
+    57516,
+    "02"
+   ],
+   [
+    57518,
+    "abba503235204d6574726fffffffffffffff00ee0b230193820105a60204090001006f61"
+   ],
+   [
+    57555,
+    "01"
+   ],
+   [
+    57557,
+    "44e303040500010095011104040d0002"
+   ],
+   [
+    57574,
+    "8e"
+   ],
+   [
+    57576,
+    "010000"
+   ],
+   [
+    57580,
+    "000000000005040a0003028b0a040200abba0106040a0004fffa490100000000000704050005ff2241000804160006ff3197056300"
+   ],
+   [
+    57634,
+    "000400"
+   ],
+   [
+    57638,
+    "414c4c2020202020202009040f0007ff63b10100414c4c2020202020200a040a0008ffa5c40100000000000b04050009ffa71801040a0200e110060a1e"
+   ],
+   [
+    57700,
+    "5a4c304d445320202020444f574e31202020202055503120202020202020070a09005a4c304d445320202004012000420201030000000000000000556e6b6e6f776e20537973ffffffffffdead010201080200010201090300030405"
+   ],
+   [
+    57793,
+    "0801000a00020f"
+   ],
+   [
+    57801,
+    "0000ff010100c0b6e11a00022e1bff01020f"
+   ],
+   [
+    57821,
+    "00ff01020094e7e11ad4322e1b3502020f"
+   ],
+   [
+    57839,
+    "0000ff0003"
+   ],
+   [
+    57845,
+    "6818e21a000000"
+   ],
+   [
+    57853,
+    "ff03020f"
+   ],
+   [
+    57858,
+    "0100ff01070000f9f01a40443d1bff0402060002010100010205020e00020001016410946bb93254c60a3006021600020201002a53b9326a18"
+   ],
+   [
+    57917,
+    "c05a51fdd4300000000307"
+   ],
+   [
+    57929,
+    "160002020200ea4a6b2dd430000080c3c9016a1800000102080206000400ff00eeee09020e000900ff01000000000000000000000a0202002001ffffffffffffffffffffffffffffffffffffff"
+   ],
+   [
+    58011,
+    "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+   ],
+   [
+    58050,
+    "ffffffffffffffffffffffffff"
+   ],
+   [
+    58064,
+    "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+   ],
+   [
+    58120,
+    "ffffffffffffffffffffff"
+   ],
+   [
+    58132,
+    "ffffffffffff"
+   ],
+   [
+    58139,
+    "ffffffffffffffffffffffffffffffffffff"
+   ],
+   [
+    58158,
+    "ffffffffffffffffffffff"
+   ],
+   [
+    58170,
+    "ffffffffffff"
+   ],
+   [
+    58177,
+    "ffffffffffffffffffffff"
+   ],
+   [
+    58189,
+    "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+   ],
+   [
+    58276,
+    "ffffffffffffffffff"
+   ],
+   [
+    58286,
+    "ffffffffffffffffffffffffffffffffff"
+   ]
+  ]
+ }
+}

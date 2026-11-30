@@ -15,8 +15,29 @@ pub const EDITOR_REGIONS: [(usize, usize); 5] = [
     (0x9B000, 0xAEE60),
 ];
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// `Debug` is a summary (length, settings-area state and entry count), never the bytes: an image holds the
+/// radio's secrets (traffic keys, system secrets, DMR Basic Privacy keys) as stored.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Image(Vec<u8>);
+
+impl std::fmt::Debug for Image {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use crate::kv::{KV_ADDR, KV_SIZE, parse_area};
+        match self.0.get(KV_ADDR..KV_ADDR + KV_SIZE) {
+            Some(s) => {
+                let a = parse_area(s.try_into().expect("a sector"));
+                write!(
+                    f,
+                    "Image {{ {} bytes, settings area {:?}, {} entries }}",
+                    self.0.len(),
+                    a.state,
+                    a.entries.len()
+                )
+            }
+            None => write!(f, "Image {{ {} bytes, no settings area }}", self.0.len()),
+        }
+    }
+}
 
 impl Image {
     /// Pad with 0xFF up to [`CODEPLUG_SPAN`]; longer input is kept whole (image.js

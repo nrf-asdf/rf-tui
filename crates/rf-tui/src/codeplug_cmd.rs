@@ -1,43 +1,84 @@
-//! `rf-tui codeplug read|show|export-csv`: read-only access to the radio's codeplug, or to a
-//! codeplug file. Nothing here writes to the radio.
+//! `rf-tui codeplug read|show|export-csv|validate|import-csv`: read-only access to the radio's codeplug, or to a
+//! codeplug file, plus the offline CSV import. Nothing here writes to the radio.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use clap::{Args, Subcommand, ValueEnum};
 use dm32_codeplug::csv::export_all;
+use dm32_codeplug::csv::{ImportProblem, import_all};
 use dm32_codeplug::fields::mhz;
 use dm32_codeplug::image::{CODEPLUG_SPAN, DM32_PHYS_BASE, EDITOR_REGIONS, Image};
+use dm32_codeplug::keyring::redacted;
 use dm32_codeplug::kv::AreaState;
 use dm32_codeplug::model::{Codeplug, decode};
 use dm32_codeplug::records::CallType;
+use dm32_codeplug::validate::{
+    EncodeRefused, Level, Problem, ValidateOpts, encode_checked, table_label, validate,
+};
 use dm32_proto::cps::{CpsReader, CpsTiming};
 use dm32_proto::serial::OpenError;
 use dm32_proto::transport::Transport;
 use sha2::{Digest, Sha256};
 
-use crate::safe_write::{CommitOps, create_partial, finalize, hex, partial_path};
+use crate::safe_write::{CommitOps, create_partial, exists_message, finalize, hex, partial_path};
 
 /// Exit code for every failure here (open, I/O, link, bad file, refusal to overwrite).
 const EXIT_FAIL: i32 = 3;
+/// `import-csv` only: the model passed validation but the encoder refused it (settings area full, or fields of
+/// another type). Nothing is written.
+pub const EXIT_ENCODE_REFUSED: i32 = 4;
 const CHUNK: u16 = 4096;
 const FLASH_16MIB: usize = 0x100_0000;
 const EEPROM_64KIB: usize = 0x1_0000;
-const CSV_NAMES: [&str; 4] = [
+const CSV_NAMES: [&str; 6] = [
     "contacts.csv",
     "rx-group-lists.csv",
-    "zones.csv",
+    "dtmf-contacts.csv",
+    "aprs.csv",
     "channels.csv",
+    "zones.csv",
 ];
 
 #[derive(Subcommand)]
 pub enum CodeplugCmd {
     /// Read the codeplug off the radio into an image file; never overwrites.
     Read(ReadArgs),
-    /// List channels, zones, contacts, RX lists or general settings.
+    /// List channels, zones, contacts, RX lists, general settings, systems, the keyring (no key bytes), DTMF contacts or APRS.
     Show(ShowArgs),
-    /// Write the four CSV files (contacts, RX lists, zones, channels).
+    /// Write the six CSV files (contacts, RX lists, DTMF contacts, APRS, channels, zones).
     ExportCsv(ExportArgs),
+    /// Validate the codeplug as the web app does; exit 0 without errors, 3 with.
+    Validate(ValidateArgs),
+    /// Import CSV files into a codeplug image and write a new image (offline; never touches the radio).
+    ImportCsv(ImportArgs),
+}
+
+#[derive(Args)]
+pub struct ValidateArgs {
+    #[command(flatten)]
+    pub source: SourceArgs,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args)]
+pub struct ImportArgs {
+    /// The base codeplug image (the radio's own bytes, keys included).
+    #[arg(long)]
+    pub file: PathBuf,
+    /// A directory (its `*.csv` files) or individual CSV files.
+    #[arg(long, required = true, num_args = 1..)]
+    pub csv: Vec<PathBuf>,
+    /// The new image; it and OUT.partial must not exist.
+    #[arg(long)]
+    pub out: PathBuf,
+    #[arg(long)]
+    pub json: bool,
+    /// Refuse (exit 3, write nothing) if any import problem was reported or any column was ignored. Without it, as in the web app, rows with
+    /// problems are skipped or partly taken, the image is written and the exit code is 0.
+    #[arg(long)]
+    pub strict: bool,
 }
 
 #[derive(Args)]
@@ -86,6 +127,10 @@ pub enum What {
     Contacts,
     RxLists,
     General,
+    Systems,
+    Keyring,
+    Dtmf,
+    Aprs,
 }
 
 type Opener = Box<dyn FnOnce(&str) -> Result<Box<dyn Transport>, OpenError>>;
@@ -227,8 +272,8 @@ pub fn run_read_with(
 ) -> i32 {
     let partial = partial_path(out_path);
     for p in [out_path, partial.as_path()] {
-        if p.exists() {
-            let _ = writeln!(err, "refusing to overwrite {}", p.display());
+        if p.symlink_metadata().is_ok() {
+            let _ = writeln!(err, "{}", exists_message(p, true));
             return EXIT_FAIL;
         }
     }
@@ -310,7 +355,25 @@ fn abandon(file: std::fs::File, partial: &Path, detail: &str, err: &mut dyn Writ
 }
 
 /// Loads the codeplug from `src`, writing warnings to `err`. `Err` is the exit code.
+///
+/// The model comes back **redacted** (`dm32_codeplug::keyring::redacted`: no traffic key, system secret or DMR Basic
+/// Privacy key in it), and `show` and `export-csv` only ever see this one, so no key reaches their output. The
+/// files `read` and `dump` write are the radio's own bytes and are not touched.
 fn load(src: Source, err: &mut dyn Write) -> Result<Codeplug, i32> {
+    Ok(load_shown(src, err)?.0)
+}
+
+/// [`load`] plus, per system (in order), whether the **raw** model holds a secret: `redacted` clears every secret,
+/// so the flag cannot be read off the shown model. Only the boolean leaves the raw model.
+fn load_shown(src: Source, err: &mut dyn Write) -> Result<(Codeplug, Vec<bool>), i32> {
+    let raw = decode(&load_raw(src, err)?);
+    let flags = raw.systems.iter().map(|s| s.has_secret()).collect();
+    Ok((redacted(&raw), flags))
+}
+
+/// The image behind `src`, as stored (keys included): for `validate` and `import-csv`, which must see the live model.
+/// Never print what comes out of this without `redacted`.
+fn load_raw(src: Source, err: &mut dyn Write) -> Result<Image, i32> {
     let image = match src {
         Source::File(p) => {
             let bytes = std::fs::read(&p).map_err(|e| {
@@ -350,7 +413,7 @@ fn load(src: Source, err: &mut dyn Write) -> Result<Codeplug, i32> {
             }
         }
     };
-    Ok(decode(&image))
+    Ok(image)
 }
 
 fn kv_condition(s: AreaState) -> &'static str {
@@ -383,6 +446,14 @@ fn table(out: &mut dyn Write, header: &[&str], rows: &[Vec<String>]) {
     }
 }
 
+fn system_type_name(id: u8) -> String {
+    match id {
+        1 => "T3".to_string(),
+        3 => "P25 trunked".to_string(),
+        n => format!("type {n}"),
+    }
+}
+
 fn contact_name(cp: &Codeplug, n: u16) -> String {
     if n == 0 {
         return String::new();
@@ -399,8 +470,8 @@ fn channel_rows(cp: &Codeplug) -> Vec<Vec<String>> {
         .iter()
         .map(|e| {
             let c = &e.channel;
-            let mode = match e.kind {
-                Some(k) => k.display_name(&e.params()),
+            let mode = match e.kind() {
+                Some(k) => k.display_name(e.params()),
                 None if c.dmr => "DMR".to_string(),
                 None => "FM".to_string(),
             };
@@ -432,7 +503,7 @@ fn channel_rows(cp: &Codeplug) -> Vec<Vec<String>> {
         .collect()
 }
 
-fn show_text(cp: &Codeplug, what: What, out: &mut dyn Write) {
+fn show_text(cp: &Codeplug, secrets: &[bool], what: What, out: &mut dyn Write) {
     match what {
         What::Channels => table(
             out,
@@ -447,7 +518,7 @@ fn show_text(cp: &Codeplug, what: What, out: &mut dyn Write) {
                 .iter()
                 .map(|z| {
                     vec![
-                        z.slot.to_string(),
+                        z.slot.map(|s| s.to_string()).unwrap_or_default(),
                         z.name.clone(),
                         z.channels.len().to_string(),
                         z.channels
@@ -501,6 +572,71 @@ fn show_text(cp: &Codeplug, what: What, out: &mut dyn Write) {
                 .collect();
             table(out, &["Number", "Name", "Contacts"], &rows);
         }
+        What::Systems => {
+            let rows: Vec<Vec<String>> = cp
+                .systems
+                .iter()
+                .zip(secrets)
+                .map(|(s, &secret)| {
+                    vec![
+                        s.number.to_string(),
+                        system_type_name(s.type_id),
+                        s.name.clone(),
+                        s.own_id.to_string(),
+                        s.entries.len().to_string(),
+                        if secret { "yes" } else { "no" }.to_string(),
+                    ]
+                })
+                .collect();
+            table(
+                out,
+                &["Number", "Type", "Name", "Own ID", "Entries", "Secret"],
+                &rows,
+            );
+        }
+        What::Keyring => {
+            let rows: Vec<Vec<String>> = cp
+                .keyring
+                .keys
+                .iter()
+                .map(|k| {
+                    vec![
+                        k.slot.map(|s| s.to_string()).unwrap_or_default(),
+                        k.alg.token().to_string(),
+                        k.id.to_string(),
+                    ]
+                })
+                .collect();
+            table(out, &["Slot", "Algorithm", "ID"], &rows);
+        }
+        What::Dtmf => {
+            let rows: Vec<Vec<String>> = cp
+                .dtmf_contacts
+                .iter()
+                .map(|d| vec![d.number.to_string(), d.name.clone(), d.code.clone()])
+                .collect();
+            table(out, &["Number", "Name", "Code"], &rows);
+        }
+        What::Aprs => {
+            let rows: Vec<Vec<String>> = cp
+                .aprs
+                .iter()
+                .map(|a| {
+                    vec![
+                        a.number.to_string(),
+                        a.name.clone(),
+                        a.ssid.to_string(),
+                        if a.tx_hz == 0 {
+                            String::new()
+                        } else {
+                            mhz(a.tx_hz)
+                        },
+                        a.comment.clone(),
+                    ]
+                })
+                .collect();
+            table(out, &["Number", "Name", "SSID", "TX MHz", "Comment"], &rows);
+        }
         What::General => {
             let g = &cp.general;
             let _ = writeln!(out, "callsign: {}", g.callsign);
@@ -530,27 +666,33 @@ pub fn run_show_with(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> i32 {
-    let cp = match load(src, err) {
-        Ok(cp) => cp,
+    let (cp, secrets) = match load_shown(src, err) {
+        Ok(x) => x,
         Err(c) => return c,
     };
     let kv = format!("settings area: {}", kv_condition(cp.kv.state));
     if json {
+        let mut v = serde_json::to_value(&cp).expect("serialize codeplug");
+        if let Some(systems) = v["systems"].as_array_mut() {
+            for (s, &secret) in systems.iter_mut().zip(&secrets) {
+                s["has_secret"] = secret.into();
+            }
+        }
         let _ = writeln!(
             out,
             "{}",
-            serde_json::to_string_pretty(&cp).expect("serialize codeplug")
+            serde_json::to_string_pretty(&v).expect("serialize codeplug")
         );
         let _ = writeln!(err, "{kv}");
     } else {
         let _ = writeln!(out, "{kv}");
-        show_text(&cp, what, out);
+        show_text(&cp, &secrets, what, out);
     }
     0
 }
 
-/// `codeplug export-csv`: creates `dir`, refuses if any of the four files exists there, then
-/// writes each with exclusive create.
+/// `codeplug export-csv`: creates `dir`, refuses if any of the six files (or its `.partial`) exists there, then
+/// writes each through the safe writer (`FILE.partial`, 0600, fsync, no-replace commit).
 pub fn run_export_csv_with(
     src: Source,
     dir: &Path,
@@ -559,9 +701,11 @@ pub fn run_export_csv_with(
 ) -> i32 {
     for n in CSV_NAMES {
         let p = dir.join(n);
-        if p.symlink_metadata().is_ok() {
-            let _ = writeln!(err, "refusing to overwrite {}", p.display());
-            return EXIT_FAIL;
+        for q in [p.clone(), partial_path(&p)] {
+            if q.symlink_metadata().is_ok() {
+                let _ = writeln!(err, "{}", exists_message(&q, false));
+                return EXIT_FAIL;
+            }
         }
     }
     let cp = match load(src, err) {
@@ -574,9 +718,7 @@ pub fn run_export_csv_with(
     }
     for f in export_all(&cp) {
         let p = dir.join(f.name);
-        let r = create_new(&p).and_then(|mut h| h.write_all(&f.bytes).and_then(|()| h.sync_all()));
-        if let Err(e) = r {
-            let _ = writeln!(err, "cannot write {}: {e}", p.display());
+        if !write_new("export-csv", &p, &f.bytes, &CommitOps::real(), err) {
             return EXIT_FAIL;
         }
         let _ = writeln!(out, "wrote {}", p.display());
@@ -584,11 +726,513 @@ pub fn run_export_csv_with(
     0
 }
 
-fn create_new(p: &Path) -> std::io::Result<std::fs::File> {
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(p)
+/// Writes `bytes` to `out_path` through the safe writer; on any failure says why on `err` and returns false.
+fn write_new(
+    noun: &str,
+    out_path: &Path,
+    bytes: &[u8],
+    ops: &CommitOps,
+    err: &mut dyn Write,
+) -> bool {
+    let partial = partial_path(out_path);
+    let mut file = match create_partial(&partial) {
+        Ok(f) => f,
+        Err(e) => {
+            let _ = writeln!(err, "cannot create {}: {e}", partial.display());
+            return false;
+        }
+    };
+    if let Err(e) = file.write_all(bytes) {
+        drop(file);
+        let removed = std::fs::remove_file(&partial);
+        let _ = writeln!(err, "cannot write {}: {e}", partial.display());
+        if let Err(r) = removed {
+            let _ = writeln!(
+                err,
+                "{} is incomplete and could not be removed: {r}",
+                partial.display()
+            );
+        }
+        return false;
+    }
+    finalize(
+        noun,
+        file,
+        &partial,
+        out_path,
+        ops,
+        0,
+        bytes.len() as u32,
+        err,
+    )
+}
+
+// --- validate and import-csv ---
+
+/// JS `editor.csv.err.<code>` (and `row_skipped`) with `{placeholders}` filled from the problem's params.
+pub fn import_problem_message(p: &ImportProblem) -> String {
+    let t = match p.code.as_str() {
+        "bad_bool" => "Use Yes or No.",
+        "range" => "Use a number from {min} to {max}.",
+        "no_name" => "The name is empty.",
+        "too_long" => "Longer than {max} characters.",
+        "bad_freq" => "Not a frequency. Use MHz, for example 446.00625.",
+        "bad_tone" => {
+            "Not a tone. Use a CTCSS frequency such as 88.5, a DCS code such as D023N, or leave it empty."
+        }
+        "id_range" => "Not a DMR ID (1 to 16777215).",
+        "bad_value" => "\"{value}\" is not one of: {allowed}.",
+        "bad_dtmf" => "Use 1 to 16 of 0-9, A-D, * and #.",
+        "bad_path" => "Not a path. Use a call sign with an optional SSID, such as WIDE1-1.",
+        "unknown_ref" => "No record named \"{name}\".",
+        "ambiguous_ref" => "More than one record is named \"{name}\". Use #number instead.",
+        "too_many" => "{count} entries; the most is {max}. The rest were dropped.",
+        other => return format!("editor.csv.err.{other}"),
+    };
+    let mut s = t.to_string();
+    if let Some(o) = p.params.as_object() {
+        for (k, v) in o {
+            let v = match v {
+                serde_json::Value::String(x) => x.clone(),
+                x => x.to_string(),
+            };
+            s = s.replace(&format!("{{{k}}}"), &v);
+        }
+    }
+    if p.skipped == Some(true) {
+        s.push_str(" The row was skipped.");
+    }
+    s
+}
+
+fn problem_json(p: &Problem) -> serde_json::Value {
+    let mut v = serde_json::to_value(p).expect("serialize problem");
+    v["message"] = p.message().into();
+    v
+}
+
+fn problem_line(p: &Problem) -> String {
+    let level = if p.level == Level::Error {
+        "error"
+    } else {
+        "warning"
+    };
+    let item = p.item.map(|n| format!(" #{n}")).unwrap_or_default();
+    let field = p
+        .field
+        .as_deref()
+        .map(|f| format!(" {f}"))
+        .unwrap_or_default();
+    format!(
+        "{level}: {}{item}{field}: {}: {}",
+        table_label(p.table),
+        p.code,
+        p.message()
+    )
+}
+
+fn count(ps: &[Problem], l: Level) -> usize {
+    ps.iter().filter(|p| p.level == l).count()
+}
+
+/// `codeplug validate`: the **live, unredacted** model is validated (a redacted one raises `key_bad` by
+/// construction); only codes, locations and messages are printed, none of which carries key bytes.
+pub fn run_validate_with(src: Source, json: bool, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let image = match load_raw(src, err) {
+        Ok(i) => i,
+        Err(c) => return c,
+    };
+    let cp = decode(&image);
+    let ps = validate(&cp, &ValidateOpts::dm32_default());
+    let (errors, warnings) = (count(&ps, Level::Error), count(&ps, Level::Warning));
+    if json {
+        let v = serde_json::json!({
+            "errors": errors,
+            "warnings": warnings,
+            "problems": ps.iter().map(problem_json).collect::<Vec<_>>(),
+        });
+        let _ = writeln!(
+            out,
+            "{}",
+            serde_json::to_string_pretty(&v).expect("serialize")
+        );
+    } else {
+        for p in &ps {
+            let _ = writeln!(out, "{}", problem_line(p));
+        }
+        let _ = writeln!(out, "{errors} errors, {warnings} warnings");
+    }
+    if errors > 0 { EXIT_FAIL } else { 0 }
+}
+
+/// Reports a refusal of [`encode_checked`] and returns the exit code: 3 for error-level problems, 4
+/// ([`EXIT_ENCODE_REFUSED`]) when the encoder itself refused.
+pub fn refusal_exit(
+    r: &EncodeRefused,
+    json: bool,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    match r {
+        EncodeRefused::Problems(ps) => {
+            let n = count(ps, Level::Error);
+            if json {
+                let v = serde_json::json!({
+                    "status": "refused",
+                    "reason": "problems",
+                    "problems": ps.iter().map(problem_json).collect::<Vec<_>>(),
+                });
+                let _ = writeln!(
+                    out,
+                    "{}",
+                    serde_json::to_string_pretty(&v).expect("serialize")
+                );
+            } else {
+                for p in ps {
+                    let _ = writeln!(out, "{}", problem_line(p));
+                }
+            }
+            let _ = writeln!(
+                err,
+                "refusing to write: {n} errors to fix first; nothing was written"
+            );
+            EXIT_FAIL
+        }
+        EncodeRefused::Integrity(ps) => {
+            if json {
+                let v = serde_json::json!({
+                    "status": "refused",
+                    "reason": "integrity",
+                    "problems": ps.iter().map(|p| serde_json::json!({
+                        "table": p.table, "number": p.number, "field": p.field, "detail": p.detail,
+                    })).collect::<Vec<_>>(),
+                });
+                let _ = writeln!(
+                    out,
+                    "{}",
+                    serde_json::to_string_pretty(&v).expect("serialize")
+                );
+            } else {
+                for p in ps {
+                    let _ = writeln!(out, "integrity: {p}");
+                }
+            }
+            let _ = writeln!(
+                err,
+                "refusing to write: {} integrity problems (a record refers to one that is not there, or two share a \
+                 number, or a key slot is wrong: edit through renumber/remove/set, not the fields); nothing was written",
+                ps.len()
+            );
+            EXIT_ENCODE_REFUSED
+        }
+        EncodeRefused::Encode(e) => {
+            if json {
+                let v = serde_json::json!({
+                    "status": "refused",
+                    "reason": "encode",
+                    "message": e.to_string(),
+                });
+                let _ = writeln!(
+                    out,
+                    "{}",
+                    serde_json::to_string_pretty(&v).expect("serialize")
+                );
+            }
+            let _ = writeln!(
+                err,
+                "refusing to write: the encoder refused the codeplug: {e}; nothing was written"
+            );
+            EXIT_ENCODE_REFUSED
+        }
+    }
+}
+
+/// The CSV files named by `--csv`: a directory contributes its `*.csv` (sorted, not recursive), anything else is
+/// taken as a file. Names are basenames, as the web app's file picker gives them.
+fn collect_csv(paths: &[PathBuf]) -> Result<Vec<(String, String)>, String> {
+    let mut files: Vec<PathBuf> = Vec::new();
+    for p in paths {
+        if p.is_dir() {
+            let mut found: Vec<PathBuf> = std::fs::read_dir(p)
+                .map_err(|e| format!("cannot read {}: {e}", p.display()))?
+                .filter_map(Result::ok)
+                .map(|e| e.path())
+                .filter(|q| {
+                    // a dotfile is never an import: macOS leaves AppleDouble `._name.csv` forks (binary) beside copies
+                    let hidden = q
+                        .file_name()
+                        .is_some_and(|n| n.to_string_lossy().starts_with('.'));
+                    !hidden
+                        && q.is_file()
+                        && q.extension().is_some_and(|x| x.eq_ignore_ascii_case("csv"))
+                })
+                .collect();
+            found.sort();
+            files.extend(found);
+        } else {
+            files.push(p.clone());
+        }
+    }
+    if files.is_empty() {
+        return Err("no .csv files found".to_string());
+    }
+    files
+        .into_iter()
+        .map(|f| {
+            let bytes =
+                std::fs::read(&f).map_err(|e| format!("cannot read {}: {e}", f.display()))?;
+            let text = String::from_utf8(bytes).map_err(|_| {
+                format!(
+                    "{} is not UTF-8 text (an Excel export? save it as CSV UTF-8)",
+                    f.display()
+                )
+            })?;
+            let name = f
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            Ok((name, text))
+        })
+        .collect()
+}
+
+/// `codeplug import-csv`: imports the CSVs into the base image's **live** model, validates that same model, and
+/// only if it has no error-level problem writes the full image (keys included) through the safe writer. Display
+/// output carries no key bytes.
+#[allow(clippy::too_many_arguments)]
+pub fn run_import_csv_with(
+    base: &Path,
+    csv: &[PathBuf],
+    out_path: &Path,
+    json: bool,
+    strict: bool,
+    ops: &CommitOps,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    let partial = partial_path(out_path);
+    for p in [out_path, partial.as_path()] {
+        if p.symlink_metadata().is_ok() {
+            let _ = writeln!(err, "{}", exists_message(p, false));
+            return EXIT_FAIL;
+        }
+    }
+    // Only a full codeplug image (what `codeplug read` writes) is a base: a dump or an EEPROM file would come out
+    // as a full-size image with 0xFF where it holds nothing, which the write path must never be handed.
+    match std::fs::metadata(base).map(|m| m.len() as usize) {
+        Ok(n) if n >= TFTP_SIZE && n != FLASH_16MIB => {}
+        Ok(n) => {
+            let kind = match n {
+                FLASH_16MIB => "16 MiB flash dump".to_string(),
+                EEPROM_64KIB => "64 KiB EEPROM dump".to_string(),
+                n => format!("{n}-byte file, not a codeplug image"),
+            };
+            let _ = writeln!(
+                err,
+                "import-csv needs a full codeplug image (from `codeplug read`); {} is a {kind}; nothing was \
+                 written",
+                base.display()
+            );
+            return EXIT_FAIL;
+        }
+        Err(e) => {
+            let _ = writeln!(err, "cannot read {}: {e}", base.display());
+            return EXIT_FAIL;
+        }
+    }
+    let files = match collect_csv(csv) {
+        Ok(f) => f,
+        Err(e) => {
+            let _ = writeln!(err, "{e}");
+            return EXIT_FAIL;
+        }
+    };
+    let image = match load_raw(Source::File(base.to_path_buf()), err) {
+        Ok(i) => i,
+        Err(c) => return c,
+    };
+    let mut cp = decode(&image);
+    let all = import_all(&mut cp, &files);
+    if all.results.is_empty() {
+        let names = all.skipped.join(", ");
+        if json {
+            let v = serde_json::json!({"status": "refused", "reason": "not_a_table", "skipped": all.skipped});
+            let _ = writeln!(
+                out,
+                "{}",
+                serde_json::to_string_pretty(&v).expect("serialize")
+            );
+        } else {
+            let _ = writeln!(out, "files that match no table, ignored: {names}");
+        }
+        let _ = writeln!(
+            err,
+            "not_a_table: no file matches a codeplug table (the first row must name the columns, as in a file \
+             export-csv writes); nothing was written"
+        );
+        return EXIT_FAIL;
+    }
+    let n_problems: usize = all.results.iter().map(|r| r.result.problems.len()).sum();
+    let n_skipped: usize = all
+        .results
+        .iter()
+        .map(|r| {
+            let mut rows: Vec<usize> = r
+                .result
+                .problems
+                .iter()
+                .filter(|p| p.skipped == Some(true))
+                .map(|p| p.row)
+                .collect();
+            rows.sort_unstable();
+            rows.dedup();
+            rows.len()
+        })
+        .sum();
+
+    let mut report = serde_json::json!({"files": [], "skipped": all.skipped});
+    for r in &all.results {
+        let x = &r.result;
+        let probs: Vec<serde_json::Value> = x
+            .problems
+            .iter()
+            .map(|p| {
+                serde_json::json!({
+                    "row": p.row, "column": p.column, "code": p.code,
+                    "message": import_problem_message(p), "skipped": p.skipped,
+                })
+            })
+            .collect();
+        report["files"]
+            .as_array_mut()
+            .expect("array")
+            .push(serde_json::json!({
+                "name": r.name, "table": x.table.js_name(),
+                "added": x.added, "updated": x.updated, "removed": x.removed,
+                "unknown_columns": x.unknown, "problems": probs,
+            }));
+        if !json {
+            let _ = writeln!(
+                out,
+                "{}: {}: {} added, {} updated, {} removed",
+                r.name,
+                x.table.js_name(),
+                x.added,
+                x.updated,
+                x.removed
+            );
+            for p in &x.problems {
+                let _ = writeln!(
+                    out,
+                    "  row {}, column \"{}\": {}: {}",
+                    p.row,
+                    p.column,
+                    p.code,
+                    import_problem_message(p)
+                );
+            }
+            if !x.unknown.is_empty() {
+                let _ = writeln!(out, "  columns not used, ignored: {}", x.unknown.join(", "));
+            }
+        }
+    }
+    if !json && !all.skipped.is_empty() {
+        let _ = writeln!(
+            out,
+            "files that match no table, ignored: {}",
+            all.skipped.join(", ")
+        );
+    }
+
+    let n_unknown: usize = all.results.iter().map(|r| r.result.unknown.len()).sum();
+    let plural =
+        |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    let _ = writeln!(
+        err,
+        "{} ({}), {} \u{2014} see above",
+        plural(n_problems, "import problem", "import problems"),
+        plural(n_skipped, "row skipped", "rows skipped"),
+        plural(n_unknown, "unknown column", "unknown columns"),
+    );
+    if strict && (n_problems > 0 || n_unknown > 0) {
+        if json {
+            report["status"] = "refused".into();
+            report["reason"] = "strict_import_problems".into();
+            let _ = writeln!(
+                out,
+                "{}",
+                serde_json::to_string_pretty(&report).expect("serialize")
+            );
+        }
+        let _ = writeln!(
+            err,
+            "refusing to write (--strict): {} and {}; nothing was written",
+            plural(n_problems, "import problem", "import problems"),
+            plural(n_unknown, "unknown column", "unknown columns"),
+        );
+        return EXIT_FAIL;
+    }
+
+    // The same live model: a redacted copy would raise key_bad by construction.
+    let opts = ValidateOpts::dm32_default();
+    let warnings: Vec<Problem> = validate(&cp, &opts)
+        .into_iter()
+        .filter(|p| p.level == Level::Warning)
+        .collect();
+    let encoded = encode_checked(&mut cp, &opts);
+    let new_image = match &encoded {
+        Ok(i) => i,
+        Err(r) => {
+            if json {
+                // the refusal's JSON replaces the report's tail; keep the import part in the same object
+                let mut buf = Vec::new();
+                let c = refusal_exit(r, true, &mut buf, err);
+                let mut v: serde_json::Value =
+                    serde_json::from_slice(&buf).unwrap_or_else(|_| serde_json::json!({}));
+                v["status"] = "refused".into();
+                v["files"] = report["files"].take();
+                v["skipped"] = report["skipped"].take();
+                let _ = writeln!(
+                    out,
+                    "{}",
+                    serde_json::to_string_pretty(&v).expect("serialize")
+                );
+                return c;
+            }
+            return refusal_exit(r, false, out, err);
+        }
+    };
+    if !json {
+        for p in &warnings {
+            let _ = writeln!(out, "{}", problem_line(p));
+        }
+        let _ = writeln!(out, "validation: 0 errors, {} warnings", warnings.len());
+    }
+    let bytes = new_image.bytes();
+    if !write_new("import-csv", out_path, bytes, ops, err) {
+        return EXIT_FAIL;
+    }
+    let sha = hex(&Sha256::digest(bytes));
+    if json {
+        report["status"] = "written".into();
+        report["warnings"] = warnings.iter().map(problem_json).collect::<Vec<_>>().into();
+        report["out"] = out_path.display().to_string().into();
+        report["bytes"] = bytes.len().into();
+        report["sha256"] = sha.into();
+        let _ = writeln!(
+            out,
+            "{}",
+            serde_json::to_string_pretty(&report).expect("serialize")
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "wrote {} ({} bytes) sha256 {sha}",
+            out_path.display(),
+            bytes.len()
+        );
+    }
+    0
 }
 
 fn real_source(s: SourceArgs) -> Source {
@@ -618,5 +1262,46 @@ pub fn run(cmd: CodeplugCmd, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         ),
         CodeplugCmd::Show(a) => run_show_with(real_source(a.source), a.what, a.json, out, err),
         CodeplugCmd::ExportCsv(a) => run_export_csv_with(real_source(a.source), &a.out, out, err),
+        CodeplugCmd::Validate(a) => run_validate_with(real_source(a.source), a.json, out, err),
+        CodeplugCmd::ImportCsv(a) => run_import_csv_with(
+            &a.file,
+            &a.csv,
+            &a.out,
+            a.json,
+            a.strict,
+            &CommitOps::real(),
+            out,
+            err,
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `show` and `export-csv` only ever see the redacted model (the serde and `Debug` output hide keys on their own, so
+    /// this is the one place that notices `load` handing out the model as decoded).
+    #[test]
+    fn load_hands_out_the_redacted_model() {
+        const MODES: &[u8] = include_bytes!("../../../conformance/codeplug/modes-corpus.bin");
+        let dir = std::env::temp_dir().join(format!("dm32-load-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("modes.bin");
+        std::fs::write(&p, MODES).unwrap();
+        let mut err = Vec::new();
+        let cp = load(Source::File(p), &mut err).unwrap_or_else(|c| panic!("load failed ({c})"));
+        assert!(!cp.keyring.keys.is_empty());
+        assert!(cp.keyring.keys.iter().all(|k| !k.is_valid()));
+        assert!(cp.systems.iter().all(|s| !s.has_secret()));
+        assert!(
+            cp.channels
+                .iter()
+                .filter_map(|e| e.channel.privacy)
+                .filter(|p| p.kind == dm32_codeplug::records::PrivacyKind::Basic)
+                .all(|p| p.key == 0)
+        );
+        assert!(cp.base() == &dm32_codeplug::keyring::without_secrets(&Image::from_bytes(MODES)));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

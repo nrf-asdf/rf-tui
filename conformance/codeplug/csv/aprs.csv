@@ -1,0 +1,4 @@
+﻿Number,Name,SSID,Path 1,Path 2,Symbol Table,Symbol,Comment,TX Frequency (MHz),300 Baud,Fixed Position,Latitude,Longitude,QSY,Silent,Ambiguity
+1,APRS One,7,WIDE1-1,,/,>,fake,144.390,No,No,,,No,No,0
+3,APRS Thr,7,WIDE1-1,,/,>,fake,144.390,No,No,,,No,No,0
+4,APRS Old,7,WIDE1-1,,/,>,fake,144.390,Yes,No,,,No,No,2

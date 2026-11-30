@@ -33,7 +33,10 @@ fn canon(v: serde_json::Value) -> serde_json::Value {
 }
 
 fn scratch(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("dm32-cp-{}-{name}", std::process::id()));
+    // one directory per call: tests run in parallel and must never share (or delete) each other's
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let d = std::env::temp_dir().join(format!("dm32-cp-{}-{n}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     d
@@ -107,6 +110,35 @@ fn read_refuses_existing_out() {
     assert_eq!(code, 3);
     assert!(err.contains("refusing to overwrite"), "{err}");
     assert_eq!(std::fs::read(&f).unwrap(), b"keep");
+}
+
+#[test]
+fn read_leftover_partial_may_be_complete_so_it_says_rename_or_delete() {
+    let f = scratch("readpart").join("cp.bin");
+    std::fs::write(partial(&f), b"old").unwrap();
+    let (code, _, err) = read(SimConfig::firmware_dm32(), &f);
+    assert_eq!(code, 3);
+    assert!(
+        err.contains("exists from an earlier run")
+            && err.contains("rename it to keep it")
+            && err.contains("otherwise it is incomplete")
+            && err.contains("Nothing was written"),
+        "{err}"
+    );
+    assert!(!err.contains("Delete it and run again"), "{err}");
+    assert_eq!(std::fs::read(partial(&f)).unwrap(), b"old");
+    assert!(!f.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn read_counts_a_dangling_symlink_as_existing() {
+    let d = scratch("readlink");
+    let f = d.join("cp.bin");
+    std::os::unix::fs::symlink(d.join("nowhere"), &f).unwrap();
+    let (code, _, err) = read(SimConfig::firmware_dm32(), &f);
+    assert_eq!(code, 3);
+    assert!(err.contains("refusing to overwrite"), "{err}");
 }
 
 #[test]
@@ -357,13 +389,14 @@ fn show_bad_file_length_exits_3() {
 }
 
 #[test]
-fn export_csv_writes_four_files() {
+fn export_csv_writes_six_files() {
     let p = corpus_file("csvok", CORPUS);
     let dir = scratch("csvout").join("new/sub");
     let (mut o, mut e) = (Vec::new(), Vec::new());
     let code = run_export_csv_with(Source::File(p), &dir, &mut o, &mut e);
     assert_eq!(code, 0, "{}", String::from_utf8_lossy(&e));
     let cp = decode(&Image::from_bytes(CORPUS));
+    assert_eq!(export_all(&cp).len(), 6);
     for f in export_all(&cp) {
         assert_eq!(
             std::fs::read(dir.join(f.name)).unwrap(),

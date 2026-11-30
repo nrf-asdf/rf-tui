@@ -1,6 +1,5 @@
 //! Helpers shared by the corpus tests and the real-codeplug test.
 #![allow(dead_code)]
-use dm32_codeplug::csv::PARAM_COLUMNS;
 use serde_json::Value;
 
 /// serde_json tells 0 from 0.0; JS does not. Integral floats become integers on both sides.
@@ -42,10 +41,9 @@ pub fn rows(bytes: &[u8]) -> Vec<Vec<String>> {
     out
 }
 
-/// The columns on which a tagged channel's row must equal the web app's: every column but [`PARAM_COLUMNS`].
-/// `head` is the golden's header row; returns the indices of the differing columns.
-pub fn tagged_row_diffs(head: &[String], got: &[String], want: &[String]) -> Vec<usize> {
-    (0..head.len())
-        .filter(|&i| !PARAM_COLUMNS.contains(&head[i].as_str()) && got.get(i) != want.get(i))
-        .collect()
+/// The integrity pass of `encode_checked` is silent on every model the web app could have produced: every golden
+/// model passes through this.
+pub fn assert_integrity_silent(cp: &dm32_codeplug::model::Codeplug, what: &str) {
+    let p = dm32_codeplug::integrity::check(cp);
+    assert!(p.is_empty(), "{what}: integrity problems: {p:?}");
 }

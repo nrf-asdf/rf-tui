@@ -1,0 +1,337 @@
+//! No key leaves the CLI: `rf-tui codeplug show` (text and JSON) and `export-csv`, run as the binary over an image
+//! made from the modes corpus (FAKE keys in distinctive patterns, see crates/dm32-codeplug/tests/leak.rs for the model's
+//! own half of this), print and write no key, system secret or DMR Basic Privacy key, in hex, as decimal bytes or as
+//! raw bytes. The same holds for `validate` and `import-csv` (stdout and stderr, text and `--json`, on success and on
+//! refusal), while the image `import-csv` writes DOES carry every key: it is the user's complete codeplug.
+use std::path::PathBuf;
+use std::process::Command;
+
+const CORPUS: &[u8] = include_bytes!("../../../conformance/codeplug/modes-corpus.bin");
+
+/// (name, bytes) of every fake secret in the corpus; each is repeated to its key's length.
+fn fakes() -> Vec<(&'static str, Vec<u8>)> {
+    let rep = |p: &[u8], n: usize| p.iter().cycle().take(n).copied().collect::<Vec<u8>>();
+    vec![
+        ("t3 key 1", rep(&[0xA5, 0x5A], 16)),
+        ("t3 key 2", rep(&[0x5A, 0xA5], 16)),
+        (
+            "raw secret",
+            vec![0xA5, 0x5A, 0xC3, 0x3C, 0xA5, 0x5A, 0xC3, 0x3C],
+        ),
+        ("p25", rep(&[0xB1, 0x1B], 32)),
+        ("p25des", rep(&[0xD3, 0x3D], 8)),
+        ("nxdn", rep(&[0xE7, 0x7E], 32)),
+        ("dmr", rep(&[0x9C, 0xC9], 32)),
+        ("dmr128", rep(&[0x6F, 0xF6], 16)),
+        ("arc4", vec![0x8B, 0xB8, 0x8B, 0xB8, 0x8B]),
+        ("scrambler", vec![0x5D, 0x6E]),
+        // the T3 PSN 0x123456 (hex, and decimal 1193046) and the scrambler seed 0x6E5D in decimal
+        ("t3 psn hex", vec![0x12, 0x34, 0x56]),
+        ("t3 psn decimal", b"1193046".to_vec()),
+        ("scrambler seed decimal", b"28253".to_vec()),
+        ("undecodable record", rep(&[0xC4, 0x4C], 32)),
+    ]
+}
+
+/// A bare "123456" is also the front of the corpus' own_id 1234567, so the PSN's hex is looked for only in the
+/// spellings that cannot be a decimal number.
+fn needles_of(name: &str, b: &[u8]) -> Vec<Vec<u8>> {
+    if name == "t3 psn hex" {
+        let mut v: Vec<Vec<u8>> = [
+            "0x123456",
+            "0X123456",
+            "12 34 56",
+            "12:34:56",
+            "18, 52, 86",
+            "18,52,86",
+        ]
+        .iter()
+        .map(|s| s.as_bytes().to_vec())
+        .collect();
+        v.push(b.to_vec());
+        return v;
+    }
+    needles(b)
+}
+
+fn needles(b: &[u8]) -> Vec<Vec<u8>> {
+    let b = &b[..b.len().min(8)];
+    let join =
+        |f: &dyn Fn(u8) -> String, sep: &str| b.iter().map(|&x| f(x)).collect::<Vec<_>>().join(sep);
+    let mut out: Vec<Vec<u8>> = vec![
+        join(&|x| format!("{x:02x}"), ""),
+        join(&|x| format!("{x:02X}"), ""),
+        join(&|x| format!("{x:02x}"), " "),
+        join(&|x| format!("{x:02X}"), " "),
+        join(&|x| format!("{x:02x}"), ":"),
+        join(&|x| format!("{x:#04x}"), ", "),
+        join(&|x| format!("{x:#04X}"), ", "),
+        join(&|x| x.to_string(), ", "),
+        join(&|x| x.to_string(), ","),
+        join(&|x| x.to_string(), " "),
+    ]
+    .into_iter()
+    .map(String::into_bytes)
+    .collect();
+    out.push(b.to_vec());
+    out
+}
+
+fn leaks(hay: &[u8]) -> Vec<&'static str> {
+    fakes()
+        .into_iter()
+        .filter(|(name, b)| {
+            needles_of(name, b)
+                .iter()
+                .any(|n| hay.windows(n.len()).any(|w| w == n.as_slice()))
+        })
+        .map(|(name, _)| name)
+        .collect()
+}
+
+fn scratch(name: &str) -> PathBuf {
+    // one directory per call: tests run in parallel and must never share (or delete) each other's
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let d = std::env::temp_dir().join(format!("dm32-leak-{}-{n}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn image() -> PathBuf {
+    let p = scratch("img").join("modes.bin");
+    std::fs::write(&p, CORPUS).unwrap();
+    p
+}
+
+/// Runs the binary; returns (exit code, stdout, stderr) as bytes.
+fn run(args: &[&str]) -> (i32, Vec<u8>, Vec<u8>) {
+    let o = Command::new(env!("CARGO_BIN_EXE_rf-tui"))
+        .args(args)
+        .output()
+        .unwrap();
+    (o.status.code().unwrap(), o.stdout, o.stderr)
+}
+
+#[test]
+fn the_image_holds_the_secrets_this_test_looks_for() {
+    let found = leaks(CORPUS);
+    for (name, _) in fakes() {
+        // the decimal spellings (PSN, scrambler seed) are what a display would print, not what an image holds
+        if name.ends_with("decimal") {
+            continue;
+        }
+        assert!(found.contains(&name), "{name} is not in the corpus image");
+    }
+}
+
+#[test]
+fn show_json_carries_the_keyring_but_none_of_its_keys() {
+    let f = image();
+    let (code, out, err) = run(&["codeplug", "show", "--file", f.to_str().unwrap(), "--json"]);
+    assert_eq!(code, 0);
+    assert!(leaks(&out).is_empty(), "stdout carries {:?}", leaks(&out));
+    assert!(leaks(&err).is_empty(), "stderr carries {:?}", leaks(&err));
+    // the scan ran over a full model: the keyring's keys are listed (slot, alg, id, flags) without bytes
+    let j: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    let keys = j["keyring"]["keys"].as_array().unwrap();
+    assert_eq!(keys.len(), 7);
+    assert!(keys.iter().all(|k| k.as_object().unwrap().len() == 4));
+    assert_eq!(j["systems"].as_array().unwrap().len(), 4);
+    // the Basic Privacy channel shows its kind and no key
+    let basic: Vec<_> = j["channels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["privacy"]["kind"] == "basic")
+        .collect();
+    assert_eq!(basic.len(), 1);
+    assert!(basic[0]["privacy"]["key"] == 0);
+    // and the redacted image's own bytes carry none (the model the CLI shows is the redacted one)
+    let text = String::from_utf8(out).unwrap();
+    assert!(!text.contains("167"), "the Basic key's value");
+}
+
+#[test]
+fn show_text_in_every_form_carries_no_key() {
+    let f = image();
+    for what in [
+        "channels", "zones", "contacts", "rx-lists", "general", "systems", "keyring", "dtmf",
+        "aprs",
+    ] {
+        let (code, out, err) = run(&[
+            "codeplug",
+            "show",
+            "--file",
+            f.to_str().unwrap(),
+            "--what",
+            what,
+        ]);
+        assert_eq!(code, 0, "{what}");
+        assert!(!out.is_empty(), "{what}");
+        assert!(
+            leaks(&out).is_empty(),
+            "show --what {what} carries {:?}",
+            leaks(&out)
+        );
+        assert!(
+            leaks(&err).is_empty(),
+            "show --what {what} stderr carries {:?}",
+            leaks(&err)
+        );
+    }
+}
+
+#[test]
+fn export_csv_carries_no_key() {
+    let f = image();
+    let dir = scratch("csv").join("out");
+    let (code, out, err) = run(&[
+        "codeplug",
+        "export-csv",
+        "--file",
+        f.to_str().unwrap(),
+        "--out",
+        dir.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0);
+    assert!(leaks(&out).is_empty() && leaks(&err).is_empty());
+    let mut n = 0;
+    for e in std::fs::read_dir(&dir).unwrap() {
+        let e = e.unwrap();
+        let bytes = std::fs::read(e.path()).unwrap();
+        assert!(!bytes.is_empty());
+        assert!(
+            leaks(&bytes).is_empty(),
+            "{:?} carries {:?}",
+            e.file_name(),
+            leaks(&bytes)
+        );
+        n += 1;
+    }
+    assert_eq!(n, 6);
+}
+
+fn assert_clean(what: &str, out: &[u8], err: &[u8]) {
+    assert!(
+        leaks(out).is_empty(),
+        "{what}: stdout carries {:?}",
+        leaks(out)
+    );
+    assert!(
+        leaks(err).is_empty(),
+        "{what}: stderr carries {:?}",
+        leaks(err)
+    );
+}
+
+#[test]
+fn validate_carries_no_key() {
+    let f = image();
+    for extra in [&[][..], &["--json"][..]] {
+        let mut a = vec!["codeplug", "validate", "--file", f.to_str().unwrap()];
+        a.extend_from_slice(extra);
+        let (code, out, err) = run(&a);
+        assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+        assert!(!out.is_empty());
+        assert_clean(&format!("validate {extra:?}"), &out, &err);
+    }
+    // an image that fails validation prints its problems, and still no key
+    let bad = bad_image();
+    for extra in [&[][..], &["--json"][..]] {
+        let mut a = vec!["codeplug", "validate", "--file", bad.to_str().unwrap()];
+        a.extend_from_slice(extra);
+        let (code, out, err) = run(&a);
+        assert_eq!(code, 3);
+        assert!(String::from_utf8_lossy(&out).contains("key_duplicate"));
+        assert_clean(&format!("validate bad {extra:?}"), &out, &err);
+    }
+}
+
+/// The corpus with a second key of the first key's algorithm and ID (an error-level `key_duplicate`).
+fn bad_image() -> PathBuf {
+    use dm32_codeplug::image::Image;
+    let mut cp = dm32_codeplug::model::decode(&Image::from_bytes(CORPUS));
+    let mut k = cp.keyring.keys[0].clone();
+    k.slot = None;
+    cp.keyring.keys.push(k);
+    let p = scratch("bad").join("bad.bin");
+    std::fs::write(&p, cp.encode_in_place().unwrap().bytes()).unwrap();
+    p
+}
+
+fn export_dir(img: &std::path::Path) -> PathBuf {
+    let dir = scratch("csvx").join("csv");
+    let (code, ..) = run(&[
+        "codeplug",
+        "export-csv",
+        "--file",
+        img.to_str().unwrap(),
+        "--out",
+        dir.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0);
+    dir
+}
+
+#[test]
+fn import_csv_prints_no_key_but_writes_the_complete_image() {
+    let f = image();
+    let csv = export_dir(&f);
+    for json in [false, true] {
+        let out_img = scratch("imp").join("new.bin");
+        let mut a = vec![
+            "codeplug",
+            "import-csv",
+            "--file",
+            f.to_str().unwrap(),
+            "--csv",
+            csv.to_str().unwrap(),
+            "--out",
+            out_img.to_str().unwrap(),
+        ];
+        if json {
+            a.push("--json");
+        }
+        let (code, out, err) = run(&a);
+        assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+        assert!(!out.is_empty());
+        assert_clean(&format!("import-csv json={json}"), &out, &err);
+        // the image is the user's whole codeplug: every key the base held is in it
+        let written = std::fs::read(&out_img).unwrap();
+        let held = leaks(CORPUS);
+        assert!(!held.is_empty());
+        let kept = leaks(&written);
+        for name in &held {
+            assert!(kept.contains(name), "the imported image lost {name}");
+        }
+    }
+}
+
+#[test]
+fn a_refused_import_prints_no_key() {
+    let bad = bad_image();
+    let csv = export_dir(&image());
+    for json in [false, true] {
+        let out_img = scratch("ref").join("new.bin");
+        let mut a = vec![
+            "codeplug",
+            "import-csv",
+            "--file",
+            bad.to_str().unwrap(),
+            "--csv",
+            csv.to_str().unwrap(),
+            "--out",
+            out_img.to_str().unwrap(),
+        ];
+        if json {
+            a.push("--json");
+        }
+        let (code, out, err) = run(&a);
+        assert_eq!(code, 3);
+        assert!(String::from_utf8_lossy(&out).contains("key_duplicate"));
+        assert_clean(&format!("refused import json={json}"), &out, &err);
+        assert!(!out_img.exists());
+    }
+}

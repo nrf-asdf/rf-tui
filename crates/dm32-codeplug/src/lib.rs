@@ -3,7 +3,13 @@
 pub mod csv;
 pub mod fields;
 pub mod image;
+pub mod integrity;
+pub mod keyring;
 pub mod kv;
+pub mod messages;
 pub mod model;
+pub mod modes;
 pub mod records;
+pub mod systems;
 pub mod tags;
+pub mod validate;

@@ -96,8 +96,8 @@ pub fn run_dump_ops(
     let DumpRange::Span { addr, len } = range;
     let partial = partial_path(out_path);
     for p in [out_path, partial.as_path()] {
-        if p.exists() {
-            let _ = writeln!(err, "refusing to overwrite {}", p.display());
+        if p.symlink_metadata().is_ok() {
+            let _ = writeln!(err, "{}", crate::safe_write::exists_message(p, true));
             return EXIT_FAIL;
         }
     }

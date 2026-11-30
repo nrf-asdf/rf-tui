@@ -19,6 +19,8 @@ pub const FM_SQUELCH_OPEN: u8 = 22;
 const BANK0: usize = 0x3780;
 const BANK1: usize = FLASH_IMAGE_BASE + 0x7B1B0;
 const BANK_STRIDE: usize = 16 + CH_PER_BANK * CH_SIZE;
+/// The two VFO records (records.js `VFO`): channel records without the DMR memory extension.
+pub const VFO: [usize; 2] = [0x7590, 0x75C8];
 const DMR_PRIV_BASE: u16 = 0x5AA4;
 const DMR_AES128_TX: u16 = 0x5AAA;
 
@@ -88,10 +90,44 @@ impl PrivacyKind {
 }
 
 /// `dmrPrivacy` / `dmrPrivacyKey`: the marker at 0x34-0x35 and the key byte at 0x36.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+///
+/// A Basic Privacy key is a secret (an AES kind's `key` is a keyring id, which is not): its `Debug` shows
+/// `<redacted>` and it serialises as 0, so no output of the model carries one. `key` itself stays readable for
+/// the encoder.
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Privacy {
     pub kind: PrivacyKind,
     pub key: u8,
+}
+
+impl std::fmt::Debug for Privacy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut d = f.debug_struct("Privacy");
+        d.field("kind", &self.kind);
+        if self.kind == PrivacyKind::Basic {
+            d.field("key", &format_args!("<redacted>"));
+        } else {
+            d.field("key", &self.key);
+        }
+        d.finish()
+    }
+}
+
+impl Serialize for Privacy {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut st = s.serialize_struct("Privacy", 2)?;
+        st.serialize_field("kind", &self.kind)?;
+        st.serialize_field(
+            "key",
+            &if self.kind == PrivacyKind::Basic {
+                0
+            } else {
+                self.key
+            },
+        )?;
+        st.end()
+    }
 }
 
 /// Flag bits and small fields of a channel. `bw` is `wide_25k`; `rx_only` already accounts for
@@ -123,6 +159,8 @@ pub struct ChannelFlags {
 /// rxList, aprs, dmrPrivacy+Key (`privacy`), dmrId (`dmr_id_override`), lat, lon.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Channel {
+    /// The record's number. /// Write through the safe API (`renumber`, `remove_*`, `set_*`): a direct write is refused by `encode_checked`'s
+    /// integrity pass ([`crate::integrity`]); only `encode_checked` runs it, `encode` and `encode_in_place` do not.
     pub number: u16,
     pub name: String,
     pub rx_hz: u32,
@@ -132,6 +170,11 @@ pub struct Channel {
     pub power: u8,
     /// Time-out timer in 15 s steps (JS `tot` is this x 15).
     pub tot_15s: u8,
+    /// JS `tot` when it was set (by CSV import) to seconds that are not `tot_15s * 15`; the record stores
+    /// `ceil(tot / 15)`, which `tot_15s` holds. `None` for a decoded channel. Not serialised; see
+    /// [`Channel::tot_seconds`].
+    #[serde(skip)]
+    pub tot_s: Option<u16>,
     pub rx_tone: Tone,
     pub tx_tone: Tone,
     pub color_code: u8,
@@ -148,6 +191,78 @@ pub struct Channel {
     pub dmr_id_override: Option<u32>,
     /// DMR channels only.
     pub privacy: Option<Privacy>,
+    /// Which references hold a number as read that named no record (JS keeps those as numbers, not objects). Not
+    /// serialised; see [`Dangling`].
+    #[serde(skip)]
+    pub dangling: Dangling,
+}
+
+/// A channel's references that are numbers as read, not records (model.js `linkRefs` leaves a number no record holds
+/// as that number). Such a reference is written as its number, reads `#n` in a CSV export and is reported `dangling`
+/// by validate even after a record takes that number; it never follows a record (renumber, `assign_numbers`) and a
+/// removal never clears it. Setting the reference (CSV import) makes it a record's again. Zone and RX-list members
+/// carry the same mark per member (`Zone::dangling`, `RxList::dangling`; model.js `find` in `decode`, `remove`'s
+/// identity filter), and a channel's system link carries it on its tag (channelmodes.js `decodeModes` `find`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Dangling {
+    pub contact: bool,
+    pub rx_list: bool,
+    pub aprs: bool,
+}
+
+impl Channel {
+    /// JS `c.tot`, in seconds: `tot_s` while it still rounds up to `tot_15s`, else `tot_15s * 15`.
+    pub fn tot_seconds(&self) -> u32 {
+        match self.tot_s {
+            Some(s) if (s as u32).div_ceil(15) == self.tot_15s as u32 => s as u32,
+            _ => self.tot_15s as u32 * 15,
+        }
+    }
+
+    /// model.js `newChannel()`: FM on 446.00625 MHz, colour code 1, time slot 1, everything else off, no number.
+    pub fn new_js() -> Channel {
+        let mut r = blank_channel();
+        let hz = freq_encode(446_006_250);
+        r[0x10..0x14].copy_from_slice(&hz);
+        r[0x14..0x18].copy_from_slice(&hz);
+        let mut c = decode_record(0, &r, true).expect("a blank channel decodes");
+        c.name = String::new();
+        c.dmr = false;
+        c.power = 0;
+        c.tot_15s = 0;
+        c.rx_tone = Tone::None;
+        c.tx_tone = Tone::None;
+        c.color_code = 1;
+        c.ts2 = false;
+        c.rx_list = 0;
+        c.tx_contact = 0;
+        c.aprs = 0;
+        c.squelch = 0;
+        c.flags = ChannelFlags {
+            no_beep: false,
+            no_eco: false,
+            use_location: false,
+            dmo: false,
+            sfr: false,
+            roam: false,
+            vox: false,
+            zone_skip: false,
+            all_skip: false,
+            rx_only: false,
+            wide_25k: false,
+            tone_burst: false,
+            accept_bad_crc: false,
+            talker_alias_ts1: 0,
+            talker_alias_ts2: 0,
+            sfr_a: 0,
+            sfr_b: 0,
+        };
+        c.lat = 0.0;
+        c.lon = 0.0;
+        c.dmr_id_override = None;
+        c.privacy = None;
+        c
+    }
 }
 
 /// A fresh record for an erased or broken slot (records.js blankChannel).
@@ -165,7 +280,7 @@ fn freq_at(r: &[u8], off: usize) -> Option<u32> {
 }
 
 /// The marker's privacy kind, `None` for default / unknown markers.
-fn privacy_kind(r: &[u8]) -> Option<PrivacyKind> {
+pub(crate) fn privacy_kind(r: &[u8]) -> Option<PrivacyKind> {
     let marker = u16le(r, 0x34);
     if marker == DMR_AES128_TX {
         return Some(PrivacyKind::Aes128);
@@ -175,6 +290,16 @@ fn privacy_kind(r: &[u8]) -> Option<PrivacyKind> {
 
 /// `None` when either frequency fails to decode (an erased or broken record).
 pub fn decode_channel(number: u16, r: &[u8; CH_SIZE]) -> Option<Channel> {
+    decode_record(number, r, true)
+}
+
+/// A VFO record (records.js `decodeChannel(r)`, `memory` false): no DMR privacy, and the receive-only bit as
+/// stored (bytes 0x34..0x37 hold the VFO's offset and step). Its number is 0.
+pub fn decode_vfo(r: &[u8; CH_SIZE]) -> Option<Channel> {
+    decode_record(0, r, false)
+}
+
+fn decode_record(number: u16, r: &[u8; CH_SIZE], memory: bool) -> Option<Channel> {
     let rx_hz = freq_at(r, 0x10)?;
     let tx_hz = freq_at(r, 0x14)?;
     let (l1, f1, f4) = (r[0x26], r[0x30], r[0x33]);
@@ -190,6 +315,7 @@ pub fn decode_channel(number: u16, r: &[u8; CH_SIZE]) -> Option<Channel> {
         dmr,
         power: r[0x19],
         tot_15s: r[0x1B],
+        tot_s: None,
         rx_tone: tone_decode(u16le(r, 0x20)),
         tx_tone: tone_decode(u16le(r, 0x22)),
         color_code: r[0x2C] & 0x0F,
@@ -212,7 +338,7 @@ pub fn decode_channel(number: u16, r: &[u8; CH_SIZE]) -> Option<Channel> {
             vox: f4 & 0x40 != 0,
             zone_skip: f4 & 0x20 != 0,
             all_skip: f4 & 0x10 != 0,
-            rx_only: f4 & 0x04 != 0 && !(dmr && u16le(r, 0x34) == DMR_AES128_TX),
+            rx_only: f4 & 0x04 != 0 && !(memory && dmr && u16le(r, 0x34) == DMR_AES128_TX),
             wide_25k: f4 & 0x02 != 0,
             tone_burst: b2a != 0xFF && b2a & 0x40 != 0,
             accept_bad_crc: b2a & 0x30 == 0x20,
@@ -229,15 +355,26 @@ pub fn decode_channel(number: u16, r: &[u8; CH_SIZE]) -> Option<Channel> {
             None
         },
         privacy: match kind {
-            Some(kind) if dmr => Some(Privacy { kind, key: r[0x36] }),
+            Some(kind) if memory && dmr => Some(Privacy { kind, key: r[0x36] }),
             _ => None,
         },
+        dangling: Dangling::default(),
     })
 }
 
 /// Write a channel's fields onto its stored record (a blank one if the stored record does not
 /// decode). Bits no field owns survive. records.js encodeChannel(c, r, memory = true).
 pub fn encode_channel(c: &Channel, stored: &[u8; CH_SIZE]) -> [u8; CH_SIZE] {
+    encode_record(c, stored, true)
+}
+
+/// A VFO record written over `stored` (records.js `encodeChannel(c, r)`, `memory` false): bytes 0x34..0x37 (the
+/// VFO's offset and step) are never touched, and `privacy` is ignored.
+pub fn encode_vfo(c: &Channel, stored: &[u8; CH_SIZE]) -> [u8; CH_SIZE] {
+    encode_record(c, stored, false)
+}
+
+fn encode_record(c: &Channel, stored: &[u8; CH_SIZE], memory: bool) -> [u8; CH_SIZE] {
     let mut r = *stored;
     if freq_at(&r, 0x10).is_none() {
         r = blank_channel();
@@ -248,7 +385,8 @@ pub fn encode_channel(c: &Channel, stored: &[u8; CH_SIZE]) -> [u8; CH_SIZE] {
     r[0x14..0x18].copy_from_slice(&freq_encode(c.tx_hz));
     r[0x18] = c.dmr as u8;
     // DMR memory extension: the privacy marker and key (the VFO uses these bytes for offset/step)
-    let aes128 = c.dmr
+    let aes128 = memory
+        && c.dmr
         && matches!(
             c.privacy,
             Some(Privacy {
@@ -257,6 +395,7 @@ pub fn encode_channel(c: &Channel, stored: &[u8; CH_SIZE]) -> [u8; CH_SIZE] {
             })
         );
     match c.privacy {
+        _ if !memory => {}
         Some(p) if c.dmr => {
             let marker = if aes128 && !f.rx_only {
                 DMR_AES128_TX
@@ -333,9 +472,14 @@ pub fn encode_channel(c: &Channel, stored: &[u8; CH_SIZE]) -> [u8; CH_SIZE] {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Zone {
-    pub slot: u8,
+    /// The slot the zone was read from or last written at (JS `z.slot`); `None` for a zone not yet written.
+    pub slot: Option<u8>,
     pub name: String,
     pub channels: Vec<u16>,
+    /// Parallel to `channels`: the members that are numbers as read, naming no channel (see [`Dangling`]). A
+    /// missing entry is false. Not serialised.
+    #[serde(skip)]
+    pub dangling: Vec<bool>,
 }
 
 /// Channels per zone record: 80 when the layout byte at `ZONE_LAYOUT` is <= 0x04, else 16.
@@ -355,9 +499,10 @@ pub fn decode_zone(slot: u8, rec: &[u8], eighty: bool) -> Option<Zone> {
         .take_while(|&n| n != 0)
         .collect();
     Some(Zone {
-        slot,
+        slot: Some(slot),
         name: name_decode(&rec[0..16]),
         channels,
+        dangling: Vec::new(),
     })
 }
 
@@ -384,6 +529,8 @@ pub enum CallType {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Contact {
+    /// /// Write through the safe API (`renumber`, `remove_*`, `set_*`): a direct write is refused by `encode_checked`'s
+    /// integrity pass ([`crate::integrity`]); only `encode_checked` runs it, `encode` and `encode_in_place` do not.
     pub number: u16,
     pub name: String,
     /// 24-bit DMR ID; 0xFFFFFF for an All Call.
@@ -455,9 +602,20 @@ pub fn encode_contact(c: &Contact, stored: &[u8; CONTACT_SIZE]) -> [u8; CONTACT_
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct RxList {
+    /// /// Write through the safe API (`renumber`, `remove_*`, `set_*`): a direct write is refused by `encode_checked`'s
+    /// integrity pass ([`crate::integrity`]); only `encode_checked` runs it, `encode` and `encode_in_place` do not.
     pub number: u8,
     pub name: String,
     pub members: Vec<u16>,
+    /// Parallel to `members`: the members that are numbers as read, naming no contact (see [`Dangling`]). A
+    /// missing entry is false. Not serialised.
+    #[serde(skip)]
+    pub dangling: Vec<bool>,
+}
+
+/// Whether member `i` of a list whose dangling marks are `marks` is a number as read.
+pub fn member_dangling(marks: &[bool], i: usize) -> bool {
+    marks.get(i).copied().unwrap_or(false)
 }
 
 /// `count_byte` is the byte at `LIST_COUNTS + number - 1`: 0 and 0xFF mean unused; otherwise
@@ -475,6 +633,7 @@ pub fn decode_rx_list(number: u8, count_byte: u8, rec: &[u8; LIST_SIZE]) -> Opti
         number,
         name: name_decode(&rec[0..16]),
         members,
+        dangling: Vec::new(),
     })
 }
 
@@ -488,17 +647,256 @@ pub fn encode_rx_list(l: &RxList, _stored: &[u8; LIST_SIZE]) -> [u8; LIST_SIZE] 
     r
 }
 
+// --- DTMF contacts (7.3.7) ---
+
+pub const DTMF_CONTACTS: usize = 0x2F88;
+pub const DTMF_SIZE: usize = 32;
+pub const MAX_DTMF: u8 = 63;
+const DTMF: &[u8; 16] = b"0123456789ABCD*#";
+
+/// A DTMF contact (records.js `decodeDtmf`; JS `m.dtmfContacts[]`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct DtmfContact {
+    /// 1..=63; 0 (JS null) or above 63 is no number yet. /// Write through the safe API (`renumber`, `remove_*`, `set_*`): a direct write is refused by `encode_checked`'s
+    /// integrity pass ([`crate::integrity`]); only `encode_checked` runs it, `encode` and `encode_in_place` do not.
+    pub number: u8,
+    pub name: String,
+    pub code: String,
+}
+
+/// records.js `decodeDtmf`: `None` for an empty slot (first byte 0xFF or 0x00). The code ends at the first byte
+/// above 15.
+pub fn decode_dtmf(number: u8, r: &[u8; DTMF_SIZE]) -> Option<DtmfContact> {
+    if r[0] == 0xFF || r[0] == 0x00 {
+        return None;
+    }
+    let code = r[16..32]
+        .iter()
+        .take_while(|&&c| c < 16)
+        .map(|&c| DTMF[c as usize] as char)
+        .collect();
+    Some(DtmfContact {
+        number,
+        name: name_decode(&r[0..16]),
+        code,
+    })
+}
+
+/// records.js `encodeDtmf`: the name, then the code's digits (characters outside `0-9A-D*#` dropped, at most 16),
+/// 0xFF after them.
+pub fn encode_dtmf(d: &DtmfContact, stored: &[u8; DTMF_SIZE]) -> [u8; DTMF_SIZE] {
+    let mut r = *stored;
+    put_name(&mut r, 16, &d.name);
+    r[16..32].fill(0xFF);
+    let mut n = 0;
+    for ch in d.code.to_uppercase().chars() {
+        if let Some(v) = DTMF.iter().position(|&x| x as char == ch)
+            && n < 16
+        {
+            r[16 + n] = v as u8;
+            n += 1;
+        }
+    }
+    r
+}
+
+/// records.js `validDtmf`: 1..16 of `0-9A-D*#`, either case.
+pub fn valid_dtmf(code: &str) -> bool {
+    (1..=16).contains(&code.chars().count())
+        && code
+            .chars()
+            .all(|c| c.is_ascii_digit() || matches!(c.to_ascii_uppercase(), 'A'..='D' | '*' | '#'))
+}
+
+// --- APRS configurations (7.3.8) ---
+
 pub const APRS_BASE: usize = 0x1588;
 pub const APRS_SIZE: usize = 0x40;
 pub const MAX_APRS: u8 = 8;
 const APRS_MAGIC: u16 = 0x4153;
 
-/// The name of an APRS configuration (records.js `decodeAprs`, name only; the rest is stage 3b).
-/// `None` for an empty slot: first byte 0xFF or 0x00, or neither magic (current or the old one).
-pub fn decode_aprs_name(r: &[u8; APRS_SIZE]) -> Option<String> {
+/// An APRS configuration (records.js `decodeAprs`; JS `m.aprs[]`). Field names are the JS's in snake case.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct AprsConfig {
+    /// 1..=8; 0 (JS null) or above 8 is no number yet. /// Write through the safe API (`renumber`, `remove_*`, `set_*`): a direct write is refused by `encode_checked`'s
+    /// integrity pass ([`crate::integrity`]); only `encode_checked` runs it, `encode` and `encode_in_place` do not.
+    pub number: u8,
+    pub name: String,
+    pub ssid: u8,
+    pub lat: f64,
+    pub lon: f64,
+    pub path1: String,
+    pub path2: String,
+    /// One character as read (JS `String.fromCharCode(byte)`); written as its low byte, `/` when empty.
+    pub sym_table: String,
+    /// As `sym_table`; `>` when empty.
+    pub sym_code: String,
+    pub comment: String,
+    /// 0 = none.
+    pub tx_hz: u32,
+    pub baud300: bool,
+    pub use_fixed: bool,
+    pub qsy: bool,
+    pub silent: bool,
+    pub ambiguity: u8,
+}
+
+impl AprsConfig {
+    /// csv.js `TABLES.aprs.create()`: a new configuration with no number.
+    pub fn new_config() -> AprsConfig {
+        AprsConfig {
+            number: 0,
+            name: String::new(),
+            ssid: 0,
+            lat: 0.0,
+            lon: 0.0,
+            path1: String::new(),
+            path2: String::new(),
+            sym_table: "/".to_string(),
+            sym_code: ">".to_string(),
+            comment: String::new(),
+            tx_hz: 0,
+            baud300: false,
+            use_fixed: false,
+            qsy: false,
+            silent: false,
+            ambiguity: 0,
+        }
+    }
+}
+
+fn get_path(r: &[u8], off: usize) -> String {
+    let call = name_decode(&r[off..off + 6]);
+    let call = call.trim_end_matches(' ');
+    if call.is_empty() {
+        return String::new();
+    }
+    let ssid = r[off + 6];
+    if (1..=15).contains(&ssid) {
+        format!("{call}-{ssid}")
+    } else {
+        call.to_string()
+    }
+}
+
+fn put_path(r: &mut [u8], off: usize, text: &str) {
+    let up = text.to_uppercase();
+    let mut parts = up.split('-');
+    let call: Vec<u16> = parts.next().unwrap_or("").encode_utf16().collect();
+    let ssid = parts.next();
+    r[off..off + 6].fill(0x20);
+    for (i, &c) in call.iter().take(6).enumerate() {
+        r[off + i] = (c & 0x7F) as u8;
+    }
+    // JS Number(ssid): undefined is NaN
+    let s = ssid.and_then(crate::csv::js_number);
+    r[off + 6] = match s {
+        Some(s) if (1.0..=15.0).contains(&s) && s.fract() == 0.0 => s as u8,
+        _ => 0,
+    };
+}
+
+fn latin1(b: u8) -> String {
+    char::from(b).to_string()
+}
+
+/// The low byte of a one-character field's first UTF-16 unit (JS `(s || dflt).charCodeAt(0) & 0xFF`).
+fn char_byte(s: &str, dflt: u8) -> u8 {
+    s.encode_utf16().next().map_or(dflt, |c| c as u8)
+}
+
+/// records.js `decodeAprs`: `None` for an empty slot (first byte 0xFF or 0x00, or neither magic, the current
+/// 0x4153 or the old 0x4152 whose ambiguity sits in bits 4..6).
+pub fn decode_aprs(number: u8, r: &[u8; APRS_SIZE]) -> Option<AprsConfig> {
     let magic = u16le(r, 0x3E);
     if r[0] == 0xFF || r[0] == 0x00 || (magic != APRS_MAGIC && magic != APRS_MAGIC - 1) {
         return None;
     }
-    Some(name_decode(&r[0..8]))
+    let flags = r[0x3D];
+    let amb = if magic == APRS_MAGIC {
+        flags >> 5
+    } else {
+        (flags >> 4) & 7
+    };
+    Some(AprsConfig {
+        number,
+        name: name_decode(&r[0..8]),
+        ssid: if r[0x08] <= 15 { r[0x08] } else { 0 },
+        lat: coord_decode(r[0x09], r[0x0A], r[0x0B]),
+        lon: coord_decode(r[0x0C], r[0x0D], r[0x0E]),
+        path1: get_path(r, 0x0F),
+        path2: get_path(r, 0x16),
+        sym_table: latin1(r[0x1D]),
+        sym_code: latin1(r[0x1E]),
+        comment: name_decode(&r[0x1F..0x1F + 23]),
+        tx_hz: freq_at(r, 0x37).unwrap_or(0),
+        baud300: flags & 0x01 != 0,
+        use_fixed: flags & 0x02 != 0,
+        qsy: flags & 0x04 != 0,
+        silent: flags & 0x08 != 0,
+        ambiguity: amb.min(4),
+    })
+}
+
+/// records.js `encodeAprs`: always the current layout (an old 0x4152 record is upgraded). The location, the
+/// paths and the comment are rewritten only when they differ from the record as stored (a record that does not
+/// decode starts from zeros).
+pub fn encode_aprs(a: &AprsConfig, stored: &[u8; APRS_SIZE]) -> [u8; APRS_SIZE] {
+    let mut r = *stored;
+    let was = decode_aprs(a.number, stored);
+    if was.is_none() {
+        r.fill(0);
+    }
+    put_name(&mut r, 8, &a.name);
+    r[0x08] = a.ssid & 0x0F;
+    if was
+        .as_ref()
+        .is_none_or(|w| w.lat != a.lat || w.lon != a.lon)
+    {
+        r[0x09..0x0C].copy_from_slice(&coord_encode(a.lat));
+        r[0x0C..0x0F].copy_from_slice(&coord_encode(a.lon));
+    }
+    if was.as_ref().is_none_or(|w| w.path1 != a.path1) {
+        put_path(&mut r, 0x0F, &a.path1);
+    }
+    if was.as_ref().is_none_or(|w| w.path2 != a.path2) {
+        put_path(&mut r, 0x16, &a.path2);
+    }
+    r[0x1D] = char_byte(&a.sym_table, b'/');
+    r[0x1E] = char_byte(&a.sym_code, b'>');
+    if was.as_ref().is_none_or(|w| w.comment != a.comment) {
+        r[0x1F..0x1F + 24].copy_from_slice(&name_encode(&a.comment, 24));
+    }
+    if a.tx_hz != 0 {
+        r[0x37..0x3B].copy_from_slice(&freq_encode(a.tx_hz));
+    } else {
+        r[0x37..0x3B].fill(0);
+    }
+    r[0x3D] = (a.baud300 as u8)
+        | if a.use_fixed { 2 } else { 0 }
+        | if a.qsy { 4 } else { 0 }
+        | if a.silent { 8 } else { 0 }
+        | ((a.ambiguity & 7) << 5);
+    put16(&mut r, 0x3E, APRS_MAGIC);
+    r
+}
+
+/// model.js `same(have, a, keys)` for an APRS configuration: every key equal, numbers within 0.00005.
+pub fn same_aprs(have: &AprsConfig, a: &AprsConfig) -> bool {
+    let near = |x: f64, y: f64| x == y || (x - y).abs() < 0.00005;
+    have.name == a.name
+        && have.ssid == a.ssid
+        && near(have.lat, a.lat)
+        && near(have.lon, a.lon)
+        && have.path1 == a.path1
+        && have.path2 == a.path2
+        && have.sym_table == a.sym_table
+        && have.sym_code == a.sym_code
+        && have.comment == a.comment
+        && have.tx_hz == a.tx_hz
+        && have.baud300 == a.baud300
+        && have.use_fixed == a.use_fixed
+        && have.qsy == a.qsy
+        && have.silent == a.silent
+        && have.ambiguity == a.ambiguity
 }

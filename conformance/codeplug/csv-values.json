@@ -1,0 +1,628 @@
+{
+ "webapp_commit": "c33a716",
+ "js_number": [
+  {
+   "s": "",
+   "n": 0
+  },
+  {
+   "s": " ",
+   "n": 0
+  },
+  {
+   "s": "\t",
+   "n": 0
+  },
+  {
+   "s": "0",
+   "n": 0
+  },
+  {
+   "s": "-0",
+   "n": "-0"
+  },
+  {
+   "s": "+0",
+   "n": 0
+  },
+  {
+   "s": "00",
+   "n": 0
+  },
+  {
+   "s": "007",
+   "n": 7
+  },
+  {
+   "s": "1",
+   "n": 1
+  },
+  {
+   "s": "-1",
+   "n": -1
+  },
+  {
+   "s": "+1",
+   "n": 1
+  },
+  {
+   "s": " 5 ",
+   "n": 5
+  },
+  {
+   "s": "\t5\n",
+   "n": 5
+  },
+  {
+   "s": " 5 ",
+   "n": 5
+  },
+  {
+   "s": "﻿5",
+   "n": 5
+  },
+  {
+   "s": " 5 ",
+   "n": 5
+  },
+  {
+   "s": "　5",
+   "n": 5
+  },
+  {
+   "s": "5",
+   "n": "NaN"
+  },
+  {
+   "s": "1.5",
+   "n": 1.5
+  },
+  {
+   "s": "1.",
+   "n": 1
+  },
+  {
+   "s": ".5",
+   "n": 0.5
+  },
+  {
+   "s": ".",
+   "n": "NaN"
+  },
+  {
+   "s": "-.5",
+   "n": -0.5
+  },
+  {
+   "s": "+.5",
+   "n": 0.5
+  },
+  {
+   "s": "1e1",
+   "n": 10
+  },
+  {
+   "s": "1E1",
+   "n": 10
+  },
+  {
+   "s": "1e+1",
+   "n": 10
+  },
+  {
+   "s": "1e-1",
+   "n": 0.1
+  },
+  {
+   "s": "1e",
+   "n": "NaN"
+  },
+  {
+   "s": "e1",
+   "n": "NaN"
+  },
+  {
+   "s": "1e1.5",
+   "n": "NaN"
+  },
+  {
+   "s": "1.5e2",
+   "n": 150
+  },
+  {
+   "s": "0x10",
+   "n": 16
+  },
+  {
+   "s": "0X1f",
+   "n": 31
+  },
+  {
+   "s": "0xg",
+   "n": "NaN"
+  },
+  {
+   "s": "0x",
+   "n": "NaN"
+  },
+  {
+   "s": "-0x10",
+   "n": "NaN"
+  },
+  {
+   "s": "+0x10",
+   "n": "NaN"
+  },
+  {
+   "s": "0o17",
+   "n": 15
+  },
+  {
+   "s": "0O8",
+   "n": "NaN"
+  },
+  {
+   "s": "0b101",
+   "n": 5
+  },
+  {
+   "s": "0B2",
+   "n": "NaN"
+  },
+  {
+   "s": "0b",
+   "n": "NaN"
+  },
+  {
+   "s": "Infinity",
+   "n": "Infinity"
+  },
+  {
+   "s": "-Infinity",
+   "n": "-Infinity"
+  },
+  {
+   "s": "+Infinity",
+   "n": "Infinity"
+  },
+  {
+   "s": "infinity",
+   "n": "NaN"
+  },
+  {
+   "s": "inf",
+   "n": "NaN"
+  },
+  {
+   "s": "NaN",
+   "n": "NaN"
+  },
+  {
+   "s": "nan",
+   "n": "NaN"
+  },
+  {
+   "s": "1_000",
+   "n": "NaN"
+  },
+  {
+   "s": "1,5",
+   "n": "NaN"
+  },
+  {
+   "s": "1 5",
+   "n": "NaN"
+  },
+  {
+   "s": "12abc",
+   "n": "NaN"
+  },
+  {
+   "s": "abc",
+   "n": "NaN"
+  },
+  {
+   "s": "0.1",
+   "n": 0.1
+  },
+  {
+   "s": "123456789012345678901234567890",
+   "n": 1.2345678901234568e+29
+  },
+  {
+   "s": "0xFFFFFFFFFFFFFFFFFFFF",
+   "n": 1.2089258196146292e+24
+  },
+  {
+   "s": "1e400",
+   "n": "Infinity"
+  },
+  {
+   "s": "-1e400",
+   "n": "-Infinity"
+  },
+  {
+   "s": "4.9e-324",
+   "n": 5e-324
+  },
+  {
+   "s": "1e-400",
+   "n": 0
+  },
+  {
+   "s": "16777215",
+   "n": 16777215
+  },
+  {
+   "s": "16777216",
+   "n": 16777216
+  },
+  {
+   "s": "3825",
+   "n": 3825
+  },
+  {
+   "s": "3826",
+   "n": 3826
+  },
+  {
+   "s": "-5",
+   "n": -5
+  },
+  {
+   "s": "255",
+   "n": 255
+  },
+  {
+   "s": "256",
+   "n": 256
+  },
+  {
+   "s": "63",
+   "n": 63
+  },
+  {
+   "s": "64",
+   "n": 64
+  },
+  {
+   "s": "127",
+   "n": 127
+  },
+  {
+   "s": "128",
+   "n": 128
+  },
+  {
+   "s": "2.0",
+   "n": 2
+  },
+  {
+   "s": "2.5",
+   "n": 2.5
+  },
+  {
+   "s": "１",
+   "n": "NaN"
+  },
+  {
+   "s": "٣",
+   "n": "NaN"
+  },
+  {
+   "s": "0.30000000000000004",
+   "n": 0.30000000000000004
+  },
+  {
+   "s": "9007199254740993",
+   "n": 9007199254740992
+  }
+ ],
+ "parse": [
+  {
+   "text": "a,b,c\r\n1,2,3\r\n",
+   "rows": [
+    [
+     "a",
+     "b",
+     "c"
+    ],
+    [
+     "1",
+     "2",
+     "3"
+    ]
+   ]
+  },
+  {
+   "text": "﻿a;b\n1;2",
+   "rows": [
+    [
+     "a",
+     "b"
+    ],
+    [
+     "1",
+     "2"
+    ]
+   ]
+  },
+  {
+   "text": "a\tb\n1\t2\n",
+   "rows": [
+    [
+     "a",
+     "b"
+    ],
+    [
+     "1",
+     "2"
+    ]
+   ]
+  },
+  {
+   "text": "\"x,y\";z\n1;2",
+   "rows": [
+    [
+     "x,y",
+     "z"
+    ],
+    [
+     "1",
+     "2"
+    ]
+   ]
+  },
+  {
+   "text": "a,b\n\n\n1,2\n\n",
+   "rows": [
+    [
+     "a",
+     "b"
+    ],
+    [
+     "1",
+     "2"
+    ]
+   ]
+  },
+  {
+   "text": "a\n\"\"\n",
+   "rows": [
+    [
+     "a"
+    ],
+    [
+     ""
+    ]
+   ]
+  },
+  {
+   "text": "a,b\n,\n",
+   "rows": [
+    [
+     "a",
+     "b"
+    ],
+    [
+     "",
+     ""
+    ]
+   ]
+  },
+  {
+   "text": "a,\"b\"\"c\",\"d\ne\"\r\n",
+   "rows": [
+    [
+     "a",
+     "b\"c",
+     "d\ne"
+    ]
+   ]
+  },
+  {
+   "text": "a\"b,c\n",
+   "rows": [
+    [
+     "a\"b",
+     "c"
+    ]
+   ]
+  },
+  {
+   "text": "\"ab\"cd\"e\",f\n",
+   "rows": [
+    [
+     "abcd\"e\"",
+     "f"
+    ]
+   ]
+  },
+  {
+   "text": "\"\"\"\",x\n",
+   "rows": [
+    [
+     "\"",
+     "x"
+    ]
+   ]
+  },
+  {
+   "text": "a,b\r1,2\r",
+   "rows": [
+    [
+     "a",
+     "b"
+    ],
+    [
+     "1",
+     "2"
+    ]
+   ]
+  },
+  {
+   "text": "a,b",
+   "rows": [
+    [
+     "a",
+     "b"
+    ]
+   ]
+  },
+  {
+   "text": "\"unterminated,x\n1,2",
+   "rows": [
+    [
+     "unterminated,x\n1,2"
+    ]
+   ]
+  },
+  {
+   "text": "  ,  \n x , y \n",
+   "rows": [
+    [
+     "  ",
+     "  "
+    ],
+    [
+     " x ",
+     " y "
+    ]
+   ]
+  },
+  {
+   "text": "﻿﻿a,b\n",
+   "rows": [
+    [
+     "﻿a",
+     "b"
+    ]
+   ]
+  },
+  {
+   "text": "",
+   "rows": []
+  },
+  {
+   "text": "\n\n",
+   "rows": []
+  },
+  {
+   "text": ";a,b\n",
+   "rows": [
+    [
+     "",
+     "a,b"
+    ]
+   ]
+  },
+  {
+   "text": "\"a;b\",c;d\n",
+   "rows": [
+    [
+     "a;b",
+     "c;d"
+    ]
+   ]
+  },
+  {
+   "text": "a b,c\n",
+   "rows": [
+    [
+     "a b",
+     "c"
+    ]
+   ]
+  }
+ ],
+ "detect": [
+  {
+   "text": "Number,Name,ID,Call Type,Timeslot",
+   "table": "contacts"
+  },
+  {
+   "text": "Name,Channels",
+   "table": "zones"
+  },
+  {
+   "text": "Name",
+   "table": "aprs"
+  },
+  {
+   "text": "Name,Code",
+   "table": "dtmfContacts"
+  },
+  {
+   "text": "Name,Contacts",
+   "table": "rxLists"
+  },
+  {
+   "text": "Name,RX Frequency",
+   "table": "channels"
+  },
+  {
+   "text": "Name,Type,TG",
+   "table": "contacts"
+  },
+  {
+   "text": "Contact Name;DMR ID",
+   "table": "contacts"
+  },
+  {
+   "text": "Name,Members",
+   "table": "rxLists"
+  },
+  {
+   "text": "Zone,Channel Members",
+   "table": "zones"
+  },
+  {
+   "text": "Foo,Bar",
+   "table": null
+  },
+  {
+   "text": "",
+   "table": null
+  },
+  {
+   "text": "Name,ID,Code",
+   "table": "contacts"
+  },
+  {
+   "text": "name (the label),rx frequency [mhz]",
+   "table": "channels"
+  },
+  {
+   "text": "NAME,rx",
+   "table": "channels"
+  },
+  {
+   "text": "Name,RX,Channels",
+   "table": "channels"
+  },
+  {
+   "text": "Name,Contacts,Channels",
+   "table": "rxLists"
+  },
+  {
+   "text": "#,Name,DTMF",
+   "table": "dtmfContacts"
+  },
+  {
+   "text": "Name,Name,ID",
+   "table": "contacts"
+  },
+  {
+   "text": "Name,SSID,Path 1",
+   "table": "aprs"
+  },
+  {
+   "text": "Channel,RX Freq,Type",
+   "table": "channels"
+  },
+  {
+   "text": "Name\t RX Frequency (MHz) ",
+   "table": "channels"
+  }
+ ]
+}

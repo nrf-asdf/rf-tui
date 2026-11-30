@@ -196,9 +196,10 @@ fn zone_80_and_16_layout_decode() {
     assert_eq!(
         z,
         Zone {
-            slot: 3,
+            slot: Some(3),
             name: "Local".into(),
-            channels: vec![1, 2, 300]
+            channels: vec![1, 2, 300],
+            dangling: Vec::new(),
         }
     );
     // 16-channel record: the list is cut at 16 even with more data after it
@@ -214,9 +215,10 @@ fn zone_80_and_16_layout_decode() {
     assert!(zone_is_80(0x04) && !zone_is_80(0x05));
     // encode: always the 80-channel layout, zeros after the last
     let z = Zone {
-        slot: 0,
+        slot: Some(0),
         name: "Local".into(),
         channels: vec![1, 2, 300],
+        dangling: Vec::new(),
     };
     let e = encode_zone(&z, &[0xFF; ZONE_RECORD]);
     assert_eq!(e.to_vec(), zone_rec(0xB0, "Local", &[1, 2, 300]));
@@ -327,6 +329,7 @@ fn rx_list_count_rules() {
         number: 1,
         name: "RX".into(),
         members: vec![7, 8],
+        dangling: Vec::new(),
     };
     let e = encode_rx_list(&l, &[0xFF; LIST_SIZE]);
     assert_eq!(&e[..4], b"RX\xff\xff");
