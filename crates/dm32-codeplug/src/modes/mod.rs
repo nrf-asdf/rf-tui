@@ -7,6 +7,7 @@ pub mod dstar;
 pub mod m17;
 pub mod nxdn;
 pub mod p25;
+pub mod t3;
 pub mod ysf;
 
 use serde::{Deserialize, Serialize};
@@ -65,6 +66,8 @@ pub enum Params {
         key_id: u16,
         des: bool,
     },
+    /// Kind 1, DMR Tier III: no parameter block (its settings live on the system).
+    T3 {},
     /// Kind 3, trunked P25: the key block is 3 bytes when keyed, 1 otherwise.
     P25t {
         follow_all: bool,
@@ -156,8 +159,16 @@ impl Params {
             Params::NxdnS { .. } => "nxdn_s",
             Params::P25 { .. } => "p25",
             Params::P25t { .. } => "p25t",
+            Params::T3 {} => "t3",
         }
     }
+}
+
+/// A kind's named tag flag bits (JS `module.flags`); 0 = the kind has no such flag.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KindFlags {
+    /// JS `flags.noFallback`: the tag bit that turns the channel's fallback off.
+    pub no_fallback: u8,
 }
 
 /// One kind's module (JS `*Kind`). `encode` of a `Params` variant that is not this kind's is an `Err`, never bytes.
@@ -172,6 +183,15 @@ pub trait KindCodec: Sync {
     fn rx_key_only(&self) -> bool {
         false
     }
+    /// The kind's named tag flag bits (JS `flags`; applied by the tag reader and writer, Task 6).
+    fn flags(&self) -> KindFlags {
+        KindFlags::default()
+    }
+    /// The channel record fields the kind owns, JS names verbatim (JS `recordFields`; e.g. `acceptBadCrc`, applied in
+    /// Task 6).
+    fn record_fields(&self) -> &'static [&'static str] {
+        &[]
+    }
     fn new_params(&self) -> Params;
     fn decode(&self, b: &[u8]) -> Params;
     /// The block bytes, written over `prev` (bytes no field covers are kept).
@@ -179,10 +199,11 @@ pub trait KindCodec: Sync {
     fn validate(&self, ch: &Channel, p: &Params, out: &mut Vec<Problem>);
 }
 
-/// The codec for a kind id, for the kinds ported so far (2 P25, 3 P25T, 4 NXDN, 5 AM, 6 YSF, 7 M17, 8 NXDN scrambler,
+/// The codec for a kind id, for the kinds ported so far (1 T3, 2 P25, 3 P25T, 4 NXDN, 5 AM, 6 YSF, 7 M17, 8 NXDN scrambler,
 /// 9 D-STAR).
 pub fn kind_codec(id: u8) -> Option<&'static dyn KindCodec> {
     match id {
+        1 => Some(&t3::T3),
         2 => Some(&p25::P25),
         3 => Some(&p25::P25Trunk),
         4 => Some(&nxdn::Nxdn),
@@ -212,12 +233,43 @@ pub enum SysFields {
         hold_s: u8,
         roam_dbm: i8,
     },
+    /// Type 1, DMR Tier III: the 39-byte block. Values wider than their field are masked on write as the JS does
+    /// (`model` 2 bits, `color_code` 4, `plan_sep` 3, `power_save` 3).
+    T3 {
+        model: u8,
+        net: u16,
+        category: t3::T3Category,
+        color_code: u8,
+        all_calls: bool,
+        emergency_any: bool,
+        follow_all: bool,
+        learn_system: bool,
+        private_calls: bool,
+        register_talkgroups: bool,
+        accept_als: bool,
+        accept_kill: bool,
+        no_roaming: bool,
+        accept_stun: bool,
+        ip_gateway: bool,
+        fallback_hold: u8,
+        plan_base_hz: u32,
+        plan_first_lcn: u16,
+        plan_sep: u8,
+        plan_tx_low: bool,
+        plan_no_learn: bool,
+        plan_split_hz: u32,
+        leave_dbm: i8,
+        power_save: u8,
+        /// Up to 8 are stored; more are cut on write and reported by `validate`.
+        sites: Vec<u16>,
+    },
 }
 
 impl SysFields {
     pub fn name(&self) -> &'static str {
         match self {
             SysFields::P25 { .. } => "p25",
+            SysFields::T3 { .. } => "t3",
         }
     }
 }
@@ -239,6 +291,8 @@ pub enum EntryFields {
         tdma: bool,
         slots: u8,
     },
+    /// T3 class 0, a control channel: `None` is 0xFF, the system's own colour code.
+    T3Channel { cc: Option<u8> },
 }
 
 impl EntryFields {
@@ -247,6 +301,7 @@ impl EntryFields {
             EntryFields::P25Site { .. } => "p25_site",
             EntryFields::P25Control { .. } => "p25_control",
             EntryFields::P25Plan { .. } => "p25_plan",
+            EntryFields::T3Channel { .. } => "t3_channel",
         }
     }
 }
@@ -301,8 +356,47 @@ pub struct EntryRef {
     pub control: bool,
 }
 
-/// A system type's secret record codec (T3's K and PSN, Task 3). P25 has none.
-pub trait SecretCodec: Sync {}
+/// A system's secret: the 16-byte key K and the 24-bit PSN (0 = none). The bytes are private and `Debug` never shows
+/// them; reading the key takes the explicit `expose_key`. There is no `Display` and no serde impl, on purpose.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Secret {
+    key: [u8; 16],
+    psn: u32,
+}
+
+impl Secret {
+    /// `None` when the PSN does not fit 24 bits (JS `valid`).
+    pub fn new(key: [u8; 16], psn: u32) -> Option<Self> {
+        (psn <= 0xFF_FFFF).then_some(Self { key, psn })
+    }
+
+    pub fn psn(&self) -> u32 {
+        self.psn
+    }
+
+    /// The key bytes. Name the call site: they must not reach output, logs or error text.
+    pub fn expose_key(&self) -> &[u8; 16] {
+        &self.key
+    }
+}
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
+/// A system type's secret record codec (JS `secret`: T3's K and PSN). P25 has none.
+pub trait SecretCodec: Sync {
+    /// `None` when the record is shorter than the key (JS `decode` returns null).
+    fn decode(&self, b: &[u8]) -> Option<Secret>;
+    /// The record bytes over `prev` (JS `encode(k, prev)`).
+    fn encode(&self, s: &Secret, prev: Option<&[u8]>) -> Vec<u8>;
+    /// JS `valid` on the editor's text form: a key as hex text (separators `: - ` and whitespace allowed) and a PSN.
+    fn valid(&self, key_text: &str, psn: i64) -> bool;
+    /// The secret for valid text, else `None`.
+    fn parse(&self, key_text: &str, psn: u32) -> Option<Secret>;
+}
 
 /// One system type's module (JS `p25System` and kin).
 pub trait SystemType: Sync {
@@ -322,9 +416,10 @@ pub trait SystemType: Sync {
     fn validate(&self, f: &SysFields, entries: &[EntryRef], out: &mut Vec<Problem>);
 }
 
-/// The system type for an id (3 P25 trunked; 1 T3 follows in Task 3).
+/// The system type for an id (1 T3, 3 P25 trunked).
 pub fn system_type(id: u8) -> Option<&'static dyn SystemType> {
     match id {
+        1 => Some(&t3::T3System),
         3 => Some(&p25::P25System),
         _ => None,
     }

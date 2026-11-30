@@ -97,8 +97,8 @@ fn replays_every_vector() {
     let (mut n_dec, mut n_re, mut n_enc) = (0, 0, 0);
     for (i, v) in vectors.iter().enumerate() {
         let kind = v["kind"].as_str().unwrap();
-        if kind.starts_with("p25") {
-            continue; // replayed by modes_p25.rs
+        if kind.starts_with("p25") || kind.starts_with("t3") {
+            continue; // replayed by modes_p25.rs / modes_t3.rs
         }
         let op = v["op"].as_str().unwrap();
         let s = side(kind);
@@ -137,8 +137,8 @@ fn replays_every_vector() {
 fn registry_matches_the_web_app() {
     let d = doc();
     for (name, row) in d["registry"].as_object().unwrap() {
-        if name.starts_with("p25") {
-            continue; // modes_p25.rs
+        if name.starts_with("p25") || name == "t3" {
+            continue; // modes_p25.rs / modes_t3.rs
         }
         let id = row["id"].as_u64().unwrap() as u8;
         let c = kind_codec(id).unwrap_or_else(|| panic!("no codec for {name}"));
@@ -161,7 +161,7 @@ fn registry_matches_the_web_app() {
         );
     }
     // kinds not ported here have no codec yet
-    for id in [0u8, 1, 10, 255] {
+    for id in [0u8, 10, 255] {
         assert!(kind_codec(id).is_none(), "{id}");
     }
 }

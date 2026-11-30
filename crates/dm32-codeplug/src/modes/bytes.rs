@@ -35,6 +35,10 @@ pub fn s8(b: &[u8], o: usize) -> i8 {
     u8(b, o) as i8
 }
 
+pub fn put32(b: &mut [u8], o: usize, v: u32) {
+    b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+}
+
 pub fn put16(b: &mut [u8], o: usize, v: u16) {
     b[o..o + 2].copy_from_slice(&v.to_le_bytes());
 }

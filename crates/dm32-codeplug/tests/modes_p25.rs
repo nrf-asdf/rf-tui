@@ -205,7 +205,7 @@ fn registry_matches_the_web_app() {
         .map(|c| (u64::from(c.cls), c.name.to_string(), c.group, c.control))
         .collect();
     assert_eq!(got, want);
-    assert!(system_type(1).is_none() && system_type(0).is_none() && system_type(4).is_none());
+    assert!(system_type(2).is_none() && system_type(0).is_none() && system_type(4).is_none());
 }
 
 #[test]
@@ -480,6 +480,7 @@ fn system_wildcards_and_entry_edges_by_hand() {
             roam_dbm,
             ..
         } => (wacn, sysid, cc_nac, roam_dbm),
+        SysFields::T3 { .. } => unreachable!(),
     };
     let mut b = vec![0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7E, 0x8F, 0, 0, 0x80];
     assert_eq!(sys(&b), (None, None, None, -128));

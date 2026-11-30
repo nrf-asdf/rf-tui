@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use super::bytes::{grow, put16, s8, u8, u16, u24, u32};
 use super::{
-    EntryClass, EntryCodec, EntryFields, EntryRef, FieldsMismatch, KindCodec, Params,
+    EntryClass, EntryCodec, EntryFields, EntryRef, FieldsMismatch, KindCodec, KindFlags, Params,
     ParamsMismatch, Problem, SecretCodec, SysFields, SystemType,
 };
 use crate::records::Channel;
@@ -65,6 +65,9 @@ impl KindCodec for P25 {
     }
     fn default_tx(&self) -> bool {
         true
+    }
+    fn record_fields(&self) -> &'static [&'static str] {
+        &["contact", "rxList", "dmrId", "dmo"]
     }
     fn new_params(&self) -> Params {
         Params::P25 {
@@ -145,6 +148,12 @@ impl KindCodec for P25Trunk {
     }
     fn rx_key_only(&self) -> bool {
         true
+    }
+    fn flags(&self) -> KindFlags {
+        KindFlags { no_fallback: 0x10 }
+    }
+    fn record_fields(&self) -> &'static [&'static str] {
+        &["contact", "rxList"]
     }
     fn new_params(&self) -> Params {
         Params::P25t {
@@ -401,7 +410,13 @@ impl SystemType for P25System {
             no_reg,
             hold_s,
             roam_dbm,
-        } = f;
+        } = f
+        else {
+            return Err(FieldsMismatch {
+                owner: "system type 3".to_string(),
+                got: f.name(),
+            });
+        };
         let mut v = grow(prev, 10);
         put24(&mut v, 0, wacn.map_or(WACN_ANY, |w| w & 0xF_FFFF));
         put16(&mut v, 3, sysid.map_or(SYSID_ANY, |s| s & 0x0FFF));

@@ -85,6 +85,9 @@ impl KindCodec for Nxdn {
     fn default_tx(&self) -> bool {
         true
     }
+    fn record_fields(&self) -> &'static [&'static str] {
+        &["contact", "dmrId"]
+    }
     fn new_params(&self) -> Params {
         Params::Nxdn {
             rate9600: true,
@@ -145,6 +148,9 @@ impl KindCodec for NxdnScrambler {
     }
     fn default_tx(&self) -> bool {
         true
+    }
+    fn record_fields(&self) -> &'static [&'static str] {
+        &["contact", "dmrId"]
     }
     fn new_params(&self) -> Params {
         Params::NxdnS {

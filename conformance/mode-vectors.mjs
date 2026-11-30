@@ -61,13 +61,16 @@ export async function writeModeVectors(load, outDir, commit) {
 	const ysf = (await load("codeplug/mode_ysf.js")).ysfKind;
 	const { nxdnKind, nxdnScramblerKind } = await load("codeplug/mode_nxdn.js");
 	const { p25Kind, p25TrunkKind, p25System } = await load("codeplug/mode_p25.js");
+	const { t3Kind, t3System, netMax, siteMax } = await load("codeplug/mode_t3.js");
 	const { KINDS, SYSTEM_TYPES } = await load("codeplug/modes.js");
 	// the registry rows the Rust KindCodec must agree with
 	const registry = Object.fromEntries(
-		[["am", am], ["m17", m17], ["dstar", dstar], ["ysf", ysf], ["nxdn", nxdnKind], ["nxdn_s", nxdnScramblerKind], ["p25", p25Kind], ["p25t", p25TrunkKind]].map(([name, m]) => {
+		[["am", am], ["m17", m17], ["dstar", dstar], ["ysf", ysf], ["nxdn", nxdnKind], ["nxdn_s", nxdnScramblerKind], ["p25", p25Kind], ["p25t", p25TrunkKind], ["t3", t3Kind]].map(([name, m]) => {
 			const row = KINDS.find((k) => k.module === m);
 			return [name, {
 				id: row.id, own_freqs: m.ownFreqs, default_tx: m.defaultTx, rx_key_only: !!m.rxKeyOnly,
+				// the record fields the kind owns (JS names verbatim) and its no-fallback tag flag bit (0 = none)
+				record_fields: m.recordFields, no_fallback: m.flags?.noFallback ?? 0,
 				// kind 2's JS newParams omits des (absent = false); the Rust variant always has it
 				new_params: mapKeys({ ...(name === "p25" ? { des: false } : {}), ...m.newParams() }, snake),
 				new_params_encoded_hex: hex(m.encode(m.newParams())),
@@ -85,6 +88,14 @@ export async function writeModeVectors(load, outDir, commit) {
 			secret: p25System.secret != null, owned_keys: p25System.ownedKeys(1),
 			classes: p25System.classes.map((c) => ({ cls: c.cls, name: c.name, group: !!c.group, control: !!c.control })),
 		},
+	};
+	const t3Row = SYSTEM_TYPES.find((t) => t.module === t3System);
+	system_registry.t3 = {
+		id: t3Row.id, id_len: t3System.idLen, default_tx: t3System.defaultTx,
+		new_fields: mapKeys(t3System.newFields(), snake),
+		new_fields_encoded_hex: hex(t3System.encode(t3System.newFields())),
+		secret: t3System.secret != null, owned_keys: t3System.ownedKeys(1),
+		classes: t3System.classes.map((c) => ({ cls: c.cls, name: c.name, group: !!c.group, control: !!c.control })),
 	};
 
 	const vectors = [];
@@ -179,7 +190,11 @@ export async function writeModeVectors(load, outDir, commit) {
 
 
 	// --- P25 conventional (kind 2): the NAC rules, DES/AES bits. des is only present in the JS decode when set; the vectors always carry it ---
-	const withDes = (d) => ({ ...d, des: !!d.des });
+	const withDes = (d) => {
+		// the coercion below is only faithful if the JS never emits des: false
+		if (!(d.des === undefined || d.des === true)) throw new Error(`mode_p25.js decode gave des=${d.des}`);
+		return { ...d, des: !!d.des };
+	};
 	const p25dec = (b) => withDes(p25Kind.decode(b));
 	const nacs = [0x293, 0, 1, 0x7FF, 0xF7E, 0xF7F, 0xFFF, 0x1293];
 	const p25P = [];
@@ -258,6 +273,77 @@ export async function writeModeVectors(load, outDir, commit) {
 	for (const off of [0x7FFFFFFF, -0x80000000, -1, 0]) planBlocks.push(plan(1, 2, off));
 	planBlocks.push(plan(1, 2, 5).subarray(0, 17), plan(1, 2, 5).subarray(0, 16), plan(1, 2, 5).subarray(0, 18));
 	mod("p25_plan", cls(2), (e, body) => cls(2).encode(e, body), (b) => cls(2).decode(b), blocks([17, 18, 19, 20], planBlocks), planP, [0, 10, 18, 20]);
+
+	// --- Tier III kind (1): no parameter block, encode is `prev ?? []` ---
+	mod("t3", t3Kind, (p, prev) => t3Kind.encode(p, prev), (b) => t3Kind.decode(b), blocks([], []), [{}], [0, 5]);
+
+	// --- Tier III system (type 1): the 39-byte block. Every key below is invented (fake) ---
+	const t3Base = { ...mapKeys(t3System.newFields(), snake) };
+	const t3Bool = ["all_calls", "emergency_any", "follow_all", "learn_system", "private_calls", "register_talkgroups", "accept_als", "accept_kill", "no_roaming", "accept_stun", "ip_gateway"];
+	const t3P = [];
+	const t3 = (o) => t3P.push({ ...t3Base, ...o });
+	t3({});
+	for (const model of [0, 1, 2, 3, 4, 5, 255]) for (const net of [0, 1, 511, 512, 65535]) t3({ model, net });
+	for (const category of ["a", "b"]) for (const color_code of [0, 1, 15, 16, 31, 255]) t3({ category, color_code });
+	for (const k of t3Bool) t3({ [k]: true }), t3({ [k]: false });
+	t3(Object.fromEntries(t3Bool.map((k) => [k, true])));
+	t3(Object.fromEntries(t3Bool.map((k) => [k, false])));
+	for (const fallback_hold of [0, 1, 255]) t3({ fallback_hold });
+	for (const plan_base_hz of [0, 1, 851012500, 4294967295]) for (const plan_split_hz of [0, 45000000, 4294967295]) t3({ plan_base_hz, plan_split_hz });
+	for (const plan_first_lcn of [0, 1, 4094, 65535]) t3({ plan_first_lcn });
+	for (const plan_sep of [0, 1, 2, 3, 4, 7, 8, 9, 15, 255]) t3({ plan_sep });
+	for (const plan_tx_low of [false, true]) for (const plan_no_learn of [false, true]) t3({ plan_tx_low, plan_no_learn });
+	for (const leave_dbm of [-128, -127, -1, 0, 1, 127]) t3({ leave_dbm });
+	for (const power_save of [0, 1, 6, 7, 8, 9, 15, 255]) t3({ power_save });
+	for (const n of [0, 1, 2, 7, 8, 9, 12]) t3({ sites: Array.from({ length: n }, (_, i) => 0x100 + 0x11 * i) });
+	t3({ sites: [0, 65535, 1, 4095, 4096] });
+	t3({ model: 3, net: 3, category: "b", color_code: 7, private_calls: false, accept_als: true, plan_base_hz: 450000000, plan_first_lcn: 1, plan_sep: 5, plan_tx_low: true, leave_dbm: -100, power_save: 3, sites: [1, 2, 3], fallback_hold: 30 });
+	const t3b = (len, f) => Uint8Array.from({ length: len }, (_, i) => f(i));
+	const t3Blocks = [];
+	for (const cat of [0, 1, 2, 3, 0xFF]) t3Blocks.push(t3b(39, (i) => (i === 3 ? cat : 0x11 + i)));
+	for (const n of [0, 1, 7, 8, 9, 16, 255]) t3Blocks.push(t3b(39, (i) => (i === 22 ? n : 0x40 + i)));
+	for (const n of [3, 8]) t3Blocks.push(t3b(30, (i) => (i === 22 ? n : 0x40 + i)), t3b(24, (i) => (i === 22 ? n : 0x40 + i)));
+	for (const ps of [0, 7, 8, 255]) t3Blocks.push(t3b(39, (i) => (i === 21 ? ps : 0)));
+	for (const [lo, hi] of [[0x00, 0x00], [0xFF, 0xFF], [0xFD, 0x0F], [0x02, 0x00], [0x01, 0x80], [0x00, 0x10], [0x00, 0x08], [0x7E, 0x17]]) t3Blocks.push(t3b(39, (i) => (i === 5 ? lo : i === 6 ? hi : 0)));
+	for (const b0 of [0, 1, 2, 3, 4, 0xFC, 0xFF]) for (const b15 of [0, 1, 2, 3, 4, 0xFC, 0xFF]) t3Blocks.push(t3b(39, (i) => (i === 0 ? b0 : i === 15 ? b15 : 0)));
+	for (const b of [0, 1, 7, 8, 9, 0xFF, 0x80]) t3Blocks.push(t3b(39, (i) => (i === 14 || i === 4 ? b : i === 20 ? b ^ 0x80 : 0)));
+	mod("t3_system", t3System, (p, prev) => t3System.encode(p, prev), (b) => t3System.decode(b), blocks([22, 23, 24, 38, 39, 40, 41, 50], t3Blocks), t3P, [0, 22, 38, 39, 46]);
+
+	// netMax / siteMax and the identity text, per model
+	for (const model of [0, 1, 2, 3, 4, 5, 255]) {
+		const f = { ...t3System.newFields(), model, net: 3 };
+		vectors.push({ kind: "t3_identity", op: "identity", input_hex: null, prev_hex: null, decoded: { model, net_max: netMax(model), site_max: siteMax(model), text_a: t3System.identity({ ...f, category: "a" }), text_b: t3System.identity({ ...f, category: "b" }) }, encoded_hex: null });
+	}
+
+	// --- Tier III entry class 0: the control channel's colour code ---
+	const t3c0 = t3System.classes.find((c) => c.cls === 0);
+	const t3cP = [null, 0, 1, 5, 15, 16, 17, 31, 254, 255].map((cc) => ({ cc }));
+	mod("t3_channel", t3c0, (e, body) => t3c0.encode(e, body), (b) => t3c0.decode(b),
+		blocks([10, 11, 12], [t3b(11, (i) => (i === 10 ? 0xFF : i)), t3b(11, (i) => (i === 10 ? 0xF3 : i)), t3b(11, (i) => (i === 10 ? 0x10 : i)), t3b(10, () => 0xFF), t3b(12, () => 0xFF)]), t3cP, [0, 5, 11, 14]);
+
+	// --- Tier III secret (key 0x0300 + n): fake keys only (K = A5 5A pattern, PSN 0x123456) ---
+	const fakeK = (seed) => Uint8Array.from({ length: 16 }, (_, i) => (i % 2 === 0 ? 0xA5 : 0x5A) ^ seed);
+	const sec = t3System.secret;
+	const secOut = (op, o) => vectors.push({ kind: "t3_secret", op, input_hex: null, prev_hex: null, decoded: null, encoded_hex: null, ...o });
+	const withPsn = (k, psn, tail = []) => Uint8Array.from([...k, (psn >> 16) & 255, (psn >> 8) & 255, psn & 255, ...tail]);
+	const secIn = [];
+	for (let n = 0; n <= 24; n++) secIn.push(Uint8Array.from({ length: n }, (_, i) => (i % 2 === 0 ? 0xA5 : 0x5A)));
+	secIn.push(withPsn(fakeK(0), 0x123456), withPsn(fakeK(0), 0), withPsn(fakeK(0), 0xFFFFFF), withPsn(fakeK(0), 1), withPsn(fakeK(0), 0x123456, [0xEE, 0xEE]), fakeK(0), withPsn(fakeK(0), 0x123456).subarray(0, 18));
+	for (const b of secIn) {
+		const d = sec.decode(b);
+		secOut("decode", { input_hex: hex(b), decoded: d });
+	}
+	const keyTexts = [hex(fakeK(0)), hex(fakeK(0)).toLowerCase(), [...hex(fakeK(0))].map((c, i) => (i && i % 2 === 0 ? ":" + c : c)).join(""), hex(fakeK(1)).match(/../g).join("-"), hex(fakeK(2)).match(/../g).join(" ")];
+	for (const key of keyTexts) for (const psn of [0, 1, 0x123456, 0xFFFFFF]) for (const prev of [...prevs(0), ...prevs(16), ...prevs(19)]) {
+		secOut("encode", { prev_hex: hex(prev), decoded: { key, psn }, encoded_hex: hex(sec.encode({ key, psn }, prev)) });
+	}
+	const validCases = [
+		...keyTexts.map((key) => ({ key, psn: 0 })),
+		{ key: hex(fakeK(0)).slice(2), psn: 0 }, { key: hex(fakeK(0)) + "00", psn: 0 }, { key: "", psn: 0 }, { key: "zz".repeat(16), psn: 0 },
+		{ key: hex(fakeK(0)), psn: 0xFFFFFF }, { key: hex(fakeK(0)), psn: 0x1000000 }, { key: hex(fakeK(0)), psn: -1 }, { key: hex(fakeK(0)), psn: 1.5 },
+		{ key: hex(fakeK(0)).slice(0, 30) + " ", psn: 5 }, { key: " " + hex(fakeK(0)) + "\n", psn: 5 },
+	];
+	for (const c of validCases) secOut("valid", { decoded: c, valid: sec.valid(c) });
 
 	const doc = { webapp_commit: commit, seed: SEED, registry, system_registry, count: vectors.length };
 	mkdirSync(outDir, { recursive: true });
