@@ -193,17 +193,26 @@ pub fn failure_message_for(
     )
 }
 
-/// The refusal line for an existing `out` or `out.partial`. A leftover `.partial` is an earlier run that did not
-/// finish, so it is called incomplete and the user is told what to do.
-pub fn exists_message(p: &Path) -> String {
-    if p.extension().is_some_and(|e| e == "partial") {
+/// The refusal line for an existing `out` or `out.partial`. What a leftover `.partial` means depends on the
+/// command: `import-csv` and `export-csv` never keep a complete one (`may_be_complete` false: it is incomplete,
+/// delete it), but `read` and `dump` keep a complete one after a sync or commit failure (`may_be_complete` true: the
+/// earlier run's message says which, and deleting it could destroy the only full copy).
+pub fn exists_message(p: &Path, may_be_complete: bool) -> String {
+    if !p.extension().is_some_and(|e| e == "partial") {
+        return format!("refusing to overwrite {}", p.display());
+    }
+    if may_be_complete {
+        format!(
+            "refusing to overwrite {0}: {0} exists from an earlier run. If that run said the complete image was \
+             kept there, rename it to keep it; otherwise it is incomplete \u{2014} delete it. Nothing was written.",
+            p.display()
+        )
+    } else {
         format!(
             "refusing to overwrite {0}: {0} exists \u{2014} an earlier run may have been interrupted; it is \
              incomplete. Delete it and run again.",
             p.display()
         )
-    } else {
-        format!("refusing to overwrite {}", p.display())
     }
 }
 

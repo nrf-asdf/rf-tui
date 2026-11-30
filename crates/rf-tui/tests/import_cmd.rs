@@ -475,7 +475,10 @@ fn the_raw_corpus_round_trip_reports_exactly_what_the_csv_cannot_carry() {
     ] {
         assert!(o.lines().any(|l| l == line), "missing {line:?} in\n{o}");
     }
-    assert!(e.contains("1 import problems (0 rows skipped)"), "{e}");
+    assert!(
+        e.contains("1 import problem (0 rows skipped), 0 unknown columns"),
+        "{e}"
+    );
     // nothing removed, no channel lost; the unknown-mode channel comes back plain
     let before = decode(&Image::from_bytes(CORPUS));
     let after = decode(&Image::from_bytes(&std::fs::read(&out).unwrap()));
@@ -507,7 +510,7 @@ fn import_problems_write_by_default_and_refuse_with_strict() {
     ]);
     assert_eq!(c, 0);
     assert!(
-        e.contains("1 import problems (0 rows skipped) \u{2014} see above"),
+        e.contains("1 import problem (0 rows skipped), 0 unknown columns \u{2014} see above"),
         "{e}"
     );
     assert!(out.exists());
@@ -543,7 +546,10 @@ fn import_problems_write_by_default_and_refuse_with_strict() {
         "--strict",
     ]);
     assert_eq!(c, 0, "{e}");
-    assert!(e.contains("0 import problems (0 rows skipped)"), "{e}");
+    assert!(
+        e.contains("0 import problems (0 rows skipped), 0 unknown columns"),
+        "{e}"
+    );
 }
 
 #[test]
@@ -570,4 +576,101 @@ fn a_flash_dump_base_says_the_output_is_the_window() {
         "{e}"
     );
     assert_eq!(std::fs::metadata(&out).unwrap().len(), 0x12_0000);
+}
+
+#[test]
+fn strict_also_refuses_unknown_columns() {
+    let d = scratch("unk");
+    let clean = file(&d, "clean.bin", &clean_corpus());
+    let csv = export(&clean);
+    let text = std::fs::read_to_string(csv.join("zones.csv")).unwrap();
+    let mut lines = text.lines();
+    let mut body = format!("{},Foo\n", lines.next().unwrap());
+    for l in lines {
+        body.push_str(&format!("{l},x\n"));
+    }
+    let only = d.join("only");
+    std::fs::create_dir_all(&only).unwrap();
+    std::fs::write(only.join("zones.csv"), body).unwrap();
+    let out = d.join("o.bin");
+    let (c, o, e) = run(&[
+        "codeplug",
+        "import-csv",
+        "--file",
+        s(&clean),
+        "--csv",
+        s(&only),
+        "--out",
+        s(&out),
+    ]);
+    assert_eq!(c, 0, "{o}\n{e}");
+    assert!(
+        e.contains("0 import problems (0 rows skipped), 1 unknown column \u{2014} see above"),
+        "{e}"
+    );
+    let out2 = d.join("o2.bin");
+    let (c, _, e) = run(&[
+        "codeplug",
+        "import-csv",
+        "--file",
+        s(&clean),
+        "--csv",
+        s(&only),
+        "--out",
+        s(&out2),
+        "--strict",
+    ]);
+    assert_eq!(c, 3, "{e}");
+    assert!(
+        e.contains("--strict") && e.contains("1 unknown column"),
+        "{e}"
+    );
+    assert!(!out2.exists() && !PathBuf::from(format!("{}.partial", out2.display())).exists());
+}
+
+#[test]
+fn an_eeprom_base_says_what_the_output_is() {
+    let d = scratch("eeprom");
+    let img = file(&d, "eeprom.bin", &clean_corpus()[..0x1_0000]);
+    let csv = export(&img);
+    let out = d.join("o.bin");
+    let (c, _, e) = run(&[
+        "codeplug",
+        "import-csv",
+        "--file",
+        s(&img),
+        "--csv",
+        s(&csv),
+        "--out",
+        s(&out),
+    ]);
+    assert_eq!(c, 0, "{e}");
+    assert!(
+        e.contains("64 KiB EEPROM base: the output is a 0x120000-byte image"),
+        "{e}"
+    );
+    assert_eq!(std::fs::metadata(&out).unwrap().len(), 0x12_0000);
+}
+
+#[test]
+fn export_csv_leftover_partial_says_delete_it() {
+    // import/export leftovers are always incomplete
+    let d = scratch("expart");
+    let img = file(&d, "in.bin", CORPUS);
+    let dir = scratch("expart2");
+    file(&dir, "zones.csv.partial", b"x");
+    let (c, _, e) = run(&[
+        "codeplug",
+        "export-csv",
+        "--file",
+        s(&img),
+        "--out",
+        s(&dir),
+    ]);
+    assert_eq!(c, 3);
+    assert!(
+        e.contains("incomplete") && e.contains("Delete it and run again"),
+        "{e}"
+    );
+    assert!(!e.contains("rename it"), "{e}");
 }

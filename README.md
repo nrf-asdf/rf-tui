@@ -129,11 +129,13 @@ Codeplug access (exit codes: see the table above).
 
   Import problems (a cell that is not a value, a name that matches no record) do not block, as in the
   web app: the row is skipped or the cell left alone, the image is written and the exit code is 0. A
-  one-line summary always goes to stderr (`N import problems (K rows skipped) -- see above`). With
-  `--strict` any import problem refuses instead: exit 3, nothing written.
+  one-line summary always goes to stderr (`N import problems (K rows skipped), M unknown columns -- see
+  above`). With `--strict` any import problem, or any column the editor does not use, refuses instead: exit 3, nothing written.
   A base `--file` that is a 16 MiB flash dump or a 64 KiB EEPROM dump still yields a 0x120000-byte
-  codeplug image (a note on stderr says so). A leftover `OUT.partial` is reported as an interrupted,
-  incomplete earlier run to delete; `export-csv`, `read` and `dump` say the same.
+  codeplug image (a note on stderr says so). A leftover `OUT.partial` from `import-csv` or `export-csv`
+  is always incomplete (they never keep a complete one) and the message says to delete it. `read` and
+  `dump` can keep a complete `.partial`, so their message says to rename it if the earlier run said it
+  kept the complete image there, and otherwise to delete it.
 
   Examples:
 

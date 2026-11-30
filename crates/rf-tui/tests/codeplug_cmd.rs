@@ -113,6 +113,35 @@ fn read_refuses_existing_out() {
 }
 
 #[test]
+fn read_leftover_partial_may_be_complete_so_it_says_rename_or_delete() {
+    let f = scratch("readpart").join("cp.bin");
+    std::fs::write(partial(&f), b"old").unwrap();
+    let (code, _, err) = read(SimConfig::firmware_dm32(), &f);
+    assert_eq!(code, 3);
+    assert!(
+        err.contains("exists from an earlier run")
+            && err.contains("rename it to keep it")
+            && err.contains("otherwise it is incomplete")
+            && err.contains("Nothing was written"),
+        "{err}"
+    );
+    assert!(!err.contains("Delete it and run again"), "{err}");
+    assert_eq!(std::fs::read(partial(&f)).unwrap(), b"old");
+    assert!(!f.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn read_counts_a_dangling_symlink_as_existing() {
+    let d = scratch("readlink");
+    let f = d.join("cp.bin");
+    std::os::unix::fs::symlink(d.join("nowhere"), &f).unwrap();
+    let (code, _, err) = read(SimConfig::firmware_dm32(), &f);
+    assert_eq!(code, 3);
+    assert!(err.contains("refusing to overwrite"), "{err}");
+}
+
+#[test]
 fn read_interrupted_saves_nothing() {
     let f = scratch("readint").join("cp.bin");
     let mut cfg = SimConfig::firmware_dm32().with_codeplug(CORPUS);

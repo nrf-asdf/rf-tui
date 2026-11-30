@@ -75,7 +75,7 @@ pub struct ImportArgs {
     pub out: PathBuf,
     #[arg(long)]
     pub json: bool,
-    /// Refuse (exit 3, write nothing) if any import problem was reported. Without it, as in the web app, rows with
+    /// Refuse (exit 3, write nothing) if any import problem was reported or any column was ignored. Without it, as in the web app, rows with
     /// problems are skipped or partly taken, the image is written and the exit code is 0.
     #[arg(long)]
     pub strict: bool,
@@ -272,8 +272,8 @@ pub fn run_read_with(
 ) -> i32 {
     let partial = partial_path(out_path);
     for p in [out_path, partial.as_path()] {
-        if p.exists() {
-            let _ = writeln!(err, "{}", exists_message(p));
+        if p.symlink_metadata().is_ok() {
+            let _ = writeln!(err, "{}", exists_message(p, true));
             return EXIT_FAIL;
         }
     }
@@ -703,7 +703,7 @@ pub fn run_export_csv_with(
         let p = dir.join(n);
         for q in [p.clone(), partial_path(&p)] {
             if q.symlink_metadata().is_ok() {
-                let _ = writeln!(err, "{}", exists_message(&q));
+                let _ = writeln!(err, "{}", exists_message(&q, false));
                 return EXIT_FAIL;
             }
         }
@@ -957,10 +957,10 @@ fn collect_csv(paths: &[PathBuf]) -> Result<Vec<(String, String)>, String> {
         .collect()
 }
 
-#[allow(clippy::too_many_arguments)]
 /// `codeplug import-csv`: imports the CSVs into the base image's **live** model, validates that same model, and
 /// only if it has no error-level problem writes the full image (keys included) through the safe writer. Display
 /// output carries no key bytes.
+#[allow(clippy::too_many_arguments)]
 pub fn run_import_csv_with(
     base: &Path,
     csv: &[PathBuf],
@@ -974,7 +974,7 @@ pub fn run_import_csv_with(
     let partial = partial_path(out_path);
     for p in [out_path, partial.as_path()] {
         if p.symlink_metadata().is_ok() {
-            let _ = writeln!(err, "{}", exists_message(p));
+            let _ = writeln!(err, "{}", exists_message(p, false));
             return EXIT_FAIL;
         }
     }
@@ -1098,11 +1098,17 @@ pub fn run_import_csv_with(
         );
     }
 
+    let n_unknown: usize = all.results.iter().map(|r| r.result.unknown.len()).sum();
+    let plural =
+        |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
     let _ = writeln!(
         err,
-        "{n_problems} import problems ({n_skipped} rows skipped) \u{2014} see above"
+        "{} ({}), {} \u{2014} see above",
+        plural(n_problems, "import problem", "import problems"),
+        plural(n_skipped, "row skipped", "rows skipped"),
+        plural(n_unknown, "unknown column", "unknown columns"),
     );
-    if strict && n_problems > 0 {
+    if strict && (n_problems > 0 || n_unknown > 0) {
         if json {
             report["status"] = "refused".into();
             report["reason"] = "strict_import_problems".into();
@@ -1114,7 +1120,9 @@ pub fn run_import_csv_with(
         }
         let _ = writeln!(
             err,
-            "refusing to write (--strict): {n_problems} import problems; nothing was written"
+            "refusing to write (--strict): {} and {}; nothing was written",
+            plural(n_problems, "import problem", "import problems"),
+            plural(n_unknown, "unknown column", "unknown columns"),
         );
         return EXIT_FAIL;
     }
