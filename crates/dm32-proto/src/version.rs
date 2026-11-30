@@ -18,6 +18,8 @@ pub enum ParseError {
     Status(u8),
     #[error("reply is too short or malformed")]
     Short,
+    #[error("reply carries more bytes than requested")]
+    Long,
     #[error("reply text is not ASCII")]
     NotAscii,
 }

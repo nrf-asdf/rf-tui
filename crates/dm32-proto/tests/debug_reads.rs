@@ -109,6 +109,20 @@ fn read_mem_wrong_length_is_short() {
 }
 
 #[test]
+fn read_mem_long_reply_is_long() {
+    let mut t = ScriptedTransport::new();
+    t.realtime();
+    t.on(
+        &mem_req(0x41, 0x0300_0000, 2),
+        &mem_reply(0x41, 0x0300_0000, &[1, 2, 3]),
+    );
+    let e = DebugLink::new(&mut t, T)
+        .read_mem(0x0300_0000, 2)
+        .unwrap_err();
+    assert!(matches!(e, ReadError::Parse(ParseError::Long)));
+}
+
+#[test]
 fn read_mem_range_splits_1000() {
     let mut t = ScriptedTransport::new();
     t.realtime();
@@ -189,5 +203,94 @@ fn storage_unavailable_maps_status() {
             cmd: 0x0F,
             status: Status::Unavailable
         })
+    ));
+}
+
+#[test]
+fn read_mem_range_past_4g_writes_nothing() {
+    let mut t = ScriptedTransport::new();
+    t.realtime();
+    let e = DebugLink::new(&mut t, T)
+        .read_mem_range(0xFFFF_FF00, 0x200)
+        .unwrap_err();
+    assert!(matches!(
+        e,
+        ReadError::OutOfRange {
+            addr: 0xFFFF_FF00,
+            len: 0x200
+        }
+    ));
+    assert_eq!(
+        e.to_string(),
+        "range 0xFFFFFF00+0x200 runs past the 32-bit address space"
+    );
+    assert!(t.written().is_empty());
+}
+
+#[test]
+fn read_mem_range_ends_exactly_at_4g() {
+    let mut t = ScriptedTransport::new();
+    t.realtime();
+    t.on(
+        &mem_req(0x41, 0xFFFF_FFFC, 4),
+        &mem_reply(0x41, 0xFFFF_FFFC, &[1, 2, 3, 4]),
+    );
+    let d = DebugLink::new(&mut t, T)
+        .read_mem_range(0xFFFF_FFFC, 4)
+        .unwrap();
+    assert_eq!(d, [1, 2, 3, 4]);
+}
+
+#[test]
+fn read_mem_range_zero_len_no_traffic() {
+    let mut t = ScriptedTransport::new();
+    t.realtime();
+    assert_eq!(
+        DebugLink::new(&mut t, T)
+            .read_mem_range(0x0300_0000, 0)
+            .unwrap(),
+        Vec::<u8>::new()
+    );
+    assert!(t.written().is_empty());
+}
+
+#[test]
+fn bad_length_rejected_locally() {
+    let mut t = ScriptedTransport::new();
+    t.realtime();
+    let mut link = DebugLink::new(&mut t, T);
+    for len in [0u16, 1001] {
+        assert!(matches!(
+            link.read_mem(0x0300_0000, len),
+            Err(ReadError::BadLength { .. })
+        ));
+        assert!(matches!(
+            link.storage_read(0x0071_1000, len),
+            Err(ReadError::BadLength { .. })
+        ));
+    }
+    assert!(t.written().is_empty());
+}
+
+#[test]
+fn storage_read_echo_mismatch() {
+    let mut t = ScriptedTransport::new();
+    t.realtime();
+    let mut p = vec![1];
+    p.extend_from_slice(&0x0071_1000u32.to_le_bytes());
+    p.extend_from_slice(&2u16.to_le_bytes());
+    let mut body = vec![0];
+    body.extend_from_slice(&0x0071_1004u32.to_le_bytes());
+    body.extend_from_slice(&[7, 8]);
+    t.on(&encode(0x0F, 0x41, &p).unwrap(), &reply(0x8F, 0x41, &body));
+    let e = DebugLink::new(&mut t, T)
+        .storage_read(0x0071_1000, 2)
+        .unwrap_err();
+    assert!(matches!(
+        e,
+        ReadError::Mismatch {
+            want: 0x0071_1000,
+            got: 0x0071_1004
+        }
     ));
 }

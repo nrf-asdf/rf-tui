@@ -1,21 +1,12 @@
 #![cfg(feature = "test-util")]
-use dm32_proto::crc::crc16_ccitt_false;
+mod common;
+use common::reply;
 use dm32_proto::debuglink::{Status, encode};
 use dm32_proto::session::{DebugLink, LinkError};
 use dm32_proto::testutil::ScriptedTransport;
 use std::time::{Duration, Instant};
 
 const T: Duration = Duration::from_millis(100);
-
-/// Frame a reply (`encode` only builds requests, capped at 64 payload bytes).
-fn reply(cmd: u8, seq: u8, payload: &[u8]) -> Vec<u8> {
-    let mut v = vec![0xA5, 0x5A, cmd, seq];
-    v.extend_from_slice(&(payload.len() as u16).to_le_bytes());
-    v.extend_from_slice(payload);
-    let crc = crc16_ccitt_false(&v[2..]);
-    v.extend_from_slice(&crc.to_le_bytes());
-    v
-}
 
 fn req(cmd: u8, seq: u8) -> Vec<u8> {
     encode(cmd, seq, &[]).unwrap()

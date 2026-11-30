@@ -1,6 +1,6 @@
 //! STORAGE INFO / READ (debuglink.md 3.13). CLAIM is deliberately not implemented.
 
-use crate::memory::{ReadError, request_payload, split_reply};
+use crate::memory::{ReadError, check_len, request_payload, split_reply};
 use crate::session::DebugLink;
 use crate::version::ParseError;
 
@@ -62,6 +62,7 @@ impl DebugLink<'_> {
     }
 
     pub fn storage_read(&mut self, addr: u32, len: u16) -> Result<Vec<u8>, ReadError> {
+        check_len(len)?;
         let r = self.request(CMD_STORAGE, &request_payload(Some(OP_READ), addr, len))?;
         split_reply(r, addr, len)
     }
