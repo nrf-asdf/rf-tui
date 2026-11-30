@@ -1,6 +1,8 @@
 //! The RFKV settings area (RadioFoundry docs/spec/codeplug-settings.md, kv.js): keyed values in one
 //! 4 KB sector of the EEPROM image. Unknown keys and duplicates are kept in order on parse.
 
+use serde::Serialize;
+
 pub const KV_SIZE: usize = 0x1000;
 pub const KV_VERSION: u8 = 1;
 /// The header length this version writes.
@@ -10,7 +12,7 @@ const MAGIC: [u8; 4] = *b"RFKV";
 /// Where the area lives in the image: EEPROM base 0 + 0xE000.
 pub const KV_ADDR: usize = 0xE000;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum AreaState {
     Valid,
     /// An erased sector.

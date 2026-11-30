@@ -1,6 +1,8 @@
 //! Channel tags (channelmodes.js `decodeTag`, `tagLive`; modes.js kinds): which kind of channel
 //! (NXDN, P25, YSF ...) a channel is. Only the kind is decoded; `params` are kept raw.
 
+use serde::Serialize;
+
 use crate::records::Channel;
 
 /// The channel n tag key is `0x0400 + (n - 1)`.
@@ -12,7 +14,7 @@ pub const TAG_BASE_OWN: u8 = 0x02;
 pub const TAG_FALLBACK: u8 = 0x04;
 const RATE_4800: u8 = 0x04;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum Kind {
     T3,
     P25,
