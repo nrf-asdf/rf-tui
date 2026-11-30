@@ -109,3 +109,126 @@ fn timeout() {
     assert_eq!(e.to_string(), "debug link: no reply to command 0x02");
     assert!(start.elapsed() < Duration::from_millis(300));
 }
+
+#[test]
+fn seq_wraps_ff_to_00() {
+    let mut t = ScriptedTransport::new();
+    for seq in 0x41..=0xFFu8 {
+        t.on(&req(0x02, seq), &reply(0x82, seq, &[0]));
+    }
+    t.on(&req(0x02, 0x00), &reply(0x82, 0x00, &[0]));
+    {
+        let mut link = DebugLink::new(&mut t, T);
+        for _ in 0..191 {
+            link.request(0x02, &[]).unwrap();
+        }
+        link.request(0x02, &[]).unwrap();
+    }
+    let w = t.written();
+    assert_eq!(w.len(), 192);
+    assert_eq!(w[190][3], 0xFF);
+    assert_eq!(w[191][3], 0x00);
+}
+
+/// Feeds one wrong-seq frame per read, only after a request was written.
+struct WrongSeqFlood {
+    written: bool,
+}
+
+impl dm32_proto::transport::Transport for WrongSeqFlood {
+    fn write_all(&mut self, _: &[u8]) -> std::io::Result<()> {
+        self.written = true;
+        Ok(())
+    }
+    fn read(&mut self, buf: &mut [u8], timeout: Duration) -> std::io::Result<usize> {
+        if !self.written {
+            std::thread::sleep(timeout);
+            return Ok(0);
+        }
+        std::thread::sleep(timeout.min(Duration::from_millis(5)));
+        let f = reply(0x82, 0x10, &[0]);
+        buf[..f.len()].copy_from_slice(&f);
+        Ok(f.len())
+    }
+}
+
+#[test]
+fn deadline_holds_across_skipped_frames() {
+    let mut t = WrongSeqFlood { written: false };
+    let mut link = DebugLink::new(&mut t, T);
+    let start = Instant::now();
+    let e = link.request(0x02, &[]).unwrap_err();
+    assert!(matches!(e, LinkError::Timeout { cmd: 0x02 }));
+    assert!(start.elapsed() < T + Duration::from_millis(150));
+}
+
+#[test]
+fn error_frame_wrong_seq_ignored() {
+    let mut t = ScriptedTransport::new();
+    t.realtime();
+    let mut r = reply(0xFF, 0x40, &[5, 0x02]);
+    r.extend(reply(0x82, 0x41, &[0, b'z']));
+    t.on(&req(0x02, 0x41), &r);
+    let mut link = DebugLink::new(&mut t, T);
+    assert_eq!(link.request(0x02, &[]).unwrap(), b"z");
+}
+
+#[test]
+fn stale_reply_drained() {
+    let mut t = ScriptedTransport::new();
+    t.realtime();
+    t.noise(&reply(0x82, 0x41, &[0, b's']));
+    t.on(&req(0x02, 0x41), &reply(0x82, 0x41, &[0, b'r']));
+    let mut link = DebugLink::new(&mut t, T);
+    assert_eq!(link.request(0x02, &[]).unwrap(), b"r");
+}
+
+#[test]
+fn bad_crc_then_good() {
+    let mut t = ScriptedTransport::new();
+    t.realtime();
+    let mut bad = reply(0x82, 0x41, &[0, b'b']);
+    let n = bad.len();
+    bad[n - 1] ^= 0xFF;
+    bad.extend(reply(0x82, 0x41, &[0, b'g']));
+    t.on(&req(0x02, 0x41), &bad);
+    let mut link = DebugLink::new(&mut t, T);
+    assert_eq!(link.request(0x02, &[]).unwrap(), b"g");
+}
+
+#[test]
+fn empty_reply_payload() {
+    let mut t = ScriptedTransport::new();
+    t.realtime();
+    t.on(&req(0x02, 0x41), &reply(0x82, 0x41, &[]));
+    let mut link = DebugLink::new(&mut t, T);
+    let e = link.request(0x02, &[]).unwrap_err();
+    assert!(matches!(e, LinkError::EmptyReply { cmd: 0x02 }));
+    assert_eq!(e.to_string(), "debug link: empty reply to command 0x02");
+}
+
+#[test]
+fn empty_error_frame_payload() {
+    let mut t = ScriptedTransport::new();
+    t.realtime();
+    t.on(&req(0x02, 0x41), &reply(0xFF, 0x41, &[]));
+    let mut link = DebugLink::new(&mut t, T);
+    let e = link.request(0x02, &[]).unwrap_err();
+    assert!(matches!(e, LinkError::EmptyReply { cmd: 0x02 }));
+}
+
+#[test]
+fn seq_not_consumed_when_encode_fails() {
+    let mut t = ScriptedTransport::new();
+    t.realtime();
+    t.on(&req(0x02, 0x41), &reply(0x82, 0x41, &[0]));
+    {
+        let mut link = DebugLink::new(&mut t, T);
+        assert!(matches!(
+            link.request(0x02, &[0u8; 65]),
+            Err(LinkError::Encode(_))
+        ));
+        link.request(0x02, &[]).unwrap();
+    }
+    assert_eq!(t.written()[0][3], 0x41);
+}

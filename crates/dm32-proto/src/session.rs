@@ -18,6 +18,8 @@ pub enum LinkError {
     Status { cmd: u8, status: Status },
     #[error("debug link: radio rejected command 0x{cmd:02X} ({status:?})")]
     ErrorFrame { status: Status, cmd: u8 },
+    #[error("debug link: empty reply to command 0x{cmd:02X}")]
+    EmptyReply { cmd: u8 },
     #[error("debug link: {0}")]
     Encode(FrameError),
     #[error("debug link: {0}")]
@@ -47,8 +49,8 @@ impl<'t> DebugLink<'t> {
     /// Sends one command and returns the reply payload after the status byte.
     pub fn request(&mut self, cmd: u8, payload: &[u8]) -> Result<Vec<u8>, LinkError> {
         let seq = self.seq;
-        self.seq = self.seq.wrapping_add(1);
         let bytes = encode(cmd, seq, payload).map_err(LinkError::Encode)?;
+        self.seq = self.seq.wrapping_add(1);
         drain_bounded(self.t, DRAIN_QUIET, DRAIN_MAX)?;
         self.t.write_all(&bytes)?;
 
@@ -63,7 +65,10 @@ impl<'t> DebugLink<'t> {
                     continue;
                 }
                 if f.cmd == CMD_ERROR {
-                    let status = Status::from_byte(f.payload.first().copied().unwrap_or(0));
+                    let Some(&status) = f.payload.first() else {
+                        return Err(LinkError::EmptyReply { cmd });
+                    };
+                    let status = Status::from_byte(status);
                     let echoed = f.payload.get(1).copied().unwrap_or(cmd);
                     return Err(LinkError::ErrorFrame {
                         status,
@@ -77,10 +82,7 @@ impl<'t> DebugLink<'t> {
                             cmd,
                             status: Status::from_byte(s),
                         }),
-                        None => Err(LinkError::Status {
-                            cmd,
-                            status: Status::Other(0xFF),
-                        }),
+                        None => Err(LinkError::EmptyReply { cmd }),
                     };
                 }
             }
