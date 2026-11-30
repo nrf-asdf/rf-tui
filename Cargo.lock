@@ -1299,11 +1299,13 @@ dependencies = [
  "clap",
  "dm32-proto",
  "dm32-sim",
+ "libc",
  "ratatui",
  "serde",
  "serde_json",
  "sha2",
  "toml",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

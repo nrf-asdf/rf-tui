@@ -3,7 +3,10 @@ use std::path::{Path, PathBuf};
 use dm32_proto::cps::CpsTiming;
 use dm32_proto::transport::Transport;
 use dm32_sim::{SimConfig, SimRadio};
-use rf_tui::dump::{DumpRange, run_dump_with};
+use rf_tui::dump::{
+    CommitOps, DumpRange, commit_no_replace, commit_with, failure_message, run_dump_ops,
+    run_dump_with,
+};
 use sha2::{Digest, Sha256};
 
 fn scratch(name: &str) -> PathBuf {
@@ -100,6 +103,7 @@ fn dump_refusal_keeps_partial() {
     let (code, _, err) = run(cfg, &f, DumpRange::parse("eeprom").unwrap());
     assert_eq!(code, 3);
     assert!(err.contains("radio refused R 1 0x704000"), "{err}");
+    assert!(err.contains("16384 bytes kept in"), "{err}");
     assert_eq!(std::fs::metadata(partial(&f)).unwrap().len(), 0x4000);
     assert!(!f.exists());
 }
@@ -114,6 +118,9 @@ fn dump_io_error_keeps_partial() {
     assert_eq!(code, 3, "{err}");
     assert_eq!(std::fs::metadata(partial(&f)).unwrap().len(), 3 * 4096);
     assert!(!f.exists());
+    assert!(err.contains("0x703000"), "address missing: {err}");
+    assert!(err.contains("12288 bytes kept in"), "{err}");
+    assert!(err.contains("out.bin.partial"), "{err}");
 }
 
 #[test]
@@ -150,4 +157,219 @@ fn range_parse() {
     assert!(e.contains("past the end of the 16 MiB flash"), "{e}");
     assert!(DumpRange::parse("0x10:0").is_err());
     assert!(DumpRange::parse("junk").is_err());
+}
+
+#[test]
+fn failure_message_names_address_and_kept_bytes() {
+    let m = failure_message(
+        "cannot write",
+        &"disk full",
+        0x700000 + 8192,
+        8192,
+        Path::new("/x/out.bin.partial"),
+    );
+    assert!(m.contains("0x702000"), "{m}");
+    assert!(m.contains("disk full"), "{m}");
+    assert!(m.contains("8192 bytes kept in /x/out.bin.partial"), "{m}");
+}
+
+#[cfg(unix)]
+#[test]
+fn partial_and_final_are_mode_0600() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = scratch("mode");
+    let f = d.join("out.bin");
+    let mut cfg = SimConfig::firmware_dm32();
+    cfg.faults.io_error_after_reads = Some(2);
+    let (code, _, _) = run(cfg, &f, DumpRange::parse("eeprom").unwrap());
+    assert_eq!(code, 3);
+    let m = std::fs::metadata(partial(&f)).unwrap().permissions().mode();
+    assert_eq!(m & 0o777, 0o600, "partial mode {m:o}");
+    let g = d.join("ok.bin");
+    let (code, _, err) = run(
+        SimConfig::firmware_dm32(),
+        &g,
+        DumpRange::parse("0x700000:0x1000").unwrap(),
+    );
+    assert_eq!(code, 0, "{err}");
+    let m = std::fs::metadata(&g).unwrap().permissions().mode();
+    assert_eq!(m & 0o777, 0o600, "final mode {m:o}");
+}
+
+/// A radio that makes `out` appear (as another process would) after some writes.
+struct Racer {
+    inner: SimRadio,
+    out: PathBuf,
+    after: usize,
+    writes: usize,
+}
+impl Transport for Racer {
+    fn write_all(&mut self, b: &[u8]) -> std::io::Result<()> {
+        self.writes += 1;
+        if self.writes == self.after {
+            std::fs::write(&self.out, b"someone else's").unwrap();
+        }
+        self.inner.write_all(b)
+    }
+    fn read(&mut self, buf: &mut [u8], t: std::time::Duration) -> std::io::Result<usize> {
+        self.inner.read(buf, t)
+    }
+}
+
+fn run_racing(f: &Path, ops: &CommitOps) -> (i32, String) {
+    let (mut o, mut e) = (Vec::new(), Vec::new());
+    let racer = Racer {
+        inner: SimRadio::new(SimConfig::firmware_dm32()),
+        out: f.to_path_buf(),
+        after: 3,
+        writes: 0,
+    };
+    let code = run_dump_ops(
+        move |_| Ok(Box::new(racer) as Box<dyn Transport>),
+        "fake",
+        f,
+        DumpRange::parse("eeprom").unwrap(),
+        CpsTiming::fast(),
+        ops,
+        &mut o,
+        &mut e,
+    );
+    (code, String::from_utf8(e).unwrap())
+}
+
+fn enotsup(_: &Path, _: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+}
+
+#[test]
+fn out_created_during_dump_is_untouched_real_primitives() {
+    let d = scratch("race");
+    let f = d.join("out.bin");
+    let (code, err) = run_racing(&f, &CommitOps::real());
+    assert_eq!(code, 3, "{err}");
+    assert_eq!(std::fs::read(&f).unwrap(), b"someone else's");
+    assert_eq!(std::fs::metadata(partial(&f)).unwrap().len(), 0x10000);
+    assert!(err.contains("already exists"), "{err}");
+    assert!(err.contains("out.bin.partial"), "{err}");
+}
+
+#[test]
+fn out_created_during_dump_is_untouched_when_primitives_unsupported() {
+    let d = scratch("race2");
+    let f = d.join("out.bin");
+    let ops = CommitOps {
+        link: enotsup,
+        excl_rename: enotsup,
+    };
+    let (code, err) = run_racing(&f, &ops);
+    assert_eq!(code, 3, "{err}");
+    assert_eq!(std::fs::read(&f).unwrap(), b"someone else's");
+    assert_eq!(std::fs::metadata(partial(&f)).unwrap().len(), 0x10000);
+    assert!(err.contains("already exists"), "{err}");
+}
+
+#[test]
+fn smb_like_fallback_commits_with_plain_rename() {
+    let d = scratch("smb");
+    let f = d.join("out.bin");
+    let ops = CommitOps {
+        link: enotsup,
+        excl_rename: enotsup,
+    };
+    let (mut o, mut e) = (Vec::new(), Vec::new());
+    let code = run_dump_ops(
+        |_| Ok(Box::new(SimRadio::new(SimConfig::firmware_dm32())) as Box<dyn Transport>),
+        "fake",
+        &f,
+        DumpRange::parse("0x700000:0x2000").unwrap(),
+        CpsTiming::fast(),
+        &ops,
+        &mut o,
+        &mut e,
+    );
+    assert_eq!(code, 0, "{}", String::from_utf8_lossy(&e));
+    assert_eq!(std::fs::metadata(&f).unwrap().len(), 0x2000);
+    assert!(!partial(&f).exists());
+}
+
+#[test]
+fn commit_refuses_existing_destination_every_path() {
+    let d = scratch("commit");
+    let out = d.join("out.bin");
+    let p = partial(&out);
+    let all: [(&str, CommitOps); 3] = [
+        ("real", CommitOps::real()),
+        (
+            "no link",
+            CommitOps {
+                link: enotsup,
+                excl_rename: CommitOps::real().excl_rename,
+            },
+        ),
+        (
+            "nothing",
+            CommitOps {
+                link: enotsup,
+                excl_rename: enotsup,
+            },
+        ),
+    ];
+    for (name, ops) in all {
+        std::fs::write(&out, b"theirs").unwrap();
+        std::fs::write(&p, b"mine").unwrap();
+        let e = commit_with(&ops, &p, &out).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists, "{name}");
+        assert_eq!(std::fs::read(&out).unwrap(), b"theirs", "{name}");
+        assert_eq!(std::fs::read(&p).unwrap(), b"mine", "{name}");
+        std::fs::remove_file(&out).unwrap();
+        std::fs::remove_file(&p).unwrap();
+    }
+    // The public entry point too.
+    std::fs::write(&out, b"theirs").unwrap();
+    std::fs::write(&p, b"mine").unwrap();
+    assert_eq!(
+        commit_no_replace(&p, &out).unwrap_err().kind(),
+        std::io::ErrorKind::AlreadyExists
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn commit_counts_a_dangling_symlink_as_existing() {
+    let d = scratch("dangling");
+    let out = d.join("out.bin");
+    let p = partial(&out);
+    std::os::unix::fs::symlink(d.join("nowhere"), &out).unwrap();
+    std::fs::write(&p, b"mine").unwrap();
+    let ops = CommitOps {
+        link: enotsup,
+        excl_rename: enotsup,
+    };
+    let e = commit_with(&ops, &p, &out).unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists);
+    assert!(p.exists());
+}
+
+#[test]
+fn commit_succeeds_each_path_when_free() {
+    let d = scratch("commit_ok");
+    let ops: [CommitOps; 3] = [
+        CommitOps::real(),
+        CommitOps {
+            link: enotsup,
+            excl_rename: CommitOps::real().excl_rename,
+        },
+        CommitOps {
+            link: enotsup,
+            excl_rename: enotsup,
+        },
+    ];
+    for (i, o) in ops.iter().enumerate() {
+        let out = d.join(format!("o{i}"));
+        let p = partial(&out);
+        std::fs::write(&p, b"mine").unwrap();
+        commit_with(o, &p, &out).unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), b"mine");
+        assert!(!p.exists());
+    }
 }

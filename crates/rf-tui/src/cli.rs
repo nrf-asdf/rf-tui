@@ -324,8 +324,16 @@ pub fn run_info_with(
     };
     let (version, flash_id) = match fw {
         Firmware::Stock { model } => {
-            let _ = writeln!(out, "firmware: stock");
-            let _ = writeln!(out, "model:    {model}");
+            if json {
+                let _ = writeln!(
+                    out,
+                    "{}",
+                    serde_json::json!({"firmware": "stock", "model": model})
+                );
+            } else {
+                let _ = writeln!(out, "firmware: stock");
+                let _ = writeln!(out, "model:    {model}");
+            }
             let _ = writeln!(
                 err,
                 "info needs the open firmware: no UID or storage layout on stock"
