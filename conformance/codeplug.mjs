@@ -33,6 +33,8 @@ function tone(t) {
 	return { ctcss: Math.round(parseFloat(t) * 10) };
 }
 
+// kind is the Rust model rule: a name only for a live, known kind; a live tag of an unknown kind is null (as in
+// model.rs decode), the kind byte stays in the tag.
 // The `normalize` writeCorpus uses, built from the web app's own modules; decode-local.mjs applies the same one.
 export async function loadNormalize(load) {
 	const { refNumber } = await load("codeplug/model.js");
@@ -55,7 +57,7 @@ export async function loadNormalize(load) {
 				},
 				lat: c.lat, lon: c.lon, dmr_id_override: c.dmrId || null,
 				privacy: pr ? { kind: PRIV_NAMES[pr], key: c.dmrPrivacyKey ?? c.dmrAesKid ?? 0 } : null,
-				kind: c.kind ? KIND_NAMES[c.kind] ?? { unknown: c.kind } : null,
+				kind: c.kind ? KIND_NAMES[c.kind] ?? null : null,
 			};
 		};
 		const g = mm.general;
@@ -87,11 +89,14 @@ export async function writeCorpus(load, outDir, commit) {
 	const { channelAddr, CONTACTS, CONTACT_SIZE } = await load("codeplug/records.js");
 	const normalize = await loadNormalize(load);
 	const { decodeArea, dedupe, putArea } = await load("codeplug/kv.js");
+	const { encodeTag } = await load("codeplug/channelmodes.js");
+	const { nameCheck } = await load("codeplug/modebytes.js");
+	const { APRS_BASE, APRS_SIZE } = await load("codeplug/records.js");
 
 	// ---- build the model ----
 	const m = decode(CodeplugImage.blank());
 	Object.assign(m.general, {
-		radioName: "ZL0TST", dmrId: 5300001, groupHang: 5, privateHang: 6,
+		radioName: "ZL0TST", dmrId: 9990001, groupHang: 5, privateHang: 6,
 		bootLine1: "ZL0TST TEST", bootLine2: "FAKE CODEPLUG",
 	});
 
@@ -102,7 +107,7 @@ export async function writeCorpus(load, outDir, commit) {
 	};
 	const tg91 = contact(1, "TG91 World", 91, "group", 0);
 	const tg9 = contact(2, "TG9 Local", 9, "group", 1);	// timeslot override
-	const priv = contact(3, "Test Private", 5300002, "private", 0);
+	const priv = contact(3, "Test Private", 9990002, "private", 0);
 	const all = contact(4, "All Call", 0, "all", 0);
 	const tg2 = contact(5, "TG530 NZ", 530, "group", 2);	// timeslot override
 	const tg3 = contact(6, "TG5300", 5300, "group", 0);
@@ -125,7 +130,8 @@ export async function writeCorpus(load, outDir, commit) {
 		return a;
 	};
 	const aprs1 = aprs(1, "APRS One");
-	aprs(3, "APRS Three");	// slot 2 stays empty; the corpus channel refers to slot 1
+	const aprs3 = aprs(3, "APRS Three");	// slot 2 stays empty
+	const aprs4 = aprs(4, "APRS Old");	// rewritten below in the old (0x4152) layout
 
 	const ch = (number, f) => {
 		const c = newChannel({ number, ...f });
@@ -141,13 +147,17 @@ export async function writeCorpus(load, outDir, commit) {
 	fm(5, "Wide 25k", 146550000, 146550000, { bw: 25 });
 	fm(6, "RX Only", 162550000, 162550000, { rxOnly: true, bw: 25 });
 	ch(7, { name: "DMR TS1", mode: "dmr", rxHz: 438100000, txHz: 431500000, timeslot: 1, colorCode: 1, contact: tg91, rxList: rx2, dmrId: 0 });
-	ch(8, { name: "DMR TS2", mode: "dmr", rxHz: 438200000, txHz: 431600000, timeslot: 2, colorCode: 3, contact: priv, rxList: rx1, dmrId: 5300003 });
+	ch(8, { name: "DMR TS2", mode: "dmr", rxHz: 438200000, txHz: 431600000, timeslot: 2, colorCode: 3, contact: priv, rxList: rx1, dmrId: 9990003 });
 	fm(200, "Bank One", 145500000, 145500000);	// bank 1 (numbers 129..256)
 	fm(9, "Café 1", 145600000, 145600000);	// Latin-1
 	fm(10, "SIXTEENCHARNAME!", 145700000, 145700000);	// 16 characters
 	fm(11, "Pos Skip", 145800000, 145800000, { lat: 12.3456, lon: 65.4321, allSkip: true, zoneSkip: true, vox: true, squelch: 5, tot: 60 });
 	// filler to give the 20-channel zone something to hold
 	for (let i = 0; i < 5; i++) fm(12 + i, `Fill ${12 + i}`, 144000000 + i * 25000, 144000000 + i * 25000);
+	// APRS references: slot 3, a dangling empty slot 2 (a number only, "#2" in the CSV) and an old-magic slot 4
+	fm(27, "APRS Slot 3", 144800000, 144800000, { aprs: aprs3 });
+	fm(28, "APRS Empty 2", 144810000, 144810000, { aprs: 2 });
+	fm(29, "APRS Old Magic", 144820000, 144820000, { aprs: aprs4 });
 	// 3 tagged channels, the kind set through channelmodes.js so the tag bytes are real
 	const tagged = (n, name, kind, rx) => {
 		const c = ch(n, { name, mode: "dmr", rxHz: rx, txHz: rx, rxOnly: true });
@@ -176,12 +186,21 @@ export async function writeCorpus(load, outDir, commit) {
 		channels: chans(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 200, 20, 21, 22),
 	});
 
+	// a live tag of a kind the model does not know (12): the Rust model has kind null and keeps the tag
+	const unk = ch(30, { name: "Unknown Kind 12", mode: "dmr", rxHz: 440600000, txHz: 440600000, rxOnly: true });
+
 	// ---- encode, add the unknown settings key, make the YSF tag stale ----
 	const img0 = encode(m);
 	const b = img0.bytes;
 	const area = decodeArea(b);
 	if (area.state !== "valid") throw new Error("expected a valid settings area after tagging");
-	if (!putArea(b, [...dedupe(area.entries), { key: 0x7777, value: Uint8Array.of(1, 2, 3) }])) throw new Error("putArea refused");
+	const unkTag = encodeTag({ kind: 12, system: 0xFF, check: nameCheck("Unknown Kind 12"), flags: 0x01, fbChan: 0, fbCheck: 0, params: Uint8Array.of(1, 2) });
+	const entries = [...dedupe(area.entries), { key: 0x7777, value: Uint8Array.of(1, 2, 3) }, { key: 0x0400 + unk.number - 1, value: unkTag }];
+	if (!putArea(b, entries)) throw new Error("putArea refused");
+	{ // APRS slot 4 in the old layout: magic 0x4152, ambiguity in bits 4..6 of the flags byte
+		const r = b.subarray(APRS_BASE + 3 * APRS_SIZE, APRS_BASE + 4 * APRS_SIZE);
+		r[0x3D] = (2 << 4) | 0x01; r[0x3E] = 0x52; r[0x3F] = 0x41;
+	}
 	putName(b, channelAddr(21), 16, "YSF New");	// the tag still checks "YSF Old"
 
 	// the corpus must be a fixed point of the web app's own round trip

@@ -1,6 +1,7 @@
 // Writes the conformance goldens from the web app's own modules, under <out dir>:
 //   traces/fakecps-dm32.json   every byte exchanged with its FakeCpsRadio
-//   codeplug/                  the codeplug corpus (image, decoded JSON, edits, CSV exports), see codeplug.mjs
+//   codeplug/                  the codeplug corpus (image, decoded JSON, edits, CSV exports), see codeplug.mjs, and
+//                              model-cases.json (the model conformance cases), see model-cases.mjs
 // usage: node regen.mjs <static/js dir, ?v= stripped> <out dir> <pinned web app commit>
 import { createHash } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
@@ -84,3 +85,5 @@ writeFileSync(join(outDir, "traces", "fakecps-dm32.json"), JSON.stringify(trace,
 
 const { writeCorpus } = await import("./codeplug.mjs");
 await writeCorpus(load, join(outDir, "codeplug"), commit);
+const { writeModelCases } = await import("./model-cases.mjs");
+await writeModelCases(load, join(outDir, "codeplug"), commit);

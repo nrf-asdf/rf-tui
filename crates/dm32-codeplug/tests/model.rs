@@ -4,11 +4,47 @@ use dm32_codeplug::model::*;
 use dm32_codeplug::records::{CallType, Contact, RxList, channel_offset};
 use dm32_codeplug::tags::Kind;
 
-// Expected bytes come from model.js under Node: input runs onto CodeplugImage.blank(), then
-// decode, the named edit, encode; DIFF is what encode changed (see model_golden/cases.rs).
-#[path = "model_golden/cases.rs"]
-mod golden;
-use golden::*;
+// Expected bytes come from model.js under Node (conformance/model-cases.mjs, via regen.sh): each case's input is a
+// patch of runs onto CodeplugImage.blank(), then decode, the named edit, encode; `expect_patch` is what encode
+// changed. The edit is spelled in each case's `edit` text and performed here, by case name.
+use serde_json::Value;
+
+type Runs = Vec<(usize, String)>;
+
+struct Case {
+    input: Runs,
+    expect: Runs,
+}
+
+fn runs_of(v: &Value) -> Runs {
+    v.as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            (
+                r[0].as_u64().unwrap() as usize,
+                r[1].as_str().unwrap().to_string(),
+            )
+        })
+        .collect()
+}
+
+fn case(name: &str) -> Case {
+    let all: Value = serde_json::from_str(include_str!(
+        "../../../conformance/codeplug/model-cases.json"
+    ))
+    .unwrap();
+    let c = all["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == name)
+        .unwrap_or_else(|| panic!("no model case {name}"));
+    Case {
+        input: runs_of(&c["input"]),
+        expect: runs_of(&c["expect_patch"]),
+    }
+}
 
 fn enc(cp: &Codeplug) -> Image {
     encode(cp).unwrap()
@@ -21,11 +57,11 @@ fn h(s: &str) -> Vec<u8> {
         .collect()
 }
 
-fn image(runs: Runs) -> Image {
+fn image_of(name: &str) -> Image {
     let mut img = Image::blank();
-    for (off, hex) in runs {
-        let v = h(hex);
-        img.bytes_mut()[*off..*off + v.len()].copy_from_slice(&v);
+    for (off, hex) in case(name).input {
+        let v = h(&hex);
+        img.bytes_mut()[off..off + v.len()].copy_from_slice(&v);
     }
     img
 }
@@ -49,17 +85,13 @@ fn runs(a: &Image, b: &Image) -> Vec<(usize, String)> {
     out
 }
 
-fn expect(diff: Runs) -> Vec<(usize, String)> {
-    diff.iter().map(|&(o, s)| (o, s.to_string())).collect()
-}
-
 /// decode, edit, encode: the runs encode changed against the input image.
-fn run(input: Runs, diff: Runs, edit: impl FnOnce(&mut Codeplug)) {
-    let img = image(input);
+fn run(name: &str, edit: impl FnOnce(&mut Codeplug)) {
+    let img = image_of(name);
     let mut cp = decode(&img);
     edit(&mut cp);
     let out = enc(&cp);
-    assert_eq!(runs(&img, &out), expect(diff));
+    assert_eq!(runs(&img, &out), case(name).expect, "{name}");
 }
 
 fn chan(cp: &mut Codeplug, n: u16) -> &mut ChannelEntry {
@@ -73,12 +105,12 @@ fn chan(cp: &mut Codeplug, n: u16) -> &mut ChannelEntry {
 fn blank_roundtrip() {
     let img = Image::blank();
     assert_eq!(enc(&decode(&img)), img);
-    run(BLANK_INPUT, BLANK_DIFF, |_| {});
+    run("blank", |_| {});
 }
 
 #[test]
 fn decode_reads_the_records() {
-    let cp = decode(&image(SETTLED_UNEDITED_INPUT));
+    let cp = decode(&image_of("settled_unedited"));
     let nums: Vec<u16> = cp.channels.iter().map(|e| e.channel.number).collect();
     assert_eq!(nums, [1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 130]);
     let kinds: Vec<Option<Kind>> = cp.channels.iter().map(|e| e.kind).collect();
@@ -134,7 +166,7 @@ fn decode_reads_the_records() {
 #[test]
 fn undecodable_bit_dropped() {
     // channel 8's bit is set over an erased record; the web app drops it and encode clears the bit
-    let img = image(RICH_UNEDITED_INPUT);
+    let img = image_of("rich_unedited");
     let (bm, bit, _) = channel_offset(8);
     assert_ne!(img.bytes()[bm] & (1 << bit), 0);
     let cp = decode(&img);
@@ -147,23 +179,21 @@ fn undecodable_bit_dropped() {
 fn rich_unedited_matches_the_web_app() {
     // lossy by design: bit cleared, zones packed, LUCZ clamped, stale/orphan tags dropped, a keyed
     // P25T loses its TX bit, a tagged channel loses its privacy marker, a zero fallback is dropped
-    run(RICH_UNEDITED_INPUT, RICH_UNEDITED_DIFF, |_| {});
+    run("rich_unedited", |_| {});
 }
 
 #[test]
 fn settled_is_stable() {
-    let img = image(SETTLED_UNEDITED_INPUT);
+    let img = image_of("settled_unedited");
     assert_eq!(enc(&decode(&img)), img);
-    run(SETTLED_UNEDITED_INPUT, SETTLED_UNEDITED_DIFF, |_| {});
+    run("settled_unedited", |_| {});
 }
 
 #[test]
 fn edit_one_channel_changes_record_only() {
-    run(RENAME5_INPUT, RENAME5_DIFF, |cp| {
-        chan(cp, 5).channel.name = "RENAMED5".into()
-    });
+    run("rename5", |cp| chan(cp, 5).channel.name = "RENAMED5".into());
     // and by hand: exactly channel 5's 16 name bytes, nothing else
-    let img = image(RENAME5_INPUT);
+    let img = image_of("rename5");
     let mut cp = decode(&img);
     chan(&mut cp, 5).channel.name = "RENAMED5".into();
     let at = channel_offset(5).2;
@@ -180,21 +210,17 @@ fn edit_one_channel_changes_record_only() {
 
 #[test]
 fn renaming_a_fallback_target_or_tagged_channel_updates_the_tags() {
-    run(
-        RENAME1_FALLBACK_TARGET_INPUT,
-        RENAME1_FALLBACK_TARGET_DIFF,
-        |cp| {
-            chan(cp, 1).channel.name = "SIMPLEX2".into();
-        },
-    );
-    run(RENAME3_TAGGED_INPUT, RENAME3_TAGGED_DIFF, |cp| {
+    run("rename1_fallback_target", |cp| {
+        chan(cp, 1).channel.name = "SIMPLEX2".into();
+    });
+    run("rename3_tagged", |cp| {
         chan(cp, 3).channel.name = "NXDN3".into();
     });
 }
 
 #[test]
 fn edits_to_every_modelled_table() {
-    run(EDIT_MANY_INPUT, EDIT_MANY_DIFF, |cp| {
+    run("edit_many", |cp| {
         cp.contacts.iter_mut().find(|c| c.number == 2).unwrap().name = "Priv2".into();
         cp.contacts.iter_mut().find(|c| c.number == 1).unwrap().id = 92;
         cp.contacts.retain(|c| c.number != 4);
@@ -213,29 +239,23 @@ fn edits_to_every_modelled_table() {
         };
         chan(cp, 10).channel.name = "OWNB".into();
     });
-    run(DMRID_CLEARED_INPUT, DMRID_CLEARED_DIFF, |cp| {
-        cp.general.dmr_id = None
-    });
+    run("dmrid_cleared", |cp| cp.general.dmr_id = None);
 }
 
 #[test]
 fn deleting_a_channel_clears_its_bit_and_zone_slot_entry() {
-    run(
-        DROP_ZONE_AND_CHANNEL_INPUT,
-        DROP_ZONE_AND_CHANNEL_DIFF,
-        |cp| {
-            cp.channels.retain(|e| e.channel.number != 5);
-            for z in &mut cp.zones {
-                z.channels.retain(|&n| n != 5);
-            }
-        },
-    );
+    run("drop_zone_and_channel", |cp| {
+        cp.channels.retain(|e| e.channel.number != 5);
+        for z in &mut cp.zones {
+            z.channels.retain(|&n| n != 5);
+        }
+    });
 }
 
 #[test]
 fn sparse_zones_packed() {
     // zones in slots 0 and 3 land in slots 0 and 1; slot 3's old bytes stay, its bit goes
-    let img = image(RICH_UNEDITED_INPUT);
+    let img = image_of("rich_unedited");
     let out = enc(&decode(&img));
     let bm = out.bytes()[0x8010];
     assert_eq!(img.bytes()[0x8010], 0x89);
@@ -248,33 +268,31 @@ fn sparse_zones_packed() {
         .collect();
     assert_eq!(slots, [(0, "ZA"), (1, "ZB")]);
     // and the table the web app writes
-    run(RICH_UNEDITED_INPUT, RICH_UNEDITED_DIFF, |_| {});
+    run("rich_unedited", |_| {});
 }
 
 #[test]
 fn zone_table_16_upgrades_to_80() {
-    run(ZONE16_UPGRADE_INPUT, ZONE16_UPGRADE_DIFF, |_| {});
+    run("zone16_upgrade", |_| {});
     // an empty zone model leaves the 16-channel data alone and clears the bitmap
-    run(ZONE16_EMPTY_MODEL_INPUT, ZONE16_EMPTY_MODEL_DIFF, |cp| {
-        cp.zones.clear()
-    });
+    run("zone16_empty_model", |cp| cp.zones.clear());
 }
 
 #[test]
 fn kv_untouched_byte_identical() {
     // an unknown key and a duplicate key survive an unedited round trip byte for byte
-    let img = image(KV_DUP_UNEDITED_INPUT);
+    let img = image_of("kv_dup_unedited");
     let cp = decode(&img);
     assert_eq!(cp.kv.state, AreaState::Valid);
     assert_eq!(cp.kv.entries.len(), 4);
     assert_eq!(enc(&cp), img);
-    run(KV_DUP_UNEDITED_INPUT, KV_DUP_UNEDITED_DIFF, |_| {});
+    run("kv_dup_unedited", |_| {});
 }
 
 #[test]
 fn kv_written_only_when_an_entry_changed() {
     // JS sets arsServer (key 1) to 5: the area is rewritten deduplicated, header kept
-    run(KV_DUP_EDIT_INPUT, KV_DUP_EDIT_DIFF, |cp| {
+    run("kv_dup_edit", |cp| {
         let e = cp.kv.entries.iter_mut().find(|(k, _)| *k == 1).unwrap();
         e.1 = vec![5, 0, 0, 0];
     });
@@ -282,16 +300,16 @@ fn kv_written_only_when_an_entry_changed() {
 
 #[test]
 fn newer_area_is_never_written() {
-    let img = image(KV_NEWER_UNEDITED_INPUT);
+    let img = image_of("kv_newer_unedited");
     let cp = decode(&img);
     assert_eq!(cp.kv.state, AreaState::Newer);
     assert_eq!(enc(&cp), img);
-    run(KV_NEWER_UNEDITED_INPUT, KV_NEWER_UNEDITED_DIFF, |_| {});
-    run(KV_NEWER_EDIT_INPUT, KV_NEWER_EDIT_DIFF, |cp| {
+    run("kv_newer_unedited", |_| {});
+    run("kv_newer_edit", |cp| {
         cp.kv.entries.push((1, vec![5, 0, 0, 0]));
         chan(cp, 1).channel.name = "TWO".into();
     });
-    let out = enc(&decode(&image(KV_NEWER_EDIT_INPUT)));
+    let out = enc(&decode(&image_of("kv_newer_edit")));
     assert_eq!(
         &out.bytes()[KV_ADDR..KV_ADDR + 5],
         &[0x52, 0x46, 0x4B, 0x56, 9]
@@ -300,7 +318,7 @@ fn newer_area_is_never_written() {
 
 #[test]
 fn model_serialises_with_snake_case_names() {
-    let cp = decode(&image(SETTLED_UNEDITED_INPUT));
+    let cp = decode(&image_of("settled_unedited"));
     let v = serde_json::to_value(&cp).unwrap();
     for key in ["general", "channels", "zones", "contacts", "rx_lists"] {
         assert!(v.get(key).is_some(), "{key}");
@@ -341,15 +359,15 @@ fn model_serialises_with_snake_case_names() {
 #[test]
 fn t3_and_p25t_records_follow_their_systems_control_channel() {
     // unedited: both records are rewritten with the system's first control channel (JS syncModes)
-    run(STANDIN_UNEDITED_INPUT, STANDIN_UNEDITED_DIFF, |_| {});
+    run("standin_unedited", |_| {});
     // an edit of such a channel's rx_hz is forced back
-    run(STANDIN_EDIT_INPUT, STANDIN_EDIT_DIFF, |cp| {
+    run("standin_edit", |cp| {
         chan(cp, 1).channel.rx_hz = 100_000_000;
         chan(cp, 1).channel.tx_hz = 100_000_000;
         chan(cp, 2).channel.rx_hz = 99_000_000;
     });
     // and the result: ch 1 = entry 0x0201 (0x0200 has no control bit), ch 2 = tx falls back to rx
-    let out = enc(&decode(&image(STANDIN_UNEDITED_INPUT)));
+    let out = enc(&decode(&image_of("standin_unedited")));
     let cp = decode(&out);
     let c = |n| {
         cp.channels
@@ -368,99 +386,77 @@ fn t3_and_p25t_records_follow_their_systems_control_channel() {
 
 #[test]
 fn entries_family_is_made_contiguous_in_system_order_orphans_last() {
-    run(SYS_ENTRY_GAP_INPUT, SYS_ENTRY_GAP_DIFF, |_| {});
+    run("sys_entry_gap", |_| {});
     // a canonical family, stored before its system, is left alone
-    run(SYS_ENTRY_CANON_INPUT, SYS_ENTRY_CANON_DIFF, |_| {});
+    run("sys_entry_canon", |_| {});
 }
 
 #[test]
 fn system_header_idlen_and_stale_fallback_check_are_normalised() {
-    run(SYS_IDLEN_INPUT, SYS_IDLEN_DIFF, |_| {});
-    run(SYS_FBCHECK_INPUT, SYS_FBCHECK_DIFF, |_| {});
+    run("sys_idlen", |_| {});
+    run("sys_fbcheck", |_| {});
     // a fallback naming a channel follows its name; a stale number is kept as read
-    run(
-        SYS_FALLBACK_UNEDITED_INPUT,
-        SYS_FALLBACK_UNEDITED_DIFF,
-        |_| {},
-    );
-    run(
-        SYS_FALLBACK_RENAMED_INPUT,
-        SYS_FALLBACK_RENAMED_DIFF,
-        |cp| {
-            chan(cp, 1).channel.name = "FBCH2".into();
-        },
-    );
-}
-
-#[test]
-fn deleting_an_rx_list_zeroes_its_count() {
-    run(RXLIST_DELETED_INPUT, RXLIST_DELETED_DIFF, |cp| {
-        cp.rx_lists.retain(|l| l.number != 1)
+    run("sys_fallback_unedited", |_| {});
+    run("sys_fallback_renamed", |cp| {
+        chan(cp, 1).channel.name = "FBCH2".into();
     });
 }
 
 #[test]
+fn deleting_an_rx_list_zeroes_its_count() {
+    run("rxlist_deleted", |cp| cp.rx_lists.retain(|l| l.number != 1));
+}
+
+#[test]
 fn records_without_a_number_take_the_lowest_free_one() {
-    run(
-        NUMBER_ZERO_LOWEST_FREE_INPUT,
-        NUMBER_ZERO_LOWEST_FREE_DIFF,
-        |cp| {
-            cp.contacts.push(Contact {
-                number: 0,
-                name: "NEWC".into(),
-                id: 5,
-                call: CallType::Group,
-                ts: None,
-                raw_ring: [0, 0],
-            });
-            let mut clone = chan(cp, 1).clone();
-            clone.channel.number = 0;
-            clone.channel.name = "CLONE".into();
-            cp.channels.push(clone);
-            cp.rx_lists.push(RxList {
-                number: 0,
-                name: "NEWL".into(),
-                members: vec![1],
-            });
-        },
-    );
+    run("number_zero_lowest_free", |cp| {
+        cp.contacts.push(Contact {
+            number: 0,
+            name: "NEWC".into(),
+            id: 5,
+            call: CallType::Group,
+            ts: None,
+            raw_ring: [0, 0],
+        });
+        let mut clone = chan(cp, 1).clone();
+        clone.channel.number = 0;
+        clone.channel.name = "CLONE".into();
+        cp.channels.push(clone);
+        cp.rx_lists.push(RxList {
+            number: 0,
+            name: "NEWL".into(),
+            members: vec![1],
+        });
+    });
 }
 
 #[test]
 fn a_fallback_whose_target_was_removed_is_dropped() {
-    run(
-        FALLBACK_TARGET_REMOVED_INPUT,
-        FALLBACK_TARGET_REMOVED_DIFF,
-        |cp| {
-            cp.channels.retain(|e| e.channel.number != 1);
-            for z in &mut cp.zones {
-                z.channels.retain(|&n| n != 1);
-            }
-        },
-    );
+    run("fallback_target_removed", |cp| {
+        cp.channels.retain(|e| e.channel.number != 1);
+        for z in &mut cp.zones {
+            z.channels.retain(|&n| n != 1);
+        }
+    });
 }
 
 #[test]
 fn a_live_base_own_tag_of_an_unknown_kind_is_kept() {
-    let img = image(UNKNOWN_KIND_BASEOWN_INPUT);
+    let img = image_of("unknown_kind_baseown");
     let cp = decode(&img);
     assert_eq!(cp.channels[0].kind, None);
     assert!(cp.channels[0].tag.is_some());
     assert_eq!(cp.channels[0].params(), [7, 8]);
-    run(
-        UNKNOWN_KIND_BASEOWN_INPUT,
-        UNKNOWN_KIND_BASEOWN_DIFF,
-        |_| {},
-    );
+    run("unknown_kind_baseown", |_| {});
 }
 
 #[test]
 fn channels_in_every_bank_and_1024() {
-    let cp = decode(&image(BANKS_UNEDITED_INPUT));
+    let cp = decode(&image_of("banks_unedited"));
     let nums: Vec<u16> = cp.channels.iter().map(|e| e.channel.number).collect();
     assert_eq!(nums, [129, 257, 385, 513, 641, 769, 897, 1024]);
-    run(BANKS_UNEDITED_INPUT, BANKS_UNEDITED_DIFF, |_| {});
-    run(BANKS_EDIT_INPUT, BANKS_EDIT_DIFF, |cp| {
+    run("banks_unedited", |_| {});
+    run("banks_edit", |cp| {
         chan(cp, 1024).channel.name = "LAST".into();
         chan(cp, 385).channel.rx_hz = 146_000_000;
         cp.channels.retain(|e| e.channel.number != 641);
@@ -469,7 +465,7 @@ fn channels_in_every_bank_and_1024() {
 
 #[test]
 fn enum_json_shape_is_snake_case() {
-    let cp = decode(&image(SETTLED_UNEDITED_INPUT));
+    let cp = decode(&image_of("settled_unedited"));
     let v = serde_json::to_value(&cp).unwrap();
     assert_eq!(v["channels"][3]["kind"], "p25_t");
     assert_eq!(v["contacts"][0]["call"], "group");
@@ -484,4 +480,23 @@ fn enum_json_shape_is_snake_case() {
         serde_json::json!({"unknown": 66})
     );
     assert_eq!(serde_json::to_value(Kind::NxdnS).unwrap(), "nxdn_s");
+}
+
+#[test]
+fn every_generated_case_is_exercised_here() {
+    // a case added to conformance/model-cases.mjs but never run would be a golden nobody checks
+    let all: Value = serde_json::from_str(include_str!(
+        "../../../conformance/codeplug/model-cases.json"
+    ))
+    .unwrap();
+    let src = include_str!("model.rs");
+    let cases = all["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 29);
+    for c in cases {
+        let name = c["name"].as_str().unwrap();
+        assert!(
+            src.contains(&format!("\"{name}\"")),
+            "case {name} is not used"
+        );
+    }
 }
