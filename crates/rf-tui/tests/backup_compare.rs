@@ -46,7 +46,9 @@ fn compare(expected: &[u8], actual: &[u8], ignore: &std::ops::Range<usize>) -> D
 }
 
 fn env_path(name: &str) -> Option<PathBuf> {
-    std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from)
+    std::env::var_os(name)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
 }
 
 fn check_stock(backup: &Path, dump: &Path) -> Result<(), String> {
@@ -71,7 +73,11 @@ fn check_eeprom(backup: &Path, dump: &Path, allow: bool) -> Result<String, Strin
     let d = compare(&exp, &act, &OVERLAY);
     let mut report = String::new();
     for b in &d.blocks {
-        let tag = if d.blocks_outside.contains(b) { "" } else { " (VFO overlay only)" };
+        let tag = if d.blocks_outside.contains(b) {
+            ""
+        } else {
+            " (VFO overlay only)"
+        };
         report.push_str(&format!(
             "differing block eeprom 0x{:X}..0x{:X} (physical 0x{:X}){tag}\n",
             b * BLOCK,
@@ -102,7 +108,8 @@ fn stock_area_matches_backup() {
 
 #[test]
 fn eeprom_diff_report() {
-    let (Some(dir), Some(dump)) = (env_path("DM32_BACKUP_DIR"), env_path("DM32_EEPROM_DUMP")) else {
+    let (Some(dir), Some(dump)) = (env_path("DM32_BACKUP_DIR"), env_path("DM32_EEPROM_DUMP"))
+    else {
         eprintln!("skip: DM32_BACKUP_DIR and DM32_EEPROM_DUMP not both set");
         return;
     };
@@ -117,7 +124,8 @@ fn eeprom_diff_report() {
 // ---- comparison logic, no hardware ----
 
 fn temp_pair(tag: &str, a: &[u8], b: &[u8]) -> (PathBuf, PathBuf) {
-    let dir = std::env::temp_dir().join(format!("dm32-backup-compare-{}-{tag}", std::process::id()));
+    let dir =
+        std::env::temp_dir().join(format!("dm32-backup-compare-{}-{tag}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let (pa, pb) = (dir.join("a.bin"), dir.join("b.bin"));
     std::fs::write(&pa, a).unwrap();

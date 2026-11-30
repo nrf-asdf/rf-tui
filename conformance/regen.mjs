@@ -1,11 +1,15 @@
 // Records every byte exchanged with the web app's own FakeCpsRadio and writes it as a golden trace.
-// usage: node regen.mjs <static/js dir, ?v= stripped> <out.json>
+// usage: node regen.mjs <static/js dir, ?v= stripped> <out.json> <pinned web app commit>
 import { createHash } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { join } from "node:path";
 
-const [jsDir, out] = process.argv.slice(2);
+const [jsDir, out, commit] = process.argv.slice(2);
+if (!jsDir || !out || !commit) {
+	console.error("usage: node regen.mjs <js dir> <out.json> <pinned commit>");
+	process.exit(2);
+}
 const load = (p) => import(pathToFileURL(join(jsDir, p)).href);
 const { FakeCpsRadio } = await load("codeplug/fakecps.js");
 const { frame } = await load("flasher/link.js");
@@ -67,7 +71,7 @@ await ex("C 5 refused", new Uint8Array([0x43, 0x05]));
 await ex("PSEARCH refused", new TextEncoder().encode("PSEARCH"));
 
 const trace = {
-	webapp_commit: "c33a716",
+	webapp_commit: commit,
 	fake: "FakeCpsRadio",
 	options,
 	image: { len: LEN, seed: SEED, sha256: createHash("sha256").update(image).digest("hex") },

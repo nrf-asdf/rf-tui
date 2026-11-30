@@ -21,7 +21,7 @@ find "$work/js" -name '*.js' -exec sed -i.bak -E 's/(\.js)\?v=[0-9a-f]+"/\1"/g' 
 find "$work/js" -name '*.bak' -delete
 
 if [ "${1:-}" = "--check" ]; then
-	node "$here/regen.mjs" "$work/js" "$work/trace.json"
+	node "$here/regen.mjs" "$work/js" "$work/trace.json" "$want"
 	if cmp -s "$work/trace.json" "$trace"; then
 		echo "conformance trace is up to date"
 	else
@@ -31,6 +31,6 @@ if [ "${1:-}" = "--check" ]; then
 	fi
 else
 	mkdir -p "$here/traces"
-	node "$here/regen.mjs" "$work/js" "$trace"
+	node "$here/regen.mjs" "$work/js" "$trace" "$want"
 	echo "wrote $trace ($(grep -c '"tx"' "$trace") exchanges)"
 fi

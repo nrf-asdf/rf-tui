@@ -26,7 +26,24 @@ fn trace() -> serde_json::Value {
 fn sim_reproduces_every_rx() {
     let t = trace();
     let exchanges = t["exchanges"].as_array().unwrap();
-    assert!(exchanges.len() >= 9);
+    assert_eq!(
+        exchanges.len(),
+        21,
+        "regenerate the trace or update this count"
+    );
+    // Key exchanges are found by name, so a reordered trace cannot pass by position.
+    for name in [
+        "VERSION",
+        "INFO_CHIP",
+        "STORAGE INFO",
+        "R 9 area info",
+        "STORAGE READ",
+    ] {
+        assert!(
+            exchanges.iter().any(|e| e["name"] == name),
+            "no exchange named {name:?}"
+        );
+    }
     for e in exchanges {
         let mut r = SimRadio::new(SimConfig::jsfake_dm32());
         r.write_all(&unhex(e["tx"].as_str().unwrap())).unwrap();

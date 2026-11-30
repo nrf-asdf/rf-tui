@@ -1,7 +1,9 @@
 #![cfg(feature = "test-util")]
 //! Our clients must send exactly the requests the web app's recorded conversation has.
 use dm32_proto::cps::{CpsError, CpsReader, CpsTiming, R9_REQUEST, parse_r9_reply};
-use dm32_proto::session::DebugLink;
+use dm32_proto::debuglink::Status;
+use dm32_proto::memory::ReadError;
+use dm32_proto::session::{DebugLink, LinkError};
 use dm32_proto::testutil::ReplayTransport;
 use std::time::Duration;
 
@@ -30,14 +32,37 @@ fn exchanges() -> Vec<(String, Vec<u8>, Vec<u8>)> {
         .collect()
 }
 
+fn by_name<'a>(
+    all: &'a [(String, Vec<u8>, Vec<u8>)],
+    name: &str,
+) -> &'a (String, Vec<u8>, Vec<u8>) {
+    let hits: Vec<_> = all.iter().filter(|e| e.0 == name).collect();
+    assert_eq!(hits.len(), 1, "exchange {name:?} must appear exactly once");
+    hits[0]
+}
+
 #[test]
 fn client_matches_trace() {
     let all = exchanges();
+    assert_eq!(all.len(), 21, "regenerate the trace or update this count");
 
-    // The first three exchanges are VERSION, INFO_CHIP and STORAGE INFO at seq 0x41..0x43.
-    let debug: Vec<_> = all[..3]
+    // The debug exchanges go through one link in the order the web app sent them
+    // (seq 0x41..0x46), each looked up by name. ReplayTransport asserts every request
+    // byte for byte. The JS fake answers READ_MEM and STORAGE READ with a status error.
+    let names = [
+        "VERSION",
+        "INFO_CHIP",
+        "STORAGE INFO",
+        "READ_MEM 0x03000000 unknown, status 1",
+        "READ_MEM 0x03000000 len 4",
+        "STORAGE READ",
+    ];
+    let debug: Vec<_> = names
         .iter()
-        .map(|(_, t, r)| (t.clone(), r.clone()))
+        .map(|n| {
+            let e = by_name(&all, n);
+            (e.1.clone(), e.2.clone())
+        })
         .collect();
     let mut t = ReplayTransport::new(debug);
     {
@@ -45,6 +70,23 @@ fn client_matches_trace() {
         link.request(0x02, &[]).unwrap();
         link.info_chip().unwrap();
         link.storage_info().unwrap();
+        // READ_MEM 0x03000000 len 16 and len 4: status 1 (UnknownCommand) in the trace.
+        for len in [16u16, 4] {
+            match link.read_mem(0x0300_0000, len) {
+                Err(ReadError::Link(LinkError::Status {
+                    cmd: 0x0C,
+                    status: Status::UnknownCommand,
+                })) => {}
+                other => panic!("READ_MEM len {len}: {other:?}"),
+            }
+        }
+        match link.storage_read(0x70000, 4) {
+            Err(ReadError::Link(LinkError::Status {
+                cmd: 0x0F,
+                status: Status::UnknownCommand,
+            })) => {}
+            other => panic!("STORAGE READ: {other:?}"),
+        }
     }
     assert_eq!(t.remaining(), 0);
 
@@ -74,5 +116,5 @@ fn client_matches_trace() {
         assert_eq!(t.remaining(), 0, "{name}");
         n += 1;
     }
-    assert!(n >= 5);
+    assert_eq!(n, 10, "R exchanges other than area 9");
 }

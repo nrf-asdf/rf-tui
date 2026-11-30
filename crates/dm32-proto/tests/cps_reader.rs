@@ -186,7 +186,10 @@ fn each_try_under_noise_is_bounded_by_reply_plus_drain_cap() {
     let r = CpsReader::new(&mut t, timing).read(1, 0x700000, 4);
     let el = start.elapsed();
     assert!(matches!(r, Err(CpsError::NoReply { tries: 5, .. })));
-    assert!(el <= Duration::from_millis(2 * 5 * 200 + 300), "took {el:?}");
+    assert!(
+        el <= Duration::from_millis(2 * 5 * 200 + 300),
+        "took {el:?}"
+    );
     assert!(el >= Duration::from_millis(5 * 100), "took {el:?}");
 }
 
