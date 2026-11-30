@@ -32,26 +32,121 @@ fn classify_matrix() {
     );
 }
 
+fn dbg(cmd: u8, payload: &[u8]) -> Vec<u8> {
+    encode(cmd, 1, payload).unwrap()
+}
+
+fn rd(area: u8, addr: u32, len: u16) -> Vec<u8> {
+    dm32_proto::cps::read_request(area, addr, len).to_vec()
+}
+
+fn storage_read(len: u16) -> Vec<u8> {
+    let mut p = vec![1];
+    p.extend_from_slice(&0x1000u32.to_le_bytes());
+    p.extend_from_slice(&len.to_le_bytes());
+    dbg(0x0F, &p)
+}
+
 #[test]
-fn guard_allows_only_identify() {
-    let mut g = ReadOnlyGuard::new(ScriptedTransport::new());
-    g.write_all(&encode(0x02, 1, &[]).unwrap()).unwrap();
-    g.write_all(&[0x52, 0x09, 0, 0, 0, 0, 0, 0x20]).unwrap();
-    g.write_all(b"PSEARCH").unwrap();
-    let mut bad_crc = encode(0x02, 1, &[]).unwrap();
+fn guard_allowlist_table() {
+    let mut bad_crc = dbg(0x02, &[]);
     *bad_crc.last_mut().unwrap() ^= 0xFF;
-    for bad in [
-        b"X\x01\0\0\0".to_vec(),
-        b"PROGRAM".to_vec(),
-        encode(0x0C, 1, &[]).unwrap(),
-        bad_crc,
-        version_with_payload(),
-        vec![0x00, 0x00, 0x02, 0, 0, 0, 0, 0],
-    ] {
-        let e = g.write_all(&bad).unwrap_err();
-        assert_eq!(e.kind(), ErrorKind::PermissionDenied);
+    let mut nine_r = rd(1, 0, 16);
+    nine_r.push(0);
+    let mem = |len: u16| {
+        let mut p = 3u32.to_le_bytes().to_vec();
+        p.extend_from_slice(&len.to_le_bytes());
+        dbg(0x0C, &p)
+    };
+    let rows: Vec<(&str, Vec<u8>, bool)> = vec![
+        ("VERSION", dbg(0x02, &[]), true),
+        ("INFO_CHIP", dbg(0x0B, &[]), true),
+        ("READ_MEM 1000", mem(1000), true),
+        ("READ_MEM 1001", mem(1001), false),
+        ("READ_MEM 0", mem(0), false),
+        ("STORAGE info", dbg(0x0F, &[0]), true),
+        ("STORAGE read 16", storage_read(16), true),
+        ("STORAGE read 1000", storage_read(1000), true),
+        ("STORAGE read 1001", storage_read(1001), false),
+        ("STORAGE read 0", storage_read(0), false),
+        ("STORAGE claim", dbg(0x0F, &[2, 1, 2, 3, 4]), false),
+        ("STORAGE info padded", dbg(0x0F, &[0, 0]), false),
+        ("KEY", dbg(0x04, &[]), false),
+        ("CPS_FAST", dbg(0x1C, &[]), false),
+        ("R 1 4096", rd(1, 0x700000, 4096), true),
+        ("R 2 1", rd(2, 0, 1), true),
+        ("R 9", dm32_proto::cps::R9_REQUEST.to_vec(), true),
+        ("R 5", rd(5, 0, 16), false),
+        ("R 1 len 0", rd(1, 0x700000, 0), false),
+        ("R 1 len 32768", rd(1, 0x700000, 32768), true),
+        ("R 1 len 32769", rd(1, 0x700000, 32769), false),
+        ("9-byte R", nine_r, false),
+        ("C 5", vec![0x43, 0x05], false),
+        ("X", b"X\x01\0\0\0".to_vec(), false),
+        ("W", b"W\x01\0\0\0\0\x01\xAA".to_vec(), false),
+        ("PSEARCH", b"PSEARCH".to_vec(), true),
+        ("PROGRAM", b"PROGRAM".to_vec(), false),
+        ("bad CRC", bad_crc, false),
+        ("VERSION with payload", version_with_payload(), false),
+        ("empty", vec![], false),
+        ("junk header", vec![0x00, 0x00, 0x02, 0, 0, 0, 0, 0], false),
+    ];
+    for (name, bytes, ok) in rows {
+        assert_eq!(dm32_proto::guard::allowed(&bytes), ok, "allowed(): {name}");
+        let mut g = ReadOnlyGuard::new(ScriptedTransport::new());
+        let r = g.write_all(&bytes);
+        let inner = g.into_inner();
+        if ok {
+            r.unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(inner.written().len(), 1, "{name}");
+        } else {
+            assert_eq!(r.unwrap_err().kind(), ErrorKind::PermissionDenied, "{name}");
+            assert!(
+                inner.written().is_empty(),
+                "{name} reached the inner transport"
+            );
+        }
     }
-    assert_eq!(g.into_inner().written().len(), 3);
+}
+
+/// The allowlist must match what the real producers send, byte for byte.
+#[test]
+fn guard_admits_what_the_real_code_sends() {
+    use dm32_proto::cps::{CpsReader, CpsTiming};
+    use dm32_proto::session::DebugLink;
+    let mut g = ReadOnlyGuard::new(ScriptedTransport::new());
+    let t = Duration::from_millis(10);
+    {
+        let mut link = DebugLink::new(&mut g, t);
+        // No scripted reply: each call times out, but must never be refused.
+        let _ = link.info_chip();
+        let _ = link.read_mem(0x0300_0000, 1000);
+        let _ = link.storage_info();
+        let _ = link.storage_read(0x1000, 16);
+    }
+    {
+        let _ = CpsReader::new(&mut g, CpsTiming::fast()).read(1, 0x700000, 4096);
+    }
+    for r in [
+        dbg(0x02, &[]),
+        dm32_proto::cps::R9_REQUEST.to_vec(),
+        rd(2, 0, 64),
+        dm32_proto::stock::PSEARCH.to_vec(),
+    ] {
+        g.write_all(&r).unwrap();
+    }
+    let w = g.into_inner().written().to_vec();
+    let want: Vec<Vec<u8>> = vec![
+        encode(0x0B, 0x41, &[]).unwrap(),
+        encode(0x0C, 0x42, &[0, 0, 0, 3, 0xE8, 3]).unwrap(),
+        encode(0x0F, 0x43, &[0]).unwrap(),
+        encode(0x0F, 0x44, &[1, 0, 0x10, 0, 0, 16, 0]).unwrap(),
+    ];
+    assert_eq!(&w[..4], &want[..], "debug requests as sent");
+    assert_eq!(w[4], rd(1, 0x700000, 4096));
+    for sent in &w {
+        assert!(dm32_proto::guard::allowed(sent));
+    }
 }
 
 #[test]
