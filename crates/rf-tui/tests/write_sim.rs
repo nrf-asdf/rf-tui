@@ -7,13 +7,13 @@ use std::time::Duration;
 use dm32_codeplug::image::{CODEPLUG_SPAN, EDITOR_REGIONS, Image};
 use dm32_codeplug::plan::{PlanOpts, Run, plan, sectors, write_ranges};
 use dm32_proto::cps::{CpsReader, CpsTiming, DM32_FLASH_BASE, expected_echo};
-use dm32_proto::guard::{ReadOnlyGuard, Step, WriteGuard};
+use dm32_proto::guard::{CPS_SESSION, ReadOnlyGuard, Step, WriteGuard};
 use dm32_proto::testutil::TestGates;
 use dm32_sim::journal::crc32;
 use dm32_sim::{JournalStep, PowerCut, SimConfig, SimHandle, SimRadio, VfoSettings};
 use rf_tui::write::{
     FailClass, Pacing, Progress, VerifyError, VerifyFailure, WriteFailure, WriteReport,
-    write_runs_with, write_verify_close,
+    verify_with, write_runs_with, write_verify_close,
 };
 use sha2::{Digest, Sha256};
 
@@ -98,10 +98,14 @@ fn run_all(
     write_verify_close(g, &fresh(h), runs, |_| {}, &mut w.pacing(), read_timing())
 }
 
-/// `have` as a fresh read gives it now: the editor regions (the write ranges' bytes are what verify compares), and
-/// 0xFF elsewhere, as `codeplug_cmd`'s read leaves the rest.
+/// `have` as a fresh read gives it now: the editor regions (the write ranges' bytes are what verify compares), with
+/// the live VFO A over 0x7590..0x75C8 as a read shows it, and 0xFF elsewhere, as `codeplug_cmd`'s read leaves the
+/// rest.
 fn fresh(h: &SimHandle) -> Image {
-    let img = h.image();
+    let mut img = h.image();
+    if let Some(live) = h.live_vfo() {
+        img[0x7590..0x7590 + 56].copy_from_slice(&live);
+    }
     let mut have = vec![0xFF; CODEPLUG_SPAN];
     for (a, b) in EDITOR_REGIONS {
         have[a..b].copy_from_slice(&img[a..b]);
@@ -394,7 +398,10 @@ fn lost_x1_or_x2_reply_fails_refused_with_nothing_pending_then_rerun_converges()
         assert_eq!(g.pending(), None, "X {nth}: and the guard agrees");
         assert_eq!(h.commits(), 0);
         assert_image(&h, &before, "nothing committed");
-        assert!(e.to_string().contains("no sector was committed"), "{e}");
+        assert!(
+            e.to_string().contains("no sector was confirmed committed"),
+            "{e}"
+        );
         run_all(&mut g, &h, &runs).unwrap();
         assert_image(&h, &applied(&before, &runs), &format!("X {nth} re-run"));
     }
@@ -491,7 +498,7 @@ fn refused_twice_names_the_last_committed_sector() {
     assert_eq!((e.sector, e.last_committed), (0x8000, Some(0x3000)));
     let m = e.to_string();
     assert!(
-        m.contains("sector 0x08000") && m.contains("last sector committed is 0x03000"),
+        m.contains("sector 0x08000") && m.contains("last sector confirmed committed is 0x03000"),
         "{m}"
     );
     assert!(m.contains("wholly old or wholly new"), "{m}");
@@ -584,7 +591,8 @@ fn stall_mid_x2_fails_verify_then_rerun_converges() {
             );
             assert_eq!(
                 e.to_string(),
-                "the radio does not match what was written at 0x037A1; write it again"
+                "the radio does not match what was written at 0x037A1; the radio will load what it now holds when \
+                 its session ends; write it again"
             );
         }
         other => panic!("{other:?}"),
@@ -853,13 +861,9 @@ fn keep_rule_commit_is_caught_by_verify() {
     assert!(!c5_sent(&h));
 }
 
-/// The VFO pair reads back live, not as written: verify ignores 0x7590..0x7600, as the web app does. With a VFO set
-/// in the radio's settings, a read overlays it there; zeros written there are not a valid record, so the VFO stays and
-/// the read shows it, not the zeros.
-#[test]
-fn verify_ignores_the_vfo_pair() {
-    let c = SimConfig::firmware_dm32().with_vfo(VfoSettings {
-        rx_hz: 446_006_250,
+fn vfo(rx_hz: u32) -> VfoSettings {
+    VfoSettings {
+        rx_hz,
         tx_hz: 0,
         mode: 0,
         bw_25k: false,
@@ -868,22 +872,165 @@ fn verify_ignores_the_vfo_pair() {
         power: 0xFF,
         color_code: 1,
         timeslot: 1,
-    });
-    let (r, h) = fw(c);
-    let live = h.live_vfo().expect("a VFO is set");
-    let mut bytes = h.image()[0x7580..0x7610].to_vec();
-    bytes[0x7590 - 0x7580..0x7600 - 0x7580].fill(0x00);
+    }
+}
+
+/// A run over the VFO window that carries `have`'s live-read window (as Task 7 sends it whenever it writes sector
+/// 0x7000), with one changed byte before it.
+fn vfo_window_run(have: &Image) -> Vec<Run> {
+    let mut bytes = have.bytes()[0x7580..0x7610].to_vec();
     bytes[0] ^= 0x01;
-    let runs = vec![Run {
+    vec![Run {
         addr: 0x7580,
         bytes,
-    }];
+    }]
+}
+
+/// The VFO window is verified: with `have`'s live-read window sent back, the read-back (VFO A overlaid live,
+/// 0x75C8..0x7600 raw) equals the expected bytes exactly. 0x7000..0x7500, outside the editor regions and 0xFF in
+/// `have`, is not compared.
+#[test]
+fn a_write_of_sector_7000_with_haves_window_verifies_clean() {
+    let (r, h) = fw(SimConfig::firmware_dm32().with_vfo(vfo(446_006_250)));
+    let live = h.live_vfo().expect("a VFO is set");
+    let have = fresh(&h);
+    assert_eq!(&have.bytes()[0x7590..0x75C8], &live[..]);
+    assert_eq!(have.bytes()[0x7000], 0xFF, "outside the editor regions");
+    let runs = vfo_window_run(&have);
     let mut g = guard(r, &runs);
-    run_all(&mut g, &h, &runs).unwrap();
+    let w = Waits::new(&h);
+    write_verify_close(&mut g, &have, &runs, |_| {}, &mut w.pacing(), read_timing()).unwrap();
     assert_eq!(h.reloads(), 1);
-    // what a read shows there is the live VFO, not the zeros written
-    assert_eq!(h.live_vfo().unwrap(), live);
-    assert_ne!(&live[..], &[0u8; 56][..]);
+    assert_eq!(h.live_vfo().unwrap(), live, "the VFO is left as it was");
+}
+
+/// An `X 2` tail cut inside 0x75C8..0x7600 (read raw) fails verify at the first byte lost; the web app's verify,
+/// skipping the window, would have passed it.
+#[test]
+fn a_tail_cut_inside_the_vfo_window_fails_verify() {
+    let mut c = SimConfig::firmware_dm32().with_vfo(vfo(446_006_250));
+    c.faults.stall_in_x = Some((2, 8 + 20));
+    let (r, h) = fw(c);
+    let have = fresh(&h);
+    let runs = vec![Run {
+        addr: 0x75C8,
+        bytes: fill(56, 9),
+    }];
+    assert!(runs[0].bytes[20..] != have.bytes()[0x75C8 + 20..0x7600]);
+    let mut g = guard(r, &runs);
+    let w = Waits::new(&h);
+    match write_verify_close(&mut g, &have, &runs, |_| {}, &mut w.pacing(), read_timing()) {
+        Err(WriteFailure::Verify(e)) => {
+            assert_eq!(e.failure, VerifyFailure::Mismatch);
+            let first_lost = (20..56)
+                .find(|&i| runs[0].bytes[i] != have.bytes()[0x75C8 + i])
+                .unwrap() as u32;
+            assert_eq!(e.addr, 0x75C8 + first_lost);
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(!c5_sent(&h));
+}
+
+/// The user tunes the VFO on the keypad mid-write: VFO A reads back as the new VFO, not as `have`. Verify fails, safe
+/// (no `C 5`; the user writes again).
+#[test]
+fn a_keypad_vfo_change_mid_write_fails_verify_safely() {
+    let (r, h) = fw(SimConfig::firmware_dm32().with_vfo(vfo(446_006_250)));
+    let have = fresh(&h);
+    let runs = vfo_window_run(&have);
+    let mut g = guard(r, &runs);
+    let w = Waits::new(&h);
+    let hh = h.clone();
+    match write_verify_close(
+        &mut g,
+        &have,
+        &runs,
+        |_| hh.tune_vfo(vfo(145_500_000)),
+        &mut w.pacing(),
+        read_timing(),
+    ) {
+        Err(WriteFailure::Verify(e)) => {
+            assert_eq!(e.failure, VerifyFailure::Mismatch);
+            assert!((0x7590..0x75C8).contains(&e.addr), "0x{:X}", e.addr);
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(!c5_sent(&h));
+}
+
+/// An empty plan sends nothing, `C 5` included.
+#[test]
+fn an_empty_plan_sends_nothing() {
+    let (r, h) = fw(SimConfig::firmware_dm32());
+    let mut g = guard(r, &hotspot());
+    let w = Waits::new(&h);
+    let report = write_verify_close(
+        &mut g,
+        &fresh(&h),
+        &[],
+        |_| {},
+        &mut w.pacing(),
+        read_timing(),
+    )
+    .unwrap();
+    assert_eq!(report, WriteReport::default());
+    assert!(h.written().is_empty());
+    assert_eq!(h.reloads(), 0);
+}
+
+/// The host stalls mid-sector past the session (here a guard whose session is zero, and the radio's 10 s passed by
+/// hand): the guard has dropped the sector, so the next frame is refused locally. Class SessionExpired, no retry, a
+/// clear message; a re-run converges.
+#[test]
+fn a_host_stall_mid_sector_is_session_expired_without_retry() {
+    let (r, h) = fw(SimConfig::firmware_dm32());
+    let before = h.image();
+    let runs = hotspot();
+    let g = guard(r, &runs).with_session_timeout(Duration::ZERO);
+    let mut g = g;
+    let w = Waits::new(&h);
+    let e = write_runs_with(&mut g, &runs, |_| {}, &mut w.pacing()).unwrap_err();
+    assert_eq!(e.class, FailClass::SessionExpired, "{e}");
+    assert_eq!(e.last_committed, None);
+    assert!(w.waits().is_empty(), "not retried");
+    assert!(
+        e.to_string().contains(
+            "the radio's session expired mid-sector (the host was stalled); write it again"
+        ),
+        "{e}"
+    );
+    h.advance(10_001); // the radio's own session ends too
+    assert_eq!(h.pending(), None);
+    let mut g = g.with_session_timeout(CPS_SESSION);
+    run_all(&mut g, &h, &runs).unwrap();
+    assert_image(&h, &applied(&before, &runs), "re-run");
+}
+
+/// verify is public: a run that crosses a sector is an error naming it, not a panic, and nothing is read.
+#[test]
+fn verify_refuses_a_run_crossing_a_sector() {
+    let (r, h) = fw(SimConfig::firmware_dm32());
+    let runs = hotspot();
+    let mut g = guard(r, &runs);
+    let bad = vec![Run {
+        addr: 0x3FF0,
+        bytes: vec![0; 0x20],
+    }];
+    let e = verify_with(&mut g, &fresh(&h), &bad, read_timing()).unwrap_err();
+    assert_eq!(
+        e,
+        VerifyError {
+            addr: 0x3FF0,
+            failure: VerifyFailure::BadRun
+        }
+    );
+    assert!(h.written().is_empty());
+    assert!(
+        verify_with(&mut g, &fresh(&h), &[], read_timing()).is_ok(),
+        "no runs: vacuously verified"
+    );
+    assert!(h.written().is_empty());
 }
 
 /// A power cut in sector k of n: the error names the last committed sector; after a boot, a fresh read and a fresh
@@ -985,7 +1132,16 @@ fn c5_never_sent_when_verify_fails() {
     );
     assert!(!h.written().iter().any(|w| w.windows(2).any(|p| p == C5)));
     assert_eq!(h.reloads(), 0);
-    // and is the last thing sent when it passes
+    // not sending C 5 protects nothing: the radio's session ends 10 s after the last byte, and end_session() loads
+    // the codeplug as C 5 would, since a sector was committed (cps_openfw.c :98-104, :698-700)
+    h.advance(10_001);
+    assert_eq!(
+        h.reloads(),
+        1,
+        "the radio loaded what it holds when its session ended"
+    );
+    assert!(!c5_sent(&h));
+    // and C 5 is the last thing sent when verify passes
     let (r, h) = fw(SimConfig::firmware_dm32());
     let mut g = guard(r, &runs);
     run_all(&mut g, &h, &runs).unwrap();

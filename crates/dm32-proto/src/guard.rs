@@ -63,7 +63,7 @@
 //!   unchanged. Verify then fails on our run.
 //! - Sector commits are journalled, so a reboot leaves each sector old or new.
 
-use crate::cps::{self, NAK, ProtoError, X_MERGE_MAX};
+use crate::cps::{self, MERGE_FRAME_MAX, NAK, ProtoError, X_MERGE_MAX};
 use crate::crc::crc16_ccitt_false;
 use crate::transport::{Transport, drain_bounded};
 use dm32_codeplug::image::{DM32_PHYS_BASE, EDITOR_REGIONS, KEEP_OUT};
@@ -337,6 +337,10 @@ pub enum GuardError {
     },
     #[error("not one well-formed X 2 frame")]
     NotAMergeFrame,
+    #[error(
+        "an X 2 frame of {len} bytes at 0x{addr:05X}: merge_frame takes at most {MERGE_FRAME_MAX}"
+    )]
+    FrameTooLong { addr: u32, len: usize },
     #[error("{step}: no answer")]
     NoAnswer { step: Step },
     #[error("{step}: {source}")]
@@ -533,12 +537,20 @@ impl<T: Transport> WriteGuard<T> {
         r
     }
 
-    /// `X 2` of one frame from [`cps::merge_frames`], with every check of [`merge`](Self::merge).
+    /// `X 2` of one frame from [`cps::merge_frames`], with every check of [`merge`](Self::merge), and at most
+    /// [`MERGE_FRAME_MAX`] (255) data bytes: the cap that keeps a stall-cut header from merging zeros. (Raw
+    /// [`merge`](Self::merge) still takes up to 1024, for tests of the firmware's underflow.)
     pub fn merge_frame(&mut self, frame: &[u8]) -> Result<(), GuardError> {
         let (phys, data) = cps::parse_merge(frame).ok_or(GuardError::NotAMergeFrame)?;
         let addr = phys
             .checked_sub(DM32_PHYS_BASE)
             .ok_or(GuardError::NotAMergeFrame)?;
+        if data.len() > MERGE_FRAME_MAX {
+            return Err(GuardError::FrameTooLong {
+                addr,
+                len: data.len(),
+            });
+        }
         self.merge(addr, data)
     }
 

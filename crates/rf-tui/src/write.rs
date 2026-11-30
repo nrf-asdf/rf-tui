@@ -15,7 +15,10 @@
 //! A sector that fails is tried once more, as the web app does: after 1500 ms when the radio did not answer, 200 ms
 //! when it refused (or, ours only, answered with something other than the exact echo), then the input is drained (JS
 //! `this.stream.clear()`) and the whole sector is sent again from `X 1`. The second failure is final. Nothing else is
-//! retried: a frame the guard refuses to send, or an I/O error, fails at once.
+//! retried: a frame the guard refuses to send, or an I/O error, fails at once. Nor is a sector whose session the guard
+//! saw expire mid-sector ([`FailClass::SessionExpired`]: the host stalled more than 10 s between frames, so the radio
+//! dropped the pending sector too): a host that stalled once is likely to stall again, so it fails clearly and the
+//! user writes again.
 //!
 //! After a lost `X 1` or `X 2` reply the radio still holds the sector pending (the guard, not knowing, assumes it does
 //! not). The retry's `X 1` is then refused with `2D`, and that refusal drops the pending sector (cps_openfw.c
@@ -30,29 +33,51 @@
 //! After the last sector, every sector written is read back whole (`R 1`, 4096 bytes at the sector's start: a
 //! sector-aligned read request holds no stream hazard) and compared with what it should now hold: `have` (the fresh
 //! read the plan was made from) with the runs applied. Every byte of the sector that lies in the write ranges
-//! (`EDITOR_REGIONS` with `KEEP_OUT` cut out: the bytes a read of the editor regions gives as `have`) is compared,
-//! except the VFO pair 0x7590..0x7600, which a read shows live, as the web app ignores it.
+//! (`EDITOR_REGIONS` with `KEEP_OUT` cut out: the bytes a read of the editor regions gives as `have`) is compared.
 //!
-//! The web app compares the runs' bytes only. Comparing the whole sector (the controller's stage 4 ruling) also
-//! catches a byte outside every run that the commit got wrong: after a failed flash compare (`X 3` answered `2D`),
-//! the retry's `X 1` loads the sector as the flash holds it, short byte and all (cps_openfw.c :418-419), the retry's
-//! `X 3` takes the identical-sector skip, and the byte stays wrong until the journal replays at the next boot. A
-//! mismatch there is reported like any other ("write it again"); a re-run's fresh plan picks the byte up.
+//! Two departures from the web app, both controller rulings for stage 4:
 //!
-//! The risk this adds is a false failure: a byte of a written sector, outside the runs, that the radio itself changes
-//! between the read and the verify fails the verify, which fails safe (nothing more is sent, the user writes again).
-//! The only such bytes known in the write ranges are the VFO pair, which is excluded. Bytes of a written sector
+//! - **The whole sector, not the runs only.** This catches a byte outside every run that a commit got wrong: after a
+//!   failed flash compare (`X 3` answered `2D`), the retry's `X 1` loads the sector as the flash holds it, short byte
+//!   and all (cps_openfw.c :418-419), the retry's `X 3` takes the identical-sector skip, and the byte stays wrong
+//!   until the journal replays at the next boot. A re-run's fresh plan picks such a byte up.
+//! - **The VFO window 0x7590..0x7600 is compared too** (the web app skips it). On this firmware a read overlays only
+//!   VFO A, 0x7590..0x75C8, with the live VFO (cps_openfw.c :145-153); 0x75C8..0x7600 reads raw. `have` is a live
+//!   read, and the write sends `have`'s window whenever it writes sector 0x7000 (Task 7), so the read-back equals the
+//!   expected bytes exactly. Skipping the window would hide an `X 2` tail cut inside it, and a corrupted VFO A that
+//!   the commit decodes into the live settings.
+//!
+//! The risk this adds is a false failure, which fails safe (no `C 5`, the user writes again): a byte of a written
+//! sector that the radio itself changes between the read and the verify. The only such bytes known in the write
+//! ranges are VFO A's, which change when the user tunes the VFO on the keypad mid-write. Bytes of a written sector
 //! outside the write ranges (0x0000..0x0080, `KEEP_OUT` 0x604B..0x6060 and 0x6060..0x7000 in sector 0x6000,
 //! 0x7000..0x7500 in sector 0x7000, 0x211A0..0x22000 in sector 0x21000) are not compared: a read of the editor
 //! regions does not give them, and the radio's own settings live there.
 //!
-//! Verify is the only defence against an `X 2`
-//! whose tail a stalled line dropped while the radio still echoed `58 02`, so it is never skipped: [`verify`] is the
-//! only way to the [`Verified`] token, and [`close`] (`C 5`) takes one. On a mismatch `C 5` is not sent, as in the
-//! web app (editor/app.js `writeChosen`: write, verify, finish), and the radio's session simply times out.
+//! Verify is the only defence against an `X 2` whose tail a stalled line dropped while the radio still echoed
+//! `58 02`, so it is never skipped on a write: [`verify`] is the only way to the [`Verified`] token, and [`close`]
+//! (`C 5`) takes one.
+//!
+//! # What not sending `C 5` does and does not do
+//!
+//! On a failed write or verify `C 5` is not sent, as in the web app (editor/app.js `writeChosen`: write, verify,
+//! finish). That is not a protection: when the radio's session ends anyway, 10 s after the last byte, it calls
+//! `end_session()`, which loads the codeplug whenever a sector was committed (cps_openfw.c :98-104, :698-700), exactly
+//! as `C 5` would. So after a failed verify the radio loads what it now holds about 10 s later; the message says so,
+//! and the cure is to write again.
+//!
+//! An empty plan sends nothing at all, `C 5` included ([`write_verify_close`] returns at once). [`verify_with`] of no
+//! runs reads nothing and returns [`Verified`] (vacuously: nothing was written, so nothing can differ).
+//!
+//! # How long it takes
+//!
+//! The guard waits [`dm32_proto::guard::MIN_WRITE_GAP`] (120 ms) before every frame and drains before every step,
+//! so the time goes on frames, not bytes: the hotspot edit (`X 1`, one `X 2`, `X 3`, one read, `C 5`) takes about
+//! 0.85 s, and a large write runs at about 1.8 KB/s (255 data bytes an `X 2` frame). The reviewer's estimate, for
+//! Task 7 to show before the confirmation.
 
 use dm32_codeplug::image::Image;
-use dm32_codeplug::plan::{Run, SECTOR, VFOS, sectors, write_ranges};
+use dm32_codeplug::plan::{Run, SECTOR, sectors, write_ranges};
 use dm32_proto::cps::{self, CpsReader, CpsTiming, DM32_FLASH_BASE, PreflightError, ProtoError};
 use dm32_proto::guard::{GuardError, Step, WriteGuard};
 use dm32_proto::transport::{Transport, drain_bounded};
@@ -105,6 +130,9 @@ pub enum FailClass {
     Guard,
     /// The port failed.
     Io,
+    /// The guard saw the radio's session expire mid-sector (more than 10 s between frames: the host stalled), so the
+    /// radio dropped the pending sector. Not retried.
+    SessionExpired,
 }
 
 impl fmt::Display for FailClass {
@@ -116,6 +144,9 @@ impl fmt::Display for FailClass {
             FailClass::Hazard => "a frame could not be sent safely",
             FailClass::Guard => "the write guard refused",
             FailClass::Io => "the serial port failed",
+            FailClass::SessionExpired => {
+                "the radio's session expired mid-sector (the host was stalled); write it again"
+            }
         })
     }
 }
@@ -127,7 +158,8 @@ pub struct WriteError {
     pub class: FailClass,
     /// The sector that failed (image address).
     pub sector: u32,
-    /// The last sector committed and answered, if any (image address).
+    /// The last sector confirmed committed (its `X 3` answered with the exact echo), if any (image address). A
+    /// sector whose `X 3` reply was lost may be committed too, but is never counted here.
     pub last_committed: Option<u32>,
     /// The step that failed, when one was sent.
     pub step: Option<Step>,
@@ -143,8 +175,8 @@ impl fmt::Display for WriteError {
             self.sector, self.class, self.detail
         )?;
         match self.last_committed {
-            Some(s) => write!(f, "; the last sector committed is 0x{s:05X}")?,
-            None => f.write_str("; no sector was committed")?,
+            Some(s) => write!(f, "; the last sector confirmed committed is 0x{s:05X}")?,
+            None => f.write_str("; no sector was confirmed committed")?,
         }
         f.write_str(
             ". Each sector on the radio is wholly old or wholly new; read the radio again and write again",
@@ -161,6 +193,8 @@ pub enum VerifyFailure {
     Mismatch,
     /// The sector holding `addr` could not be read back.
     Unreadable(String),
+    /// The run at `addr` is not one verify can check (it crosses a 4 KB sector, or lies past `have`): a caller bug.
+    BadRun,
 }
 
 /// A verify that failed, at image address `addr`.
@@ -176,11 +210,17 @@ impl fmt::Display for VerifyError {
         match &self.failure {
             VerifyFailure::Mismatch => write!(
                 f,
-                "the radio does not match what was written at 0x{addr:05X}; write it again"
+                "the radio does not match what was written at 0x{addr:05X}; the radio will load what it now holds \
+                 when its session ends; write it again"
             ),
             VerifyFailure::Unreadable(e) => write!(
                 f,
-                "the radio could not be read back at 0x{addr:05X} ({e}); the write is unverified, write it again"
+                "the radio could not be read back at 0x{addr:05X} ({e}); the write is unverified, and the radio \
+                 will load what it now holds when its session ends; write it again"
+            ),
+            VerifyFailure::BadRun => write!(
+                f,
+                "the run at 0x{addr:05X} crosses a 4 KB sector or lies past the image; a planner bug, nothing verified"
             ),
         }
     }
@@ -280,6 +320,7 @@ fn classify(e: &GuardError) -> (FailClass, Option<Step>) {
         GuardError::Proto { step, .. } => (FailClass::Guard, Some(*step)),
         GuardError::Io { step, .. } => (FailClass::Io, Some(*step)),
         GuardError::StreamHazard { .. } => (FailClass::Hazard, None),
+        GuardError::NoPendingSector => (FailClass::SessionExpired, None),
         _ => (FailClass::Guard, None),
     }
 }
@@ -368,8 +409,8 @@ pub fn verify<T: Transport>(
 }
 
 /// Read back every sector `runs` touch, whole (`R 1`, 4096 bytes), and compare it with `have` (the read the plan was
-/// made from) with the runs applied: every byte in the write ranges, the VFO pair 0x7590..0x7600 excepted (see the
-/// module docs). The first difference is the error.
+/// made from) with the runs applied: every byte in the write ranges, the VFO window included (see the module docs).
+/// The first difference is the error. No runs: nothing read, [`Verified`].
 pub fn verify_with<T: Transport>(
     guard: &mut WriteGuard<T>,
     have: &Image,
@@ -377,6 +418,18 @@ pub fn verify_with<T: Transport>(
     timing: CpsTiming,
 ) -> Result<Verified, VerifyError> {
     let ranges = write_ranges();
+    for r in runs {
+        let end = u64::from(r.addr) + r.bytes.len() as u64;
+        let last = end.max(u64::from(r.addr) + 1) - 1;
+        if u64::from(r.addr) / u64::from(SECTOR) != last / u64::from(SECTOR)
+            || end > have.bytes().len() as u64
+        {
+            return Err(VerifyError {
+                addr: r.addr,
+                failure: VerifyFailure::BadRun,
+            });
+        }
+    }
     let mut reader = CpsReader::new(guard, timing);
     for sector in sectors(runs) {
         let (lo, hi) = (sector as usize, (sector + SECTOR) as usize);
@@ -412,8 +465,7 @@ pub fn verify_with<T: Transport>(
             });
         }
         for a in lo..hi {
-            let compared =
-                ranges.iter().any(|&(s, e)| (s..e).contains(&a)) && !(VFOS.0..VFOS.1).contains(&a);
+            let compared = ranges.iter().any(|&(s, e)| (s..e).contains(&a));
             if compared && got[a - lo] != expected[a - lo] {
                 return Err(VerifyError {
                     addr: a as u32,
@@ -470,6 +522,10 @@ pub fn write_verify_close<T: Transport>(
     pacing: &mut Pacing<'_>,
     read_timing: CpsTiming,
 ) -> Result<WriteReport, WriteFailure> {
+    if runs.is_empty() {
+        // nothing to write: nothing sent, `C 5` included
+        return Ok(WriteReport::default());
+    }
     let report = write_runs_with(guard, runs, progress, pacing).map_err(WriteFailure::Write)?;
     let ok = verify_with(guard, have, runs, read_timing).map_err(WriteFailure::Verify)?;
     close(guard, ok).map_err(WriteFailure::Close)?;

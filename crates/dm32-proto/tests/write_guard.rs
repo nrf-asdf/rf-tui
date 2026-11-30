@@ -707,6 +707,29 @@ fn merge_frame_takes_a_chunker_frame_with_every_merge_check() {
     assert_eq!(t.written().len(), 2);
 }
 
+/// merge_frame takes at most 255 data bytes (the chunker's cap); raw merge still takes 1024.
+#[test]
+fn merge_frame_refuses_a_frame_over_255_bytes() {
+    let t = Shared::new();
+    t.on(&x_prepare((0x8000 + PHYS) >> 12), &[0x58, 0x01]);
+    let mut g = guard(&t, &[(0x8000, 1024)]);
+    g.prepare(0x8000).unwrap();
+    let f = x_merge(0x8000 + PHYS, &[0x11; 256]).unwrap();
+    assert!(matches!(
+        g.merge_frame(&f),
+        Err(GuardError::FrameTooLong {
+            addr: 0x8000,
+            len: 256
+        })
+    ));
+    assert_eq!(t.written().len(), 1, "nothing sent for it");
+    assert_eq!(
+        g.pending(),
+        Some(0x8000),
+        "a local refusal leaves the sector pending"
+    );
+}
+
 #[test]
 fn chunked_runs_pass_the_guard_frame_by_frame() {
     // pre-flight accepts => every frame passes the guard's send-time checks, through a real WriteGuard

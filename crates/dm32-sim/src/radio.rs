@@ -945,6 +945,12 @@ impl SimHandle {
         f(&mut self.sim().cfg);
     }
 
+    /// The user tunes the live VFO on the keypad: the settings the VFO A overlay is built from change, the flash does
+    /// not.
+    pub fn tune_vfo(&self, v: VfoSettings) {
+        self.sim().vfo = v;
+    }
+
     /// Write bytes straight into the flash (test setup).
     pub fn poke(&self, addr: u32, bytes: &[u8]) {
         let a = addr as usize;
