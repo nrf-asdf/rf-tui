@@ -40,6 +40,22 @@ fn guard(r: SimRadio, runs: &[Run]) -> WriteGuard<SimRadio> {
         .with_reply_timeout(Duration::from_millis(300))
 }
 
+/// A guard approving every write range, sector by sector (for a re-plan not known up front).
+fn guard_all(r: SimRadio) -> WriteGuard<SimRadio> {
+    let all: Vec<(u32, u32)> = write_ranges()
+        .into_iter()
+        .flat_map(|(a, b)| {
+            (a / 4096 * 4096..b)
+                .step_by(4096)
+                .map(move |s| (s.max(a), (s + 4096).min(b)))
+        })
+        .map(|(s, e)| (s as u32, (e - s) as u32))
+        .collect();
+    WriteGuard::new_for_test(ReadOnlyGuard::new(r), TestGates, &all)
+        .unwrap()
+        .with_reply_timeout(Duration::from_millis(300))
+}
+
 fn read_timing() -> CpsTiming {
     CpsTiming {
         reply: Duration::from_millis(500),
@@ -79,7 +95,18 @@ fn run_all(
     runs: &[Run],
 ) -> Result<WriteReport, WriteFailure> {
     let w = Waits::new(h);
-    write_verify_close(g, runs, |_| {}, &mut w.pacing(), read_timing())
+    write_verify_close(g, &fresh(h), runs, |_| {}, &mut w.pacing(), read_timing())
+}
+
+/// `have` as a fresh read gives it now: the editor regions (the write ranges' bytes are what verify compares), and
+/// 0xFF elsewhere, as `codeplug_cmd`'s read leaves the rest.
+fn fresh(h: &SimHandle) -> Image {
+    let img = h.image();
+    let mut have = vec![0xFF; CODEPLUG_SPAN];
+    for (a, b) in EDITOR_REGIONS {
+        have[a..b].copy_from_slice(&img[a..b]);
+    }
+    Image::from_bytes(&have)
 }
 
 /// The image with every run applied.
@@ -157,6 +184,7 @@ fn hotspot_writes_verifies_and_closes() {
     let w = Waits::new(&h);
     let report = write_verify_close(
         &mut g,
+        &fresh(&h),
         &runs,
         |p| seen.push(p),
         &mut w.pacing(),
@@ -219,6 +247,7 @@ fn three_sectors_in_ascending_order() {
     let w = Waits::new(&h);
     let report = write_verify_close(
         &mut g,
+        &fresh(&h),
         &runs,
         |p| seen.push(p),
         &mut w.pacing(),
@@ -382,7 +411,15 @@ fn lost_x3_reply_retries_and_converges() {
     let runs = hotspot();
     let mut g = guard(r, &runs);
     let w = Waits::new(&h);
-    let report = write_verify_close(&mut g, &runs, |_| {}, &mut w.pacing(), read_timing()).unwrap();
+    let report = write_verify_close(
+        &mut g,
+        &fresh(&h),
+        &runs,
+        |_| {},
+        &mut w.pacing(),
+        read_timing(),
+    )
+    .unwrap();
     assert_eq!(report.retries, 1);
     assert_eq!(report.frames, 2);
     assert_eq!(w.waits(), [Duration::from_millis(1500)]);
@@ -402,8 +439,15 @@ fn refusal_on_the_nth_x_retries_after_200ms() {
         let runs = hotspot();
         let mut g = guard(r, &runs);
         let w = Waits::new(&h);
-        let report =
-            write_verify_close(&mut g, &runs, |_| {}, &mut w.pacing(), read_timing()).unwrap();
+        let report = write_verify_close(
+            &mut g,
+            &fresh(&h),
+            &runs,
+            |_| {},
+            &mut w.pacing(),
+            read_timing(),
+        )
+        .unwrap();
         assert_eq!(report.retries, 1, "X {nth}");
         assert_eq!(w.waits(), [Duration::from_millis(200)], "X {nth}");
         assert_image(&h, &applied(&before, &runs), &format!("refused X {nth}"));
@@ -484,7 +528,15 @@ fn noise_before_a_reply() {
     let runs = hotspot();
     let mut g = guard(r, &runs);
     let w = Waits::new(&h);
-    let report = write_verify_close(&mut g, &runs, |_| {}, &mut w.pacing(), read_timing()).unwrap();
+    let report = write_verify_close(
+        &mut g,
+        &fresh(&h),
+        &runs,
+        |_| {},
+        &mut w.pacing(),
+        read_timing(),
+    )
+    .unwrap();
     assert_eq!(report.retries, 1);
     assert_eq!(
         w.waits(),
@@ -575,41 +627,151 @@ fn stall_drops_an_x2_tail_and_verify_names_the_first_lost_byte() {
 }
 
 /// The rewrite's compare fails (the target programmed short, its last byte left erased): `X 3` is refused, and the
-/// web app's retry (ported) passes verify. FINDING, recorded as it stands: the retry's `X 1` loads the sector from
-/// the flash as it is (cps_openfw.c :418-419 `board.flash->read`), short byte and all; the run merges over bytes that
-/// already match, so the retry's `X 3` takes the identical-sector skip and acknowledges without writing. The short
-/// byte, outside every run, stays until the next boot, when the journal (still pending: its done byte was never set)
-/// replays the good copy. Verify compares the runs only, as the web app's does, so it cannot see the short byte.
+/// retry's `X 1` loads the sector from the flash as it is (cps_openfw.c :418-419 `board.flash->read`), short byte and
+/// all; the run merges over bytes that already match, so the retry's `X 3` takes the identical-sector skip. The run's
+/// bytes are right and the web app's verify (runs only) would pass; the whole-sector verify names the short byte,
+/// `C 5` is not sent, and a re-run's fresh plan writes it: the whole sector is then right.
 #[test]
-fn compare_failure_retry_passes_verify_with_a_short_byte_until_the_next_boot() {
+fn compare_failure_retry_fails_whole_sector_verify_then_replan_converges() {
     let mut c = SimConfig::firmware_dm32();
     c.faults.fail_compare = Some(1);
     let (r, h) = fw(c);
     let before = h.image();
     let runs = hotspot();
     let want = applied(&before, &runs);
-    let mut g = guard(r, &runs);
-    let w = Waits::new(&h);
-    let report = write_verify_close(&mut g, &runs, |_| {}, &mut w.pacing(), read_timing()).unwrap();
-    assert_eq!(report.retries, 1);
-    assert_eq!(w.waits(), [Duration::from_millis(200)]);
-    assert_eq!(&h.image()[0x37A1..0x37A7], &HOTSPOT);
-    let mut short = want.clone();
-    short[0x3FFF] = 0xFF;
     assert_ne!(
         want[0x3FFF], 0xFF,
         "the synthetic byte is not already erased"
     );
-    assert_image(&h, &short, "until a boot, the sector holds the short byte");
+    let mut g = guard_all(r);
+    let w = Waits::new(&h);
+    match write_verify_close(
+        &mut g,
+        &fresh(&h),
+        &runs,
+        |_| {},
+        &mut w.pacing(),
+        read_timing(),
+    ) {
+        Err(WriteFailure::Verify(e)) => assert_eq!(
+            e,
+            VerifyError {
+                addr: 0x3FFF,
+                failure: VerifyFailure::Mismatch
+            }
+        ),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        w.waits(),
+        [Duration::from_millis(200)],
+        "one retry, after the refused X 3"
+    );
     assert_eq!(
         h.sector_skips(),
         1,
         "the retry's commit was the identical-sector skip"
     );
-    // the next boot replays the journal's good copy
+    assert_eq!(
+        &h.image()[0x37A1..0x37A7],
+        &HOTSPOT,
+        "the run itself is right"
+    );
+    assert_eq!(h.image()[0x3FFF], 0xFF);
+    assert!(!c5_sent(&h));
+    // the re-run: a fresh read, a fresh plan (only the short byte differs), the write, the whole-sector verify
+    let have = fresh(&h);
+    let replan = plan(&have, &Image::from_bytes(&want), &PlanOpts::default());
+    assert_eq!(replan.len(), 1);
+    assert_eq!((replan[0].addr, replan[0].bytes.len()), (0x3FFF, 1));
+    run_all(&mut g, &h, &replan).unwrap();
+    assert_image(&h, &want, "after the re-plan");
+    assert_eq!(h.reloads(), 1);
     h.boot();
-    assert_eq!(h.storage_stats().replays, 1);
     assert_image(&h, &want, "after a boot");
+}
+
+/// The false failure verify accepts: a byte of a written sector outside the runs that differs from the `have` the
+/// plan was made from (the radio changed it after the read) fails the verify, safely: nothing more is sent.
+#[test]
+fn a_non_run_byte_changed_since_the_read_fails_verify_safely() {
+    let (r, h) = fw(SimConfig::firmware_dm32());
+    let runs = hotspot();
+    let mut g = guard(r, &runs);
+    let have = fresh(&h);
+    h.poke(0x70_3010, &[!h.image()[0x3010]]);
+    let w = Waits::new(&h);
+    match write_verify_close(&mut g, &have, &runs, |_| {}, &mut w.pacing(), read_timing()) {
+        Err(WriteFailure::Verify(e)) => assert_eq!(e.addr, 0x3010),
+        other => panic!("{other:?}"),
+    }
+    assert!(!c5_sent(&h));
+}
+
+/// A double lost reply: the first `X 2` is refused (the sector dropped), the retry's `X 1` is taken and its `X 2`'s
+/// reply is lost. The write fails clearly (no answer, nothing committed) while the radio still holds the sector the
+/// guard dropped. The re-run's first `X 1` is refused, which drops it; the re-run's retry then writes the sector.
+#[test]
+fn the_retrys_own_reply_lost_then_rerun_converges_on_its_retry() {
+    let mut c = SimConfig::firmware_dm32();
+    c.faults.refuse_x = Some(2);
+    c.faults.lose_replies_on_x = vec![4];
+    let (r, h) = fw(c);
+    let before = h.image();
+    let runs = hotspot();
+    let mut g = guard(r, &runs);
+    let w = Waits::new(&h);
+    let e = write_runs_with(&mut g, &runs, |_| {}, &mut w.pacing()).unwrap_err();
+    assert_eq!(e.class, FailClass::NoAnswer, "{e}");
+    assert_eq!((e.sector, e.last_committed), (0x3000, None));
+    assert_eq!(
+        e.step,
+        Some(Step::Merge {
+            addr: 0x37A1,
+            len: 6
+        })
+    );
+    assert_eq!(h.commits(), 0);
+    assert!(!c5_sent(&h));
+    assert_eq!(g.pending(), None, "the guard dropped it");
+    assert_eq!(h.pending(), Some(0x70_3000), "the radio still holds it");
+    let w = Waits::new(&h);
+    let report = write_verify_close(
+        &mut g,
+        &fresh(&h),
+        &runs,
+        |_| {},
+        &mut w.pacing(),
+        read_timing(),
+    )
+    .unwrap();
+    assert_eq!(report.retries, 1, "the re-run's first X 1 was refused");
+    assert_eq!(w.waits(), [Duration::from_millis(200)]);
+    assert_eq!((h.pending(), g.pending()), (None, None));
+    assert_image(&h, &applied(&before, &runs), "re-run");
+    assert_eq!(h.reloads(), 1);
+}
+
+/// A lost `X 3` reply and the retry's lost `X 3` reply: the sector was committed (twice) but the write cannot know,
+/// so it fails as no answer and reports nothing written; nothing is pending, and a re-run converges.
+#[test]
+fn both_x3_replies_lost_fail_clearly_then_rerun_converges() {
+    let mut c = SimConfig::firmware_dm32();
+    c.faults.lose_replies_on_x = vec![3, 6];
+    let (r, h) = fw(c);
+    let before = h.image();
+    let runs = hotspot();
+    let mut g = guard(r, &runs);
+    let w = Waits::new(&h);
+    let e = write_runs_with(&mut g, &runs, |_| {}, &mut w.pacing()).unwrap_err();
+    assert_eq!(e.class, FailClass::NoAnswer);
+    assert_eq!(e.step, Some(Step::Commit { sector: 0x3000 }));
+    assert_eq!(e.last_committed, None, "nothing reported as written");
+    assert_eq!(w.waits(), [Duration::from_millis(1500)]);
+    assert_eq!((h.pending(), g.pending()), (None, None));
+    assert!(!c5_sent(&h));
+    run_all(&mut g, &h, &runs).unwrap();
+    assert_image(&h, &applied(&before, &runs), "re-run");
 }
 
 /// Without the retry (the compare fails, then the radio is restarted before anything else is sent), the boot's

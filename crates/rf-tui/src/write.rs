@@ -25,16 +25,34 @@
 //! lost `X 3` reply the commit happened (or the radio lost power before it); with nothing pending the retry's `X 1` is
 //! taken and the sector is rewritten whole, so that case converges within the same write.
 //!
-//! # Verify (transport.js `verify` :373-386)
+//! # Verify (transport.js `verify` :373-386, made stricter)
 //!
 //! After the last sector, every sector written is read back whole (`R 1`, 4096 bytes at the sector's start: a
-//! sector-aligned read request holds no stream hazard) and every byte of every run compared, except the VFO pair
-//! 0x7590..0x7600, which a read shows live, as the web app ignores it. Verify is the only defence against an `X 2`
+//! sector-aligned read request holds no stream hazard) and compared with what it should now hold: `have` (the fresh
+//! read the plan was made from) with the runs applied. Every byte of the sector that lies in the write ranges
+//! (`EDITOR_REGIONS` with `KEEP_OUT` cut out: the bytes a read of the editor regions gives as `have`) is compared,
+//! except the VFO pair 0x7590..0x7600, which a read shows live, as the web app ignores it.
+//!
+//! The web app compares the runs' bytes only. Comparing the whole sector (the controller's stage 4 ruling) also
+//! catches a byte outside every run that the commit got wrong: after a failed flash compare (`X 3` answered `2D`),
+//! the retry's `X 1` loads the sector as the flash holds it, short byte and all (cps_openfw.c :418-419), the retry's
+//! `X 3` takes the identical-sector skip, and the byte stays wrong until the journal replays at the next boot. A
+//! mismatch there is reported like any other ("write it again"); a re-run's fresh plan picks the byte up.
+//!
+//! The risk this adds is a false failure: a byte of a written sector, outside the runs, that the radio itself changes
+//! between the read and the verify fails the verify, which fails safe (nothing more is sent, the user writes again).
+//! The only such bytes known in the write ranges are the VFO pair, which is excluded. Bytes of a written sector
+//! outside the write ranges (0x0000..0x0080, `KEEP_OUT` 0x604B..0x6060 and 0x6060..0x7000 in sector 0x6000,
+//! 0x7000..0x7500 in sector 0x7000, 0x211A0..0x22000 in sector 0x21000) are not compared: a read of the editor
+//! regions does not give them, and the radio's own settings live there.
+//!
+//! Verify is the only defence against an `X 2`
 //! whose tail a stalled line dropped while the radio still echoed `58 02`, so it is never skipped: [`verify`] is the
 //! only way to the [`Verified`] token, and [`close`] (`C 5`) takes one. On a mismatch `C 5` is not sent, as in the
 //! web app (editor/app.js `writeChosen`: write, verify, finish), and the radio's session simply times out.
 
-use dm32_codeplug::plan::{Run, SECTOR, VFOS, sectors};
+use dm32_codeplug::image::Image;
+use dm32_codeplug::plan::{Run, SECTOR, VFOS, sectors, write_ranges};
 use dm32_proto::cps::{self, CpsReader, CpsTiming, DM32_FLASH_BASE, PreflightError, ProtoError};
 use dm32_proto::guard::{GuardError, Step, WriteGuard};
 use dm32_proto::transport::{Transport, drain_bounded};
@@ -343,20 +361,38 @@ pub fn write_runs_with<T: Transport>(
 /// [`verify_with`] with the reader's default timing.
 pub fn verify<T: Transport>(
     guard: &mut WriteGuard<T>,
+    have: &Image,
     runs: &[Run],
 ) -> Result<Verified, VerifyError> {
-    verify_with(guard, runs, CpsTiming::default())
+    verify_with(guard, have, runs, CpsTiming::default())
 }
 
-/// Read back every sector `runs` touch, whole (`R 1`, 4096 bytes), and compare every run byte for byte, ignoring the
-/// VFO pair 0x7590..0x7600 as the web app does. The first difference is the error.
+/// Read back every sector `runs` touch, whole (`R 1`, 4096 bytes), and compare it with `have` (the read the plan was
+/// made from) with the runs applied: every byte in the write ranges, the VFO pair 0x7590..0x7600 excepted (see the
+/// module docs). The first difference is the error.
 pub fn verify_with<T: Transport>(
     guard: &mut WriteGuard<T>,
+    have: &Image,
     runs: &[Run],
     timing: CpsTiming,
 ) -> Result<Verified, VerifyError> {
+    let ranges = write_ranges();
     let mut reader = CpsReader::new(guard, timing);
     for sector in sectors(runs) {
+        let (lo, hi) = (sector as usize, (sector + SECTOR) as usize);
+        let Some(base) = have.bytes().get(lo..hi) else {
+            return Err(VerifyError {
+                addr: sector,
+                failure: VerifyFailure::Unreadable(
+                    "the image read before the write is too short".into(),
+                ),
+            });
+        };
+        let mut expected = base.to_vec();
+        for r in runs.iter().filter(|r| r.addr - r.addr % SECTOR == sector) {
+            let at = (r.addr - sector) as usize;
+            expected[at..at + r.bytes.len()].copy_from_slice(&r.bytes);
+        }
         let got = reader
             .read_range(
                 1,
@@ -375,18 +411,14 @@ pub fn verify_with<T: Transport>(
                 failure: VerifyFailure::Unreadable("the read-back came short".into()),
             });
         }
-        for r in runs.iter().filter(|r| r.addr - r.addr % SECTOR == sector) {
-            for (i, &want) in r.bytes.iter().enumerate() {
-                let a = r.addr + i as u32;
-                if (VFOS.0..VFOS.1).contains(&(a as usize)) {
-                    continue;
-                }
-                if got[(a - sector) as usize] != want {
-                    return Err(VerifyError {
-                        addr: a,
-                        failure: VerifyFailure::Mismatch,
-                    });
-                }
+        for a in lo..hi {
+            let compared =
+                ranges.iter().any(|&(s, e)| (s..e).contains(&a)) && !(VFOS.0..VFOS.1).contains(&a);
+            if compared && got[a - lo] != expected[a - lo] {
+                return Err(VerifyError {
+                    addr: a as u32,
+                    failure: VerifyFailure::Mismatch,
+                });
             }
         }
     }
@@ -427,17 +459,19 @@ impl fmt::Display for WriteFailure {
 
 impl std::error::Error for WriteFailure {}
 
-/// The whole write: [`write_runs_with`], then [`verify_with`], then [`close`]. Success only once verify has passed;
+/// The whole write: [`write_runs_with`], then [`verify_with`] against `have` (the fresh read the plan `runs` was made
+/// from), then [`close`]. Success only once verify has passed;
 /// `C 5` is never sent after a failed write or a failed verify.
 pub fn write_verify_close<T: Transport>(
     guard: &mut WriteGuard<T>,
+    have: &Image,
     runs: &[Run],
     progress: impl FnMut(Progress),
     pacing: &mut Pacing<'_>,
     read_timing: CpsTiming,
 ) -> Result<WriteReport, WriteFailure> {
     let report = write_runs_with(guard, runs, progress, pacing).map_err(WriteFailure::Write)?;
-    let ok = verify_with(guard, runs, read_timing).map_err(WriteFailure::Verify)?;
+    let ok = verify_with(guard, have, runs, read_timing).map_err(WriteFailure::Verify)?;
     close(guard, ok).map_err(WriteFailure::Close)?;
     Ok(report)
 }

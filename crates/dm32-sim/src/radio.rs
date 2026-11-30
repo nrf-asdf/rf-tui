@@ -70,6 +70,9 @@ pub struct Faults {
     pub power_cut: Option<PowerCut>,
     /// The nth X is executed, but its reply is lost.
     pub lose_reply_on_x: Option<u32>,
+    /// Every listed nth X is executed, but its reply is lost (with `lose_reply_on_x`: a retry's own reply can be lost
+    /// too).
+    pub lose_replies_on_x: Vec<u32>,
     /// The nth X is refused (`2D`) and its pending sector dropped, as the firmware's failure paths do.
     pub refuse_x: Option<u32>,
     /// Bytes queued before the nth X's reply (`2D` noise, say).
@@ -421,7 +424,10 @@ impl Sim {
         }
         self.refuse_armed = false;
         let reply = std::mem::take(&mut self.reply);
-        if reply.is_empty() || hit(f.lose_reply_on_x) {
+        if reply.is_empty()
+            || hit(f.lose_reply_on_x)
+            || nth.is_some_and(|n| f.lose_replies_on_x.contains(&n))
+        {
             return;
         }
         self.out
