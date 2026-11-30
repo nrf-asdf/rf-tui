@@ -8,6 +8,7 @@ pub mod guard;
 pub mod identify;
 pub mod ports;
 pub mod serial;
+pub mod session;
 pub mod stock;
 #[cfg(feature = "test-util")]
 pub mod testutil;
