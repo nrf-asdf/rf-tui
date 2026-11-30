@@ -416,6 +416,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "dm32-sim"
+version = "0.1.0"
+dependencies = [
+ "dm32-proto",
+]
+
+[[package]]
 name = "document-features"
 version = "0.2.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1288,6 +1295,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "dm32-proto",
+ "dm32-sim",
  "ratatui",
  "serde",
  "serde_json",

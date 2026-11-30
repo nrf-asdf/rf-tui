@@ -1,0 +1,8 @@
+[package]
+name = "dm32-sim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+dm32-proto = { path = "../dm32-proto" }

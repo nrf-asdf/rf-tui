@@ -1,0 +1,235 @@
+use std::time::Duration;
+
+use dm32_proto::cps::{R9_REQUEST, read_request};
+use dm32_proto::debuglink::{CMD_VERSION, Decoder, encode};
+use dm32_proto::transport::Transport;
+use dm32_sim::{SimConfig, SimRadio, synthetic_image};
+
+const T: Duration = Duration::from_millis(10);
+
+fn ask(r: &mut SimRadio, req: &[u8]) -> Vec<u8> {
+    r.write_all(req).unwrap();
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        let n = r.read(&mut buf, T).unwrap();
+        if n == 0 {
+            return out;
+        }
+        out.extend_from_slice(&buf[..n]);
+    }
+}
+
+fn fw() -> SimRadio {
+    SimRadio::new(SimConfig::firmware_dm32())
+}
+
+fn js() -> SimRadio {
+    SimRadio::new(SimConfig::jsfake_dm32())
+}
+
+fn debug(r: &mut SimRadio, cmd: u8, payload: &[u8]) -> (u8, Vec<u8>) {
+    let reply = ask(r, &encode(cmd, 9, payload).unwrap());
+    let mut d = Decoder::new();
+    d.feed(&reply);
+    let f = d.next_frame().expect("a frame").expect("valid");
+    assert_eq!(f.seq, 9);
+    (f.cmd, f.payload)
+}
+
+#[test]
+fn synthetic_image_known_prefix() {
+    assert_eq!(
+        synthetic_image(8, 0x1234_5678),
+        [0xA5, 0xA3, 0xC4, 0x98, 0x88, 0x4D, 0x1D, 0x29]
+    );
+}
+
+#[test]
+fn r9_area9_always_46() {
+    let r = ask(&mut fw(), &R9_REQUEST);
+    assert_eq!(&r[..3], &[0x52, 0x00, 0x2E]);
+    assert_eq!(r.len(), 3 + 46);
+    assert_eq!(&r[11..19], b"144fc773");
+    // area 9 ignores the requested length
+    assert_eq!(ask(&mut fw(), &read_request(9, 0, 4)), r);
+}
+
+#[test]
+fn r1_reads_image() {
+    let r = ask(&mut fw(), &read_request(1, 0x700000, 16));
+    assert_eq!(&r[..3], &[0x52, 0, 16]);
+    assert_eq!(&r[3..], &synthetic_image(16, 0x1234_5678)[..]);
+}
+
+#[test]
+fn r1_clipped_at_32768() {
+    let r = ask(&mut fw(), &read_request(1, 0x700000, 40000));
+    assert_eq!(&r[..3], &[0x52, 0x80, 0x00]);
+    assert_eq!(r.len(), 3 + 32768);
+}
+
+#[test]
+fn r2_adds_offset() {
+    let a = ask(&mut fw(), &read_request(2, 0, 16));
+    let b = ask(&mut fw(), &read_request(1, 0x700000, 16));
+    assert_eq!(a, b);
+}
+
+#[test]
+fn vfo_overlay() {
+    let c = SimConfig::firmware_dm32();
+    let ov = c.vfo_overlay.clone().unwrap();
+    assert_eq!(ov.len(), 56);
+    let r = ask(&mut SimRadio::new(c), &read_request(2, 0x7590 - 4, 64));
+    assert_eq!(&r[3 + 4..3 + 4 + 56], &ov[..]);
+    assert_ne!(&r[3..3 + 4], &ov[..4]);
+}
+
+#[test]
+fn jsfake_area2_refused() {
+    assert_eq!(ask(&mut js(), &read_request(2, 0, 16)), [0x2D]);
+}
+
+#[test]
+fn refuse_fault() {
+    let mut c = SimConfig::firmware_dm32();
+    c.faults.refuse_area1_from = Some(0x700100);
+    let mut r = SimRadio::new(c);
+    assert_eq!(
+        ask(&mut r, &read_request(1, 0x700000, 0x100)).len(),
+        3 + 0x100
+    );
+    assert_eq!(ask(&mut r, &read_request(1, 0x700000, 0x101)), [0x2D]);
+    assert_eq!(ask(&mut r, &read_request(1, 0x700100, 16)), [0x2D]);
+}
+
+#[test]
+fn noise_fault() {
+    let mut c = SimConfig::firmware_dm32();
+    c.faults.noise_before_reply = vec![0xFC, 0xFE, 0xFC];
+    let r = ask(&mut SimRadio::new(c), &read_request(1, 0x700000, 4));
+    assert_eq!(&r[..3], &[0xFC, 0xFE, 0xFC]);
+    assert_eq!(&r[3..6], &[0x52, 0, 4]);
+}
+
+#[test]
+fn read_mem_window() {
+    let mut c = SimConfig::firmware_dm32();
+    c.progmem[0] = 0xAB;
+    let mut r = SimRadio::new(c);
+    let req = |a: u32| [&a.to_le_bytes()[..], &4u16.to_le_bytes()[..]].concat();
+    let (cmd, p) = debug(&mut r, 0x0C, &req(0x0300_0000));
+    assert_eq!((cmd, p[0]), (0x8C, 0));
+    assert_eq!(&p[1..5], &0x0300_0000u32.to_le_bytes());
+    assert_eq!(p[5], 0xAB);
+    let (_, p) = debug(&mut r, 0x0C, &req(0x0200_0000));
+    assert_eq!(p, [7]);
+    // the window ends at +0x100000
+    let (_, p) = debug(&mut r, 0x0C, &req(0x0310_0000 - 2));
+    assert_eq!(p, [7]);
+}
+
+#[test]
+fn jsfake_read_mem_unknown() {
+    let (cmd, p) = debug(&mut js(), 0x0C, &[0, 0, 0, 3, 4, 0]);
+    assert_eq!((cmd, p), (0x8C, vec![1]));
+}
+
+#[test]
+fn version_firmware_and_jsfake() {
+    let (cmd, p) = debug(&mut fw(), CMD_VERSION, &[]);
+    assert_eq!(cmd, 0x82);
+    assert_eq!(p[0], 0);
+    let t = String::from_utf8(p[1..].to_vec()).unwrap();
+    assert!(t.contains("git=144fc773") && t.contains("codec=dm32-048"));
+    let (_, p) = debug(&mut js(), CMD_VERSION, &[]);
+    assert_eq!(
+        &p[1..],
+        b"proto=1\ngit=0123abcd\nboard=DM-32UV\nfeatures=FM,DMR\ncodec=present\n"
+    );
+}
+
+#[test]
+fn info_chip_forms() {
+    let (_, p) = debug(&mut js(), 0x0B, &[]);
+    assert_eq!(p, [&[0u8][..], &[0x11; 28]].concat());
+    let (_, p) = debug(&mut fw(), 0x0B, &[]);
+    assert_eq!(p.len(), 30);
+    assert_eq!(p[29], 1);
+    assert_eq!(&p[7..11], &0x1111_1111u32.to_le_bytes());
+}
+
+#[test]
+fn storage_info_firmware() {
+    let (_, p) = debug(&mut fw(), 0x0F, &[0]);
+    assert_eq!(p.len(), 27);
+    assert_eq!((p[1], p[2]), (1, 0));
+    assert_eq!(&p[3..7], &0x711000u32.to_le_bytes());
+    assert_eq!(&p[7..11], &0x8000u32.to_le_bytes());
+    assert_eq!(&p[11..15], &0x719000u32.to_le_bytes());
+    assert_eq!(&p[19..], &[0u8; 8]);
+}
+
+#[test]
+fn jsfake_unknown_debug_cmd_status_1() {
+    let (cmd, p) = debug(&mut js(), 0x20, &[]);
+    assert_eq!((cmd, p), (0xA0, vec![1]));
+}
+
+#[test]
+fn io_error_after_reads() {
+    let mut c = SimConfig::firmware_dm32();
+    c.faults.io_error_after_reads = Some(1);
+    let mut r = SimRadio::new(c);
+    r.write_all(&read_request(1, 0x700000, 4)).unwrap();
+    let mut buf = [0u8; 64];
+    assert_eq!(r.read(&mut buf, T).unwrap(), 7);
+    assert!(r.read(&mut buf, T).is_err());
+    assert!(r.write_all(&read_request(1, 0x700000, 4)).is_err());
+}
+
+#[test]
+fn silent_fault_and_written_log() {
+    let mut c = SimConfig::firmware_dm32();
+    c.faults.silent = true;
+    let mut r = SimRadio::new(c);
+    assert!(ask(&mut r, &R9_REQUEST).is_empty());
+    assert_eq!(r.written(), &[R9_REQUEST.to_vec()]);
+}
+
+#[test]
+fn jsfake_area9_and_beyond_flash() {
+    let r = ask(&mut js(), &R9_REQUEST);
+    assert_eq!(&r[3 + 8..3 + 16], b"0123abcd");
+    assert_eq!(r[3 + 40], 24);
+    assert_eq!(ask(&mut js(), &read_request(1, 0xFF_FFF0, 32)), [0x2D]);
+    assert_eq!(ask(&mut js(), &read_request(1, 0, 0)), [0x2D]);
+}
+
+fn unhex(s: &str) -> Vec<u8> {
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+/// Request/reply pairs recorded from the web app's real `FakeCpsRadio` under Node
+/// (one line each: request hex, space, reply hex), replayed against the jsfake profile.
+/// `X` writes are not modelled (the sim is read-only), so none are recorded.
+#[test]
+fn jsfake_matches_recorded_js_exchanges() {
+    let mut r = js();
+    let text = include_str!("fixtures/jsfake-exchanges.txt");
+    let mut n = 0;
+    for line in text.lines() {
+        let (q, a) = line.split_once(' ').unwrap();
+        assert_eq!(hex(&ask(&mut r, &unhex(q))), a, "request {q}");
+        n += 1;
+    }
+    assert_eq!(n, 16);
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
