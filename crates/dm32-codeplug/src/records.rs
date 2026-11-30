@@ -159,8 +159,8 @@ pub struct ChannelFlags {
 /// rxList, aprs, dmrPrivacy+Key (`privacy`), dmrId (`dmr_id_override`), lat, lon.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Channel {
-    /// The record's number. /// Write through the safe API (`renumber`, `remove_*`, `set_*`): a direct write is refused at encode
-    /// ([`crate::integrity`]).
+    /// The record's number. /// Write through the safe API (`renumber`, `remove_*`, `set_*`): a direct write is refused by `encode_checked`'s
+    /// integrity pass ([`crate::integrity`]); only `encode_checked` runs it, `encode` and `encode_in_place` do not.
     pub number: u16,
     pub name: String,
     pub rx_hz: u32,
@@ -529,6 +529,8 @@ pub enum CallType {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Contact {
+    /// /// Write through the safe API (`renumber`, `remove_*`, `set_*`): a direct write is refused by `encode_checked`'s
+    /// integrity pass ([`crate::integrity`]); only `encode_checked` runs it, `encode` and `encode_in_place` do not.
     pub number: u16,
     pub name: String,
     /// 24-bit DMR ID; 0xFFFFFF for an All Call.
@@ -600,6 +602,8 @@ pub fn encode_contact(c: &Contact, stored: &[u8; CONTACT_SIZE]) -> [u8; CONTACT_
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct RxList {
+    /// /// Write through the safe API (`renumber`, `remove_*`, `set_*`): a direct write is refused by `encode_checked`'s
+    /// integrity pass ([`crate::integrity`]); only `encode_checked` runs it, `encode` and `encode_in_place` do not.
     pub number: u8,
     pub name: String,
     pub members: Vec<u16>,
@@ -653,7 +657,8 @@ const DTMF: &[u8; 16] = b"0123456789ABCD*#";
 /// A DTMF contact (records.js `decodeDtmf`; JS `m.dtmfContacts[]`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct DtmfContact {
-    /// 1..=63; 0 (JS null) or above 63 is no number yet.
+    /// 1..=63; 0 (JS null) or above 63 is no number yet. /// Write through the safe API (`renumber`, `remove_*`, `set_*`): a direct write is refused by `encode_checked`'s
+    /// integrity pass ([`crate::integrity`]); only `encode_checked` runs it, `encode` and `encode_in_place` do not.
     pub number: u8,
     pub name: String,
     pub code: String,
@@ -713,7 +718,8 @@ const APRS_MAGIC: u16 = 0x4153;
 /// An APRS configuration (records.js `decodeAprs`; JS `m.aprs[]`). Field names are the JS's in snake case.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct AprsConfig {
-    /// 1..=8; 0 (JS null) or above 8 is no number yet.
+    /// 1..=8; 0 (JS null) or above 8 is no number yet. /// Write through the safe API (`renumber`, `remove_*`, `set_*`): a direct write is refused by `encode_checked`'s
+    /// integrity pass ([`crate::integrity`]); only `encode_checked` runs it, `encode` and `encode_in_place` do not.
     pub number: u8,
     pub name: String,
     pub ssid: u8,

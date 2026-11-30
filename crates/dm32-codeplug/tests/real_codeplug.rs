@@ -247,7 +247,8 @@ fn check(bytes: &[u8], js_dir: &Path) {
     report("encode(decode(image)) vs the JS encoded.bin", found);
 
     // 4. the secrets taken out, byte for byte as the web app's withoutSecrets does: of the image, of the re-encoded
-    // image, and of the model (the redacted model encodes to the same)
+    // image (the redacted model is never encoded: the in-crate keyring test proves its image equals
+    // without_secrets(encode(live)), so the JS comparison below covers it too)
     let offsets = |got: &[u8], name: &str| {
         let want = std::fs::read(js_dir.join(name)).unwrap_or_else(|_| panic!("read {name}"));
         let mut found = vec![];
@@ -271,6 +272,13 @@ fn check(bytes: &[u8], js_dir: &Path) {
     report(
         "without_secrets(encode(decode(image))) vs the JS redacted-encoded.bin",
         offsets(without_secrets(&out).bytes(), "redacted-encoded.bin"),
+    );
+    report(
+        "without_secrets(encode(live model)) vs the JS redacted-encoded.bin",
+        offsets(
+            without_secrets(&encode(&cp).expect("encode(live)")).bytes(),
+            "redacted-encoded.bin",
+        ),
     );
     // a redacted model is never encoded: it must refuse
     assert!(

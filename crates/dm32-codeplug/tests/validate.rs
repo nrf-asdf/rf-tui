@@ -412,9 +412,9 @@ fn mark_dangling(cp: &mut Codeplug) {
     let chans: BTreeSet<u16> = cp.channels.iter().map(|e| e.channel.number).collect();
     for e in &mut cp.channels {
         let c = &mut e.channel;
-        c.dangling.contact = c.tx_contact != 0 && !contacts.contains(&c.tx_contact);
-        c.dangling.rx_list = c.rx_list != 0 && !lists.contains(&(c.rx_list as u16));
-        c.dangling.aprs = c.aprs != 0 && !aprs.contains(&(c.aprs as u16));
+        c.dangling.contact |= c.tx_contact != 0 && !contacts.contains(&c.tx_contact);
+        c.dangling.rx_list |= c.rx_list != 0 && !lists.contains(&(c.rx_list as u16));
+        c.dangling.aprs |= c.aprs != 0 && !aprs.contains(&(c.aprs as u16));
     }
     for z in &mut cp.zones {
         z.dangling = z.channels.iter().map(|n| !chans.contains(n)).collect();

@@ -379,7 +379,10 @@ pub fn without_secrets(img: &Image) -> Image {
 
 /// A model with no secret in it: the keyring's keys emptied (slot, algorithm, id and flags stay), every system's
 /// secret cleared, every DMR Basic Privacy key zeroed, and the image and settings area it was decoded from stripped
-/// as [`without_secrets`] strips them. Encoding it gives the web app's `withoutSecrets` bytes.
+/// as [`without_secrets`] strips them. It is **never encoded** (`encode`, `encode_in_place` and `encode_checked` refuse
+/// it with `EncodeError::Redacted`): its image would lack the secrets. The export of a live model is
+/// `without_secrets(&encode(&live))`, which the in-crate test `redacted_model_equals_without_secrets_of_the_live_encode`
+/// proves equal to what the redacted model would encode to.
 ///
 /// `show --json` and every export go through this.
 pub fn redacted(cp: &Codeplug) -> Codeplug {
@@ -403,4 +406,61 @@ pub fn redacted(cp: &Codeplug) -> Codeplug {
         r.kv.entries.retain(|(k, _)| !is_secret_key(*k));
     }
     r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{decode, encode};
+
+    const CORPUS: &[u8] = include_bytes!("../../../conformance/codeplug/corpus.bin");
+    const MODES_CORPUS: &[u8] = include_bytes!("../../../conformance/codeplug/modes-corpus.bin");
+
+    /// The first bytes of the fake secrets modes-corpus.mjs writes (key patterns, repeated to length).
+    const FAKES: [&[u8]; 9] = [
+        &[0xA5, 0x5A, 0xA5, 0x5A, 0xA5, 0x5A, 0xA5, 0x5A],
+        &[0x5A, 0xA5, 0x5A, 0xA5, 0x5A, 0xA5, 0x5A, 0xA5],
+        &[0xA5, 0x5A, 0xC3, 0x3C, 0xA5, 0x5A, 0xC3, 0x3C],
+        &[0xB1, 0x1B, 0xB1, 0x1B, 0xB1, 0x1B, 0xB1, 0x1B],
+        &[0xD3, 0x3D, 0xD3, 0x3D, 0xD3, 0x3D, 0xD3, 0x3D],
+        &[0xE7, 0x7E, 0xE7, 0x7E, 0xE7, 0x7E, 0xE7, 0x7E],
+        &[0x9C, 0xC9, 0x9C, 0xC9, 0x9C, 0xC9, 0x9C, 0xC9],
+        &[0x6F, 0xF6, 0x6F, 0xF6, 0x6F, 0xF6, 0x6F, 0xF6],
+        &[0xC4, 0x4C, 0xC4, 0x4C, 0xC4, 0x4C, 0xC4, 0x4C],
+    ];
+
+    fn leaked(hay: &[u8]) -> usize {
+        FAKES
+            .iter()
+            .filter(|n| hay.windows(n.len()).any(|w| w == **n))
+            .count()
+    }
+
+    /// A redacted model is never encoded by the public API, but what it would encode to must be exactly the web
+    /// app's `withoutSecrets` of the live encode: the property that makes `redacted` a faithful redaction. The flag
+    /// is cleared on a clone, here only (it is `pub(crate)`); no public path encodes a redacted model.
+    #[test]
+    fn redacted_model_equals_without_secrets_of_the_live_encode() {
+        for (name, bytes) in [("corpus", CORPUS), ("modes-corpus", MODES_CORPUS)] {
+            let live = decode(&Image::from_bytes(bytes));
+            let want = without_secrets(&encode(&live).expect("live encodes"));
+            let mut clone = redacted(&live);
+            assert!(clone.redacted && encode(&clone).is_err());
+            clone.redacted = false;
+            let got = encode(&clone).expect("the flag-cleared clone encodes");
+            assert!(
+                got == want,
+                "{name}: encode(redacted) differs from without_secrets(encode(live))"
+            );
+            // the live encode carries the fakes (positive control, modes corpus); the redacted one none
+            if name == "modes-corpus" {
+                assert!(leaked(encode(&live).unwrap().bytes()) > 0, "no control");
+            }
+            assert_eq!(
+                leaked(got.bytes()),
+                0,
+                "{name}: a secret survived redaction"
+            );
+        }
+    }
 }

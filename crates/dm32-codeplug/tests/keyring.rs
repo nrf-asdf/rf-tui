@@ -658,7 +658,7 @@ fn every_privacy_marker_but_basic_keeps_its_key() {
 // ---- redacted(model) ----
 
 #[test]
-fn the_redacted_model_has_no_secret_and_encodes_to_the_web_apps_bytes() {
+fn the_redacted_model_has_no_secret_and_refuses_to_encode() {
     let img = corpus();
     let cp = decode(&img);
     assert!(cp.systems.iter().any(|s| s.has_secret()));

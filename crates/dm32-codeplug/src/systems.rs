@@ -95,8 +95,8 @@ impl Entry {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct System {
     /// 1..=255 (key 0x0100 + number - 1); 0 takes the lowest free number on encode.
-    /// The system's number. /// Write through the safe API (`renumber`, `remove_*`, `set_*`): a direct write is refused at encode
-    /// ([`crate::integrity`]).
+    /// Write through the safe API (`renumber`, `remove_*`, `set_*`): a direct write is refused by `encode_checked`'s
+    /// integrity pass ([`crate::integrity`]); only `encode_checked` runs it, `encode` and `encode_in_place` do not.
     pub number: u8,
     pub type_id: u8,
     /// The header's flag byte as read: bit 0 needs-key, bit 1 transmit, the rest kept.
