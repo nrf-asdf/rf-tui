@@ -51,7 +51,6 @@ pub struct Faults {
 
 #[derive(Debug, Clone)]
 pub struct SimConfig {
-    pub board: String,
     /// The VERSION text after the status byte.
     pub version_text: String,
     pub uid: [u32; 3],
@@ -84,7 +83,6 @@ impl SimConfig {
         let img = synthetic_image(0x20000, 0x1234_5678);
         spi[CODEPLUG_BASE as usize..CODEPLUG_BASE as usize + img.len()].copy_from_slice(&img);
         Self {
-            board: "DM-32UV".into(),
             // fakecps.js line 39 (git, no git_time/release, features "FM,DMR", codec=present)
             version_text: "proto=1\ngit=0123abcd\nboard=DM-32UV\nfeatures=FM,DMR\ncodec=present\n"
                 .into(),
@@ -206,14 +204,9 @@ impl SimRadio {
         match req.first() {
             Some(0xA5) => Some(self.answer_debug(req)),
             Some(0x52) => Some(self.answer_read(req)),
-            Some(_) | None => {
-                // JS fake: X and C refused; anything else is '-' too. PSEARCH is not modelled.
-                if req.starts_with(b"PSEARCH") {
-                    None
-                } else {
-                    Some(vec![0x2D])
-                }
-            }
+            // fakecps.js line 102: any other first byte (X, C, P of PSEARCH, ...) is refused with '-'.
+            // `X` writes are not modelled: the JS fake is stateful there, the sim just refuses.
+            Some(_) | None => Some(vec![0x2D]),
         }
     }
 
@@ -274,7 +267,7 @@ impl SimRadio {
                             return status(&[2]);
                         }
                         let a = addr as usize;
-                        match self.cfg.spi.get(a..a + len) {
+                        match a.checked_add(len).and_then(|e| self.cfg.spi.get(a..e)) {
                             Some(d) => ok(&[&addr.to_le_bytes()[..], d].concat()),
                             None => status(&[7]),
                         }
@@ -358,7 +351,7 @@ impl SimRadio {
         d[4] = 6;
         d[8..16].copy_from_slice(b"0123abcd");
         d[24..38].copy_from_slice(b"20261101120000");
-        d[40] = self.cfg.spi.len().ilog2() as u8;
+        d[40] = self.cfg.spi.len().checked_ilog2().unwrap_or(0) as u8;
         d[41] = 0x40;
         [&[0x52, 0, 46][..], &d].concat()
     }

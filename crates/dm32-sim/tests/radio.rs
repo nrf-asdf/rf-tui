@@ -227,9 +227,25 @@ fn jsfake_matches_recorded_js_exchanges() {
         assert_eq!(hex(&ask(&mut r, &unhex(q))), a, "request {q}");
         n += 1;
     }
-    assert_eq!(n, 16);
+    assert_eq!(n, 17);
 }
 
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+#[test]
+fn psearch_refused_in_both_profiles() {
+    assert_eq!(ask(&mut fw(), b"PSEARCH"), [0x2D]);
+    assert_eq!(ask(&mut js(), b"PSEARCH"), [0x2D]);
+}
+
+#[test]
+fn huge_address_does_not_panic() {
+    let mut r = fw();
+    assert_eq!(ask(&mut r, &read_request(1, 0xFFFF_FFFF, 0x8000)), [0x2D]);
+    assert_eq!(ask(&mut r, &read_request(2, 0xFFFF_FFFF, 0x8000)), [0x2D]);
+    let a = 0xFFFF_FFFFu32.to_le_bytes();
+    let (_, p) = debug(&mut r, 0x0F, &[&[1u8][..], &a, &[0xE8, 3]].concat());
+    assert_eq!(p, [7]);
 }

@@ -7,3 +7,6 @@ pub mod radio;
 
 pub use image::synthetic_image;
 pub use radio::{Faults, SimConfig, SimRadio, StorageModel};
+
+// Writes (`X`) are not modelled: the sim answers `-` where the JS fake is stateful.
+// That is safe because the read-only guard blocks writes before they reach a radio.
