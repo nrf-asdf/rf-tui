@@ -374,3 +374,92 @@ fn abandon_messages() {
     assert!(bad.ends_with("delete it"), "{bad}");
     assert!(!bad.contains("nothing was saved"), "{bad}");
 }
+
+fn read_with_ops(name: &str, ops: &CommitOps, pre: impl FnOnce(&Path)) -> (i32, String, PathBuf) {
+    let f = scratch(name).join("cp.bin");
+    pre(&f);
+    let (mut o, mut e) = (Vec::new(), Vec::new());
+    let cfg = SimConfig::firmware_dm32().with_codeplug(CORPUS);
+    let code = run_read_with(
+        move |_| Ok(Box::new(SimRadio::new(cfg)) as Box<dyn Transport>),
+        "fake",
+        &f,
+        CpsTiming::fast(),
+        ops,
+        &mut o,
+        &mut e,
+    );
+    (code, String::from_utf8(e).unwrap(), f)
+}
+
+#[test]
+fn out_appearing_during_read_keeps_complete_partial() {
+    let ops = CommitOps {
+        link: |_, _| Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists)),
+        excl_rename: |_, _| Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists)),
+    };
+    let (code, err, f) = read_with_ops("readexists", &ops, |_| {});
+    assert_eq!(code, 3, "{err}");
+    assert!(err.contains("codeplug read complete, but"), "{err}");
+    assert!(err.contains("now exists and was not overwritten"), "{err}");
+    assert!(err.contains("the complete image is in"), "{err}");
+    assert!(!err.contains("bytes kept"), "{err}");
+    assert_eq!(
+        std::fs::metadata(partial(&f)).unwrap().len() as usize,
+        CODEPLUG_SPAN
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn sync_failure_message_says_complete() {
+    use rf_tui::safe_write::finalize;
+    // fsync on a pipe fails with EINVAL.
+    let mut fds = [0; 2];
+    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+    let file = unsafe { std::os::fd::FromRawFd::from_raw_fd(fds[0]) };
+    let p = Path::new("/x/cp.bin.partial");
+    let mut err = Vec::new();
+    let ok = finalize(
+        "codeplug read",
+        file,
+        p,
+        Path::new("/x/cp.bin"),
+        &CommitOps::real(),
+        0,
+        1,
+        &mut err,
+    );
+    unsafe { libc::close(fds[1]) };
+    assert!(!ok);
+    let m = String::from_utf8(err).unwrap();
+    assert!(
+        m.contains("codeplug read complete but could not sync /x/cp.bin.partial"),
+        "{m}"
+    );
+    assert!(
+        m.contains("the complete image is in /x/cp.bin.partial"),
+        "{m}"
+    );
+    assert!(m.contains("check the disk, then rename it yourself"), "{m}");
+    assert!(!m.contains("0x000000"), "{m}");
+}
+
+#[test]
+fn leftover_partial_after_commit_warns() {
+    // The link succeeds, then the partial is swapped for a directory so that the commit's
+    // remove_file(partial) fails and the stale name stays next to the committed file.
+    let ops = CommitOps {
+        link: |a, b| {
+            std::fs::hard_link(a, b)?;
+            std::fs::remove_file(a)?;
+            std::fs::create_dir(a)
+        },
+        excl_rename: |_, _| Err(std::io::Error::from(std::io::ErrorKind::Unsupported)),
+    };
+    let (code, err, f) = read_with_ops("readleft", &ops, |_| {});
+    assert_eq!(code, 0, "{err}");
+    assert!(f.exists());
+    assert!(err.contains("leftover"), "{err}");
+    assert!(err.contains("cp.bin.partial"), "{err}");
+}

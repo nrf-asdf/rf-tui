@@ -32,7 +32,7 @@ identification and read requests, so these commands cannot change the radio.
 | 2 | the radio gave no answer (also clap usage errors, such as bad flags) |
 | 3 | the port could not be opened, or an I/O, debug-link or dump error occurred |
 
-`dump` only ever exits 0 or 3.
+`dump` only ever exits 0 or 3. After a successful commit, a leftover `.partial` that could not be removed is reported as a warning.
 
 ### `info`
 
@@ -80,10 +80,14 @@ Read-only codeplug access (exit 0 ok, 3 any failure).
   created, `FILE.partial` is removed (a half-read image would be worse than none; a retry
   is about 17 s) and the message is `codeplug read failed at 0xADDR: ...; nothing was saved`. The same
   applies if writing the image fails. If `FILE.partial` cannot be removed, the message says it
-  is incomplete and to delete it. The one case that keeps `FILE.partial` is a sync or commit
-  failure after the whole image was written: the partial is then complete and correct, and the
-  message is `codeplug read complete but could not commit atomically; rename FILE.partial to
-  FILE yourself`. It prints the sha256 and runs no identify.
+  is incomplete and to delete it. Once the whole image has been
+  written, `FILE.partial` is complete and correct, and three failures keep it, each saying so
+  and exiting 3: the sync fails (`codeplug read complete but could not sync FILE.partial: ...;
+  the complete image is in FILE.partial - check the disk, then rename it yourself`), `FILE`
+  appeared meanwhile (`codeplug read complete, but FILE now exists and was not overwritten; the
+  complete image is in FILE.partial`), or the commit fails (`codeplug read complete but could
+  not commit atomically; rename FILE.partial to FILE yourself`). If the commit succeeds but
+  the leftover `FILE.partial` cannot be removed, a warning names it. It prints the sha256 and runs no identify.
 - `codeplug show` lists `--what channels` (default), `zones`, `contacts`, `rx-lists` or
   `general` from the radio (`--port`, read in memory, nothing saved) or a file (`--file`).
   Channel columns: `Number Name Mode RX MHz TX MHz Tones/CC TS Contact`. The first line states

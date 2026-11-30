@@ -220,14 +220,33 @@ pub fn finalize(
     done: u32,
     err: &mut dyn std::io::Write,
 ) -> bool {
+    // `dump` keeps its original wording byte for byte; every other command says the image is
+    // complete, because by now it is.
+    let is_dump = noun == "dump";
     if let Err(e) = file.sync_all() {
-        let m = failure_message_for(noun, "sync failed", &e, at, done, partial);
-        let _ = writeln!(err, "{m}");
+        if is_dump {
+            let m = failure_message_for(noun, "sync failed", &e, at, done, partial);
+            let _ = writeln!(err, "{m}");
+        } else {
+            let _ = writeln!(
+                err,
+                "{noun} complete but could not sync {}: {e}; the complete image is in {} \u{2014} check the disk, then rename it yourself",
+                partial.display(),
+                partial.display()
+            );
+        }
         return false;
     }
     drop(file);
     if let Err(e) = commit_with(ops, partial, out) {
-        if e.kind() == io::ErrorKind::AlreadyExists {
+        if e.kind() == io::ErrorKind::AlreadyExists && !is_dump {
+            let _ = writeln!(
+                err,
+                "{noun} complete, but {} now exists and was not overwritten; the complete image is in {}",
+                out.display(),
+                partial.display()
+            );
+        } else if e.kind() == io::ErrorKind::AlreadyExists {
             let _ = writeln!(
                 err,
                 "{} already exists (created while the {noun} ran); not overwritten. {done} bytes kept in {}",
@@ -244,6 +263,14 @@ pub fn finalize(
             );
         }
         return false;
+    }
+    if std::fs::symlink_metadata(partial).is_ok() {
+        let _ = writeln!(
+            err,
+            "warning: {} was committed but the leftover {} could not be removed; delete it",
+            out.display(),
+            partial.display()
+        );
     }
     if let Some(dir) = out.parent().filter(|d| !d.as_os_str().is_empty())
         && let Ok(d) = std::fs::File::open(dir)
