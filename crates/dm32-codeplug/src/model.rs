@@ -1,11 +1,11 @@
 //! The codeplug model: `decode(&Image) -> Codeplug` and `encode(&Codeplug) -> Image` (port of
-//! model.js `decode` / `encode`, plus the channel-tag and settings-area parts of channelmodes.js
-//! that apply to what 3a models).
+//! model.js `decode` / `encode`, plus the channel-tag and settings-area parts of channelmodes.js:
+//! tags, and systems with their entries, secrets and the kinds' settings in `systems`).
 //!
 //! `encode` clones the image the model came from and rewrites only what the model says changed:
 //! a record whose decoded value differs from what is stored, the bank bitmaps, the packed zone
 //! table, and the settings area when an entry changed. Everything the model does not carry (VFO
-//! records, DTMF, APRS, systems, the keyring, boot images) stays exactly as in `base`.
+//! records, DTMF, APRS, the keyring, boot images) stays exactly as in `base`.
 //!
 //! Where the web app is lossy by design, so is this: a set bitmap bit over a record that does not
 //! decode is cleared, sparse zone slots are packed, a 16-channel zone table is rewritten in the
@@ -21,6 +21,7 @@ use crate::image::Image;
 use crate::kv::{
     AreaFull, AreaState, KV_ADDR, KV_SIZE, KvArea, dedupe, encode_area, get_value, parse_area,
 };
+use crate::modes::FieldsMismatch;
 use crate::records::{
     APRS_BASE, APRS_SIZE, CH_SIZE, CONTACT_SIZE, CONTACTS, Channel, Contact, LIST_COUNTS,
     LIST_SIZE, LISTS, MAX_APRS, MAX_CHANNELS, MAX_CONTACTS, MAX_RX_LISTS, MAX_ZONES, RxList,
@@ -28,9 +29,11 @@ use crate::records::{
     decode_channel, decode_contact, decode_rx_list, decode_zone, encode_channel, encode_contact,
     encode_rx_list, encode_zone, zone_is_80,
 };
+use crate::systems::{
+    self, Entries, KindSettings, System, SystemSecret, check_of, control_channel,
+};
 use crate::tags::{
-    ChannelTag, Kind, TAG_BASE_OWN, TAG_FALLBACK, TAG_KEY_BASE, TAG_TX, name_check, parse_tag,
-    tag_is_live,
+    ChannelTag, Kind, TAG_BASE_OWN, TAG_FALLBACK, TAG_KEY_BASE, TAG_TX, parse_tag, tag_is_live,
 };
 
 const GENERAL: usize = 0xE0;
@@ -44,11 +47,6 @@ const TAG_KEEP: u8 = 0xF8;
 const TAG_NO_FALLBACK: u8 = 0x10;
 const KIND_P25T: u8 = 3;
 const KIND_T3: u8 = 1;
-const SYSTEM_KEY: u16 = 0x0100;
-const SYSTEMS: u16 = 255;
-const ENTRY_KEY: u16 = 0x0200;
-const ENTRIES: u16 = 256;
-const SYSTEM_HDR: usize = 28;
 
 /// The general settings 3a models (records.js `decodeGeneral`'s record-backed fields).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -109,13 +107,23 @@ impl ChannelEntry {
     }
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Serialize)]
 pub struct Codeplug {
     pub general: General,
     pub channels: Vec<ChannelEntry>,
     pub zones: Vec<Zone>,
     pub contacts: Vec<Contact>,
     pub rx_lists: Vec<RxList>,
+    /// Trunking systems by number, with their entries (channelmodes.js `m.systems`).
+    pub systems: Vec<System>,
+    /// Entry records no system owns, kept as stored (JS `m.orphanEntries`); one whose system
+    /// byte names a system the model has is dropped on encode.
+    pub orphan_entries: Vec<Vec<u8>>,
+    /// The kinds' radio-wide settings records (JS `m.modeSettings`).
+    pub kind_settings: KindSettings,
+    /// System secrets by system number. Never serialised, never in `Debug`.
+    #[serde(skip)]
+    secrets: BTreeMap<u8, SystemSecret>,
     /// APRS configuration numbers and names, read-only (names only until stage 3b); the CSV
     /// APRS column refers to them. Not serialised and not written by `encode`.
     #[serde(skip)]
@@ -131,6 +139,87 @@ impl Codeplug {
     /// The image this model was decoded from.
     pub fn base(&self) -> &Image {
         &self.base
+    }
+
+    /// Whether system `number` has a secret (a T3 key, or a secret record kept raw).
+    pub fn has_secret(&self, number: u8) -> bool {
+        self.secrets.contains_key(&number)
+    }
+
+    /// System `number`'s secret. Its bytes must not reach output, logs or error text.
+    pub fn secret(&self, number: u8) -> Option<&SystemSecret> {
+        self.secrets.get(&number)
+    }
+
+    /// Set or clear system `number`'s secret; written by `encode` at the system's key while a
+    /// system of the model is written at that number.
+    pub fn set_secret(&mut self, number: u8, secret: Option<SystemSecret>) {
+        match secret {
+            Some(s) => self.secrets.insert(number, s),
+            None => self.secrets.remove(&number),
+        };
+    }
+}
+
+/// No key bytes: the secrets are counted, and the settings area and the base image (which hold
+/// them as stored) are summarised.
+impl std::fmt::Debug for Codeplug {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Codeplug")
+            .field("general", &self.general)
+            .field("channels", &self.channels)
+            .field("zones", &self.zones)
+            .field("contacts", &self.contacts)
+            .field("rx_lists", &self.rx_lists)
+            .field("systems", &self.systems)
+            .field("orphan_entries", &self.orphan_entries)
+            .field("kind_settings", &self.kind_settings)
+            .field(
+                "secrets",
+                &format_args!("<{} redacted>", self.secrets.len()),
+            )
+            .field("aprs_names", &self.aprs_names)
+            .field(
+                "kv",
+                &format_args!(
+                    "<settings area {:?}, {} entries>",
+                    self.kv.state,
+                    self.kv.entries.len()
+                ),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+/// `encode` could not write the model.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EncodeError {
+    /// The settings area's entries no longer fit (JS throws).
+    AreaFull,
+    /// A system or entry holds fields of another type or class.
+    Fields(FieldsMismatch),
+}
+
+impl std::fmt::Display for EncodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            EncodeError::AreaFull => AreaFull.fmt(f),
+            EncodeError::Fields(e) => e.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for EncodeError {}
+
+impl From<AreaFull> for EncodeError {
+    fn from(_: AreaFull) -> Self {
+        EncodeError::AreaFull
+    }
+}
+
+impl From<FieldsMismatch> for EncodeError {
+    fn from(e: FieldsMismatch) -> Self {
+        EncodeError::Fields(e)
     }
 }
 
@@ -225,12 +314,26 @@ pub fn decode(img: &Image) -> Codeplug {
         }
     }
 
+    let area = if kv.state == AreaState::Valid {
+        dedupe(&kv.entries)
+    } else {
+        Vec::new()
+    };
+    let modes = systems::decode_modes(
+        &area,
+        &channels.iter().map(|e| &e.channel).collect::<Vec<_>>(),
+    );
+
     Codeplug {
         general: decode_general(b),
         channels,
         zones,
         contacts,
         rx_lists,
+        systems: modes.systems,
+        orphan_entries: modes.orphan_entries,
+        kind_settings: modes.kind_settings,
+        secrets: modes.secrets,
         aprs_names,
         kv,
         base: img.clone(),
@@ -292,37 +395,6 @@ fn same_channel(a: &Channel, b: &Channel) -> bool {
 fn same_contact(have: &Contact, c: &Contact) -> bool {
     let ts = |c: &Contact| c.ts.filter(|&t| t != 0);
     have.name == c.name && have.id == c.id && have.call == c.call && ts(have) == ts(c)
-}
-
-/// The settings area's entries while tags are applied: `changed` is JS's `out !== entries`.
-struct Entries {
-    list: Vec<(u16, Vec<u8>)>,
-    changed: bool,
-}
-
-impl Entries {
-    fn set(&mut self, key: u16, v: Vec<u8>) {
-        if get_value(&self.list, key) == Some(v.as_slice()) {
-            return;
-        }
-        match self.list.iter().position(|(k, _)| *k == key) {
-            Some(i) => self.list[i].1 = v,
-            None => self.list.push((key, v)),
-        }
-        self.changed = true;
-    }
-
-    fn del(&mut self, key: u16) {
-        if get_value(&self.list, key).is_some() {
-            self.list.retain(|(k, _)| *k != key);
-            self.changed = true;
-        }
-    }
-}
-
-/// modebytes.js `nameCheck` of a name as a channel record stores it.
-fn check_of(name: &str) -> u16 {
-    name_check(&name_encode(name, 16).try_into().unwrap())
 }
 
 /// channelmodes.js `encodeTag`.
@@ -460,132 +532,6 @@ fn apply_tags(
     }
 }
 
-// --- systems and their entries (not modelled; carried, but normalised as the web app does) ---
-
-fn is_system(v: &[u8]) -> bool {
-    v.len() >= SYSTEM_HDR && v[0] != 0 && v[0] != 0xFF
-}
-
-fn u32_at(b: &[u8], o: usize) -> u32 {
-    b.get(o..o + 4)
-        .map_or(0, |x| u32::from_le_bytes([x[0], x[1], x[2], x[3]]))
-}
-
-fn system_at(list: &[(u16, Vec<u8>)], n: u16) -> Option<&[u8]> {
-    get_value(list, SYSTEM_KEY + n).filter(|v| is_system(v))
-}
-
-/// The entries family, sorted by key (the order decode reads it in).
-fn entry_family(list: &[(u16, Vec<u8>)]) -> Vec<(u16, Vec<u8>)> {
-    let mut fam: Vec<_> = list
-        .iter()
-        .filter(|(k, _)| (ENTRY_KEY..ENTRY_KEY + ENTRIES).contains(k))
-        .cloned()
-        .collect();
-    fam.sort_by_key(|(k, _)| *k);
-    fam
-}
-
-/// channelmodes.js `standIn`: the first control channel of system `sys` (an entry of class 0 with
-/// the control bit and a non-zero rx), as (rx, tx); tx falls back to rx.
-fn control_channel(list: &[(u16, Vec<u8>)], sys: u8) -> Option<(u32, u32)> {
-    if sys as u16 >= SYSTEMS {
-        return None;
-    }
-    system_at(list, sys as u16)?;
-    entry_family(list).iter().find_map(|(_, v)| {
-        if v.len() < 4 || v[0] != sys || v[1] != 0 || v[3] & 1 == 0 {
-            return None;
-        }
-        let (rx, tx) = (u32_at(&v[4..], 2), u32_at(&v[4..], 6));
-        (rx != 0).then_some((rx, if tx != 0 { tx } else { rx }))
-    })
-}
-
-/// channelmodes.js `encodeSystem` on a record left as read: a known type's `idLen` byte is the
-/// module's (T3 4, P25T 5) and a fallback check without a fallback channel is zeroed; a fallback
-/// follows its channel's name. Unknown types are kept as found.
-fn normalise_systems(
-    out: &mut Entries,
-    channels: &[(&ChannelEntry, u16)],
-    base_names: &HashMap<u16, String>,
-) {
-    for n in 0..SYSTEMS {
-        let Some(prev) = system_at(&out.list, n) else {
-            continue;
-        };
-        let id_len = match prev[0] {
-            1 => 4,
-            3 => 5,
-            _ => continue,
-        };
-        let mut v = prev.to_vec();
-        v[3] = id_len;
-        let chan = u16::from_le_bytes([v[8], v[9]]);
-        let check = u16::from_le_bytes([v[10], v[11]]);
-        let fb = if chan == 0 {
-            (0, 0)
-        } else if base_names
-            .get(&chan)
-            .is_some_and(|nm| check_of(nm) == check)
-        {
-            // the channel it named: its check follows the name; a removed channel takes the reference
-            match channels.iter().find(|(_, c)| *c == chan) {
-                Some((e, _)) => (chan, check_of(&e.channel.name)),
-                None => (0, 0),
-            }
-        } else {
-            (chan, check)
-        };
-        v[8..10].copy_from_slice(&fb.0.to_le_bytes());
-        v[10..12].copy_from_slice(&fb.1.to_le_bytes());
-        out.set(SYSTEM_KEY + n, v);
-    }
-}
-
-/// channelmodes.js `modeEntries`, the entries part: the family is rewritten from 0x0200 in
-/// system order, orphans last, when it is not already so.
-fn normalise_entries(out: &mut Entries) {
-    let present: Vec<bool> = (0..SYSTEMS)
-        .map(|n| system_at(&out.list, n).is_some())
-        .collect();
-    let has = |b: u8| (b as u16) < SYSTEMS && present[b as usize];
-    let fam = entry_family(&out.list);
-    let mut want: Vec<&Vec<u8>> = Vec::new();
-    for n in 0..SYSTEMS as u8 {
-        if present[n as usize] {
-            want.extend(
-                fam.iter()
-                    .map(|(_, v)| v)
-                    .filter(|v| v.len() >= 4 && v[0] == n),
-            );
-        }
-    }
-    want.extend(
-        fam.iter()
-            .map(|(_, v)| v)
-            .filter(|v| !(v.len() >= 4 && has(v[0])))
-            .filter(|v| v.first().is_none_or(|&b| !has(b))),
-    );
-    want.truncate(ENTRIES as usize);
-    let same = fam.len() == want.len()
-        && fam
-            .iter()
-            .zip(&want)
-            .enumerate()
-            .all(|(i, ((k, v), w))| *k == ENTRY_KEY + i as u16 && v == *w);
-    if same {
-        return;
-    }
-    let want: Vec<Vec<u8>> = want.into_iter().cloned().collect();
-    out.list
-        .retain(|(k, _)| !(ENTRY_KEY..ENTRY_KEY + ENTRIES).contains(k));
-    for (i, v) in want.into_iter().enumerate() {
-        out.list.push((ENTRY_KEY + i as u16, v));
-    }
-    out.changed = true;
-}
-
 /// The decoded names of the channels an image stores, by number (model.js `channelNames`).
 fn channel_names(b: &[u8]) -> HashMap<u16, String> {
     (1..=MAX_CHANNELS)
@@ -594,8 +540,9 @@ fn channel_names(b: &[u8]) -> HashMap<u16, String> {
         .collect()
 }
 
-/// model.js `encode`. `AreaFull` when the settings area's entries no longer fit (JS throws).
-pub fn encode(cp: &Codeplug) -> Result<Image, AreaFull> {
+/// model.js `encode`. `AreaFull` when the settings area's entries no longer fit (JS throws);
+/// `Fields` when a system or entry holds fields of another type or class.
+pub fn encode(cp: &Codeplug) -> Result<Image, EncodeError> {
     let mut img = cp.base.clone();
     let b = img.bytes_mut();
 
@@ -622,12 +569,6 @@ pub fn encode(cp: &Codeplug) -> Result<Image, AreaFull> {
         MAX_RX_LISTS as u32,
     );
 
-    let sys_list: Vec<(u16, Vec<u8>)> = if cp.kv.state == AreaState::Valid {
-        dedupe(&cp.kv.entries)
-    } else {
-        Vec::new()
-    };
-
     // Channels: records first, then the in-use bitmaps. A channel of a kind keeps its safe stand-in
     // record (syncModes; the stand-in frequencies of a kind with a system are not modelled).
     let mut bits = [0u8; MAX_CHANNELS as usize / 8];
@@ -647,7 +588,7 @@ pub fn encode(cp: &Codeplug) -> Result<Image, AreaFull> {
             // a kind without frequencies of its own (T3, P25T) holds its system's first control channel
             if let (Some(kind), Some(sys)) = (e.kind_id(), e.parsed_tag().and_then(|t| t.system))
                 && (kind == KIND_T3 || kind == KIND_P25T)
-                && let Some((rx, tx)) = control_channel(&sys_list, sys)
+                && let Some((rx, tx)) = control_channel(&cp.systems, sys)
             {
                 flat.rx_hz = rx;
                 flat.tx_hz = tx;
@@ -775,9 +716,19 @@ pub fn encode(cp: &Codeplug) -> Result<Image, AreaFull> {
             changed: cp.kv != area,
         };
         let base_names = channel_names(cp.base.bytes());
-        normalise_systems(&mut out, &numbered, &base_names);
-        normalise_entries(&mut out);
+        let names: HashMap<u16, (u16, &str)> = numbered
+            .iter()
+            .map(|&(e, n)| (n, (n, e.channel.name.as_str())))
+            .collect();
+        systems::apply_systems(
+            &mut out,
+            &systems::numbered(&cp.systems),
+            &cp.orphan_entries,
+            &cp.secrets,
+            &names,
+        )?;
         apply_tags(&mut out, &numbered, &base_names);
+        systems::apply_kind_settings(&mut out, &cp.kind_settings);
         if out.changed {
             let next = KvArea {
                 state: AreaState::Valid,

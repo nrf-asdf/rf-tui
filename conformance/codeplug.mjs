@@ -39,7 +39,32 @@ function tone(t) {
 export async function loadNormalize(load) {
 	const { refNumber } = await load("codeplug/model.js");
 	const { CONTACTS, CONTACT_SIZE } = await load("codeplug/records.js");
-	// The model as the Rust crate's serde output spells it. kv, base and the raw tag are not part of it.
+	const { typeRow } = await load("codeplug/modes.js");
+	const snake = (k) => k.replace(/[A-Z]/g, (c) => "_" + c.toLowerCase());
+	const snakeKeys = (o) => Object.fromEntries(Object.entries(o).map(([k, v]) => [snake(k), v]));
+	// The Rust SysFields / EntryFields serde tags, by system type and entry class
+	const TYPE_NAMES = { 1: "t3", 3: "p25" };
+	const CLASS_NAMES = { 1: { 0: "t3_channel" }, 3: { 0: "p25_control", 1: "p25_site", 2: "p25_plan" } };
+	const ENTRY_KEYS = new Set(["cls", "group", "control", "flags", "chan", "rxHz", "txHz", "raw"]);
+	// A reference to a channel: null, the channel (resolved, its check matched) or a number as read
+	const fallback = (x) => (x == null ? null : typeof x === "number" ? { number: x } : { channel: x.number });
+	const entry = (s) => (e) => {
+		const known = typeRow(s.type)?.module.classes.some((c) => c.cls === e.cls);
+		const rest = Object.fromEntries(Object.entries(e).filter(([k]) => !ENTRY_KEYS.has(k)));
+		return {
+			cls: e.cls, group: e.group, control: e.control, flags: e.flags,
+			freq: e.cls === 0 ? { chan: e.chan, rx_hz: e.rxHz, tx_hz: e.txHz } : null,
+			fields: known ? { entry: CLASS_NAMES[s.type][e.cls], ...snakeKeys(rest) } : null,
+		};
+	};
+	// A system: never its secret (8; the Rust model keeps it out of serde) nor its raw bytes
+	const system = (s) => ({
+		number: s.number, type_id: s.type, flags: s.flagsRaw, sharing: s.sharing, own_id: s.ownId, name: s.name,
+		fallback: fallback(s.fallback),
+		fields: s.fields == null ? null : { system: TYPE_NAMES[s.type], ...snakeKeys(s.fields) },
+		entries: s.entries.map(entry(s)),
+	});
+	// The model as the Rust crate's serde output spells it. kv, base, the raw tag and every secret are not part of it.
 	return function normalize(mm, bytes) {
 		const num = (x) => refNumber(x);
 		const channel = (c) => {
@@ -76,6 +101,12 @@ export async function loadNormalize(load) {
 				};
 			}),
 			rx_lists: mm.rxLists.map((l) => ({ number: l.number, name: l.name, members: l.contacts.map(num) })),
+			systems: mm.systems.map(system),
+			orphan_entries: mm.orphanEntries.map((v) => [...v]),
+			kind_settings: {
+				p25: snakeKeys(mm.modeSettings[2]), nxdn: snakeKeys(mm.modeSettings[4]),
+				ysf: snakeKeys(mm.modeSettings[6]), m17: snakeKeys(mm.modeSettings[7]),
+			},
 		};
 	};
 }

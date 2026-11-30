@@ -23,7 +23,12 @@ serde shape, plus the image's sha256), `edits.json` (scripted edits with the byt
 gives) and `csv/` (`exportAll`, BOM and CRLF, for stage 3a's CSV tests). `crates/dm32-codeplug/tests/conformance.rs`
 holds the crate to all of it. `codeplug/model-cases.json` (from `model-cases.mjs`) holds 29 model scenarios: an input
 image as a patch against `CodeplugImage.blank()`, a named edit and the bytes `encode` changed; `tests/model.rs` replays
-them. `regen.sh --check` covers the trace, the corpus and the model cases.
+them. `codeplug/modes-corpus.{bin,json}` and `modes-edits.json` (from `modes-corpus.mjs`) are a second fake codeplug built
+through the same model API with trunking systems (two T3 with FAKE keys, one P25 with every entry class, one of a type
+the editor does not know), orphan entries, channels of every kind and the kinds' settings; the JSON is the decoded
+model with no secret in it, and each edit carries the web app's byte patch (raw bytes, so a patch over a repacked
+settings area carries the fake keys as `modes-corpus.bin` does). `tests/systems.rs` holds the crate to it.
+`regen.sh --check` covers the trace, the corpus, the model cases and the modes corpus.
 
 ## Local decode (real radio)
 

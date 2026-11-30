@@ -1321,6 +1321,24 @@
      5
     ]
    }
-  ]
+  ],
+  "systems": [],
+  "orphan_entries": [],
+  "kind_settings": {
+   "p25": {
+    "unit_id": 0
+   },
+   "nxdn": {
+    "unit_id": 0
+   },
+   "ysf": {
+    "src": "",
+    "down": "",
+    "up": ""
+   },
+   "m17": {
+    "src": ""
+   }
+  }
  }
 }

@@ -3,6 +3,8 @@
 //   codeplug/                  the codeplug corpus (image, decoded JSON, edits, CSV exports), see codeplug.mjs, and
 //                              model-cases.json (the model conformance cases), see model-cases.mjs
 //                              and mode-vectors.json (the channel-kind codec vectors), see mode-vectors.mjs
+//                              and modes-corpus.{bin,json} + modes-edits.json (systems, entries, secrets, kinds),
+//                              see modes-corpus.mjs
 // usage: node regen.mjs <static/js dir, ?v= stripped> <out dir> <pinned web app commit>
 import { createHash } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
@@ -90,3 +92,5 @@ const { writeModelCases } = await import("./model-cases.mjs");
 await writeModelCases(load, join(outDir, "codeplug"), commit);
 const { writeModeVectors } = await import("./mode-vectors.mjs");
 await writeModeVectors(load, join(outDir, "codeplug"), commit);
+const { writeModesCorpus } = await import("./modes-corpus.mjs");
+await writeModesCorpus(load, join(outDir, "codeplug"), commit);

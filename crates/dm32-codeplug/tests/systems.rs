@@ -1,0 +1,350 @@
+//! Systems, their entries and secrets, orphan entries and the kinds' radio-wide settings, held to the modes corpus
+//! the web app's own model built (conformance/modes-corpus.mjs, via conformance/regen.sh): decode to the same JSON,
+//! encode back to the same bytes, and each scripted edit to the same byte patch. Never edit a golden.
+//!
+//! The corpus holds FAKE secrets. Nothing here prints one: comparisons that could involve key bytes use `assert!`.
+use dm32_codeplug::image::Image;
+use dm32_codeplug::model::{Codeplug, decode, encode};
+use dm32_codeplug::modes::{EntryFields, Secret, SysFields};
+use dm32_codeplug::systems::{Entry, FallbackRef, System, SystemSecret, identity_key};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+mod common;
+use common::canon;
+
+const CORPUS: &[u8] = include_bytes!("../../../conformance/codeplug/modes-corpus.bin");
+const CORPUS_JSON: &str = include_str!("../../../conformance/codeplug/modes-corpus.json");
+const EDITS: &str = include_str!("../../../conformance/codeplug/modes-edits.json");
+
+/// The fake keys modes-corpus.mjs writes (FAKE_KEY_1, FAKE_KEY_2, FAKE_RAW_SECRET).
+const KEY_1: [u8; 16] = [
+    0xA5, 0x5A, 0xA5, 0x5A, 0xA5, 0x5A, 0xA5, 0x5A, 0xA5, 0x5A, 0xA5, 0x5A, 0xA5, 0x5A, 0xA5, 0x5A,
+];
+const RAW_SECRET: [u8; 8] = [0xA5, 0x5A, 0xC3, 0x3C, 0xA5, 0x5A, 0xC3, 0x3C];
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn corpus() -> Image {
+    assert_eq!(CORPUS.len(), 0x120000);
+    Image::from_bytes(CORPUS)
+}
+
+fn runs(a: &Image, b: &Image) -> Vec<(usize, String)> {
+    let (a, b) = (a.bytes(), b.bytes());
+    assert_eq!(a.len(), b.len());
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] == b[i] {
+            i += 1;
+            continue;
+        }
+        let j = (i..a.len()).find(|&j| a[j] == b[j]).unwrap_or(a.len());
+        out.push((i, hex(&b[i..j])));
+        i = j;
+    }
+    out
+}
+
+fn sys(cp: &mut Codeplug, n: u8) -> &mut System {
+    cp.systems.iter_mut().find(|s| s.number == n).unwrap()
+}
+
+#[test]
+fn modes_corpus_is_the_pinned_image() {
+    let golden: Value = serde_json::from_str(CORPUS_JSON).unwrap();
+    assert_eq!(
+        hex(&Sha256::digest(CORPUS)),
+        golden["corpus_sha256"].as_str().unwrap()
+    );
+}
+
+#[test]
+fn decode_matches_js_json() {
+    let golden: Value = serde_json::from_str(CORPUS_JSON).unwrap();
+    let ours = canon(serde_json::to_value(decode(&corpus())).unwrap());
+    let want = canon(golden["codeplug"].clone());
+    // no key bytes in this corpus' JSON on either side, so a diff may be shown
+    assert_eq!(ours["systems"], want["systems"]);
+    assert_eq!(ours["orphan_entries"], want["orphan_entries"]);
+    assert_eq!(ours["kind_settings"], want["kind_settings"]);
+    assert_eq!(ours, want);
+}
+
+#[test]
+fn roundtrip_byte_identical() {
+    let img = corpus();
+    let out = encode(&decode(&img)).unwrap();
+    assert!(out == img, "encode(decode(modes corpus)) differs");
+}
+
+#[test]
+fn decoded_shape() {
+    let cp = decode(&corpus());
+    let nums: Vec<u8> = cp.systems.iter().map(|s| s.number).collect();
+    assert_eq!(nums, [1, 2, 3, 5]);
+    let s1 = &cp.systems[0];
+    assert!(s1.tx() && s1.needs_key());
+    assert_eq!(s1.fallback, Some(FallbackRef::Channel(1)));
+    assert_eq!(cp.systems[1].fallback, Some(FallbackRef::Number(77)));
+    assert!(matches!(
+        s1.fields,
+        Some(SysFields::T3 { color_code: 3, .. })
+    ));
+    assert_eq!(s1.entries.len(), 3);
+    assert_eq!(
+        s1.entries[1].fields,
+        Some(EntryFields::T3Channel { cc: Some(5) })
+    );
+    let unk = &cp.systems[3];
+    assert_eq!((unk.type_id, unk.fields.is_none()), (0x42, true));
+    assert_eq!(unk.entries.len(), 1);
+    assert_eq!(unk.entries[0].fields, None);
+    assert_eq!(cp.orphan_entries.len(), 2);
+    assert_eq!(cp.kind_settings.nxdn.unit_id, 4321);
+    assert_eq!(cp.kind_settings.m17.src, "ZL0MDS");
+}
+
+#[test]
+fn secrets_are_held_but_never_shown() {
+    let cp = decode(&corpus());
+    assert!(cp.has_secret(1) && cp.has_secret(2) && cp.has_secret(5));
+    assert!(!cp.has_secret(3) && !cp.has_secret(4));
+    match cp.secret(1) {
+        Some(SystemSecret::Key(k)) => {
+            assert!(k.expose_key() == &KEY_1);
+            assert_eq!(k.psn(), 0x123456);
+        }
+        _ => panic!("system 1 has a T3 key"),
+    }
+    match cp.secret(5) {
+        Some(SystemSecret::Raw(r)) => assert!(r.expose() == RAW_SECRET),
+        _ => panic!("system 5's secret is raw"),
+    }
+    // the golden itself: the decoded model, redacted
+    assert!(!CORPUS_JSON.to_lowercase().contains("a55aa55a"));
+    assert!(!CORPUS_JSON.to_lowercase().contains("5aa55aa5"));
+    let shown = [
+        serde_json::to_string(&cp).unwrap(),
+        format!("{cp:?}"),
+        format!("{:?}", cp.secret(1)),
+        format!("{:?}", cp.secret(5)),
+    ];
+    let patterns = ["a55aa55a", "5aa55aa5", "a55ac33c", "165, 90", "90, 165"];
+    for (i, text) in shown.iter().enumerate() {
+        let low = text.to_lowercase().replace(['[', ']', ' '], "");
+        let low_spaced = text.to_lowercase();
+        let leaked = patterns
+            .iter()
+            .any(|p| low.contains(p) || low_spaced.contains(p));
+        assert!(!leaked, "output {i} carries secret bytes");
+    }
+}
+
+#[test]
+fn identity_key_is_type_and_first_id_len_octets() {
+    let cp = decode(&corpus());
+    // T3 idLen 4: model, NET (2), category
+    assert_eq!(identity_key(&cp.systems[0]).as_deref(), Some("1:1,5,0,1"));
+    assert_eq!(identity_key(&cp.systems[1]).as_deref(), Some("1:0,0,0,2"));
+    // P25 idLen 5: WACN (3), SYSID (2)
+    assert_eq!(
+        identity_key(&cp.systems[2]).as_deref(),
+        Some("3:0,238,11,35,1")
+    );
+    assert_eq!(identity_key(&cp.systems[3]), None);
+    let mut twin = cp.systems[0].clone();
+    twin.name = "Other".into();
+    assert_eq!(identity_key(&twin), identity_key(&cp.systems[0]));
+}
+
+fn apply(cp: &mut Codeplug, op: &Value) {
+    let n = || op["number"].as_u64().unwrap() as u8;
+    let idx = || op["index"].as_u64().unwrap() as usize;
+    match op["type"].as_str().unwrap() {
+        "none" => {}
+        "delete_system" => {
+            let n = n();
+            cp.systems.retain(|s| s.number != n);
+        }
+        "rename_system" => sys(cp, n()).name = op["name"].as_str().unwrap().into(),
+        "set_entry_rx_hz" => {
+            let hz = op["hz"].as_u64().unwrap() as u32;
+            sys(cp, n()).entries[idx()].freq.as_mut().unwrap().rx_hz = hz;
+        }
+        "set_p25_plan_spacing" => {
+            let hz = op["hz"].as_u64().unwrap() as u32;
+            match &mut sys(cp, n()).entries[idx()].fields {
+                Some(EntryFields::P25Plan { spacing_hz, .. }) => *spacing_hz = hz,
+                _ => panic!("not a plan row"),
+            }
+        }
+        "add_p25_site" => sys(cp, n()).entries.push(Entry {
+            cls: 1,
+            group: op["group"].as_u64().unwrap() as u8,
+            control: false,
+            flags: 0,
+            freq: None,
+            fields: Some(EntryFields::P25Site {
+                rfss: Some(op["rfss"].as_u64().unwrap() as u8),
+                site: Some(op["site"].as_u64().unwrap() as u8),
+            }),
+            raw: None,
+        }),
+        "set_t3_color_code_and_site" => match &mut sys(cp, n()).fields {
+            Some(SysFields::T3 {
+                color_code, sites, ..
+            }) => {
+                *color_code = op["color_code"].as_u64().unwrap() as u8;
+                sites.push(op["site"].as_u64().unwrap() as u16);
+            }
+            _ => panic!("not T3"),
+        },
+        "set_t3_net" => match &mut sys(cp, n()).fields {
+            Some(SysFields::T3 { net, .. }) => *net = op["net"].as_u64().unwrap() as u16,
+            _ => panic!("not T3"),
+        },
+        "set_system_header" => {
+            let s = sys(cp, n());
+            s.set_tx(op["tx"].as_bool().unwrap());
+            s.own_id = op["own_id"].as_u64().unwrap() as u32;
+            s.sharing = op["sharing"].as_u64().unwrap() as u8;
+        }
+        "set_secret_psn" => {
+            let n = n();
+            let key = match cp.secret(n) {
+                Some(SystemSecret::Key(k)) => *k.expose_key(),
+                _ => panic!("no T3 key"),
+            };
+            let psn = op["psn"].as_u64().unwrap() as u32;
+            cp.set_secret(n, Some(SystemSecret::Key(Secret::new(key, psn).unwrap())));
+        }
+        "clear_secret" => cp.set_secret(n(), None),
+        "add_t3_system" => {
+            let mut s = System::new(1, op["name"].as_str().unwrap()).unwrap();
+            s.number = n();
+            cp.systems.push(s);
+        }
+        "renumber_system" => {
+            // the secret is keyed by number: it moves by hand here (Task 6 does it in the renumber API)
+            let (from, to) = (n(), op["to"].as_u64().unwrap() as u8);
+            sys(cp, from).number = to;
+            let secret = cp.secret(from).cloned();
+            cp.set_secret(from, None);
+            cp.set_secret(to, secret);
+        }
+        "clear_orphans" => cp.orphan_entries.clear(),
+        "set_kind_settings" => {
+            cp.kind_settings.nxdn.unit_id = op["nxdn_unit_id"].as_u64().unwrap() as u16;
+            cp.kind_settings.p25.unit_id = op["p25_unit_id"].as_u64().unwrap() as u32;
+            cp.kind_settings.m17.src = op["m17_src"].as_str().unwrap().into();
+        }
+        other => panic!("unknown op {other}"),
+    }
+}
+
+#[test]
+fn edits_match_js_patches() {
+    let golden: Value = serde_json::from_str(EDITS).unwrap();
+    let edits = golden["edits"].as_array().unwrap();
+    assert_eq!(edits.len(), 18);
+    let mut failed = Vec::new();
+    for e in edits {
+        let img = corpus();
+        let mut cp = decode(&img);
+        apply(&mut cp, &e["op"]);
+        let out = encode(&cp).unwrap();
+        let want: Vec<(usize, String)> = e["expect_patch"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                (
+                    r[0].as_u64().unwrap() as usize,
+                    r[1].as_str().unwrap().to_string(),
+                )
+            })
+            .collect();
+        // the patches can span the (fake) secret records: report offsets only
+        let got = runs(&img, &out);
+        if got != want {
+            let first = got
+                .iter()
+                .zip(&want)
+                .position(|(a, b)| a != b)
+                .unwrap_or(got.len().min(want.len()));
+            failed.push(format!(
+                "{} (got {} runs, want {}; first differing run #{first} at {:#x})",
+                e["name"].as_str().unwrap(),
+                got.len(),
+                want.len(),
+                want.get(first).or(got.get(first)).map_or(0, |r| r.0)
+            ));
+        }
+    }
+    assert!(failed.is_empty(), "edits differ: {failed:#?}");
+}
+
+#[test]
+fn a_none_settings_record_is_deleted_and_an_unchanged_one_kept() {
+    let img = corpus();
+    let mut cp = decode(&img);
+    cp.kind_settings.ysf.src.clear();
+    cp.kind_settings.ysf.down.clear();
+    cp.kind_settings.ysf.up.clear();
+    let out = decode(&encode(&cp).unwrap());
+    assert!(dm32_codeplug::kv::get_value(&out.kv.entries, 0x0A06).is_none());
+    assert!(dm32_codeplug::kv::get_value(&out.kv.entries, 0x0A07).is_some());
+}
+
+#[test]
+fn a_new_system_gets_the_lowest_free_number_and_its_entries() {
+    let img = corpus();
+    let mut cp = decode(&img);
+    let mut s = System::new(3, "New P25").unwrap();
+    s.entries.push(Entry {
+        cls: 1,
+        group: 0,
+        control: false,
+        flags: 0,
+        freq: None,
+        fields: Some(EntryFields::P25Site {
+            rfss: None,
+            site: None,
+        }),
+        raw: None,
+    });
+    cp.systems.push(s);
+    let back = decode(&encode(&cp).unwrap());
+    let s = back.systems.iter().find(|s| s.name == "New P25").unwrap();
+    assert_eq!(s.number, 4);
+    assert!(!s.tx());
+    assert_eq!(s.entries.len(), 1);
+    assert_eq!(
+        s.entries[0].fields,
+        Some(EntryFields::P25Site {
+            rfss: None,
+            site: None
+        })
+    );
+}
+
+#[test]
+fn only_the_tx_and_needs_key_bits_are_written_from_the_model() {
+    // JS models a system's flags as `tx` and `needsKey`; every other bit is the stored record's
+    let img = corpus();
+    let mut cp = decode(&img);
+    assert_eq!(sys(&mut cp, 2).flags, 0x42);
+    sys(&mut cp, 1).flags |= 0x40;
+    let mut s = System::new(1, "Fresh").unwrap();
+    s.flags = 0xF0 | 0x01;
+    cp.systems.push(s);
+    let back = decode(&encode(&cp).unwrap());
+    let flags = |n: u8| back.systems.iter().find(|s| s.number == n).unwrap().flags;
+    assert_eq!(flags(1), 0x03);
+    assert_eq!(flags(2), 0x42);
+    assert_eq!(flags(4), 0x01);
+}
