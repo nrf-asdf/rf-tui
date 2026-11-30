@@ -8,6 +8,7 @@ pub mod image;
 pub mod integrity;
 pub mod keyring;
 pub mod kv;
+pub mod kvmerge;
 pub mod messages;
 pub mod model;
 pub mod modes;

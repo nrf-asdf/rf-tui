@@ -11,6 +11,8 @@
 //                              and keyid-cases.json (the editor's keyring key-ID change), see keyid-cases.mjs
 //                              and plan-cases.json (the write planner: transport.js changes/writeRanges/keepIdentity),
 //                              see plan-cases.mjs
+//                              and kvmerge-cases.json (the settings-area merge: kv.js areaForWrite, files.js
+//                              stockAesAreaForWrite), see kvmerge-cases.mjs
 // usage: node regen.mjs <static/js dir, ?v= stripped> <out dir> <pinned web app commit>
 import { createHash } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
@@ -108,3 +110,5 @@ const { writeKeyIdCases } = await import("./keyid-cases.mjs");
 await writeKeyIdCases(load, join(outDir, "codeplug"), commit);
 const { writePlanCases } = await import("./plan-cases.mjs");
 await writePlanCases(load, join(outDir, "codeplug"), commit);
+const { writeKvMergeCases } = await import("./kvmerge-cases.mjs");
+await writeKvMergeCases(load, join(outDir, "codeplug"), commit);
