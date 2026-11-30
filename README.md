@@ -78,7 +78,12 @@ Read-only codeplug access (exit 0 ok, 3 any failure).
   everything else `0xFF`. It uses the same writer as `dump`: never overwrites, writes
   `FILE.partial` (0600) then commits without replacing. If a read fails, `FILE` is never
   created, `FILE.partial` is removed (a half-read image would be worse than none; a retry
-  is about 17 s) and the message is `codeplug read failed at 0xADDR: ...; nothing was saved`. It prints the sha256 and runs no identify.
+  is about 17 s) and the message is `codeplug read failed at 0xADDR: ...; nothing was saved`. The same
+  applies if writing the image fails. If `FILE.partial` cannot be removed, the message says it
+  is incomplete and to delete it. The one case that keeps `FILE.partial` is a sync or commit
+  failure after the whole image was written: the partial is then complete and correct, and the
+  message is `codeplug read complete but could not commit atomically; rename FILE.partial to
+  FILE yourself`. It prints the sha256 and runs no identify.
 - `codeplug show` lists `--what channels` (default), `zones`, `contacts`, `rx-lists` or
   `general` from the radio (`--port`, read in memory, nothing saved) or a file (`--file`).
   Channel columns: `Number Name Mode RX MHz TX MHz Tones/CC TS Contact`. The first line states

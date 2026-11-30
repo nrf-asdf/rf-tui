@@ -16,9 +16,7 @@ use dm32_proto::serial::OpenError;
 use dm32_proto::transport::Transport;
 use sha2::{Digest, Sha256};
 
-use crate::safe_write::{
-    CommitOps, create_partial, failure_message_for, finalize, hex, partial_path,
-};
+use crate::safe_write::{CommitOps, create_partial, finalize, hex, partial_path};
 
 /// Exit code for every failure here (open, I/O, link, bad file, refusal to overwrite).
 const EXIT_FAIL: i32 = 3;
@@ -115,8 +113,8 @@ pub fn classify_file(bytes: &[u8]) -> Result<(Image, Option<String>), String> {
         FLASH_16MIB => {
             let img = Image::from_bytes(&bytes[base..base + CODEPLUG_SPAN]);
             let warn = (!has_codeplug_evidence(&img)).then(|| {
-                "16 MiB flash dump: no open-firmware codeplug records found at 0x700000 (a blank \
-                 flash or a stock-firmware dump?); the listing below may be empty"
+                "the 0x700000 window holds no codeplug records (empty codeplug, blank flash, or a \
+                 stock-firmware dump?)"
                     .to_string()
             });
             Ok((img, warn))
@@ -224,20 +222,14 @@ pub fn run_read_with(
         Ok(i) => i,
         Err(f) => {
             // A sparse image is worse than none: drop the partial so a retry is possible.
-            drop(file);
-            let _ = std::fs::remove_file(&partial);
-            let _ = writeln!(
-                err,
-                "codeplug read failed at 0x{:06X}: {}; nothing was saved",
-                f.at, f.what
-            );
-            return EXIT_FAIL;
+            let detail = format!(" at 0x{:06X}: {}", f.at, f.what);
+            return abandon(file, &partial, &detail, err);
         }
     };
     if let Err(e) = file.write_all(&image) {
-        let m = failure_message_for("codeplug read", "write failed", &e, 0, 0, &partial);
-        let _ = writeln!(err, "{m}");
-        return EXIT_FAIL;
+        // The file is incomplete: same as a read failure.
+        let detail = format!(": cannot write {}: {e}", partial.display());
+        return abandon(file, &partial, &detail, err);
     }
     if !finalize(
         "codeplug read",
@@ -259,6 +251,26 @@ pub fn run_read_with(
         hex(&Sha256::digest(&image))
     );
     0
+}
+
+/// The line for a failed read whose partial file was discarded (`removed` is the result of
+/// removing it): "nothing was saved", or, when the removal failed, that the leftover is
+/// incomplete and must be deleted.
+pub fn abandon_message(detail: &str, partial: &Path, removed: &std::io::Result<()>) -> String {
+    match removed {
+        Ok(()) => format!("codeplug read failed{detail}; nothing was saved"),
+        Err(e) => format!(
+            "codeplug read failed{detail}; {} is incomplete and could not be removed: {e} \u{2014} delete it",
+            partial.display()
+        ),
+    }
+}
+
+fn abandon(file: std::fs::File, partial: &Path, detail: &str, err: &mut dyn Write) -> i32 {
+    drop(file);
+    let removed = std::fs::remove_file(partial);
+    let _ = writeln!(err, "{}", abandon_message(detail, partial, &removed));
+    EXIT_FAIL
 }
 
 /// Loads the codeplug from `src`, writing warnings to `err`. `Err` is the exit code.

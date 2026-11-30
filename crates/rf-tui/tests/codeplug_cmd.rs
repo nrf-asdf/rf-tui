@@ -8,7 +8,7 @@ use dm32_proto::cps::CpsTiming;
 use dm32_proto::transport::Transport;
 use dm32_sim::{SimConfig, SimRadio};
 use rf_tui::codeplug_cmd::{
-    Source, What, classify_file, run_export_csv_with, run_read_with, run_show_with,
+    Source, What, abandon_message, classify_file, run_export_csv_with, run_read_with, run_show_with,
 };
 use rf_tui::safe_write::CommitOps;
 
@@ -249,7 +249,7 @@ fn flash_dump_without_codeplug_warns() {
     let p = corpus_file("blankflash", &vec![0xFF; 0x100_0000]);
     let (code, _, err) = show(Source::File(p), What::Channels, false);
     assert_eq!(code, 0);
-    assert!(err.contains("no open-firmware codeplug"), "{err}");
+    assert!(err.contains("window holds no codeplug records"), "{err}");
 }
 
 #[test]
@@ -320,4 +320,57 @@ fn export_csv_refuses_existing() {
     assert_eq!(std::fs::read(dir.join("zones.csv")).unwrap(), b"keep");
     // None of the others was written.
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+}
+
+#[test]
+fn commit_failure_keeps_complete_partial() {
+    let f = scratch("readcommit").join("cp.bin");
+    let ops = CommitOps {
+        link: |_, _| Err(std::io::Error::other("boom")),
+        excl_rename: |_, _| Err(std::io::Error::other("boom")),
+    };
+    let (mut o, mut e) = (Vec::new(), Vec::new());
+    let cfg = SimConfig::firmware_dm32().with_codeplug(CORPUS);
+    let code = run_read_with(
+        move |_| Ok(Box::new(SimRadio::new(cfg)) as Box<dyn Transport>),
+        "fake",
+        &f,
+        CpsTiming::fast(),
+        &ops,
+        &mut o,
+        &mut e,
+    );
+    let err = String::from_utf8(e).unwrap();
+    assert_eq!(code, 3, "{err}");
+    assert!(!f.exists());
+    assert_eq!(
+        std::fs::metadata(partial(&f)).unwrap().len() as usize,
+        CODEPLUG_SPAN
+    );
+    assert!(
+        err.contains("codeplug read complete but could not commit"),
+        "{err}"
+    );
+    assert!(err.contains("rename"), "{err}");
+}
+
+#[test]
+fn abandon_messages() {
+    let p = Path::new("/x/cp.bin.partial");
+    let ok = abandon_message(": cannot write /x/cp.bin.partial: disk full", p, &Ok(()));
+    assert_eq!(
+        ok,
+        "codeplug read failed: cannot write /x/cp.bin.partial: disk full; nothing was saved"
+    );
+    let bad = abandon_message(
+        " at 0x707500: refused",
+        p,
+        &Err(std::io::Error::other("busy")),
+    );
+    assert!(
+        bad.contains("/x/cp.bin.partial is incomplete and could not be removed: busy"),
+        "{bad}"
+    );
+    assert!(bad.ends_with("delete it"), "{bad}");
+    assert!(!bad.contains("nothing was saved"), "{bad}");
 }
