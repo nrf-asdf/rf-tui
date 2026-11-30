@@ -18,7 +18,7 @@ Upstream revisions are pinned in `UPSTREAM.lock`.
     rf-tui codeplug show (--port PATH | --file FILE) [--what channels|zones|contacts|rx-lists|general|systems|keyring|dtmf|aprs] [--json]
     rf-tui codeplug export-csv (--port PATH | --file FILE) --out DIR
     rf-tui codeplug validate (--port PATH | --file FILE) [--json]
-    rf-tui codeplug import-csv --file IMG --csv DIR|FILE... --out NEW.bin [--json]
+    rf-tui codeplug import-csv --file IMG --csv DIR|FILE... --out NEW.bin [--json] [--strict]
 
 `--sim` only applies to the TUI; combining it with a subcommand is a usage error. In the
 TUI, `q` or Ctrl-C quits, `Esc` goes back, `r` refreshes the port list.
@@ -101,7 +101,8 @@ Codeplug access (exit codes: see the table above).
   Channel columns: `Number Name Mode RX MHz TX MHz Tones/CC TS Contact`. The first line states
   the settings area: `valid`, `empty`, `bad (not a valid RFKV area; not decoded)` or `newer (not decoded)`.
   `--json` prints the whole decoded model (the settings-area line then goes to stderr).
-  `systems` shows number, type, name, own ID, entry count and whether a secret is present (yes/no).
+  `systems` shows number, type, name, own ID, entry count and whether a secret is present (yes/no;
+  taken from the stored model, bytes never read out; `--json` carries it as `has_secret`).
   `keyring` shows slot, algorithm and ID only. No key, system secret or Basic Privacy key is ever
   printed: `show` and `export-csv` work from a redacted model.
 - `codeplug export-csv --out DIR` writes `contacts.csv`, `rx-group-lists.csv`, `dtmf-contacts.csv`,
@@ -118,12 +119,21 @@ Codeplug access (exit codes: see the table above).
   ignored. It prints, per file, the added / updated / removed counts and every problem with row,
   column, code and message (unknown columns too). It then validates the very model it built
   (never a redacted copy) and:
+  - if no file matches a table (`not_a_table`) it writes nothing and exits 3;
   - with any error-level problem it prints them, writes **nothing** (not even `.partial`) and exits 3;
   - if the encoder refuses (settings area full, fields of another type) it writes nothing and exits 4;
   - otherwise it prints warnings (they never block) and writes the **complete** image, keys
     included, with the safe writer (never overwrites, `NEW.bin.partial`, 0600, fsync). Treat
     `NEW.bin` as secret as the radio's own codeplug. `--json` prints one object (files, problems,
     warnings, status, sha256) with no key bytes.
+
+  Import problems (a cell that is not a value, a name that matches no record) do not block, as in the
+  web app: the row is skipped or the cell left alone, the image is written and the exit code is 0. A
+  one-line summary always goes to stderr (`N import problems (K rows skipped) -- see above`). With
+  `--strict` any import problem refuses instead: exit 3, nothing written.
+  A base `--file` that is a 16 MiB flash dump or a 64 KiB EEPROM dump still yields a 0x120000-byte
+  codeplug image (a note on stderr says so). A leftover `OUT.partial` is reported as an interrupted,
+  incomplete earlier run to delete; `export-csv`, `read` and `dump` say the same.
 
   Examples:
 
@@ -135,7 +145,10 @@ Codeplug access (exit codes: see the table above).
 
   CSV cannot carry systems or keyring keys: the web app's CSV has no columns for them. An import
   leaves them as they are in the base image; to change them use the editor. Neither can it carry a
-  channel of a mode the editor does not know.
+  channel of a mode the editor does not know: importing the export of the web app's own golden
+  `corpus.bin` (which has one such channel and one channel naming an APRS record that is not stored)
+  exits 0 with 0 added and 0 removed, reports the dangling APRS reference as one `unknown_ref`
+  problem, and brings the unknown-mode channel back as a plain channel (its mode tag is dropped).
 
 `--file` is classified by length, as the web app's editor does: 0xAEE60 bytes (the USB network
 `codeplug.bin`) or more is a codeplug image, padded with `0xFF` to 0x120000 if shorter; exactly

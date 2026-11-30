@@ -343,3 +343,231 @@ fn show_what_systems_keyring_dtmf_aprs() {
     let (_, o, _) = run(&["codeplug", "show", "--file", s(&img), "--what", "systems"]);
     assert!(o.contains("yes") || o.contains("no"), "{o}");
 }
+
+fn rows(o: &str) -> Vec<Vec<String>> {
+    o.lines()
+        .map(|l| l.split_whitespace().map(String::from).collect())
+        .collect()
+}
+
+#[test]
+fn show_systems_secret_column_and_json_flag_come_from_the_raw_model() {
+    let d = scratch("sec");
+    let img = file(&d, "modes.bin", MODES);
+    let (c, o, _) = run(&["codeplug", "show", "--file", s(&img), "--what", "systems"]);
+    assert_eq!(c, 0);
+    let r = rows(&o);
+    let by_name = |n: &str| {
+        r.iter()
+            .find(|x| x.contains(&n.to_string()))
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(by_name("Alpha").last().unwrap(), "yes");
+    assert_eq!(by_name("Bravo").last().unwrap(), "yes");
+    assert_eq!(by_name("Metro").last().unwrap(), "no");
+    let (c, o, _) = run(&["codeplug", "show", "--file", s(&img), "--json"]);
+    assert_eq!(c, 0);
+    let j: serde_json::Value = serde_json::from_str(&o).unwrap();
+    let flags: Vec<(u64, bool)> = j["systems"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| {
+            (
+                s["number"].as_u64().unwrap(),
+                s["has_secret"].as_bool().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(flags, vec![(1, true), (2, true), (3, false), (5, true)]);
+}
+
+#[test]
+fn files_matching_no_table_refuse_and_write_nothing() {
+    let d = scratch("notable");
+    let img = file(&d, "in.bin", CORPUS);
+    let junk = file(&d, "notes.csv", b"a,b\n1,2\n");
+    let out = d.join("o.bin");
+    let (c, o, e) = run(&[
+        "codeplug",
+        "import-csv",
+        "--file",
+        s(&img),
+        "--csv",
+        s(&junk),
+        "--out",
+        s(&out),
+    ]);
+    assert_eq!(c, 3);
+    assert!(o.contains("notes.csv"), "{o}");
+    assert!(e.contains("not_a_table"), "{e}");
+    assert!(!out.exists() && !PathBuf::from(format!("{}.partial", out.display())).exists());
+}
+
+#[test]
+fn a_leftover_partial_is_called_incomplete() {
+    let d = scratch("part");
+    let img = file(&d, "in.bin", CORPUS);
+    let csv = export(&img);
+    let out = d.join("o.bin");
+    file(&d, "o.bin.partial", b"x");
+    let (c, _, e) = run(&[
+        "codeplug",
+        "import-csv",
+        "--file",
+        s(&img),
+        "--csv",
+        s(&csv),
+        "--out",
+        s(&out),
+    ]);
+    assert_eq!(c, 3);
+    assert!(
+        e.contains("o.bin.partial exists")
+            && e.contains("interrupted")
+            && e.contains("Delete it and run again"),
+        "{e}"
+    );
+    // export-csv names the leftover the same way
+    let dir = scratch("part2");
+    file(&dir, "zones.csv.partial", b"x");
+    let (c, _, e) = run(&[
+        "codeplug",
+        "export-csv",
+        "--file",
+        s(&img),
+        "--out",
+        s(&dir),
+    ]);
+    assert_eq!(c, 3);
+    assert!(
+        e.contains("zones.csv.partial exists") && e.contains("incomplete"),
+        "{e}"
+    );
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+}
+
+#[test]
+fn the_raw_corpus_round_trip_reports_exactly_what_the_csv_cannot_carry() {
+    let d = scratch("raw");
+    let img = file(&d, "in.bin", CORPUS);
+    let csv = export(&img);
+    let out = d.join("o.bin");
+    let (c, o, e) = run(&[
+        "codeplug",
+        "import-csv",
+        "--file",
+        s(&img),
+        "--csv",
+        s(&csv),
+        "--out",
+        s(&out),
+    ]);
+    assert_eq!(c, 0, "{o}\n{e}");
+    for line in [
+        "contacts.csv: contacts: 0 added, 6 updated, 0 removed",
+        "rx-group-lists.csv: rxLists: 0 added, 2 updated, 0 removed",
+        "aprs.csv: aprs: 0 added, 3 updated, 0 removed",
+        "channels.csv: channels: 0 added, 28 updated, 0 removed",
+        "zones.csv: zones: 0 added, 3 updated, 0 removed",
+        "  row 26, column \"APRS\": unknown_ref: No record named \"#2\".",
+    ] {
+        assert!(o.lines().any(|l| l == line), "missing {line:?} in\n{o}");
+    }
+    assert!(e.contains("1 import problems (0 rows skipped)"), "{e}");
+    // nothing removed, no channel lost; the unknown-mode channel comes back plain
+    let before = decode(&Image::from_bytes(CORPUS));
+    let after = decode(&Image::from_bytes(&std::fs::read(&out).unwrap()));
+    assert_eq!(before.channels.len(), after.channels.len());
+    let unknown = |cp: &dm32_codeplug::model::Codeplug| {
+        cp.channels
+            .iter()
+            .filter(|c| c.kind_id().is_some() && c.kind().is_none())
+            .count()
+    };
+    assert_eq!((unknown(&before), unknown(&after)), (1, 0));
+}
+
+#[test]
+fn import_problems_write_by_default_and_refuse_with_strict() {
+    let d = scratch("strict");
+    let img = file(&d, "in.bin", CORPUS);
+    let csv = export(&img);
+    let out = d.join("o.bin");
+    let (c, _, e) = run(&[
+        "codeplug",
+        "import-csv",
+        "--file",
+        s(&img),
+        "--csv",
+        s(&csv),
+        "--out",
+        s(&out),
+    ]);
+    assert_eq!(c, 0);
+    assert!(
+        e.contains("1 import problems (0 rows skipped) \u{2014} see above"),
+        "{e}"
+    );
+    assert!(out.exists());
+    let out2 = d.join("o2.bin");
+    let (c, o, e) = run(&[
+        "codeplug",
+        "import-csv",
+        "--file",
+        s(&img),
+        "--csv",
+        s(&csv),
+        "--out",
+        s(&out2),
+        "--strict",
+    ]);
+    assert_eq!(c, 3);
+    assert!(o.contains("unknown_ref"), "{o}");
+    assert!(e.contains("--strict"), "{e}");
+    assert!(!out2.exists() && !PathBuf::from(format!("{}.partial", out2.display())).exists());
+    // a clean import is fine under --strict, and still prints the (zero) summary
+    let clean = file(&d, "clean.bin", &clean_corpus());
+    let ccsv = export(&clean);
+    let out3 = d.join("o3.bin");
+    let (c, _, e) = run(&[
+        "codeplug",
+        "import-csv",
+        "--file",
+        s(&clean),
+        "--csv",
+        s(&ccsv),
+        "--out",
+        s(&out3),
+        "--strict",
+    ]);
+    assert_eq!(c, 0, "{e}");
+    assert!(e.contains("0 import problems (0 rows skipped)"), "{e}");
+}
+
+#[test]
+fn a_flash_dump_base_says_the_output_is_the_window() {
+    let d = scratch("flash");
+    let mut flash = vec![0xFFu8; 0x100_0000];
+    flash[0x70_0000..0x70_0000 + CORPUS.len()].copy_from_slice(CORPUS);
+    let img = file(&d, "flash.bin", &flash);
+    let csv = export(&img);
+    let out = d.join("o.bin");
+    let (c, _, e) = run(&[
+        "codeplug",
+        "import-csv",
+        "--file",
+        s(&img),
+        "--csv",
+        s(&csv),
+        "--out",
+        s(&out),
+    ]);
+    assert_eq!(c, 0, "{e}");
+    assert!(
+        e.contains("flash dump: the output is the 0x120000-byte codeplug window, not a dump"),
+        "{e}"
+    );
+    assert_eq!(std::fs::metadata(&out).unwrap().len(), 0x12_0000);
+}

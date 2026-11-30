@@ -97,7 +97,7 @@ pub fn run_dump_ops(
     let partial = partial_path(out_path);
     for p in [out_path, partial.as_path()] {
         if p.exists() {
-            let _ = writeln!(err, "refusing to overwrite {}", p.display());
+            let _ = writeln!(err, "{}", crate::safe_write::exists_message(p));
             return EXIT_FAIL;
         }
     }

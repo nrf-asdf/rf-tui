@@ -193,6 +193,20 @@ pub fn failure_message_for(
     )
 }
 
+/// The refusal line for an existing `out` or `out.partial`. A leftover `.partial` is an earlier run that did not
+/// finish, so it is called incomplete and the user is told what to do.
+pub fn exists_message(p: &Path) -> String {
+    if p.extension().is_some_and(|e| e == "partial") {
+        format!(
+            "refusing to overwrite {0}: {0} exists \u{2014} an earlier run may have been interrupted; it is \
+             incomplete. Delete it and run again.",
+            p.display()
+        )
+    } else {
+        format!("refusing to overwrite {}", p.display())
+    }
+}
+
 pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }

@@ -41,7 +41,8 @@ Exit codes:
   0  ok (validate: no errors; warnings do not count)
   2  usage error (bad flags)
   3  failure: port or file could not be opened or read, I/O error, refusal to overwrite, or (validate and
-     import-csv) the codeplug has error-level problems; import-csv then writes nothing
+     import-csv) the codeplug has error-level problems, or import-csv matched no table, or --strict met an
+     import problem; import-csv then writes nothing
   4  import-csv only: the codeplug passed validation but the encoder refused it (settings area full, or fields of
      another type); nothing is written";
 
