@@ -16,7 +16,9 @@ use dm32_proto::serial::OpenError;
 use dm32_proto::transport::Transport;
 use sha2::{Digest, Sha256};
 
-use crate::safe_write::{CommitOps, create_partial, failure_message, finalize, hex, partial_path};
+use crate::safe_write::{
+    CommitOps, create_partial, failure_message_for, finalize, hex, partial_path,
+};
 
 /// Exit code for every failure here (open, I/O, link, bad file, refusal to overwrite).
 const EXIT_FAIL: i32 = 3;
@@ -110,10 +112,15 @@ pub enum Source {
 pub fn classify_file(bytes: &[u8]) -> Result<(Image, Option<String>), String> {
     let base = DM32_PHYS_BASE as usize;
     match bytes.len() {
-        FLASH_16MIB => Ok((
-            Image::from_bytes(&bytes[base..base + CODEPLUG_SPAN]),
-            None,
-        )),
+        FLASH_16MIB => {
+            let img = Image::from_bytes(&bytes[base..base + CODEPLUG_SPAN]);
+            let warn = (!has_codeplug_evidence(&img)).then(|| {
+                "16 MiB flash dump: no open-firmware codeplug records found at 0x700000 (a blank \
+                 flash or a stock-firmware dump?); the listing below may be empty"
+                    .to_string()
+            });
+            Ok((img, warn))
+        }
         EEPROM_64KIB => Ok((
             Image::from_bytes(bytes),
             Some(
@@ -130,13 +137,20 @@ pub fn classify_file(bytes: &[u8]) -> Result<(Image, Option<String>), String> {
     }
 }
 
+/// Whether the window holds any open-firmware records (a light version of detect.js
+/// `openfwEvidence`: any decoded channel, zone, contact or list, or a callsign with a DMR ID).
+fn has_codeplug_evidence(img: &Image) -> bool {
+    let cp = decode(img);
+    !(cp.channels.is_empty()
+        && cp.zones.is_empty()
+        && cp.contacts.is_empty()
+        && cp.rx_lists.is_empty())
+        || (!cp.general.callsign.is_empty() && cp.general.dmr_id.is_some())
+}
+
 struct ReadFail {
     /// Physical address of the region that failed.
     at: u32,
-    /// Bytes of regions read completely.
-    done: u32,
-    /// The image so far (unread areas 0xFF).
-    image: Vec<u8>,
     what: String,
 }
 
@@ -166,8 +180,6 @@ fn read_regions(
             Err(e) => {
                 return Err(ReadFail {
                     at: phys,
-                    done: done as u32,
-                    image,
                     what: e.to_string(),
                 });
             }
@@ -176,8 +188,8 @@ fn read_regions(
     Ok(image)
 }
 
-/// `codeplug read`: exit 0 on success, 3 on any failure. On failure the image so far (unread
-/// areas 0xFF) stays in `<out>.partial` and `out` is never created.
+/// `codeplug read`: exit 0 on success, 3 on any failure. On a read failure nothing is kept:
+/// `<out>.partial` is removed and `out` is never created.
 pub fn run_read_with(
     open: impl FnOnce(&str) -> Result<Box<dyn Transport>, OpenError>,
     port: &str,
@@ -211,25 +223,32 @@ pub fn run_read_with(
     let image = match read_regions(&mut *t, timing, err) {
         Ok(i) => i,
         Err(f) => {
-            let kept = match file.write_all(&f.image).and_then(|()| file.sync_all()) {
-                Ok(()) => f.done,
-                Err(_) => 0,
-            };
-            let m = failure_message("read failed", &f.what, f.at, kept, &partial);
-            let _ = writeln!(err, "{m}");
+            // A sparse image is worse than none: drop the partial so a retry is possible.
+            drop(file);
+            let _ = std::fs::remove_file(&partial);
             let _ = writeln!(
                 err,
-                "the partial file is a full-size image; areas not yet read are 0xFF"
+                "codeplug read failed at 0x{:06X}: {}; nothing was saved",
+                f.at, f.what
             );
             return EXIT_FAIL;
         }
     };
     if let Err(e) = file.write_all(&image) {
-        let m = failure_message("write failed", &e, 0, 0, &partial);
+        let m = failure_message_for("codeplug read", "write failed", &e, 0, 0, &partial);
         let _ = writeln!(err, "{m}");
         return EXIT_FAIL;
     }
-    if !finalize(file, &partial, out_path, ops, 0, image.len() as u32, err) {
+    if !finalize(
+        "codeplug read",
+        file,
+        &partial,
+        out_path,
+        ops,
+        0,
+        image.len() as u32,
+        err,
+    ) {
         return EXIT_FAIL;
     }
     let _ = writeln!(

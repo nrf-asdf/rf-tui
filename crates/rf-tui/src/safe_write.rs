@@ -175,8 +175,20 @@ pub fn failure_message(
     done: u32,
     partial: &Path,
 ) -> String {
+    failure_message_for("dump", what, e, at, done, partial)
+}
+
+/// [`failure_message`] naming the command (`noun`) that failed.
+pub fn failure_message_for(
+    noun: &str,
+    what: &str,
+    e: &dyn std::fmt::Display,
+    at: u32,
+    done: u32,
+    partial: &Path,
+) -> String {
     format!(
-        "dump failed at 0x{at:06X}: {what}: {e}; {done} bytes kept in {}",
+        "{noun} failed at 0x{at:06X}: {what}: {e}; {done} bytes kept in {}",
         partial.display()
     )
 }
@@ -197,7 +209,9 @@ pub fn create_partial(partial: &Path) -> io::Result<std::fs::File> {
 /// Syncs `file`, commits `partial` to `out` without replacing, and syncs the directory.
 /// Writes the reason to `err` and returns false on any failure; `at` is the address named
 /// in a sync failure and `done` the bytes kept.
+#[allow(clippy::too_many_arguments)]
 pub fn finalize(
+    noun: &str,
     file: std::fs::File,
     partial: &Path,
     out: &Path,
@@ -207,7 +221,7 @@ pub fn finalize(
     err: &mut dyn std::io::Write,
 ) -> bool {
     if let Err(e) = file.sync_all() {
-        let m = failure_message("sync failed", &e, at, done, partial);
+        let m = failure_message_for(noun, "sync failed", &e, at, done, partial);
         let _ = writeln!(err, "{m}");
         return false;
     }
@@ -216,7 +230,7 @@ pub fn finalize(
         if e.kind() == io::ErrorKind::AlreadyExists {
             let _ = writeln!(
                 err,
-                "{} already exists (created while the dump ran); not overwritten. {done} bytes kept in {}",
+                "{} already exists (created while the {noun} ran); not overwritten. {done} bytes kept in {}",
                 out.display(),
                 partial.display()
             );
@@ -224,7 +238,7 @@ pub fn finalize(
             let _ = writeln!(err, "cannot commit {}: {e}", out.display());
             let _ = writeln!(
                 err,
-                "dump complete but could not commit atomically; rename {} to {} yourself",
+                "{noun} complete but could not commit atomically; rename {} to {} yourself",
                 partial.display(),
                 out.display()
             );

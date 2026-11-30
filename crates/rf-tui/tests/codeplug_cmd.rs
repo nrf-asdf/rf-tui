@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 
 use dm32_codeplug::csv::export_all;
 use dm32_codeplug::image::{CODEPLUG_SPAN, DM32_PHYS_BASE, EDITOR_REGIONS, Image};
+use dm32_codeplug::kv::AreaState;
 use dm32_codeplug::model::decode;
 use dm32_proto::cps::CpsTiming;
 use dm32_proto::transport::Transport;
@@ -106,7 +107,7 @@ fn read_refuses_existing_out() {
 }
 
 #[test]
-fn read_interrupted_keeps_partial() {
+fn read_interrupted_saves_nothing() {
     let f = scratch("readint").join("cp.bin");
     let mut cfg = SimConfig::firmware_dm32().with_codeplug(CORPUS);
     // Regions 1 (0x80..0x6060) read fine; region 2 starts at 0x7500 and is refused.
@@ -115,22 +116,21 @@ fn read_interrupted_keeps_partial() {
     assert_eq!(code, 3, "{err}");
     assert!(!f.exists(), "out must not exist after a failure");
     assert!(err.contains("0x707500"), "address missing: {err}");
-    assert!(err.contains("cp.bin.partial"), "{err}");
-    let p = std::fs::read(partial(&f)).unwrap();
-    assert_eq!(p.len(), CODEPLUG_SPAN);
-    assert_eq!(&p[0x80..0x6060], &CORPUS[0x80..0x6060]);
-    assert!(p[0x7500..0xB000].iter().all(|&b| b == 0xFF));
+    assert!(err.contains("nothing was saved"), "{err}");
+    assert!(err.contains("codeplug read failed"), "{err}");
+    assert!(!err.contains("dump"), "{err}");
+    assert!(!partial(&f).exists(), "no partial may remain");
 }
 
 #[test]
-fn read_io_error_keeps_partial() {
+fn read_io_error_saves_nothing() {
     let f = scratch("readio").join("cp.bin");
     let mut cfg = SimConfig::firmware_dm32().with_codeplug(CORPUS);
     cfg.faults.io_error_after_reads = Some(2);
     let (code, _, err) = read(cfg, &f);
     assert_eq!(code, 3, "{err}");
     assert!(!f.exists());
-    assert!(partial(&f).exists());
+    assert!(!partial(&f).exists());
     assert!(err.contains("0x70"), "{err}");
 }
 
@@ -220,17 +220,36 @@ fn show_from_port_reads_in_memory() {
 
 #[test]
 fn show_reports_rfkv_conditions() {
+    let general = |img: &[u8], name: &str| {
+        let p = corpus_file(name, img);
+        let (code, out, _) = show(Source::File(p), What::General, false);
+        assert_eq!(code, 0);
+        out
+    };
+    let out = general(CORPUS, "kvvalid");
+    assert!(out.contains("settings area: valid"), "{out}");
     let mut img = CORPUS.to_vec();
     img[0xE000..0xF000].fill(0xFF);
-    let p = corpus_file("kvempty", &img);
-    let (_, out, _) = show(Source::File(p), What::General, false);
-    assert!(out.contains("settings area: empty"), "{out}");
+    assert!(general(&img, "kvempty").contains("settings area: empty"));
+    // A payload byte flipped under a valid header: the CRC no longer matches.
     let mut img = CORPUS.to_vec();
-    img[0xE010] ^= 0xFF; // damage a payload byte
-    let p = corpus_file("kvbad", &img);
-    let (code, out, _) = show(Source::File(p), What::General, false);
+    let hdr = img[0xE005] as usize;
+    img[0xE000 + hdr] ^= 0xFF;
+    assert_eq!(decode(&Image::from_bytes(&img)).kv.state, AreaState::Bad);
+    assert!(general(&img, "kvbad").contains("settings area: bad CRC"));
+    // Our magic with a later version.
+    let mut img = CORPUS.to_vec();
+    img[0xE004] = 2;
+    assert_eq!(decode(&Image::from_bytes(&img)).kv.state, AreaState::Newer);
+    assert!(general(&img, "kvnewer").contains("settings area: newer (not decoded)"));
+}
+
+#[test]
+fn flash_dump_without_codeplug_warns() {
+    let p = corpus_file("blankflash", &vec![0xFF; 0x100_0000]);
+    let (code, _, err) = show(Source::File(p), What::Channels, false);
     assert_eq!(code, 0);
-    assert!(out.contains("settings area: "), "{out}");
+    assert!(err.contains("no open-firmware codeplug"), "{err}");
 }
 
 #[test]

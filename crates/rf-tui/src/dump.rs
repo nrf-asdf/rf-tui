@@ -152,7 +152,16 @@ pub fn run_dump_ops(
         let _ = writeln!(err, "dump: 0x{addr:X} +{done}/{len} (100%)");
     }
 
-    if !finalize(file, &partial, out_path, ops, addr + done, done, err) {
+    if !finalize(
+        "dump",
+        file,
+        &partial,
+        out_path,
+        ops,
+        addr + done,
+        done,
+        err,
+    ) {
         return EXIT_FAIL;
     }
     let _ = writeln!(
