@@ -43,7 +43,7 @@ export const FAKE_PSN = 0x123456;
 export async function writeModesCorpus(load, outDir, commit) {
 	const { CodeplugImage, CODEPLUG_SPAN } = await load("codeplug/image.js");
 	const { decode, encode, newChannel, newContact } = await load("codeplug/model.js");
-	const { setKind, newSystem } = await load("codeplug/channelmodes.js");
+	const { setKind, newSystem, identityKey } = await load("codeplug/channelmodes.js");
 	const { decodeArea, dedupe, putArea } = await load("codeplug/kv.js");
 	const normalize = await loadNormalize(load);
 
@@ -176,6 +176,8 @@ export async function writeModesCorpus(load, outDir, commit) {
 		webapp_commit: commit,
 		corpus_sha256: createHash("sha256").update(corpus).digest("hex"),
 		codeplug: normalize(cm, corpus),
+		// channelmodes.js identityKey of each system (null: a type the editor does not know)
+		identity_keys: cm.systems.map((s) => ({ number: s.number, key: identityKey(s) })),
 	};
 	const text = JSON.stringify(json, null, 1);
 	for (const k of [FAKE_KEY_1, FAKE_KEY_2, hex(FAKE_RAW_SECRET).toUpperCase()]) {
@@ -188,6 +190,12 @@ export async function writeModesCorpus(load, outDir, commit) {
 		{ name: "unedited", op: { type: "none" }, apply: () => {} },
 		{ name: "delete T3 system 2 (its secret, entries and own records go too)", op: { type: "delete_system", number: 2 },
 			apply: (mm) => { mm.systems = mm.systems.filter((s) => s.number !== 2); } },
+		{ name: "delete T3 system 2 and add a fresh T3 system 2 (no secret: its record goes)",
+			op: { type: "replace_system", number: 2, name: "T3 Fresh" },
+			apply: (mm) => {
+				mm.systems = mm.systems.filter((s) => s.number !== 2);
+				mm.systems.push(Object.assign(newSystem(mm, 1, "T3 Fresh"), { number: 2 }));
+			} },
 		{ name: "delete unknown-type system 5", op: { type: "delete_system", number: 5 },
 			apply: (mm) => { mm.systems = mm.systems.filter((s) => s.number !== 5); } },
 		{ name: "rename P25 system 3", op: { type: "rename_system", number: 3, name: "P25 Renamed" },
@@ -217,7 +225,7 @@ export async function writeModesCorpus(load, outDir, commit) {
 		{ name: "add T3 system 10 (the orphan entry naming system 10 is then its, and dropped)",
 			op: { type: "add_t3_system", number: 10, name: "T3 Ten" },
 			apply: (mm) => { mm.systems.push(Object.assign(newSystem(mm, 1, "T3 Ten"), { number: 10 })); } },
-		{ name: "renumber T3 system 2 to 4 (its entries' system byte, its secret and header follow; its own records go)",
+		{ name: "renumber T3 system 2 to 4 (its entries' system byte, its secret and header follow; its own records at 2 go)",
 			op: { type: "renumber_system", number: 2, to: 4 },
 			apply: (mm) => { sysOf(mm, 2).number = 4; } },
 		{ name: "orphan entries dropped", op: { type: "clear_orphans" },

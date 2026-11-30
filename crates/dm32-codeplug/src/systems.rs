@@ -6,10 +6,11 @@
 //! an entry whose decoded value equals the model's, a secret or a kind's settings record that
 //! decodes the same. A system of a type this crate does not know is passed through as stored.
 //!
-//! Secrets (a T3 K and PSN, or the raw secret record of any other type) live in the codeplug
-//! model, keyed by system number, and never reach serde or `Debug`.
+//! A secret (a T3 K and PSN, or the raw secret record of any other type) lives on its system, as
+//! JS `s.secret` does: it goes wherever the system goes (deleted, renumbered, reordered), a new
+//! system has none, and it never reaches serde or `Debug`.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 use serde::Serialize;
 
@@ -107,6 +108,9 @@ pub struct System {
     pub raw_header: Vec<u8>,
     #[serde(skip)]
     pub raw_block: Vec<u8>,
+    /// JS `s.secret`. Private: read and set through the accessors; never serialised.
+    #[serde(skip)]
+    secret: SecretSlot,
 }
 
 impl System {
@@ -126,7 +130,27 @@ impl System {
             entries: Vec::new(),
             raw_header: Vec::new(),
             raw_block: Vec::new(),
+            secret: SecretSlot::None,
         })
+    }
+
+    /// Whether the system has a secret (a decoded key, or a secret record kept raw).
+    pub fn has_secret(&self) -> bool {
+        !matches!(self.secret, SecretSlot::None)
+    }
+
+    /// The secret. Its bytes must not reach output, logs or error text.
+    pub fn secret(&self) -> &SecretSlot {
+        &self.secret
+    }
+
+    /// Set the secret; `SecretSlot::None` clears it (the record is deleted on encode).
+    pub fn set_secret(&mut self, secret: SecretSlot) {
+        self.secret = secret;
+    }
+
+    pub fn clear_secret(&mut self) {
+        self.secret = SecretSlot::None;
     }
 
     pub fn tx(&self) -> bool {
@@ -176,11 +200,24 @@ impl std::fmt::Debug for RawSecret {
     }
 }
 
-/// A system's secret (JS `s.secret`): the type's decoded key, or the record kept raw.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum SystemSecret {
-    Key(Secret),
+/// A system's secret (JS `s.secret`): none, the record kept raw, or the type's decoded key.
+/// `Debug` names the variant only.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub enum SecretSlot {
+    #[default]
+    None,
     Raw(RawSecret),
+    Decoded(Secret),
+}
+
+impl std::fmt::Debug for SecretSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            SecretSlot::None => "None",
+            SecretSlot::Raw(_) => "Raw(<redacted>)",
+            SecretSlot::Decoded(_) => "Decoded(<redacted>)",
+        })
+    }
 }
 
 /// The kinds' radio-wide records at 0x0A00 + kind id (JS `m.modeSettings`): P25 2, NXDN 4,
@@ -261,7 +298,6 @@ fn decode_entry(type_id: u8, v: &[u8]) -> Entry {
 pub(crate) struct Decoded {
     pub systems: Vec<System>,
     pub orphan_entries: Vec<Vec<u8>>,
-    pub secrets: BTreeMap<u8, SystemSecret>,
     pub kind_settings: KindSettings,
 }
 
@@ -269,22 +305,21 @@ pub(crate) struct Decoded {
 /// the deduped area (empty unless valid); `channels` the channels the model decoded.
 pub(crate) fn decode_modes(entries: &[(u16, Vec<u8>)], channels: &[&Channel]) -> Decoded {
     let mut systems = Vec::new();
-    let mut secrets = BTreeMap::new();
     for n in 0..MAX_SYSTEMS {
         let Some(raw) = get_value(entries, SYSTEM_KEY + n as u16).filter(|v| is_system(v)) else {
             continue;
         };
         let t = system_type(raw[0]);
-        if let Some(sec) = get_value(entries, SECRET_KEY + n as u16) {
-            let s = t
+        let secret = match get_value(entries, SECRET_KEY + n as u16) {
+            None => SecretSlot::None,
+            Some(sec) => t
                 .and_then(|t| t.secret())
                 .and_then(|c| c.decode(sec))
                 .map_or_else(
-                    || SystemSecret::Raw(RawSecret::new(sec.to_vec())),
-                    SystemSecret::Key,
-                );
-            secrets.insert(n + 1, s);
-        }
+                    || SecretSlot::Raw(RawSecret::new(sec.to_vec())),
+                    SecretSlot::Decoded,
+                ),
+        };
         let (chan, check) = fb_of(raw);
         systems.push(System {
             number: n + 1,
@@ -298,6 +333,7 @@ pub(crate) fn decode_modes(entries: &[(u16, Vec<u8>)], channels: &[&Channel]) ->
             entries: Vec::new(),
             raw_header: raw[..SYS_HDR].to_vec(),
             raw_block: raw[SYS_HDR..].to_vec(),
+            secret,
         });
     }
     let mut orphan_entries = Vec::new();
@@ -321,7 +357,6 @@ pub(crate) fn decode_modes(entries: &[(u16, Vec<u8>)], channels: &[&Channel]) ->
     Decoded {
         systems,
         orphan_entries,
-        secrets,
         kind_settings: KindSettings {
             p25: P25Settings::decode(rec(P25Settings::KEY)),
             nxdn: NxdnSettings::decode(rec(NxdnSettings::KEY)),
@@ -376,8 +411,11 @@ impl Entries {
 }
 
 /// channelmodes.js `fallbackOut`: a channel reference as stored (number and check). `names` are
-/// the model's channels by their decode-time number, with the number they are written at: a
-/// reference to a channel no longer in the model goes with it (as model.js `remove` drops it).
+/// the model's channels keyed by the number they are written at (after `assignNumbers`), with
+/// that number and their name: a reference to a number no channel is written at goes (as
+/// model.js `remove` drops a reference to a removed channel).
+// Task 6: `FallbackRef::Channel(c)` resolves to whatever channel is now written at `c`, so after
+// a renumber it can name a different channel; JS follows the object. Remap on renumber there.
 fn fallback_out(
     r: Option<FallbackRef>,
     was: Option<(u16, u16)>,
@@ -498,14 +536,12 @@ pub(crate) fn numbered(systems: &[System]) -> Vec<(&System, u8)> {
 }
 
 /// channelmodes.js `modeEntries`, the systems, secrets and entries parts. `names`: the model's
-/// channels by decode-time number, with their written number and name. A secret is looked up by
-/// the system's model number (it follows a system only while that is the number it is written
-/// at; Task 6 remaps on renumber).
+/// channels by the number they are written at, with that number and their name. A system's
+/// secret is written at the number the system is written at.
 pub(crate) fn apply_systems(
     out: &mut Entries,
     systems: &[(&System, u8)],
     orphans: &[Vec<u8>],
-    secrets: &BTreeMap<u8, SystemSecret>,
     names: &HashMap<u16, (u16, &str)>,
 ) -> Result<(), FieldsMismatch> {
     for n in 0..MAX_SYSTEMS {
@@ -527,13 +563,10 @@ pub(crate) fn apply_systems(
         if let Some(v) = encode_system(s, prev.as_deref(), names)? {
             out.set(key, v);
         }
-        let secret = (s.number == n + 1)
-            .then(|| secrets.get(&s.number))
-            .flatten();
-        match secret {
-            None => out.del(skey),
-            Some(SystemSecret::Raw(r)) => out.set(skey, r.expose().to_vec()),
-            Some(SystemSecret::Key(k)) => {
+        match &s.secret {
+            SecretSlot::None => out.del(skey),
+            SecretSlot::Raw(r) => out.set(skey, r.expose().to_vec()),
+            SecretSlot::Decoded(k) => {
                 let Some(codec) = system_type(s.type_id).and_then(|t| t.secret()) else {
                     continue;
                 };

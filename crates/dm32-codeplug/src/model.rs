@@ -29,9 +29,7 @@ use crate::records::{
     decode_channel, decode_contact, decode_rx_list, decode_zone, encode_channel, encode_contact,
     encode_rx_list, encode_zone, zone_is_80,
 };
-use crate::systems::{
-    self, Entries, KindSettings, System, SystemSecret, check_of, control_channel,
-};
+use crate::systems::{self, Entries, KindSettings, System, check_of, control_channel};
 use crate::tags::{
     ChannelTag, Kind, TAG_BASE_OWN, TAG_FALLBACK, TAG_KEY_BASE, TAG_TX, parse_tag, tag_is_live,
 };
@@ -121,9 +119,6 @@ pub struct Codeplug {
     pub orphan_entries: Vec<Vec<u8>>,
     /// The kinds' radio-wide settings records (JS `m.modeSettings`).
     pub kind_settings: KindSettings,
-    /// System secrets by system number. Never serialised, never in `Debug`.
-    #[serde(skip)]
-    secrets: BTreeMap<u8, SystemSecret>,
     /// APRS configuration numbers and names, read-only (names only until stage 3b); the CSV
     /// APRS column refers to them. Not serialised and not written by `encode`.
     #[serde(skip)]
@@ -140,29 +135,10 @@ impl Codeplug {
     pub fn base(&self) -> &Image {
         &self.base
     }
-
-    /// Whether system `number` has a secret (a T3 key, or a secret record kept raw).
-    pub fn has_secret(&self, number: u8) -> bool {
-        self.secrets.contains_key(&number)
-    }
-
-    /// System `number`'s secret. Its bytes must not reach output, logs or error text.
-    pub fn secret(&self, number: u8) -> Option<&SystemSecret> {
-        self.secrets.get(&number)
-    }
-
-    /// Set or clear system `number`'s secret; written by `encode` at the system's key while a
-    /// system of the model is written at that number.
-    pub fn set_secret(&mut self, number: u8, secret: Option<SystemSecret>) {
-        match secret {
-            Some(s) => self.secrets.insert(number, s),
-            None => self.secrets.remove(&number),
-        };
-    }
 }
 
-/// No key bytes: the secrets are counted, and the settings area and the base image (which hold
-/// them as stored) are summarised.
+/// No key bytes: the systems' secrets show as their variant only (`SecretSlot`'s `Debug`), and
+/// the settings area and the base image (which hold them as stored) are summarised.
 impl std::fmt::Debug for Codeplug {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Codeplug")
@@ -174,10 +150,6 @@ impl std::fmt::Debug for Codeplug {
             .field("systems", &self.systems)
             .field("orphan_entries", &self.orphan_entries)
             .field("kind_settings", &self.kind_settings)
-            .field(
-                "secrets",
-                &format_args!("<{} redacted>", self.secrets.len()),
-            )
             .field("aprs_names", &self.aprs_names)
             .field(
                 "kv",
@@ -333,7 +305,6 @@ pub fn decode(img: &Image) -> Codeplug {
         systems: modes.systems,
         orphan_entries: modes.orphan_entries,
         kind_settings: modes.kind_settings,
-        secrets: modes.secrets,
         aprs_names,
         kv,
         base: img.clone(),
@@ -724,7 +695,6 @@ pub fn encode(cp: &Codeplug) -> Result<Image, EncodeError> {
             &mut out,
             &systems::numbered(&cp.systems),
             &cp.orphan_entries,
-            &cp.secrets,
             &names,
         )?;
         apply_tags(&mut out, &numbered, &base_names);

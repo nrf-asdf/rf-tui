@@ -4,9 +4,10 @@
 //!
 //! The corpus holds FAKE secrets. Nothing here prints one: comparisons that could involve key bytes use `assert!`.
 use dm32_codeplug::image::Image;
+use dm32_codeplug::kv::get_value;
 use dm32_codeplug::model::{Codeplug, decode, encode};
 use dm32_codeplug::modes::{EntryFields, Secret, SysFields};
-use dm32_codeplug::systems::{Entry, FallbackRef, System, SystemSecret, identity_key};
+use dm32_codeplug::systems::{Entry, FallbackRef, SecretSlot, System, identity_key};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -111,17 +112,22 @@ fn decoded_shape() {
 #[test]
 fn secrets_are_held_but_never_shown() {
     let cp = decode(&corpus());
-    assert!(cp.has_secret(1) && cp.has_secret(2) && cp.has_secret(5));
-    assert!(!cp.has_secret(3) && !cp.has_secret(4));
-    match cp.secret(1) {
-        Some(SystemSecret::Key(k)) => {
+    let has: Vec<(u8, bool)> = cp
+        .systems
+        .iter()
+        .map(|s| (s.number, s.has_secret()))
+        .collect();
+    assert_eq!(has, [(1, true), (2, true), (3, false), (5, true)]);
+    let secret = |n: u8| cp.systems.iter().find(|s| s.number == n).unwrap().secret();
+    match secret(1) {
+        SecretSlot::Decoded(k) => {
             assert!(k.expose_key() == &KEY_1);
             assert_eq!(k.psn(), 0x123456);
         }
         _ => panic!("system 1 has a T3 key"),
     }
-    match cp.secret(5) {
-        Some(SystemSecret::Raw(r)) => assert!(r.expose() == RAW_SECRET),
+    match secret(5) {
+        SecretSlot::Raw(r) => assert!(r.expose() == RAW_SECRET),
         _ => panic!("system 5's secret is raw"),
     }
     // the golden itself: the decoded model, redacted
@@ -130,8 +136,9 @@ fn secrets_are_held_but_never_shown() {
     let shown = [
         serde_json::to_string(&cp).unwrap(),
         format!("{cp:?}"),
-        format!("{:?}", cp.secret(1)),
-        format!("{:?}", cp.secret(5)),
+        format!("{:?}", cp.systems),
+        format!("{:?}", secret(1)),
+        format!("{:?}", secret(5)),
     ];
     let patterns = ["a55aa55a", "5aa55aa5", "a55ac33c", "165, 90", "90, 165"];
     for (i, text) in shown.iter().enumerate() {
@@ -145,17 +152,22 @@ fn secrets_are_held_but_never_shown() {
 }
 
 #[test]
-fn identity_key_is_type_and_first_id_len_octets() {
+fn identity_key_matches_js() {
+    // channelmodes.js identityKey of each system, from modes-corpus.mjs
+    let golden: Value = serde_json::from_str(CORPUS_JSON).unwrap();
+    let want = golden["identity_keys"].as_array().unwrap();
     let cp = decode(&corpus());
-    // T3 idLen 4: model, NET (2), category
-    assert_eq!(identity_key(&cp.systems[0]).as_deref(), Some("1:1,5,0,1"));
-    assert_eq!(identity_key(&cp.systems[1]).as_deref(), Some("1:0,0,0,2"));
-    // P25 idLen 5: WACN (3), SYSID (2)
-    assert_eq!(
-        identity_key(&cp.systems[2]).as_deref(),
-        Some("3:0,238,11,35,1")
-    );
-    assert_eq!(identity_key(&cp.systems[3]), None);
+    assert_eq!(want.len(), cp.systems.len());
+    for (s, w) in cp.systems.iter().zip(want) {
+        assert_eq!(u64::from(s.number), w["number"].as_u64().unwrap());
+        assert_eq!(
+            identity_key(s).as_deref(),
+            w["key"].as_str(),
+            "system {}",
+            s.number
+        );
+    }
+    assert!(want.iter().any(|w| w["key"].is_null()));
     let mut twin = cp.systems[0].clone();
     twin.name = "Other".into();
     assert_eq!(identity_key(&twin), identity_key(&cp.systems[0]));
@@ -214,27 +226,31 @@ fn apply(cp: &mut Codeplug, op: &Value) {
             s.sharing = op["sharing"].as_u64().unwrap() as u8;
         }
         "set_secret_psn" => {
-            let n = n();
-            let key = match cp.secret(n) {
-                Some(SystemSecret::Key(k)) => *k.expose_key(),
+            let s = sys(cp, n());
+            let key = match s.secret() {
+                SecretSlot::Decoded(k) => *k.expose_key(),
                 _ => panic!("no T3 key"),
             };
             let psn = op["psn"].as_u64().unwrap() as u32;
-            cp.set_secret(n, Some(SystemSecret::Key(Secret::new(key, psn).unwrap())));
+            s.set_secret(SecretSlot::Decoded(Secret::new(key, psn).unwrap()));
         }
-        "clear_secret" => cp.set_secret(n(), None),
+        "clear_secret" => sys(cp, n()).clear_secret(),
+        "replace_system" => {
+            let n = n();
+            cp.systems.retain(|s| s.number != n);
+            let mut s = System::new(1, op["name"].as_str().unwrap()).unwrap();
+            s.number = n;
+            cp.systems.push(s);
+        }
         "add_t3_system" => {
             let mut s = System::new(1, op["name"].as_str().unwrap()).unwrap();
             s.number = n();
             cp.systems.push(s);
         }
         "renumber_system" => {
-            // the secret is keyed by number: it moves by hand here (Task 6 does it in the renumber API)
-            let (from, to) = (n(), op["to"].as_u64().unwrap() as u8);
-            sys(cp, from).number = to;
-            let secret = cp.secret(from).cloned();
-            cp.set_secret(from, None);
-            cp.set_secret(to, secret);
+            // plain mutation: the secret is the system's and goes with it
+            let to = op["to"].as_u64().unwrap() as u8;
+            sys(cp, n()).number = to;
         }
         "clear_orphans" => cp.orphan_entries.clear(),
         "set_kind_settings" => {
@@ -250,7 +266,7 @@ fn apply(cp: &mut Codeplug, op: &Value) {
 fn edits_match_js_patches() {
     let golden: Value = serde_json::from_str(EDITS).unwrap();
     let edits = golden["edits"].as_array().unwrap();
-    assert_eq!(edits.len(), 18);
+    assert_eq!(edits.len(), 19);
     let mut failed = Vec::new();
     for e in edits {
         let img = corpus();
@@ -347,4 +363,52 @@ fn only_the_tx_and_needs_key_bits_are_written_from_the_model() {
     assert_eq!(flags(1), 0x03);
     assert_eq!(flags(2), 0x42);
     assert_eq!(flags(4), 0x01);
+}
+
+/// A key in the encoded settings area (the image's own sector).
+fn area_value(img: &Image, key: u16) -> Option<Vec<u8>> {
+    let cp = decode(img);
+    get_value(&cp.kv.entries, key).map(<[u8]>::to_vec)
+}
+
+#[test]
+fn a_fresh_system_at_a_deleted_systems_number_has_no_secret() {
+    let img = corpus();
+    assert!(area_value(&img, 0x0301).is_some());
+    let mut cp = decode(&img);
+    cp.systems.retain(|s| s.number != 2);
+    let mut s = System::new(1, "T3 Fresh").unwrap();
+    s.number = 2;
+    assert!(!s.has_secret());
+    cp.systems.push(s);
+    let out = encode(&cp).unwrap();
+    assert!(area_value(&out, 0x0101).is_some());
+    assert!(area_value(&out, 0x0301).is_none());
+    let back = decode(&out);
+    assert!(
+        !back
+            .systems
+            .iter()
+            .find(|s| s.number == 2)
+            .unwrap()
+            .has_secret()
+    );
+}
+
+#[test]
+fn a_renumbered_system_takes_its_secret_and_leaves_its_own_records() {
+    let img = corpus();
+    let was = area_value(&img, 0x0301).unwrap();
+    assert!(area_value(&img, 0x0801).is_some() && area_value(&img, 0x0901).is_some());
+    let mut cp = decode(&img);
+    sys(&mut cp, 2).number = 4;
+    let out = encode(&cp).unwrap();
+    // compared without printing: the record holds a (fake) key
+    assert!(
+        area_value(&out, 0x0303) == Some(was),
+        "secret moved to 0x0303"
+    );
+    assert!(area_value(&out, 0x0301).is_none());
+    assert!(area_value(&out, 0x0801).is_none() && area_value(&out, 0x0901).is_none());
+    assert!(area_value(&out, 0x0101).is_none() && area_value(&out, 0x0103).is_some());
 }
