@@ -118,3 +118,53 @@ impl Transport for NoisyTransport {
         Ok(1)
     }
 }
+
+/// Replays a recorded conversation: each write must equal the next recorded request
+/// byte for byte (panics otherwise, showing both), and then that reply becomes readable.
+pub struct ReplayTransport {
+    exchanges: VecDeque<(Vec<u8>, Vec<u8>)>,
+    inbox: VecDeque<u8>,
+}
+
+impl ReplayTransport {
+    pub fn new(exchanges: Vec<(Vec<u8>, Vec<u8>)>) -> Self {
+        Self {
+            exchanges: exchanges.into(),
+            inbox: VecDeque::new(),
+        }
+    }
+    /// Exchanges not yet consumed by a write.
+    pub fn remaining(&self) -> usize {
+        self.exchanges.len()
+    }
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+impl Transport for ReplayTransport {
+    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let Some((tx, rx)) = self.exchanges.pop_front() else {
+            panic!(
+                "unexpected write after the recorded exchanges: {}",
+                hex(bytes)
+            );
+        };
+        assert!(
+            tx == bytes,
+            "request differs from the recording\n  sent:     {}\n  recorded: {}",
+            hex(bytes),
+            hex(&tx)
+        );
+        self.inbox.extend(rx);
+        Ok(())
+    }
+    fn read(&mut self, buf: &mut [u8], _timeout: Duration) -> io::Result<usize> {
+        let n = buf.len().min(self.inbox.len());
+        for slot in buf.iter_mut().take(n) {
+            *slot = self.inbox.pop_front().unwrap();
+        }
+        Ok(n)
+    }
+}

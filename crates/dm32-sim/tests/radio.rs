@@ -207,33 +207,6 @@ fn jsfake_area9_and_beyond_flash() {
     assert_eq!(ask(&mut js(), &read_request(1, 0, 0)), [0x2D]);
 }
 
-fn unhex(s: &str) -> Vec<u8> {
-    (0..s.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
-        .collect()
-}
-
-/// Request/reply pairs recorded from the web app's real `FakeCpsRadio` under Node
-/// (one line each: request hex, space, reply hex), replayed against the jsfake profile.
-/// `X` writes are not modelled (the sim is read-only), so none are recorded.
-#[test]
-fn jsfake_matches_recorded_js_exchanges() {
-    let mut r = js();
-    let text = include_str!("fixtures/jsfake-exchanges.txt");
-    let mut n = 0;
-    for line in text.lines() {
-        let (q, a) = line.split_once(' ').unwrap();
-        assert_eq!(hex(&ask(&mut r, &unhex(q))), a, "request {q}");
-        n += 1;
-    }
-    assert_eq!(n, 17);
-}
-
-fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
-}
-
 #[test]
 fn psearch_refused_in_both_profiles() {
     assert_eq!(ask(&mut fw(), b"PSEARCH"), [0x2D]);

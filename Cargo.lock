@@ -411,6 +411,7 @@ dependencies = [
 name = "dm32-proto"
 version = "0.1.0"
 dependencies = [
+ "serde_json",
  "serialport",
  "thiserror 2.0.21",
 ]
@@ -420,6 +421,8 @@ name = "dm32-sim"
 version = "0.1.0"
 dependencies = [
  "dm32-proto",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]

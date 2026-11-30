@@ -1,0 +1,76 @@
+// Records every byte exchanged with the web app's own FakeCpsRadio and writes it as a golden trace.
+// usage: node regen.mjs <static/js dir, ?v= stripped> <out.json>
+import { createHash } from "node:crypto";
+import { writeFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+import { join } from "node:path";
+
+const [jsDir, out] = process.argv.slice(2);
+const load = (p) => import(pathToFileURL(join(jsDir, p)).href);
+const { FakeCpsRadio } = await load("codeplug/fakecps.js");
+const { frame } = await load("flasher/link.js");
+
+// Port of dm32-sim's synthetic_image: xorshift32, each byte the low 8 bits after a step.
+function syntheticImage(len, seed) {
+	let x = seed >>> 0;
+	const o = new Uint8Array(len);
+	for (let i = 0; i < len; i++) {
+		x = (x ^ (x << 13)) >>> 0;
+		x = (x ^ (x >>> 17)) >>> 0;
+		x = (x ^ (x << 5)) >>> 0;
+		o[i] = x & 0xFF;
+	}
+	return o;
+}
+
+const LEN = 0x20000, SEED = 0x12345678;
+const image = syntheticImage(LEN, SEED);
+const options = { board: "DM-32UV", base: 0x700000, end: 0xF00000, radioInfo: true };
+const radio = new FakeCpsRadio({ ...options, image });
+const s = radio.stream();
+
+const hex = (b) => Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
+const le32 = (n) => [n & 0xFF, (n >>> 8) & 0xFF, (n >>> 16) & 0xFF, (n >>> 24) & 0xFF];
+const le16 = (n) => [n & 0xFF, (n >>> 8) & 0xFF];
+const R = (area, addr, len) => new Uint8Array([0x52, area, addr >>> 24, (addr >>> 16) & 0xFF, (addr >>> 8) & 0xFF, addr & 0xFF, len >> 8, len & 0xFF]);
+
+const exchanges = [];
+let seq = 0x41;
+async function ex(name, tx) {
+	s.clear();
+	await s.write(tx);
+	exchanges.push({ name, tx: hex(tx), rx: hex(s.take(1e6)) });
+}
+const dbg = (name, cmd, payload = []) => ex(name, frame(cmd, seq++, new Uint8Array(payload)));
+
+await dbg("VERSION", 0x02);
+await dbg("INFO_CHIP", 0x0B);
+await dbg("STORAGE INFO", 0x0F, [0]);
+await ex("R 9 area info", R(9, 0, 0x20));
+await ex("R 1 first 4096 of the image", R(1, 0x700000, 4096));
+await ex("R 1 across the end of the image into 0xFF", R(1, 0x700000 + 0x1FFF0, 32));
+await ex("R 1 at 0xF00000 (the fake's end; reads are bounded only by its 16 MiB chip)", R(1, 0xF00000, 16));
+await ex("R 2 refused", R(2, 0, 16));
+await dbg("READ_MEM 0x03000000 unknown, status 1", 0x0C, [...le32(0x03000000), ...le16(16)]);
+// carried over from the earlier ad-hoc fixture
+await dbg("READ_MEM 0x03000000 len 4", 0x0C, [...le32(0x03000000), ...le16(4)]);
+await dbg("STORAGE READ", 0x0F, [1, ...le32(0x70000), ...le16(4)]);
+await dbg("STORAGE CLAIM refused", 0x0F, [2, 0x11]);
+await dbg("unknown debug cmd 0x20", 0x20);
+await ex("R 1 16 bytes at the image start", R(1, 0x700000, 16));
+await ex("R 1 at 0x7FFFF0 len 32, past the image", R(1, 0x7FFFF0, 32));
+await ex("R 1 len 0 refused", R(1, 0, 0));
+await ex("R 1 at 0xFFFFF0 len 32 refused, runs past the chip", R(1, 0xFFFFF0, 32));
+await ex("R 1 at 0xFFFFF0 len 16, the chip's last bytes", R(1, 0xFFFFF0, 16));
+await ex("R 1 at 0xF00000 len 4", R(1, 0xF00000, 4));
+await ex("C 5 refused", new Uint8Array([0x43, 0x05]));
+await ex("PSEARCH refused", new TextEncoder().encode("PSEARCH"));
+
+const trace = {
+	webapp_commit: "c33a716",
+	fake: "FakeCpsRadio",
+	options,
+	image: { len: LEN, seed: SEED, sha256: createHash("sha256").update(image).digest("hex") },
+	exchanges,
+};
+writeFileSync(out, JSON.stringify(trace, null, 1) + "\n");
