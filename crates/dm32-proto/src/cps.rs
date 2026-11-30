@@ -213,7 +213,7 @@ impl<'t> CpsReader<'t> {
                 return Err(CpsError::NoReply {
                     area,
                     addr: at,
-                    tries: TRIES,
+                    tries: 1,
                 });
             }
             out.extend_from_slice(&got);
