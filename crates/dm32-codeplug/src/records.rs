@@ -65,6 +65,7 @@ pub fn channel_offset(number: u16) -> (usize, u8, usize) {
 
 /// DMR privacy kinds (records.js DMR_PRIV minus `default`, which is `privacy: None`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PrivacyKind {
     Aes = 1,
     Basic = 2,
@@ -374,6 +375,7 @@ pub fn encode_zone(z: &Zone, _stored: &[u8; ZONE_RECORD]) -> [u8; ZONE_RECORD] {
 // --- Contacts (7.3.5) ---
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum CallType {
     Group = 0,
     Private = 1,

@@ -15,6 +15,7 @@ pub const TAG_FALLBACK: u8 = 0x04;
 const RATE_4800: u8 = 0x04;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Kind {
     T3,
     P25,

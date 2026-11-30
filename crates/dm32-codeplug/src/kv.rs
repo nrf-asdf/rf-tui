@@ -13,6 +13,7 @@ const MAGIC: [u8; 4] = *b"RFKV";
 pub const KV_ADDR: usize = 0xE000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum AreaState {
     Valid,
     /// An erased sector.

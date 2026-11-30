@@ -54,6 +54,7 @@ pub fn bcd_id_encode(id: u32) -> [u8; 4] {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Tone {
     None,
     /// Tenths of Hz (670 = 67.0 Hz).

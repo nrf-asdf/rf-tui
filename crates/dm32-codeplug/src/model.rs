@@ -42,6 +42,12 @@ const TAG_KEEP: u8 = 0xF8;
 /// Kinds 1 (T3) and 3 (P25T) own flag bit `noFallback`.
 const TAG_NO_FALLBACK: u8 = 0x10;
 const KIND_P25T: u8 = 3;
+const KIND_T3: u8 = 1;
+const SYSTEM_KEY: u16 = 0x0100;
+const SYSTEMS: u16 = 255;
+const ENTRY_KEY: u16 = 0x0200;
+const ENTRIES: u16 = 256;
+const SYSTEM_HDR: usize = 28;
 
 /// The general settings 3a models (records.js `decodeGeneral`'s record-backed fields).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -62,6 +68,9 @@ pub struct ChannelEntry {
     #[serde(flatten)]
     pub channel: Channel,
     /// `Some` only for a live tag of a known kind; otherwise `None` and the base mode shows.
+    ///
+    /// Read-only until stage 3b: setting or clearing it does not build a tag with parameters (a
+    /// new kind would be written with empty params and TX off), so do not edit it.
     pub kind: Option<Kind>,
     /// The raw stored tag, kept for any live tag (an unknown kind too, which JS keeps as a kind
     /// and so must `encode`). Not serialised.
@@ -411,7 +420,7 @@ fn apply_tags(
         let mut flags = src.map_or(0, |t| t.flags & TAG_KEEP)
             | if tx { TAG_TX } else { 0 }
             | (read_flags & TAG_BASE_OWN);
-        if kind == 1 || kind == KIND_P25T {
+        if kind == KIND_T3 || kind == KIND_P25T {
             flags = (flags & !TAG_NO_FALLBACK) | (read_flags & TAG_NO_FALLBACK);
         }
         let fb = match fallback_of(read.as_ref(), base_names) {
@@ -437,6 +446,132 @@ fn apply_tags(
     }
 }
 
+// --- systems and their entries (not modelled; carried, but normalised as the web app does) ---
+
+fn is_system(v: &[u8]) -> bool {
+    v.len() >= SYSTEM_HDR && v[0] != 0 && v[0] != 0xFF
+}
+
+fn u32_at(b: &[u8], o: usize) -> u32 {
+    b.get(o..o + 4)
+        .map_or(0, |x| u32::from_le_bytes([x[0], x[1], x[2], x[3]]))
+}
+
+fn system_at(list: &[(u16, Vec<u8>)], n: u16) -> Option<&[u8]> {
+    get_value(list, SYSTEM_KEY + n).filter(|v| is_system(v))
+}
+
+/// The entries family, sorted by key (the order decode reads it in).
+fn entry_family(list: &[(u16, Vec<u8>)]) -> Vec<(u16, Vec<u8>)> {
+    let mut fam: Vec<_> = list
+        .iter()
+        .filter(|(k, _)| (ENTRY_KEY..ENTRY_KEY + ENTRIES).contains(k))
+        .cloned()
+        .collect();
+    fam.sort_by_key(|(k, _)| *k);
+    fam
+}
+
+/// channelmodes.js `standIn`: the first control channel of system `sys` (an entry of class 0 with
+/// the control bit and a non-zero rx), as (rx, tx); tx falls back to rx.
+fn control_channel(list: &[(u16, Vec<u8>)], sys: u8) -> Option<(u32, u32)> {
+    if sys as u16 >= SYSTEMS {
+        return None;
+    }
+    system_at(list, sys as u16)?;
+    entry_family(list).iter().find_map(|(_, v)| {
+        if v.len() < 4 || v[0] != sys || v[1] != 0 || v[3] & 1 == 0 {
+            return None;
+        }
+        let (rx, tx) = (u32_at(&v[4..], 2), u32_at(&v[4..], 6));
+        (rx != 0).then_some((rx, if tx != 0 { tx } else { rx }))
+    })
+}
+
+/// channelmodes.js `encodeSystem` on a record left as read: a known type's `idLen` byte is the
+/// module's (T3 4, P25T 5) and a fallback check without a fallback channel is zeroed; a fallback
+/// follows its channel's name. Unknown types are kept as found.
+fn normalise_systems(
+    out: &mut Entries,
+    channels: &[(&ChannelEntry, u16)],
+    base_names: &HashMap<u16, String>,
+) {
+    for n in 0..SYSTEMS {
+        let Some(prev) = system_at(&out.list, n) else {
+            continue;
+        };
+        let id_len = match prev[0] {
+            1 => 4,
+            3 => 5,
+            _ => continue,
+        };
+        let mut v = prev.to_vec();
+        v[3] = id_len;
+        let chan = u16::from_le_bytes([v[8], v[9]]);
+        let check = u16::from_le_bytes([v[10], v[11]]);
+        let fb = if chan == 0 {
+            (0, 0)
+        } else if base_names
+            .get(&chan)
+            .is_some_and(|nm| check_of(nm) == check)
+        {
+            // the channel it named: its check follows the name; a removed channel takes the reference
+            match channels.iter().find(|(_, c)| *c == chan) {
+                Some((e, _)) => (chan, check_of(&e.channel.name)),
+                None => (0, 0),
+            }
+        } else {
+            (chan, check)
+        };
+        v[8..10].copy_from_slice(&fb.0.to_le_bytes());
+        v[10..12].copy_from_slice(&fb.1.to_le_bytes());
+        out.set(SYSTEM_KEY + n, v);
+    }
+}
+
+/// channelmodes.js `modeEntries`, the entries part: the family is rewritten from 0x0200 in
+/// system order, orphans last, when it is not already so.
+fn normalise_entries(out: &mut Entries) {
+    let present: Vec<bool> = (0..SYSTEMS)
+        .map(|n| system_at(&out.list, n).is_some())
+        .collect();
+    let has = |b: u8| (b as u16) < SYSTEMS && present[b as usize];
+    let fam = entry_family(&out.list);
+    let mut want: Vec<&Vec<u8>> = Vec::new();
+    for n in 0..SYSTEMS as u8 {
+        if present[n as usize] {
+            want.extend(
+                fam.iter()
+                    .map(|(_, v)| v)
+                    .filter(|v| v.len() >= 4 && v[0] == n),
+            );
+        }
+    }
+    want.extend(
+        fam.iter()
+            .map(|(_, v)| v)
+            .filter(|v| !(v.len() >= 4 && has(v[0])))
+            .filter(|v| v.first().is_none_or(|&b| !has(b))),
+    );
+    want.truncate(ENTRIES as usize);
+    let same = fam.len() == want.len()
+        && fam
+            .iter()
+            .zip(&want)
+            .enumerate()
+            .all(|(i, ((k, v), w))| *k == ENTRY_KEY + i as u16 && v == *w);
+    if same {
+        return;
+    }
+    let want: Vec<Vec<u8>> = want.into_iter().cloned().collect();
+    out.list
+        .retain(|(k, _)| !(ENTRY_KEY..ENTRY_KEY + ENTRIES).contains(k));
+    for (i, v) in want.into_iter().enumerate() {
+        out.list.push((ENTRY_KEY + i as u16, v));
+    }
+    out.changed = true;
+}
+
 /// The decoded names of the channels an image stores, by number (model.js `channelNames`).
 fn channel_names(b: &[u8]) -> HashMap<u16, String> {
     (1..=MAX_CHANNELS)
@@ -445,8 +580,8 @@ fn channel_names(b: &[u8]) -> HashMap<u16, String> {
         .collect()
 }
 
-/// model.js `encode`, or `AreaFull` when the settings area's entries no longer fit (JS throws).
-pub fn try_encode(cp: &Codeplug) -> Result<Image, AreaFull> {
+/// model.js `encode`. `AreaFull` when the settings area's entries no longer fit (JS throws).
+pub fn encode(cp: &Codeplug) -> Result<Image, AreaFull> {
     let mut img = cp.base.clone();
     let b = img.bytes_mut();
 
@@ -473,6 +608,12 @@ pub fn try_encode(cp: &Codeplug) -> Result<Image, AreaFull> {
         MAX_RX_LISTS as u32,
     );
 
+    let sys_list: Vec<(u16, Vec<u8>)> = if cp.kv.state == AreaState::Valid {
+        dedupe(&cp.kv.entries)
+    } else {
+        Vec::new()
+    };
+
     // Channels: records first, then the in-use bitmaps. A channel of a kind keeps its safe stand-in
     // record (syncModes; the stand-in frequencies of a kind with a system are not modelled).
     let mut bits = [0u8; MAX_CHANNELS as usize / 8];
@@ -489,6 +630,14 @@ pub fn try_encode(cp: &Codeplug) -> Result<Image, AreaFull> {
         if tagged && e.parsed_tag().is_none_or(|t| t.flags & TAG_BASE_OWN == 0) {
             flat.dmr = true;
             flat.flags.rx_only = true;
+            // a kind without frequencies of its own (T3, P25T) holds its system's first control channel
+            if let (Some(kind), Some(sys)) = (e.kind_id(), e.parsed_tag().and_then(|t| t.system))
+                && (kind == KIND_T3 || kind == KIND_P25T)
+                && let Some((rx, tx)) = control_channel(&sys_list, sys)
+            {
+                flat.rx_hz = rx;
+                flat.tx_hz = tx;
+            }
         }
         if !flat.dmr || tagged {
             flat.privacy = None;
@@ -611,7 +760,10 @@ pub fn try_encode(cp: &Codeplug) -> Result<Image, AreaFull> {
             list: dedupe(&cp.kv.entries),
             changed: cp.kv != area,
         };
-        apply_tags(&mut out, &numbered, &channel_names(cp.base.bytes()));
+        let base_names = channel_names(cp.base.bytes());
+        normalise_systems(&mut out, &numbered, &base_names);
+        normalise_entries(&mut out);
+        apply_tags(&mut out, &numbered, &base_names);
         if out.changed {
             let next = KvArea {
                 state: AreaState::Valid,
@@ -627,12 +779,6 @@ pub fn try_encode(cp: &Codeplug) -> Result<Image, AreaFull> {
 
     fix_lucz(b, &cp.zones, &numbered);
     Ok(img)
-}
-
-/// model.js `encode`. Panics if the settings area's entries no longer fit (JS throws a
-/// `RangeError`); use [`try_encode`] to handle that.
-pub fn encode(cp: &Codeplug) -> Image {
-    try_encode(cp).expect("codeplug settings area full")
 }
 
 /// records.js `encodeGeneral`, the fields modelled: each written only when it differs.
