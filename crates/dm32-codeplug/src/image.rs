@@ -1,0 +1,52 @@
+//! Flat codeplug image (port of image.js): file offset = STM32 wire address, EEPROM image at 0,
+//! flash image at +0x20000. The DM-32UV adds [`DM32_PHYS_BASE`] on the wire only.
+
+pub const CODEPLUG_SPAN: usize = 0x120000;
+pub const FLASH_IMAGE_BASE: usize = 0x20000;
+pub const DM32_PHYS_BASE: u32 = 0x700000;
+
+/// Half-open file-offset ranges the editor reads: qdmr's ranges plus the settings area,
+/// in address order (image.js EDITOR_REGIONS).
+pub const EDITOR_REGIONS: [(usize, usize); 5] = [
+    (0x80, 0x6060),
+    (0x7500, 0xB000),
+    (0xE000, 0xF000),
+    (0x20000, 0x211A0),
+    (0x9B000, 0xAEE60),
+];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Image(Vec<u8>);
+
+impl Image {
+    /// Truncate to [`CODEPLUG_SPAN`], or pad with 0xFF up to it.
+    pub fn from_bytes(b: &[u8]) -> Image {
+        let mut v = vec![0xFF; CODEPLUG_SPAN];
+        let n = b.len().min(CODEPLUG_SPAN);
+        v[..n].copy_from_slice(&b[..n]);
+        Image(v)
+    }
+
+    /// An empty codeplug (image.js:46-56): erased flash with the in-use bitmaps, zone area and
+    /// list counts zeroed.
+    pub fn blank() -> Image {
+        let mut b = vec![0xFF; CODEPLUG_SPAN];
+        b[0x3780..0x3790].fill(0);
+        for bank in 1..8 {
+            let a = FLASH_IMAGE_BASE + 0x7B1B0 + (bank - 1) * 0x1C10;
+            b[a..a + 16].fill(0);
+        }
+        b[0x8010..0x8030 + 68 * 0xB0].fill(0);
+        let l = FLASH_IMAGE_BASE + 0x8D620;
+        b[l..l + 76].fill(0);
+        Image(b)
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    pub fn bytes_mut(&mut self) -> &mut [u8] {
+        &mut self.0
+    }
+}

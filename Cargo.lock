@@ -408,6 +408,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "dm32-codeplug"
+version = "0.1.0"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "dm32-proto"
 version = "0.1.0"
 dependencies = [
