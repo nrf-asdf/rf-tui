@@ -32,6 +32,31 @@ fn classify_matrix() {
     );
 }
 
+/// A recording transport the test keeps a handle to, so no `into_inner` is needed.
+#[derive(Clone)]
+struct Shared(std::rc::Rc<std::cell::RefCell<ScriptedTransport>>);
+
+impl Shared {
+    fn new() -> Self {
+        Self(Default::default())
+    }
+    fn written(&self) -> Vec<Vec<u8>> {
+        self.0.borrow().written().to_vec()
+    }
+    fn write_times(&self) -> Vec<Instant> {
+        self.0.borrow().write_times().to_vec()
+    }
+}
+
+impl Transport for Shared {
+    fn write_all(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        self.0.borrow_mut().write_all(bytes)
+    }
+    fn read(&mut self, buf: &mut [u8], timeout: Duration) -> std::io::Result<usize> {
+        self.0.borrow_mut().read(buf, timeout)
+    }
+}
+
 fn dbg(cmd: u8, payload: &[u8]) -> Vec<u8> {
     encode(cmd, 1, payload).unwrap()
 }
@@ -103,9 +128,9 @@ fn guard_allowlist_table() {
     ];
     for (name, bytes, ok) in rows {
         assert_eq!(dm32_proto::guard::allowed(&bytes), ok, "allowed(): {name}");
-        let mut g = ReadOnlyGuard::new(ScriptedTransport::new());
+        let inner = Shared::new();
+        let mut g = ReadOnlyGuard::new(inner.clone());
         let r = g.write_all(&bytes);
-        let inner = g.into_inner();
         if ok {
             r.unwrap_or_else(|e| panic!("{name}: {e}"));
             assert_eq!(inner.written().len(), 1, "{name}");
@@ -123,22 +148,53 @@ fn guard_allowlist_table() {
 fn guard_enforces_min_write_gap() {
     use dm32_proto::guard::MIN_WRITE_GAP;
     let v = dbg(0x02, &[]);
-    let mut g = ReadOnlyGuard::new(ScriptedTransport::new());
-    g.write_all(&v).unwrap();
-    g.write_all(&v).unwrap();
-    // A refused write neither sleeps nor moves the timestamp.
+    let inner = Shared::new();
+    let mut g = ReadOnlyGuard::new(inner.clone());
+    // The first write does not sleep.
     let t0 = Instant::now();
-    assert!(g.write_all(b"X").is_err());
+    g.write_all(&v).unwrap();
     assert!(t0.elapsed() < Duration::from_millis(10));
+    // A refused write inside the gap neither sleeps nor moves the timestamp.
+    std::thread::sleep(Duration::from_millis(20));
+    let t1 = Instant::now();
+    assert!(g.write_all(b"X").is_err());
+    assert!(t1.elapsed() < Duration::from_millis(10));
+    g.write_all(&v).unwrap();
     // After a full gap has passed, no sleep.
     std::thread::sleep(MIN_WRITE_GAP);
-    let t1 = Instant::now();
+    let t2 = Instant::now();
     g.write_all(&v).unwrap();
-    assert!(t1.elapsed() < Duration::from_millis(10));
-    let times = g.into_inner().write_times().to_vec();
+    assert!(t2.elapsed() < Duration::from_millis(10));
+    let times = inner.write_times();
     assert_eq!(times.len(), 3);
     assert!(times[1] - times[0] >= MIN_WRITE_GAP);
     assert!(times[2] - times[1] >= MIN_WRITE_GAP);
+}
+
+/// A failed inner write may have put bytes on the wire, so it restarts the gap.
+#[test]
+fn guard_failed_write_restarts_the_gap() {
+    use dm32_proto::guard::MIN_WRITE_GAP;
+    struct FailFirst(Option<Instant>, bool);
+    impl Transport for FailFirst {
+        fn write_all(&mut self, _: &[u8]) -> std::io::Result<()> {
+            if self.1 {
+                self.1 = false;
+                return Err(std::io::Error::other("boom"));
+            }
+            self.0 = Some(Instant::now());
+            Ok(())
+        }
+        fn read(&mut self, _: &mut [u8], _: Duration) -> std::io::Result<usize> {
+            Ok(0)
+        }
+    }
+    let v = dbg(0x02, &[]);
+    let mut g = ReadOnlyGuard::new(FailFirst(None, true));
+    let t0 = Instant::now();
+    assert!(g.write_all(&v).is_err());
+    g.write_all(&v).unwrap();
+    assert!(t0.elapsed() >= MIN_WRITE_GAP);
 }
 
 /// The allowlist must match what the real producers send, byte for byte.
@@ -146,7 +202,8 @@ fn guard_enforces_min_write_gap() {
 fn guard_admits_what_the_real_code_sends() {
     use dm32_proto::cps::{CpsReader, CpsTiming};
     use dm32_proto::session::DebugLink;
-    let mut g = ReadOnlyGuard::new(ScriptedTransport::new());
+    let inner = Shared::new();
+    let mut g = ReadOnlyGuard::new(inner.clone());
     let t = Duration::from_millis(10);
     {
         let mut link = DebugLink::new(&mut g, t);
@@ -167,7 +224,7 @@ fn guard_admits_what_the_real_code_sends() {
     ] {
         g.write_all(&r).unwrap();
     }
-    let w = g.into_inner().written().to_vec();
+    let w = inner.written();
     let want: Vec<Vec<u8>> = vec![
         encode(0x0B, 0x41, &[]).unwrap(),
         encode(0x0C, 0x42, &[0, 0, 0, 3, 0xE8, 3]).unwrap(),

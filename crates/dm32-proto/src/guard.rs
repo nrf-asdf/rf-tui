@@ -80,10 +80,6 @@ impl<T: Transport> ReadOnlyGuard<T> {
             last_write_end: None,
         }
     }
-    #[cfg(any(test, feature = "test-util"))]
-    pub fn into_inner(self) -> T {
-        self.inner
-    }
 }
 
 impl<T: Transport> Transport for ReadOnlyGuard<T> {
@@ -100,9 +96,10 @@ impl<T: Transport> Transport for ReadOnlyGuard<T> {
                 std::thread::sleep(left);
             }
         }
-        self.inner.write_all(bytes)?;
+        let r = self.inner.write_all(bytes);
+        // Restamp even on failure: a partial write may have reached the wire.
         self.last_write_end = Some(Instant::now());
-        Ok(())
+        r
     }
     fn read(&mut self, buf: &mut [u8], timeout: Duration) -> io::Result<usize> {
         self.inner.read(buf, timeout)
