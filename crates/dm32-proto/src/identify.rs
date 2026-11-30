@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use crate::cps::{R9_REQUEST, RadioInfo, parse_r9_reply};
 use crate::debuglink::{CMD_VERSION, Decoder, REPLY_BIT, encode};
 use crate::stock::{PSEARCH, parse_psearch};
-use crate::transport::{Transport, drain};
+use crate::transport::{Transport, drain_bounded};
 use crate::version::{VersionInfo, version_from_frame};
 
 const VERSION_SEQ: u8 = 1;
@@ -107,6 +107,8 @@ fn probe_version(t: &mut dyn Transport, wait: Duration) -> io::Result<Option<Ver
 }
 
 fn probe_r9(t: &mut dyn Transport, wait: Duration) -> io::Result<Option<RadioInfo>> {
+    // A late trailing byte from the previous probe must not spoil the reply.
+    drain_bounded(t, Duration::from_millis(20), Duration::from_millis(100))?;
     t.write_all(&R9_REQUEST)?;
     let mut result = None;
     collect(t, wait, |acc| {
@@ -131,6 +133,19 @@ fn probe_r9(t: &mut dyn Transport, wait: Duration) -> io::Result<Option<RadioInf
     Ok(result)
 }
 
+/// Discards input for exactly `gap`, whatever the line is doing.
+fn discard_for(t: &mut dyn Transport, gap: Duration) -> io::Result<()> {
+    let deadline = Instant::now() + gap;
+    let mut buf = [0u8; 256];
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Ok(());
+        }
+        t.read(&mut buf, left)?;
+    }
+}
+
 fn probe_stock(t: &mut dyn Transport, wait: Duration) -> io::Result<Option<String>> {
     t.write_all(PSEARCH)?;
     let mut model = None;
@@ -142,7 +157,7 @@ fn probe_stock(t: &mut dyn Transport, wait: Duration) -> io::Result<Option<Strin
 }
 
 pub fn identify(t: &mut dyn Transport, timing: &Timing) -> Result<Firmware, IdentifyError> {
-    drain(t, Duration::from_millis(50))?;
+    drain_bounded(t, Duration::from_millis(50), Duration::from_millis(300))?;
 
     if let Some(version) = probe_version(t, timing.reply)? {
         let info = probe_r9(t, timing.reply)?;
@@ -170,7 +185,7 @@ pub fn identify(t: &mut dyn Transport, timing: &Timing) -> Result<Firmware, Iden
         });
     }
 
-    drain(t, timing.stock_gap)?;
+    discard_for(t, timing.stock_gap)?;
     if let Some(model) = probe_stock(t, timing.reply)? {
         return Ok(Firmware::Stock { model });
     }

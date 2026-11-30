@@ -3,7 +3,8 @@ use dm32_proto::crc::crc16_ccitt_false;
 use dm32_proto::debuglink::{CMD_VERSION, encode};
 use dm32_proto::identify::{Firmware, IdentifyError, Link, Timing, identify};
 use dm32_proto::stock::PSEARCH;
-use dm32_proto::testutil::ScriptedTransport;
+use dm32_proto::testutil::{NoisyTransport, ScriptedTransport};
+use dm32_proto::transport::drain_bounded;
 use std::time::{Duration, Instant};
 
 const R9_HEX: &str = "52002e03000000060000003134346663373733000000000000000032303236313132393230353432390000184000000000";
@@ -123,4 +124,62 @@ fn dead_radio_times_out() {
         IdentifyError::NoAnswer.to_string(),
         "no answer: is the radio on, the cable seated, and the port right?"
     );
+}
+
+#[test]
+fn continuous_noise_is_bounded() {
+    let mut t = NoisyTransport::new(Duration::from_millis(5), 0xFC);
+    let start = Instant::now();
+    let r = identify(&mut t, &timing());
+    assert!(matches!(r, Err(IdentifyError::NoAnswer)));
+    assert!(
+        start.elapsed() < Duration::from_millis(1500),
+        "{:?}",
+        start.elapsed()
+    );
+}
+
+#[test]
+fn drain_bounded_caps_total() {
+    let mut t = NoisyTransport::new(Duration::from_millis(5), 0xFC);
+    let start = Instant::now();
+    let n = drain_bounded(
+        &mut t,
+        Duration::from_millis(50),
+        Duration::from_millis(120),
+    )
+    .unwrap();
+    assert!(n > 0);
+    assert!(
+        start.elapsed() < Duration::from_millis(250),
+        "{:?}",
+        start.elapsed()
+    );
+}
+
+#[test]
+fn stock_gap_is_waited() {
+    let mut t = ScriptedTransport::new();
+    t.realtime();
+    t.on(PSEARCH, &[0x06, b'D', b'P', b'5', b'7', b'0', b'U', b'V']);
+    let tm = timing();
+    assert!(matches!(identify(&mut t, &tm), Ok(Firmware::Stock { .. })));
+    let w = t.written();
+    let r9 = w.iter().position(|b| *b == R9_REQUEST).unwrap();
+    let ps = w.iter().position(|b| b.as_slice() == PSEARCH).unwrap();
+    let gap = t.write_times()[ps] - t.write_times()[r9];
+    assert!(gap >= tm.stock_gap, "gap was {gap:?}");
+}
+
+#[test]
+fn debuglink_without_r9_has_no_info() {
+    let mut t = ScriptedTransport::new();
+    t.on(&version_request(), &version_reply());
+    match identify(&mut t, &timing()).unwrap() {
+        Firmware::OpenFw { info, via, .. } => {
+            assert!(info.is_none());
+            assert_eq!(via, Link::DebugLink);
+        }
+        other => panic!("unexpected {other:?}"),
+    }
 }

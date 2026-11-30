@@ -3,13 +3,15 @@
 use crate::transport::Transport;
 use std::collections::VecDeque;
 use std::io;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub struct ScriptedTransport {
     script: Vec<(Vec<u8>, Vec<u8>)>,
     inbox: VecDeque<u8>,
     written: Vec<Vec<u8>>,
+    write_times: Vec<Instant>,
+    realtime: bool,
 }
 
 impl ScriptedTransport {
@@ -29,6 +31,15 @@ impl ScriptedTransport {
     pub fn noise(&mut self, bytes: &[u8]) {
         self.inbox.extend(bytes);
     }
+    /// Make an empty `read` really wait out its timeout, as a serial port does.
+    pub fn realtime(&mut self) -> &mut Self {
+        self.realtime = true;
+        self
+    }
+    /// When each entry of `written()` was written.
+    pub fn write_times(&self) -> &[Instant] {
+        &self.write_times
+    }
     pub fn written(&self) -> &[Vec<u8>] {
         &self.written
     }
@@ -37,16 +48,58 @@ impl ScriptedTransport {
 impl Transport for ScriptedTransport {
     fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
         self.written.push(bytes.to_vec());
+        self.write_times.push(Instant::now());
         if let Some((_, reply)) = self.script.iter().find(|(req, _)| req == bytes) {
             self.inbox.extend(reply);
         }
         Ok(())
     }
-    fn read(&mut self, buf: &mut [u8], _timeout: Duration) -> io::Result<usize> {
+    fn read(&mut self, buf: &mut [u8], timeout: Duration) -> io::Result<usize> {
+        if self.realtime && self.inbox.is_empty() {
+            std::thread::sleep(timeout);
+        }
         let n = buf.len().min(self.inbox.len());
         for slot in buf.iter_mut().take(n) {
             *slot = self.inbox.pop_front().unwrap();
         }
         Ok(n)
+    }
+}
+
+/// Emits `byte` every `interval` forever and ignores writes. `read` really
+/// waits: until the next byte is due, or the caller's timeout if sooner.
+pub struct NoisyTransport {
+    interval: Duration,
+    byte: u8,
+    next_due: Instant,
+}
+
+impl NoisyTransport {
+    pub fn new(interval: Duration, byte: u8) -> Self {
+        Self {
+            interval,
+            byte,
+            next_due: Instant::now() + interval,
+        }
+    }
+}
+
+impl Transport for NoisyTransport {
+    fn write_all(&mut self, _bytes: &[u8]) -> io::Result<()> {
+        Ok(())
+    }
+    fn read(&mut self, buf: &mut [u8], timeout: Duration) -> io::Result<usize> {
+        let until_due = self.next_due.saturating_duration_since(Instant::now());
+        if timeout < until_due {
+            std::thread::sleep(timeout);
+            return Ok(0);
+        }
+        std::thread::sleep(until_due);
+        self.next_due = Instant::now() + self.interval;
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        buf[0] = self.byte;
+        Ok(1)
     }
 }

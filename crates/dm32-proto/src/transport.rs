@@ -21,3 +21,26 @@ pub fn drain(t: &mut dyn Transport, quiet: Duration) -> io::Result<usize> {
         total += n;
     }
 }
+
+/// Like [`drain`], but also gives up once `max_total` has elapsed, so a line
+/// that never goes quiet cannot hold the caller forever.
+pub fn drain_bounded(
+    t: &mut dyn Transport,
+    quiet: Duration,
+    max_total: Duration,
+) -> io::Result<usize> {
+    let deadline = std::time::Instant::now() + max_total;
+    let mut total = 0;
+    let mut buf = [0u8; 256];
+    loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return Ok(total);
+        }
+        let n = t.read(&mut buf, quiet.min(left))?;
+        if n == 0 {
+            return Ok(total);
+        }
+        total += n;
+    }
+}
