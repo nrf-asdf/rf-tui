@@ -1,7 +1,8 @@
 //! No key leaves the CLI: `rf-tui codeplug show` (text and JSON) and `export-csv`, run as the binary over an image
 //! made from the modes corpus (FAKE keys in distinctive patterns, see crates/dm32-codeplug/tests/leak.rs for the model's
 //! own half of this), print and write no key, system secret or DMR Basic Privacy key, in hex, as decimal bytes or as
-//! raw bytes.
+//! raw bytes. The same holds for `validate` and `import-csv` (stdout and stderr, text and `--json`, on success and on
+//! refusal), while the image `import-csv` writes DOES carry every key: it is the user's complete codeplug.
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -155,7 +156,10 @@ fn show_json_carries_the_keyring_but_none_of_its_keys() {
 #[test]
 fn show_text_in_every_form_carries_no_key() {
     let f = image();
-    for what in ["channels", "zones", "contacts", "rx-lists", "general"] {
+    for what in [
+        "channels", "zones", "contacts", "rx-lists", "general", "systems", "keyring", "dtmf",
+        "aprs",
+    ] {
         let (code, out, err) = run(&[
             "codeplug",
             "show",
@@ -207,4 +211,127 @@ fn export_csv_carries_no_key() {
         n += 1;
     }
     assert_eq!(n, 6);
+}
+
+fn assert_clean(what: &str, out: &[u8], err: &[u8]) {
+    assert!(
+        leaks(out).is_empty(),
+        "{what}: stdout carries {:?}",
+        leaks(out)
+    );
+    assert!(
+        leaks(err).is_empty(),
+        "{what}: stderr carries {:?}",
+        leaks(err)
+    );
+}
+
+#[test]
+fn validate_carries_no_key() {
+    let f = image();
+    for extra in [&[][..], &["--json"][..]] {
+        let mut a = vec!["codeplug", "validate", "--file", f.to_str().unwrap()];
+        a.extend_from_slice(extra);
+        let (code, out, err) = run(&a);
+        assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+        assert!(!out.is_empty());
+        assert_clean(&format!("validate {extra:?}"), &out, &err);
+    }
+    // an image that fails validation prints its problems, and still no key
+    let bad = bad_image();
+    for extra in [&[][..], &["--json"][..]] {
+        let mut a = vec!["codeplug", "validate", "--file", bad.to_str().unwrap()];
+        a.extend_from_slice(extra);
+        let (code, out, err) = run(&a);
+        assert_eq!(code, 3);
+        assert!(String::from_utf8_lossy(&out).contains("key_duplicate"));
+        assert_clean(&format!("validate bad {extra:?}"), &out, &err);
+    }
+}
+
+/// The corpus with a second key of the first key's algorithm and ID (an error-level `key_duplicate`).
+fn bad_image() -> PathBuf {
+    use dm32_codeplug::image::Image;
+    let mut cp = dm32_codeplug::model::decode(&Image::from_bytes(CORPUS));
+    let mut k = cp.keyring.keys[0].clone();
+    k.slot = None;
+    cp.keyring.keys.push(k);
+    let p = scratch("bad").join("bad.bin");
+    std::fs::write(&p, cp.encode_in_place().unwrap().bytes()).unwrap();
+    p
+}
+
+fn export_dir(img: &std::path::Path) -> PathBuf {
+    let dir = scratch("csvx").join("csv");
+    let (code, ..) = run(&[
+        "codeplug",
+        "export-csv",
+        "--file",
+        img.to_str().unwrap(),
+        "--out",
+        dir.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0);
+    dir
+}
+
+#[test]
+fn import_csv_prints_no_key_but_writes_the_complete_image() {
+    let f = image();
+    let csv = export_dir(&f);
+    for json in [false, true] {
+        let out_img = scratch("imp").join("new.bin");
+        let mut a = vec![
+            "codeplug",
+            "import-csv",
+            "--file",
+            f.to_str().unwrap(),
+            "--csv",
+            csv.to_str().unwrap(),
+            "--out",
+            out_img.to_str().unwrap(),
+        ];
+        if json {
+            a.push("--json");
+        }
+        let (code, out, err) = run(&a);
+        assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+        assert!(!out.is_empty());
+        assert_clean(&format!("import-csv json={json}"), &out, &err);
+        // the image is the user's whole codeplug: every key the base held is in it
+        let written = std::fs::read(&out_img).unwrap();
+        let held = leaks(CORPUS);
+        assert!(!held.is_empty());
+        let kept = leaks(&written);
+        for name in &held {
+            assert!(kept.contains(name), "the imported image lost {name}");
+        }
+    }
+}
+
+#[test]
+fn a_refused_import_prints_no_key() {
+    let bad = bad_image();
+    let csv = export_dir(&image());
+    for json in [false, true] {
+        let out_img = scratch("ref").join("new.bin");
+        let mut a = vec![
+            "codeplug",
+            "import-csv",
+            "--file",
+            bad.to_str().unwrap(),
+            "--csv",
+            csv.to_str().unwrap(),
+            "--out",
+            out_img.to_str().unwrap(),
+        ];
+        if json {
+            a.push("--json");
+        }
+        let (code, out, err) = run(&a);
+        assert_eq!(code, 3);
+        assert!(String::from_utf8_lossy(&out).contains("key_duplicate"));
+        assert_clean(&format!("refused import json={json}"), &out, &err);
+        assert!(!out_img.exists());
+    }
 }

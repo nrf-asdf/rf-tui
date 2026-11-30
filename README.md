@@ -15,24 +15,29 @@ Upstream revisions are pinned in `UPSTREAM.lock`.
     rf-tui info --port PATH [--json]      # chip UID, storage layout, flash ID (open firmware)
     rf-tui dump --port PATH --out FILE [--range eeprom|openfw|all|ADDR:LEN]
     rf-tui codeplug read --port PATH --out FILE
-    rf-tui codeplug show (--port PATH | --file FILE) [--what channels|zones|contacts|rx-lists|general] [--json]
+    rf-tui codeplug show (--port PATH | --file FILE) [--what channels|zones|contacts|rx-lists|general|systems|keyring|dtmf|aprs] [--json]
     rf-tui codeplug export-csv (--port PATH | --file FILE) --out DIR
+    rf-tui codeplug validate (--port PATH | --file FILE) [--json]
+    rf-tui codeplug import-csv --file IMG --csv DIR|FILE... --out NEW.bin [--json]
 
 `--sim` only applies to the TUI; combining it with a subcommand is a usage error. In the
 TUI, `q` or Ctrl-C quits, `Esc` goes back, `r` refreshes the port list.
 
-All commands are read-only: the guard in `dm32-proto` refuses to send anything but
-identification and read requests, so these commands cannot change the radio.
+All commands are read-only towards the radio: the guard in `dm32-proto` refuses to send anything but
+identification and read requests, and every port is opened read-only, so these commands cannot change the radio.
+`codeplug import-csv` is offline: it reads a file and writes a new file.
 
 ### Exit codes (`identify`, `info`, `dump`, `codeplug`)
 
 | code | meaning |
 |------|---------|
-| 0 | ok |
+| 0 | ok (`validate`: no errors; warnings do not count) |
 | 2 | the radio gave no answer (also clap usage errors, such as bad flags) |
-| 3 | the port could not be opened, or an I/O, debug-link or dump error occurred |
+| 3 | the port could not be opened, or an I/O, debug-link or dump error occurred; `validate` and `import-csv`: the codeplug has error-level problems; a refusal to overwrite |
+| 4 | `import-csv` only: validation passed but the encoder refused the codeplug (settings area full, or fields of another type) |
 
-`dump` and `codeplug` only ever exit 0 or 3.
+`dump` only ever exits 0 or 3; `codeplug` exits 0, 3 or (`import-csv`) 4. The same table is in
+`rf-tui codeplug --help`.
 
 ### `info`
 
@@ -72,7 +77,7 @@ stderr. `--range` is `eeprom` (default, `0x700000:0x10000`), `openfw` (`0x700000
 
 ### `codeplug`
 
-Read-only codeplug access (exit 0 ok, 3 any failure).
+Codeplug access (exit codes: see the table above).
 
 - `codeplug read` reads the editor's regions (about 176 KB, roughly 17 s) at physical
   `0x700000` plus offset, one request chain per region, and writes a 0x120000-byte image with
@@ -91,14 +96,46 @@ Read-only codeplug access (exit 0 ok, 3 any failure).
   complete image is in FILE.partial; rename it yourself or delete it`), or the commit fails (`codeplug read complete but could
   not commit atomically; rename FILE.partial to FILE yourself`). If the commit succeeds but
   the leftover `FILE.partial` cannot be removed, a warning names it. It prints the sha256 and runs no identify.
-- `codeplug show` lists `--what channels` (default), `zones`, `contacts`, `rx-lists` or
-  `general` from the radio (`--port`, read in memory, nothing saved) or a file (`--file`).
+- `codeplug show` lists `--what channels` (default), `zones`, `contacts`, `rx-lists`,
+  `general`, `systems`, `keyring`, `dtmf` or `aprs` from the radio (`--port`, read in memory, nothing saved) or a file (`--file`).
   Channel columns: `Number Name Mode RX MHz TX MHz Tones/CC TS Contact`. The first line states
   the settings area: `valid`, `empty`, `bad (not a valid RFKV area; not decoded)` or `newer (not decoded)`.
   `--json` prints the whole decoded model (the settings-area line then goes to stderr).
-- `codeplug export-csv --out DIR` writes `contacts.csv`, `rx-group-lists.csv`, `zones.csv` and
-  `channels.csv` (the web app's format). It creates `DIR`, and refuses before writing anything
-  if any of the four files already exists.
+  `systems` shows number, type, name, own ID, entry count and whether a secret is present (yes/no).
+  `keyring` shows slot, algorithm and ID only. No key, system secret or Basic Privacy key is ever
+  printed: `show` and `export-csv` work from a redacted model.
+- `codeplug export-csv --out DIR` writes `contacts.csv`, `rx-group-lists.csv`, `dtmf-contacts.csv`,
+  `aprs.csv`, `channels.csv` and `zones.csv` (the web app's format), each through the safe writer
+  (`.partial`, 0600, no-replace commit). It creates `DIR`, and refuses before writing anything
+  if any of the six files (or its `.partial`) already exists.
+- `codeplug validate (--file IMG | --port PATH)` runs the web app's validation on the codeplug as
+  stored and prints one line per problem (`level: Table #item field: code: message`) and
+  `N errors, M warnings`; `--json` prints `{errors, warnings, problems[]}`. Exit 0 without errors,
+  3 with. Only codes, locations and messages are printed, never key bytes.
+- `codeplug import-csv --file IMG --csv DIR|FILE... --out NEW.bin` imports CSV files as the web
+  app's Import does, then writes a new image. `--csv` takes a directory (its `*.csv`) or
+  individual files, matched to tables by their columns; files that match none are listed and
+  ignored. It prints, per file, the added / updated / removed counts and every problem with row,
+  column, code and message (unknown columns too). It then validates the very model it built
+  (never a redacted copy) and:
+  - with any error-level problem it prints them, writes **nothing** (not even `.partial`) and exits 3;
+  - if the encoder refuses (settings area full, fields of another type) it writes nothing and exits 4;
+  - otherwise it prints warnings (they never block) and writes the **complete** image, keys
+    included, with the safe writer (never overwrites, `NEW.bin.partial`, 0600, fsync). Treat
+    `NEW.bin` as secret as the radio's own codeplug. `--json` prints one object (files, problems,
+    warnings, status, sha256) with no key bytes.
+
+  Examples:
+
+        rf-tui codeplug read --port /dev/cu.usbserial-X --out cp.bin
+        rf-tui codeplug export-csv --file cp.bin --out csv/
+        $EDITOR csv/channels.csv
+        rf-tui codeplug validate --file cp.bin
+        rf-tui codeplug import-csv --file cp.bin --csv csv/ --out cp-new.bin
+
+  CSV cannot carry systems or keyring keys: the web app's CSV has no columns for them. An import
+  leaves them as they are in the base image; to change them use the editor. Neither can it carry a
+  channel of a mode the editor does not know.
 
 `--file` is classified by length, as the web app's editor does: 0xAEE60 bytes (the USB network
 `codeplug.bin`) or more is a codeplug image, padded with `0xFF` to 0x120000 if shorter; exactly

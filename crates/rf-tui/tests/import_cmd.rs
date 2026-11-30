@@ -1,0 +1,345 @@
+//! `codeplug import-csv` and `codeplug validate`, run as the binary (exit codes, files written).
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use dm32_codeplug::image::Image;
+use dm32_codeplug::model::decode;
+use dm32_codeplug::validate::EncodeRefused;
+use rf_tui::codeplug_cmd::{EXIT_ENCODE_REFUSED, refusal_exit};
+
+const CORPUS: &[u8] = include_bytes!("../../../conformance/codeplug/corpus.bin");
+const MODES: &[u8] = include_bytes!("../../../conformance/codeplug/modes-corpus.bin");
+
+fn scratch(name: &str) -> PathBuf {
+    // one directory per call: tests run in parallel and must never share (or delete) each other's
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let d = std::env::temp_dir().join(format!("dm32-imp-{}-{n}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn run(args: &[&str]) -> (i32, String, String) {
+    let o = Command::new(env!("CARGO_BIN_EXE_rf-tui"))
+        .args(args)
+        .output()
+        .unwrap();
+    (
+        o.status.code().unwrap(),
+        String::from_utf8_lossy(&o.stdout).into_owned(),
+        String::from_utf8_lossy(&o.stderr).into_owned(),
+    )
+}
+
+fn s(p: &Path) -> &str {
+    p.to_str().unwrap()
+}
+
+fn file(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
+    let p = dir.join(name);
+    std::fs::write(&p, bytes).unwrap();
+    p
+}
+
+fn export(img: &Path) -> PathBuf {
+    let dir = scratch("csv").join("csv");
+    let (c, _, e) = run(&["codeplug", "export-csv", "--file", s(img), "--out", s(&dir)]);
+    assert_eq!(c, 0, "{e}");
+    dir
+}
+
+/// A clean image made from the corpus. The corpus itself holds two things an export cannot carry, both deliberate
+/// golden cases: a channel naming an APRS record that is not stored, and a channel of a mode the editor does not
+/// know (its Mode cell has no name). Without them the base round-trips.
+fn clean_corpus() -> Vec<u8> {
+    let mut cp = decode(&Image::from_bytes(CORPUS));
+    for c in cp.channels.iter_mut() {
+        if c.channel.aprs == 2 {
+            c.channel.aprs = 0;
+        }
+    }
+    let unknown: Vec<u16> = cp
+        .channels
+        .iter()
+        .filter(|c| c.kind_id().is_some() && c.kind().is_none())
+        .map(|c| c.channel.number)
+        .collect();
+    assert!(
+        !unknown.is_empty(),
+        "the corpus has an unknown-mode channel"
+    );
+    for n in unknown {
+        cp.remove_channel(n).unwrap();
+    }
+    cp.encode_in_place().expect("encodes").bytes().to_vec()
+}
+
+/// An image whose model has an error-level problem (`key_duplicate`: two keys with one ID).
+fn bad_image(dir: &Path) -> PathBuf {
+    let mut cp = decode(&Image::from_bytes(MODES));
+    let mut k = cp.keyring.keys[0].clone();
+    k.slot = None;
+    cp.keyring.keys.push(k);
+    let img = cp.encode_in_place().expect("encodes");
+    file(dir, "bad.bin", img.bytes())
+}
+
+fn round_trip(bytes: &[u8]) {
+    let d = scratch("rt");
+    let img = file(&d, "in.bin", bytes);
+    let csv = export(&img);
+    let out = d.join("out.bin");
+    let (c, o, e) = run(&[
+        "codeplug",
+        "import-csv",
+        "--file",
+        s(&img),
+        "--csv",
+        s(&csv),
+        "--out",
+        s(&out),
+    ]);
+    assert_eq!(c, 0, "{o}\n{e}");
+    let got = std::fs::read(&out).unwrap();
+    assert!(
+        got == bytes,
+        "import of the export differs from the base image"
+    );
+    assert!(!PathBuf::from(format!("{}.partial", out.display())).exists());
+}
+
+#[test]
+fn export_then_import_is_byte_identical_on_the_corpus() {
+    round_trip(&clean_corpus());
+}
+
+#[test]
+fn export_then_import_is_byte_identical_on_the_modes_corpus() {
+    round_trip(MODES);
+}
+
+#[test]
+#[cfg(unix)]
+fn the_output_image_is_mode_0600() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = scratch("mode");
+    let img = file(&d, "in.bin", CORPUS);
+    let csv = export(&img);
+    let out = d.join("out.bin");
+    let (c, ..) = run(&[
+        "codeplug",
+        "import-csv",
+        "--file",
+        s(&img),
+        "--csv",
+        s(&csv),
+        "--out",
+        s(&out),
+    ]);
+    assert_eq!(c, 0);
+    assert_eq!(
+        std::fs::metadata(&out).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+}
+
+#[test]
+fn import_accepts_individual_files_and_reports_skipped_and_summary() {
+    let d = scratch("files");
+    let img = file(&d, "in.bin", CORPUS);
+    let csv = export(&img);
+    let junk = file(&d, "notes.csv", b"a,b\n1,2\n");
+    let out = d.join("out.bin");
+    let (c, o, e) = run(&[
+        "codeplug",
+        "import-csv",
+        "--file",
+        s(&img),
+        "--csv",
+        s(&csv.join("zones.csv")),
+        s(&csv.join("contacts.csv")),
+        s(&junk),
+        "--out",
+        s(&out),
+    ]);
+    assert_eq!(c, 0, "{o}\n{e}");
+    assert!(o.contains("zones.csv") && o.contains("contacts.csv"), "{o}");
+    assert!(o.contains("notes.csv"), "skipped file named: {o}");
+    assert!(
+        o.contains("added") && o.contains("updated") && o.contains("removed"),
+        "{o}"
+    );
+}
+
+#[test]
+fn import_prints_problems_with_row_column_code_and_message() {
+    let d = scratch("probs");
+    let img = file(&d, "in.bin", CORPUS);
+    let csv = export(&img);
+    let text = std::fs::read_to_string(csv.join("channels.csv")).unwrap();
+    let mut lines: Vec<String> = text.lines().map(String::from).collect();
+    // Break the RX frequency of the first data row (column found by header).
+    let head: Vec<&str> = lines[0].split(',').collect();
+    let col = head
+        .iter()
+        .position(|h| h.contains("RX Frequency"))
+        .unwrap();
+    let mut row: Vec<String> = lines[1].split(',').map(String::from).collect();
+    row[col] = "not-a-freq".into();
+    lines[1] = row.join(",");
+    let bad = d.join("badcsv");
+    std::fs::create_dir_all(&bad).unwrap();
+    std::fs::write(bad.join("channels.csv"), lines.join("\n") + "\n").unwrap();
+    let out = d.join("out.bin");
+    let (_, o, _) = run(&[
+        "codeplug",
+        "import-csv",
+        "--file",
+        s(&img),
+        "--csv",
+        s(&bad),
+        "--out",
+        s(&out),
+    ]);
+    assert!(o.contains("bad_freq"), "{o}");
+    assert!(o.contains("RX Frequency (MHz)"), "{o}");
+    assert!(o.contains("Not a frequency"), "message: {o}");
+    assert!(o.contains("row 2"), "{o}");
+}
+
+#[test]
+fn an_error_level_problem_refuses_exit_3_and_writes_nothing() {
+    let d = scratch("refuse");
+    let bad = bad_image(&d);
+    let csv = export(&file(&d, "ok.bin", MODES));
+    let out = d.join("out.bin");
+    let (c, o, e) = run(&[
+        "codeplug",
+        "import-csv",
+        "--file",
+        s(&bad),
+        "--csv",
+        s(&csv.join("zones.csv")),
+        "--out",
+        s(&out),
+    ]);
+    assert_eq!(c, 3, "{o}\n{e}");
+    assert!(o.contains("key_duplicate"), "{o}\n{e}");
+    assert!(!out.exists());
+    assert!(!PathBuf::from(format!("{}.partial", out.display())).exists());
+}
+
+#[test]
+fn validate_exit_codes() {
+    let d = scratch("val");
+    let good = file(&d, "good.bin", CORPUS);
+    let bad = bad_image(&d);
+    let (c, o, _) = run(&["codeplug", "validate", "--file", s(&good)]);
+    assert_eq!(c, 0, "{o}");
+    let (c, o, _) = run(&["codeplug", "validate", "--file", s(&bad)]);
+    assert_eq!(c, 3);
+    assert!(o.contains("key_duplicate"), "{o}");
+    let (c, o, _) = run(&["codeplug", "validate", "--file", s(&bad), "--json"]);
+    assert_eq!(c, 3);
+    let j: serde_json::Value = serde_json::from_str(&o).unwrap();
+    assert!(j["errors"].as_u64().unwrap() >= 1);
+    assert!(
+        j["problems"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["code"] == "key_duplicate" && p["message"].is_string())
+    );
+}
+
+#[test]
+fn an_encoder_refusal_has_its_own_exit_code() {
+    let (mut o, mut e) = (Vec::new(), Vec::new());
+    let c = refusal_exit(
+        &EncodeRefused::Encode(dm32_codeplug::model::EncodeError::AreaFull),
+        false,
+        &mut o,
+        &mut e,
+    );
+    assert_eq!(c, EXIT_ENCODE_REFUSED);
+    assert!(c != 0 && c != 2 && c != 3);
+    assert!(!e.is_empty());
+}
+
+#[test]
+fn import_refuses_to_overwrite_out_or_its_partial() {
+    let d = scratch("over");
+    let img = file(&d, "in.bin", CORPUS);
+    let csv = export(&img);
+    let out = file(&d, "out.bin", b"keep");
+    let (c, _, e) = run(&[
+        "codeplug",
+        "import-csv",
+        "--file",
+        s(&img),
+        "--csv",
+        s(&csv),
+        "--out",
+        s(&out),
+    ]);
+    assert_eq!(c, 3);
+    assert!(e.contains("refusing to overwrite"), "{e}");
+    assert_eq!(std::fs::read(&out).unwrap(), b"keep");
+    let out2 = d.join("o2.bin");
+    let part = file(&d, "o2.bin.partial", b"keep");
+    let (c, ..) = run(&[
+        "codeplug",
+        "import-csv",
+        "--file",
+        s(&img),
+        "--csv",
+        s(&csv),
+        "--out",
+        s(&out2),
+    ]);
+    assert_eq!(c, 3);
+    assert_eq!(std::fs::read(&part).unwrap(), b"keep");
+    assert!(!out2.exists());
+}
+
+#[test]
+fn import_with_no_csv_files_exits_3() {
+    let d = scratch("empty");
+    let img = file(&d, "in.bin", CORPUS);
+    let empty = d.join("empty");
+    std::fs::create_dir_all(&empty).unwrap();
+    let out = d.join("o.bin");
+    let (c, ..) = run(&[
+        "codeplug",
+        "import-csv",
+        "--file",
+        s(&img),
+        "--csv",
+        s(&empty),
+        "--out",
+        s(&out),
+    ]);
+    assert_eq!(c, 3);
+    assert!(!out.exists());
+}
+
+#[test]
+fn show_what_systems_keyring_dtmf_aprs() {
+    let d = scratch("show");
+    let img = file(&d, "modes.bin", MODES);
+    for (what, head) in [
+        ("systems", "Number"),
+        ("keyring", "Slot"),
+        ("dtmf", "Number"),
+        ("aprs", "Number"),
+    ] {
+        let (c, o, e) = run(&["codeplug", "show", "--file", s(&img), "--what", what]);
+        assert_eq!(c, 0, "{what}: {e}");
+        assert!(o.contains(head), "{what}: {o}");
+    }
+    let (_, o, _) = run(&["codeplug", "show", "--file", s(&img), "--what", "keyring"]);
+    assert!(o.lines().count() > 2, "keys listed: {o}");
+    let (_, o, _) = run(&["codeplug", "show", "--file", s(&img), "--what", "systems"]);
+    assert!(o.contains("yes") || o.contains("no"), "{o}");
+}

@@ -31,10 +31,19 @@ pub enum Command {
     Info(IdentifyArgs),
     /// Read a range of the radio's flash to a file; never overwrites.
     Dump(DumpArgs),
-    /// Read-only codeplug access: read from the radio, show, export CSV.
-    #[command(subcommand)]
+    /// Codeplug access: read from the radio, show, export CSV, validate, import CSV into a new image (offline).
+    #[command(subcommand, after_help = CODEPLUG_EXIT_CODES)]
     Codeplug(CodeplugCmd),
 }
+
+const CODEPLUG_EXIT_CODES: &str = "\
+Exit codes:
+  0  ok (validate: no errors; warnings do not count)
+  2  usage error (bad flags)
+  3  failure: port or file could not be opened or read, I/O error, refusal to overwrite, or (validate and
+     import-csv) the codeplug has error-level problems; import-csv then writes nothing
+  4  import-csv only: the codeplug passed validation but the encoder refused it (settings area full, or fields of
+     another type); nothing is written";
 
 #[derive(Args)]
 pub struct DumpArgs {
