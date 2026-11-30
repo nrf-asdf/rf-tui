@@ -513,6 +513,20 @@ fn encode_in_place_writes_the_zone_and_key_slots_back() {
             Box::new(|cp| cp.zones[1].name = "ZB2".into()),
         ],
     );
+    // explicitly: after the first encode the new key holds the slot it was written at (channelmodes.js:314-319,
+    // `if (k.slot == null) { ...; k.slot = n; }`), and the zones their written slots
+    let mut cp = decode(&image_of("encode_slots_model"));
+    let alg = dm32_codeplug::keyring::KeyAlg::from_token("dmr").unwrap();
+    cp.keyring.keys.push(dm32_codeplug::keyring::Key::new(
+        alg,
+        20,
+        0,
+        &"3CC3".repeat(16),
+    ));
+    assert_eq!(cp.keyring.keys[0].slot, None);
+    cp.encode_in_place().unwrap();
+    assert_eq!(cp.keyring.keys[0].slot, Some(0));
+    assert_eq!(cp.zones.iter().map(|z| z.slot).collect::<Vec<_>>(), [0, 1]);
 }
 
 // --- assign_numbers ---

@@ -660,6 +660,11 @@ impl Codeplug {
     /// the keyring with no slot takes the one it is written at. Then the image, as [`encode`].
     /// The save path's encoder: a session that encodes, edits on and encodes again sees what the
     /// web app's would.
+    ///
+    /// Accepted difference (ruled in the stage 3b ledger): when encoding fails (`AreaFull`), JS has
+    /// already written the slot-less keys' slots back to its model (`modeEntries` runs before
+    /// `putArea` throws); here the key slots are written back only on success. Numbers, stand-ins
+    /// and zone slots are applied before encoding, as in JS, so they stay applied on failure.
     pub fn encode_in_place(&mut self) -> Result<Image, EncodeError> {
         self.assign_numbers();
         self.sync_modes();
