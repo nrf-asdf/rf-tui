@@ -1,15 +1,21 @@
 //! The plain-terminal commands: `ports` and `identify`.
 
 use std::io::Write;
+use std::path::PathBuf;
+use std::time::Duration;
 
 use clap::{Args, Subcommand};
-use dm32_proto::identify::{Firmware, IdentifyError, Timing, identify};
+use dm32_proto::cps::CpsTiming;
+use dm32_proto::identify::{Firmware, IdentifyError, Link, Timing, identify};
 use dm32_proto::ports::{PortInfo, list_ports};
 use dm32_proto::serial::{OpenError, open_readonly};
+use dm32_proto::session::DebugLink;
+use dm32_proto::storage::{Region, Span};
 use dm32_proto::transport::Transport;
 use serde::Serialize;
 
 use crate::compat::{Access, access_for, describe};
+use crate::dump::{DumpRange, run_dump_with};
 
 #[derive(Subcommand)]
 pub enum Command {
@@ -20,6 +26,22 @@ pub enum Command {
     },
     /// Identify the radio's firmware and say whether this build may write to it.
     Identify(IdentifyArgs),
+    /// Show the chip UID, storage layout and flash ID (open firmware only).
+    Info(IdentifyArgs),
+    /// Read a range of the radio's flash to a file; never overwrites.
+    Dump(DumpArgs),
+}
+
+#[derive(Args)]
+pub struct DumpArgs {
+    #[arg(long)]
+    pub port: String,
+    /// Destination file; it and FILE.partial must not exist.
+    #[arg(long)]
+    pub out: PathBuf,
+    /// eeprom, openfw, all, or ADDR:LEN (area-1 physical addresses).
+    #[arg(long, default_value = "eeprom", value_parser = DumpRange::parse)]
+    pub range: DumpRange,
 }
 
 #[derive(Args)]
@@ -43,6 +65,24 @@ pub fn run(cmd: Command) -> i32 {
             &a.port,
             a.json,
             &Timing::default(),
+            &mut out,
+            &mut err,
+        ),
+        Command::Info(a) => run_info_with(
+            |p| Ok(Box::new(open_readonly(p)?) as Box<dyn Transport>),
+            &a.port,
+            a.json,
+            &Timing::default(),
+            Duration::from_millis(1500),
+            &mut out,
+            &mut err,
+        ),
+        Command::Dump(a) => run_dump_with(
+            |p| Ok(Box::new(open_readonly(p)?) as Box<dyn Transport>),
+            &a.port,
+            &a.out,
+            a.range,
+            CpsTiming::default(),
             &mut out,
             &mut err,
         ),
@@ -203,6 +243,175 @@ pub fn run_identify_with(
             }
         }
         let _ = writeln!(out, "access: {desc}");
+    }
+    0
+}
+
+fn hex_addr(v: u32) -> String {
+    format!("0x{v:X}")
+}
+
+fn region_name(r: Region) -> String {
+    match r {
+        Region::None => "none".into(),
+        Region::Ours => "ours".into(),
+        Region::Foreign => "foreign".into(),
+        Region::Other(n) => format!("other({n})"),
+    }
+}
+
+#[derive(Serialize)]
+struct SpanJson {
+    addr: String,
+    size: String,
+}
+
+fn span_json(s: Span) -> SpanJson {
+    SpanJson {
+        addr: hex_addr(s.addr),
+        size: hex_addr(s.size),
+    }
+}
+
+#[derive(Serialize)]
+struct StorageJson {
+    region: String,
+    claim_pending: bool,
+    settings: SpanJson,
+    journal: SpanJson,
+    calibration: SpanJson,
+}
+
+#[derive(Serialize)]
+struct InfoJson {
+    board: String,
+    git: String,
+    uid: String,
+    storage: StorageJson,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    flash_id: Option<String>,
+}
+
+/// `info`: identifies first. Stock firmware is reported and exits 0. Open
+/// firmware reached over the debug link adds UID, storage layout and flash ID.
+/// Exit codes: 0 ok, 2 no answer, 3 open or debug link error.
+pub fn run_info_with(
+    open: impl FnOnce(&str) -> Result<Box<dyn Transport>, OpenError>,
+    port: &str,
+    json: bool,
+    timing: &Timing,
+    link_timeout: Duration,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    let mut t = match open(port) {
+        Ok(t) => t,
+        Err(e) => {
+            let _ = writeln!(err, "{e}");
+            return EXIT_OPEN_ERROR;
+        }
+    };
+    let fw = match identify(&mut *t, timing) {
+        Ok(fw) => fw,
+        Err(IdentifyError::NoAnswer) => {
+            let _ = writeln!(err, "{}", IdentifyError::NoAnswer);
+            return EXIT_NO_ANSWER;
+        }
+        Err(e @ IdentifyError::Io(_)) => {
+            let _ = writeln!(err, "{e}");
+            return EXIT_OPEN_ERROR;
+        }
+    };
+    let (version, flash_id) = match fw {
+        Firmware::Stock { model } => {
+            let _ = writeln!(out, "firmware: stock");
+            let _ = writeln!(out, "model:    {model}");
+            let _ = writeln!(
+                err,
+                "info needs the open firmware: no UID or storage layout on stock"
+            );
+            return 0;
+        }
+        Firmware::OpenFw {
+            via: Link::CpsShim, ..
+        } => {
+            let _ = writeln!(
+                err,
+                "the radio answered only through the CPS shim, which has no debug link: no UID or storage layout"
+            );
+            return EXIT_OPEN_ERROR;
+        }
+        Firmware::OpenFw { version, info, .. } => (version, info.map(|i| i.flash_id)),
+    };
+    let mut link = DebugLink::new(&mut *t, link_timeout);
+    let chip = match link.info_chip() {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = writeln!(err, "{e}");
+            return EXIT_OPEN_ERROR;
+        }
+    };
+    let st = match link.storage_info() {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = writeln!(err, "{e}");
+            return EXIT_OPEN_ERROR;
+        }
+    };
+    let uid = format!(
+        "{:08X}-{:08X}-{:08X}",
+        chip.uid[0], chip.uid[1], chip.uid[2]
+    );
+    let flash = flash_id.map(|f| format!("0x{f:04x}"));
+
+    if json {
+        let j = InfoJson {
+            board: version.board.clone(),
+            git: version.git.clone(),
+            uid,
+            storage: StorageJson {
+                region: region_name(st.region),
+                claim_pending: st.claim_pending,
+                settings: span_json(st.settings),
+                journal: span_json(st.journal),
+                calibration: span_json(st.calibration),
+            },
+            flash_id: flash,
+        };
+        let _ = writeln!(
+            out,
+            "{}",
+            serde_json::to_string(&j).expect("serialize info")
+        );
+    } else {
+        let _ = writeln!(out, "board: {}", version.board);
+        let _ = writeln!(out, "git: {}", version.git);
+        let _ = writeln!(out, "uid: {uid}");
+        let _ = writeln!(
+            out,
+            "storage: {}{}",
+            region_name(st.region),
+            if st.claim_pending {
+                " (claim pending)"
+            } else {
+                ""
+            }
+        );
+        for (name, s) in [
+            ("settings", st.settings),
+            ("journal", st.journal),
+            ("calibration", st.calibration),
+        ] {
+            let _ = writeln!(out, "  {name} {}+{}", hex_addr(s.addr), hex_addr(s.size));
+        }
+        match flash {
+            Some(f) => {
+                let _ = writeln!(out, "flash id: {f}");
+            }
+            None => {
+                let _ = writeln!(out, "flash id: unavailable (no R 9 reply)");
+            }
+        }
     }
     0
 }

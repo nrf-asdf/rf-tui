@@ -3,5 +3,6 @@
 pub mod app;
 pub mod cli;
 pub mod compat;
+pub mod dump;
 pub mod sim;
 pub mod ui;

@@ -20,6 +20,7 @@ dm32-sim = { path = "../dm32-sim" }
 ratatui = "0.30.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 toml = "0.8"
 
 [build-dependencies]
