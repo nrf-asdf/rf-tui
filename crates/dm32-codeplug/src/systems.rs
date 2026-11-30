@@ -109,10 +109,11 @@ pub struct System {
     pub name: String,
     pub fields: Option<SysFields>,
     pub entries: Vec<Entry>,
+    /// The header and type block as stored, for a type this crate does not know (sealed: written back as found).
     #[serde(skip)]
-    pub raw_header: Vec<u8>,
+    pub(crate) raw_header: Vec<u8>,
     #[serde(skip)]
-    pub raw_block: Vec<u8>,
+    pub(crate) raw_block: Vec<u8>,
     /// JS `s.secret`. Private: read and set through the accessors; never serialised.
     #[serde(skip)]
     secret: SecretSlot,
@@ -147,6 +148,16 @@ impl System {
     /// JS `s.fallback`.
     pub fn fallback(&self) -> Option<FallbackRef> {
         self.fallback
+    }
+
+    /// The header as stored (a type this crate does not know is written back from it).
+    pub fn raw_header(&self) -> &[u8] {
+        &self.raw_header
+    }
+
+    /// The type's block as stored.
+    pub fn raw_block(&self) -> &[u8] {
+        &self.raw_block
     }
 
     /// Whether the system has a secret (a decoded key, or a secret record kept raw).

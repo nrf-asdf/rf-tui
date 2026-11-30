@@ -53,6 +53,9 @@ pub struct Faults {
 pub struct SimConfig {
     /// The VERSION text after the status byte.
     pub version_text: String,
+    /// Answer debug-link frames. `false` is a radio reached only through the CPS shim: a debug frame is refused
+    /// with `-` like any other unknown first byte, so identify finds no VERSION and falls back to `R 9`.
+    pub debug_link: bool,
     pub uid: [u32; 3],
     /// `true`: the 30-byte INFO_CHIP with the family byte; `false`: the JS fake's 28-byte form.
     pub info_chip_family: bool,
@@ -86,6 +89,7 @@ impl SimConfig {
             // fakecps.js line 39 (git, no git_time/release, features "FM,DMR", codec=present)
             version_text: "proto=1\ngit=0123abcd\nboard=DM-32UV\nfeatures=FM,DMR\ncodec=present\n"
                 .into(),
+            debug_link: true,
             uid: [0x1111_1111; 3],
             info_chip_family: false,
             spi,
@@ -210,7 +214,7 @@ impl SimRadio {
 
     fn answer(&mut self, req: &[u8]) -> Option<Vec<u8>> {
         match req.first() {
-            Some(0xA5) => Some(self.answer_debug(req)),
+            Some(0xA5) if self.cfg.debug_link => Some(self.answer_debug(req)),
             Some(0x52) => Some(self.answer_read(req)),
             // fakecps.js line 102: any other first byte (X, C, P of PSEARCH, ...) is refused with '-'.
             // `X` writes are not modelled: the JS fake is stateful there, the sim just refuses.

@@ -186,7 +186,7 @@ fn check(bytes: &[u8], js_dir: &Path) {
 
     // 0. the settings area's condition (valid / empty / bad / newer), as the web app's decodeArea says
     assert_eq!(
-        serde_json::to_value(cp.kv.state).unwrap(),
+        serde_json::to_value(cp.kv_state()).unwrap(),
         golden["kv_state"],
         "settings area condition differs from decoded.json kv_state"
     );

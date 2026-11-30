@@ -63,13 +63,13 @@ fn key_of(cp: &Codeplug, alg: KeyAlg) -> usize {
     cp.keyring()
         .keys()
         .iter()
-        .position(|k| k.alg == alg)
+        .position(|k| k.alg() == alg)
         .unwrap()
 }
 
 /// Every key of `alg` removed (JS `m.keyring.filter`).
 fn remove_keys(cp: &mut Codeplug, alg: KeyAlg) {
-    while let Some(i) = cp.keyring().keys().iter().position(|k| k.alg == alg) {
+    while let Some(i) = cp.keyring().keys().iter().position(|k| k.alg() == alg) {
         cp.remove_key(i).unwrap();
     }
 }
@@ -124,7 +124,7 @@ fn decoded_shape() {
     assert_eq!((unk.type_id, unk.fields.is_none()), (0x42, true));
     assert_eq!(unk.entries.len(), 1);
     assert_eq!(unk.entries[0].fields, None);
-    assert_eq!(cp.orphan_entries.len(), 2);
+    assert_eq!(cp.orphan_entries().len(), 2);
     assert_eq!(cp.kind_settings.nxdn.unit_id, 4321);
     assert_eq!(cp.kind_settings.m17.src, "ZL0MDS");
 }
@@ -287,7 +287,7 @@ fn apply(cp: &mut Codeplug, op: &Value) {
                 .unwrap()
                 .set_number(to);
         }
-        "clear_orphans" => cp.orphan_entries.clear(),
+        "clear_orphans" => raw::orphan_entries_mut(cp).clear(),
         "renumber" => {
             let (from, to) = (
                 op["number"].as_u64().unwrap() as u16,
@@ -325,8 +325,8 @@ fn apply(cp: &mut Codeplug, op: &Value) {
             let alg = alg_of(op, "alg");
             let i = key_of(cp, alg);
             let to = op.get("to_alg").map_or(alg, |_| alg_of(op, "to_alg"));
+            raw::set_key_alg(&mut raw::tables(cp).keys[i], to);
             cp.edit_key(i, |k| {
-                k.alg = to;
                 k.flags = op["flags"].as_u64().unwrap() as u8;
                 k.set_hex(&key_hex(op, to));
             })
@@ -483,8 +483,8 @@ fn a_none_settings_record_is_deleted_and_an_unchanged_one_kept() {
     cp.kind_settings.ysf.down.clear();
     cp.kind_settings.ysf.up.clear();
     let out = decode(&encode(&cp).unwrap());
-    assert!(dm32_codeplug::kv::get_value(&out.kv.entries, 0x0A06).is_none());
-    assert!(dm32_codeplug::kv::get_value(&out.kv.entries, 0x0A07).is_some());
+    assert!(dm32_codeplug::kv::get_value(&out.kv().entries, 0x0A06).is_none());
+    assert!(dm32_codeplug::kv::get_value(&out.kv().entries, 0x0A07).is_some());
 }
 
 #[test]
@@ -545,7 +545,7 @@ fn only_the_tx_and_needs_key_bits_are_written_from_the_model() {
 /// A key in the encoded settings area (the image's own sector).
 fn area_value(img: &Image, key: u16) -> Option<Vec<u8>> {
     let cp = decode(img);
-    get_value(&cp.kv.entries, key).map(<[u8]>::to_vec)
+    get_value(&cp.kv().entries, key).map(<[u8]>::to_vec)
 }
 
 #[test]

@@ -84,7 +84,7 @@ fn bad_image(dir: &Path) -> PathBuf {
     let mut cp = decode(&Image::from_bytes(MODES));
     // the same algorithm, ID, flags and (fake) key, with no slot yet
     let k = &cp.keyring().keys()[0];
-    let k = dm32_codeplug::keyring::Key::new(k.alg, k.id(), k.flags, k.expose_hex());
+    let k = dm32_codeplug::keyring::Key::new(k.alg(), k.id(), k.flags, k.expose_hex());
     cp.add_key(k).unwrap();
     let img = cp.encode_in_place().expect("encodes");
     file(dir, "bad.bin", img.bytes())

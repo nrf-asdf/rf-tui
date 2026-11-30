@@ -637,7 +637,7 @@ fn show_text(cp: &Codeplug, secrets: &[bool], what: What, out: &mut dyn Write) {
                 .map(|k| {
                     vec![
                         k.slot().map(|s| s.to_string()).unwrap_or_default(),
-                        k.alg.token().to_string(),
+                        k.alg().token().to_string(),
                         k.id().to_string(),
                     ]
                 })
@@ -705,7 +705,7 @@ pub fn run_show_with(
         Ok(x) => x,
         Err(c) => return c,
     };
-    let kv = format!("settings area: {}", kv_condition(cp.kv.state));
+    let kv = format!("settings area: {}", kv_condition(cp.kv_state()));
     if json {
         let mut v = serde_json::to_value(&cp).expect("serialize codeplug");
         if let Some(systems) = v["systems"].as_array_mut() {

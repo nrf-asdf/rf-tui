@@ -286,8 +286,8 @@ fn kv_untouched_byte_identical() {
     // an unknown key and a duplicate key survive an unedited round trip byte for byte
     let img = image_of("kv_dup_unedited");
     let cp = decode(&img);
-    assert_eq!(cp.kv.state, AreaState::Valid);
-    assert_eq!(cp.kv.entries.len(), 4);
+    assert_eq!(cp.kv_state(), AreaState::Valid);
+    assert_eq!(cp.kv().entries.len(), 4);
     assert_eq!(enc(&cp), img);
     run("kv_dup_unedited", |_| {});
 }
@@ -296,7 +296,12 @@ fn kv_untouched_byte_identical() {
 fn kv_written_only_when_an_entry_changed() {
     // JS sets arsServer (key 1) to 5: the area is rewritten deduplicated, header kept
     run("kv_dup_edit", |cp| {
-        let e = cp.kv.entries.iter_mut().find(|(k, _)| *k == 1).unwrap();
+        // the settings area is read-only to the API: the JS case edits `m.general` keys directly (`raw`)
+        let e = dm32_codeplug::raw::kv_mut(cp)
+            .entries
+            .iter_mut()
+            .find(|(k, _)| *k == 1)
+            .unwrap();
         e.1 = vec![5, 0, 0, 0];
     });
 }
@@ -305,11 +310,13 @@ fn kv_written_only_when_an_entry_changed() {
 fn newer_area_is_never_written() {
     let img = image_of("kv_newer_unedited");
     let cp = decode(&img);
-    assert_eq!(cp.kv.state, AreaState::Newer);
+    assert_eq!(cp.kv_state(), AreaState::Newer);
     assert_eq!(enc(&cp), img);
     run("kv_newer_unedited", |_| {});
     run("kv_newer_edit", |cp| {
-        cp.kv.entries.push((1, vec![5, 0, 0, 0]));
+        dm32_codeplug::raw::kv_mut(cp)
+            .entries
+            .push((1, vec![5, 0, 0, 0]));
         cp.edit_channel(1, |c| c.name = "TWO".into()).unwrap();
     });
     let out = enc(&decode(&image_of("kv_newer_edit")));

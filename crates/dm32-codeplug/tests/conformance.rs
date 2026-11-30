@@ -43,7 +43,7 @@ fn decode_matches_js_json() {
 #[test]
 fn corpus_keeps_the_unknown_settings_key() {
     let cp = decode(&corpus());
-    assert_eq!(get_value(&cp.kv.entries, 0x7777), Some(&[1u8, 2, 3][..]));
+    assert_eq!(get_value(&cp.kv().entries, 0x7777), Some(&[1u8, 2, 3][..]));
 }
 
 #[test]

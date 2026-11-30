@@ -269,7 +269,7 @@ fn set_key_id_matches_the_editor() {
             .keyring()
             .keys()
             .iter()
-            .map(|k| (k.alg.token().to_string(), k.id() as u64))
+            .map(|k| (k.alg().token().to_string(), k.id() as u64))
             .collect();
         let want: Vec<(String, u64)> = case["keyring"]
             .as_array()
@@ -319,4 +319,87 @@ fn set_key_id_of_a_key_that_is_not_there() {
             id: 200
         }
     );
+}
+
+/// `unnumber`, then `add_*`, then a removal, then encode. The web app's editor runs `assignNumbers` on the table at
+/// every Add and Duplicate (app.js `addRecord` :262-266, `duplicate` :271-282) and CSV import ends with it
+/// (csv.js :696); the Number column is read-only (views.js :213). So in the web app a record without a number never
+/// outlives the action that made it (bar one past the table's maximum, which stays null), and `add_*` doing what
+/// `addRecord` does (number the whole table, the record without a number first, in model order) is the web app's
+/// result: the numbers it gives do not move when a removal frees a lower one before the encode.
+#[test]
+fn unnumber_then_add_then_remove_numbers_as_the_editors_add_does() {
+    let mut cp = corpus();
+    cp.unnumber(Table::Channels, 2).unwrap();
+    let mut c = Channel::new_js();
+    c.name = "NEW".into();
+    // assignNumbers in model order: the record unnumbered earlier takes 2 back, the new one the next free (17)
+    assert_eq!(cp.add_channel(c.clone()).unwrap(), 17);
+    let two = cp.channel(2).expect("the unnumbered channel took 2 back");
+    assert_eq!(two.channel.name, corpus().channel(2).unwrap().channel.name);
+    // a removal frees 1 before the encode: nothing moves (JS's encode numberAll finds every number valid)
+    cp.remove_channel(1).unwrap();
+    let img = cp.encode_in_place().unwrap();
+    let back = decode(&img);
+    assert!(back.channel(1).is_none());
+    assert_eq!(back.channel(17).unwrap().channel.name, "NEW");
+    // the same image as the editor's own sequence (Add, Delete), which never had a record without a number
+    let mut js = corpus();
+    assert_eq!(js.add_channel(c).unwrap(), 17);
+    js.remove_channel(1).unwrap();
+    assert!(js.encode_in_place().unwrap() == img, "the images differ");
+}
+
+#[test]
+fn the_link_setters_take_only_what_the_model_holds() {
+    let mut cp = decode(&Image::from_bytes(MODES));
+    let tagged = cp
+        .channels()
+        .iter()
+        .find(|e| e.system().is_some())
+        .map(|e| e.channel.number())
+        .unwrap();
+    let held = cp.systems()[0].number();
+    assert_eq!(
+        cp.set_system(tagged, Some(99)).unwrap_err(),
+        EditError::NoRecord {
+            table: Table::Systems,
+            number: 99
+        }
+    );
+    cp.set_system(tagged, Some(held)).unwrap();
+    assert!(!cp.channel(tagged).unwrap().system_dangling());
+    use dm32_codeplug::systems::FallbackRef;
+    // a fallback Number (a number as read) only as the value already there
+    assert!(
+        cp.set_fallback(tagged, Some(FallbackRef::Number(999)))
+            .is_err()
+    );
+    let now = cp.channel(tagged).unwrap().fallback();
+    cp.set_fallback(tagged, now).unwrap();
+    cp.set_fallback(tagged, Some(FallbackRef::Channel(1)))
+        .unwrap();
+    assert!(
+        cp.set_system_fallback(held, Some(FallbackRef::Number(999)))
+            .is_err()
+    );
+}
+
+#[test]
+fn a_key_edit_cannot_change_its_algorithm_nor_a_system_edit_its_raw_records() {
+    let mut cp = decode(&Image::from_bytes(MODES));
+    let alg = cp.keyring().keys()[0].alg();
+    cp.edit_key(0, |k| *k = Key::new(KeyAlg::Arc4, 1, 0, "0102030405"))
+        .unwrap();
+    assert_eq!(cp.keyring().keys()[0].alg(), alg);
+    let n = cp.systems()[0].number();
+    let (h, b) = (
+        cp.systems()[0].raw_header().to_vec(),
+        cp.systems()[0].raw_block().to_vec(),
+    );
+    let other = dm32_codeplug::systems::System::new(3, "Other").unwrap();
+    cp.edit_system(n, |s| *s = other.clone()).unwrap();
+    let s = &cp.systems()[0];
+    assert!(s.raw_header() == h.as_slice() && s.raw_block() == b.as_slice());
+    assert_eq!((s.number(), s.name.as_str()), (n, "Other"));
 }

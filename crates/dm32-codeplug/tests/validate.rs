@@ -357,15 +357,16 @@ fn build(case: &Value) -> (Codeplug, Extras) {
                 cp.set_params(n, serde_json::from_value::<Params>(v).unwrap())
                     .unwrap();
             }
-            "chsys" => cp
-                .set_system(
-                    a[0].as_u64().unwrap() as u16,
-                    a[1].as_u64().map(|n| n as u8),
-                )
-                .unwrap(),
-            "chfb" => cp
-                .set_fallback(a[0].as_u64().unwrap() as u16, fallback(&a[1]))
-                .unwrap(),
+            // the JS cases link numbers no system or channel holds too (validate's dangling cases): `raw`
+            "chsys" => raw::set_system(
+                &mut cp,
+                a[0].as_u64().unwrap() as u16,
+                a[1].as_u64().map(|n| n as u8),
+            )
+            .unwrap(),
+            "chfb" => {
+                raw::set_fallback(&mut cp, a[0].as_u64().unwrap() as u16, fallback(&a[1])).unwrap()
+            }
             "sysfb" => {
                 let n = a[0].as_u64().unwrap() as u8;
                 let s = raw::tables(&mut cp)

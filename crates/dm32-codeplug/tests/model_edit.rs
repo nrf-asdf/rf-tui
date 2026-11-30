@@ -405,7 +405,9 @@ fn a_dangling_reference_is_never_aliased_by_renumber() {
     // rich: channel 4's tag names system 2 (none stored); a stale contact reference would be the same
     let mut cp = decode(&image_of("standin_unedited"));
     // channel 4 (NOSYS) has no system; give channel 1 a dangling system number instead
-    cp.set_system(1, Some(9)).unwrap();
+    // only `decode` makes a dangling link (set_system refuses one): `raw`, tests only
+    assert!(cp.set_system(1, Some(9)).is_err());
+    dm32_codeplug::raw::set_system(&mut cp, 1, Some(9)).unwrap();
     assert_eq!(
         cp.renumber(Table::Systems, 1, 9),
         Err(EditError::Dangling {
@@ -414,7 +416,8 @@ fn a_dangling_reference_is_never_aliased_by_renumber() {
         })
     );
     // a fallback to a number no channel holds is a dangling reference too
-    cp.set_fallback(1, Some(FallbackRef::Number(40))).unwrap();
+    assert!(cp.set_fallback(1, Some(FallbackRef::Number(40))).is_err());
+    dm32_codeplug::raw::set_fallback(&mut cp, 1, Some(FallbackRef::Number(40))).unwrap();
     assert_eq!(
         cp.renumber(Table::Channels, 2, 40),
         Err(EditError::Dangling {
@@ -831,7 +834,7 @@ fn a_tag_follows_its_channel_and_a_stale_tag_is_kept() {
     cp.renumber(Table::Channels, 4, 14).unwrap();
     let back = decode(&encode(&cp).unwrap());
     assert_eq!(ch(&back, 14).kind(), Some(Kind::P25T));
-    assert!(back.kv.entries.iter().all(|(k, _)| *k != 0x0403));
+    assert!(back.kv().entries.iter().all(|(k, _)| *k != 0x0403));
     // a tag whose check is the image's name at its number goes; any other (stale) tag stays
     run("stale_tags", |cp| {
         let n = cp.channels()[1].channel.number();
@@ -842,7 +845,7 @@ fn a_tag_follows_its_channel_and_a_stale_tag_is_kept() {
     cp.edit_channel(n, |c| c.name = "NEWNAME".into()).unwrap();
     let out = decode(&encode(&cp).unwrap());
     let tag1 = out
-        .kv
+        .kv()
         .entries
         .iter()
         .find(|(k, _)| *k == 0x0400)
@@ -851,5 +854,5 @@ fn a_tag_follows_its_channel_and_a_stale_tag_is_kept() {
         tag1.as_deref().and_then(parse_tag).is_some(),
         "the stale tag at 1 is kept"
     );
-    assert!(out.kv.entries.iter().all(|(k, _)| *k != 0x0401));
+    assert!(out.kv().entries.iter().all(|(k, _)| *k != 0x0401));
 }

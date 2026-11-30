@@ -144,7 +144,8 @@ pub struct Key {
     /// [`Key::with_slot`] and `Codeplug::set_key_slot` refuse a slot past the family, and the keyring refuses one
     /// another key holds.
     pub(crate) slot: Option<u16>,
-    pub alg: KeyAlg,
+    /// Sealed: fixed when the key is made ([`Key::new`]); the editor offers no algorithm change on a key.
+    pub(crate) alg: KeyAlg,
     /// Sealed: channels name a key by its ID, so it changes only through `Codeplug::set_key_id`, which moves them.
     pub(crate) id: u16,
     pub flags: u8,
@@ -176,6 +177,11 @@ impl Key {
     /// The record's slot; `None` for a key not yet written.
     pub fn slot(&self) -> Option<u16> {
         self.slot
+    }
+
+    /// The key's algorithm.
+    pub fn alg(&self) -> KeyAlg {
+        self.alg
     }
 
     /// The key's ID (what a channel names it by).

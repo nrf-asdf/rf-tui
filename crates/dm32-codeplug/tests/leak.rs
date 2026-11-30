@@ -204,10 +204,10 @@ fn outputs(cp: &Codeplug) -> Vec<(String, Vec<u8>)> {
             "debug image pretty".into(),
             format!("{:#?}", cp.base()).into_bytes(),
         ),
-        ("debug area".into(), format!("{:?}", cp.kv).into_bytes()),
+        ("debug area".into(), format!("{:?}", cp.kv()).into_bytes()),
         (
             "debug area pretty".into(),
-            format!("{:#?}", cp.kv).into_bytes(),
+            format!("{:#?}", cp.kv()).into_bytes(),
         ),
         (
             "debug keyring".into(),

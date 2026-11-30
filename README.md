@@ -32,11 +32,13 @@ identification and read requests, and every port is opened read-only, so these c
 | code | meaning |
 |------|---------|
 | 0 | ok (`validate`: no errors; warnings do not count) |
-| 2 | the radio gave no answer (also clap usage errors, such as bad flags) |
+| 2 | `identify` and `info`: the radio gave no answer (also clap usage errors, such as bad flags) |
 | 3 | the port could not be opened, or an I/O, debug-link or dump error occurred; `validate` and `import-csv`: the codeplug has error-level problems; a refusal to overwrite |
 | 4 | `import-csv` only: validation passed but a safety check or the encoder refused the codeplug: an integrity problem (a reference to a record that is not there, two records with one number, a key slot out of range or shared), a redacted model, settings area full, or fields of another type |
 
-`dump` only ever exits 0 or 3; `codeplug` exits 0, 3 or (`import-csv`) 4. The same table is in
+`dump` only ever exits 0 or 3; `codeplug` exits 0, 3 or (`import-csv`) 4: a radio that does not answer is a
+failed read there (3), and `validate --port`, which identifies the radio first, exits 3 on no answer too, as `read`
+does. The same table is in
 `rf-tui codeplug --help`.
 
 ### `info`
@@ -116,7 +118,9 @@ Codeplug access (exit codes: see the table above).
   editor, `--file` validates with no radio connected, while `--port` is a connected radio: its
   VERSION features (read-only identify, before the read) say which channel modes it runs, and a
   channel of a mode it lacks warns `mode_not_in_radio`. A radio that answers only through the CPS
-  shim reports no features, so every channel of a mode warns.
+  shim reports no features, so every channel of a mode warns. A radio on the stock firmware exits 3
+  at identify (`the radio runs the stock firmware: the codeplug cannot be read here`), as does a radio
+  that gives no answer; nothing is read.
 - `codeplug import-csv --file IMG --csv DIR|FILE... --out NEW.bin` imports CSV files as the web
   app's Import does, then writes a new image. `--csv` takes a directory (its `*.csv`) or
   individual files, matched to tables by their columns; files that match none are listed and
@@ -174,7 +178,9 @@ its DMR ID database, this is cut at 0x120000, which holds every table shown here
 64 KiB is an EEPROM dump, padded with `0xFF` and reported with a warning that banks 1-7,
 contacts and RX lists are missing; any other length is an error. Every file, and every image read
 with `--port`, is also checked for open-firmware codeplug records; if there are none (an empty
-codeplug, or stock firmware) a warning says so, and the command carries on.
+codeplug, or stock firmware) a warning says so, and the command carries on. The exception is
+`validate --port`, which identifies the radio before reading: on stock firmware it exits 3 there
+and reads nothing.
 
 ### Read-only vs read & write
 

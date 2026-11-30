@@ -244,10 +244,13 @@ impl ChannelEntry {
 /// `dtmf_contacts`, `aprs`, `systems`, `keyring`), every record's number and every reference field are **private**:
 /// read them through the accessors ([`Codeplug::channels`], [`crate::records::Channel::number`], ...) and change them
 /// only through the safe API: `add_*`, `remove_*`, `edit_*` (which cannot move a number or a reference), `renumber`,
-/// `unnumber`, `assign_numbers`, the reference setters (`set_contact`, `set_rx_list`, `set_aprs`, `set_members`,
-/// `set_zone_channels`, `set_system`, `set_fallback`, `set_system_fallback`, which check their targets) and the
-/// keyring's (`add_key`, `set_key_slot`, `set_key_id`). The integrity pass ([`crate::integrity`], run by
-/// `encode_checked`) stays as a backstop.
+/// `unnumber`, `assign_numbers`, the reference setters and the keyring's (`add_key`, `set_key_slot`, `set_key_id`).
+/// The reference setters (`set_contact`, `set_rx_list`, `set_aprs`, `set_members`, `set_zone_channels`,
+/// `set_system`, `set_fallback`, `set_system_fallback`) take only a record the model holds: none of them can make a
+/// dangling reference (a number as read, which only `decode` makes) or a fallback `Number` other than the one already
+/// there. The settings area as stored (`kv`), the orphan entries and a system's raw records are read-only
+/// ([`Codeplug::kv`], [`Codeplug::kv_state`], [`Codeplug::orphan_entries`]). The integrity pass
+/// ([`crate::integrity`], run by `encode_checked`) stays as a backstop.
 ///
 /// A direct write does not compile:
 ///
@@ -261,6 +264,42 @@ impl ChannelEntry {
 /// # use dm32_codeplug::records::Channel;
 /// let mut ch = Channel::new_js();
 /// ch.number = 5;
+/// ```
+///
+/// ```compile_fail,E0616
+/// # use dm32_codeplug::keyring::{Key, KeyAlg};
+/// let mut k = Key::new(KeyAlg::Dmr128, 1, 0, "");
+/// k.slot = Some(0x400);
+/// ```
+///
+/// ```compile_fail,E0616
+/// # use dm32_codeplug::records::Zone;
+/// let mut z = Zone::new("Z");
+/// z.channels.push(1);
+/// ```
+///
+/// ```compile_fail,E0616
+/// # use dm32_codeplug::records::RxList;
+/// let mut l = RxList::new("L");
+/// l.members.push(999);
+/// ```
+///
+/// ```compile_fail,E0616
+/// # use dm32_codeplug::systems::{FallbackRef, System};
+/// let mut s = System::new(1, "T3").unwrap();
+/// s.fallback = Some(FallbackRef::Channel(999));
+/// ```
+///
+/// ```compile_fail,E0616
+/// # use dm32_codeplug::{image::Image, model::decode};
+/// let mut cp = decode(&Image::blank());
+/// cp.kv.entries.push((0x1900, vec![0xFF; 37]));
+/// ```
+///
+/// ```compile_fail,E0616
+/// # use dm32_codeplug::{image::Image, model::decode};
+/// let mut cp = decode(&Image::blank());
+/// cp.orphan_entries.clear();
 /// ```
 ///
 /// while the safe API does:
@@ -286,8 +325,8 @@ pub struct Codeplug {
     /// Trunking systems by number, with their entries (channelmodes.js `m.systems`).
     pub(crate) systems: Vec<System>,
     /// Entry records no system owns, kept as stored (JS `m.orphanEntries`); one whose system
-    /// byte names a system the model has is dropped on encode.
-    pub orphan_entries: Vec<Vec<u8>>,
+    /// byte names a system the model has is dropped on encode. Read-only: [`Codeplug::orphan_entries`].
+    pub(crate) orphan_entries: Vec<Vec<u8>>,
     /// The kinds' radio-wide settings records (JS `m.modeSettings`).
     pub kind_settings: KindSettings,
     /// The radio's own keyring (JS `m.keyring`); the keys' bytes are private to `Key` and never serialised.
@@ -296,9 +335,10 @@ pub struct Codeplug {
     /// are edited here (by `remove_*` and `renumber`); not serialised.
     #[serde(skip)]
     vfo: [Option<Channel>; 2],
-    /// The settings area as stored, carried untouched unless an entry changes.
+    /// The settings area as stored, carried untouched unless an entry changes. Read-only ([`Codeplug::kv`]): its
+    /// entries go to the radio and its state says whether it may be written at all.
     #[serde(skip)]
-    pub kv: KvArea,
+    pub(crate) kv: KvArea,
     #[serde(skip)]
     pub(crate) base: Image,
     /// Set only by [`crate::keyring::redacted`]: a model with its secrets taken out. It cannot be encoded.
@@ -315,6 +355,21 @@ impl Codeplug {
     /// The VFO records (JS `m.vfo`).
     pub fn vfo(&self) -> &[Option<Channel>; 2] {
         &self.vfo
+    }
+
+    /// The settings area as stored (read-only).
+    pub fn kv(&self) -> &KvArea {
+        &self.kv
+    }
+
+    /// The settings area's condition as stored.
+    pub fn kv_state(&self) -> AreaState {
+        self.kv.state
+    }
+
+    /// The entry records no system owns, as stored (JS `m.orphanEntries`).
+    pub fn orphan_entries(&self) -> &[Vec<u8>] {
+        &self.orphan_entries
     }
 
     /// The channels, in model order.
@@ -1509,9 +1564,27 @@ impl Codeplug {
         Ok(())
     }
 
-    /// Link channel `n` (of a kind) to system number `system` (JS `c.system`; a number no system
-    /// holds is kept as one). The record follows the system's control channel, as `syncModes` would.
+    /// Link channel `n` (of a kind) to system `system` (JS `c.system`), which must be a system of the model, or
+    /// unlink it (`None`). The record follows the system's control channel, as `syncModes` would. A number no system
+    /// holds is refused (`NoRecord`): the editor links a system object, and only `decode` makes a number as read.
     pub fn set_system(&mut self, n: u16, system: Option<u8>) -> Result<(), EditError> {
+        if let Some(s) = system
+            && !self.has(Table::Systems, s.into())
+        {
+            return Err(EditError::NoRecord {
+                table: Table::Systems,
+                number: s.into(),
+            });
+        }
+        self.set_system_unchecked(n, system)
+    }
+
+    /// `set_system` without the check: a number no system holds becomes a dangling link (for `raw`, tests only).
+    pub(crate) fn set_system_unchecked(
+        &mut self,
+        n: u16,
+        system: Option<u8>,
+    ) -> Result<(), EditError> {
         let held = system.is_some_and(|s| self.systems.iter().any(|x| x.number == s));
         let t = self.tag_mut(n)?;
         t.system = system;
@@ -1522,9 +1595,20 @@ impl Codeplug {
     }
 
     /// Set channel `n`'s (of a kind) fallback (JS `c.fallback`): a `Channel` must be a channel of the model; a
-    /// `Number` (a number as read) never follows one.
+    /// `Number` (a number as read, which only `decode` makes) only as the value it already has.
     pub fn set_fallback(&mut self, n: u16, fb: Option<FallbackRef>) -> Result<(), EditError> {
-        self.check_fallback(fb)?;
+        let now = self.tag_mut(n)?.fallback;
+        self.check_fallback(fb, now)?;
+        self.tag_mut(n)?.fallback = fb;
+        Ok(())
+    }
+
+    /// `set_fallback` without the check (for `raw`, tests only).
+    pub(crate) fn set_fallback_unchecked(
+        &mut self,
+        n: u16,
+        fb: Option<FallbackRef>,
+    ) -> Result<(), EditError> {
         self.tag_mut(n)?.fallback = fb;
         Ok(())
     }
@@ -2111,22 +2195,27 @@ impl Sealed for AprsConfig {
 }
 
 impl Sealed for System {
-    type Saved = (u8, Option<FallbackRef>);
+    type Saved = (u8, Option<FallbackRef>, Vec<u8>, Vec<u8>);
     fn save(&self) -> Self::Saved {
-        (self.number, self.fallback)
+        (
+            self.number,
+            self.fallback,
+            self.raw_header.clone(),
+            self.raw_block.clone(),
+        )
     }
     fn restore(&mut self, s: Self::Saved) {
-        (self.number, self.fallback) = s;
+        (self.number, self.fallback, self.raw_header, self.raw_block) = s;
     }
 }
 
 impl Sealed for Key {
-    type Saved = (Option<u16>, u16);
+    type Saved = (Option<u16>, u16, KeyAlg);
     fn save(&self) -> Self::Saved {
-        (self.slot, self.id)
+        (self.slot, self.id, self.alg)
     }
     fn restore(&mut self, s: Self::Saved) {
-        (self.slot, self.id) = s;
+        (self.slot, self.id, self.alg) = s;
     }
 }
 
@@ -2168,7 +2257,12 @@ impl Codeplug {
         }
     }
 
-    fn check_fallback(&self, fb: Option<FallbackRef>) -> Result<(), EditError> {
+    /// A fallback the model may take: a channel it holds, none, or the `Number` (as read) it holds `now`.
+    fn check_fallback(
+        &self,
+        fb: Option<FallbackRef>,
+        now: Option<FallbackRef>,
+    ) -> Result<(), EditError> {
         match fb {
             Some(FallbackRef::Channel(c)) if c == 0 || !self.has(Table::Channels, c) => {
                 Err(EditError::NoRecord {
@@ -2176,6 +2270,10 @@ impl Codeplug {
                     number: c,
                 })
             }
+            Some(FallbackRef::Number(c)) if fb != now => Err(EditError::NoRecord {
+                table: Table::Channels,
+                number: c,
+            }),
             _ => Ok(()),
         }
     }
@@ -2244,7 +2342,7 @@ impl Codeplug {
 
     /// Add a trunking system; its fallback, if a channel, must be one of the model. Returns its number.
     pub fn add_system(&mut self, mut s: System) -> Result<u16, EditError> {
-        self.check_fallback(s.fallback)?;
+        self.check_fallback(s.fallback, None)?;
         s.number = 0;
         self.number_new(Table::Systems, |cp| cp.systems.push(s))
     }
@@ -2460,10 +2558,10 @@ impl Codeplug {
     }
 
     /// System `n`'s fallback (JS `s.fallback`): a `Channel` must be a channel of the model; a `Number` (a number as
-    /// read) never follows one.
+    /// read, which only `decode` makes) only as the value it already has.
     pub fn set_system_fallback(&mut self, n: u8, fb: Option<FallbackRef>) -> Result<(), EditError> {
         let i = self.index_of(Table::Systems, n.into())?;
-        self.check_fallback(fb)?;
+        self.check_fallback(fb, self.systems[i].fallback)?;
         self.systems[i].fallback = fb;
         Ok(())
     }
@@ -2525,7 +2623,8 @@ impl Codeplug {
         Ok(())
     }
 
-    /// Edit the key at `index`: its algorithm, flags and key (its slot and ID are sealed; see
+    /// Edit the key at `index`: its flags and key. Its algorithm is fixed when it is added (the editor's keyring row
+    /// has no algorithm field: modesview.js `keyringPart`), and its slot and ID are sealed (see
     /// [`Codeplug::set_key_slot`] and [`Codeplug::set_key_id`]).
     pub fn edit_key<R>(
         &mut self,

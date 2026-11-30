@@ -6,8 +6,9 @@
 //! validate cases, its encode of a directly edited array) and the tests of the integrity pass (the backstop for
 //! exactly such states) need to make them. This module is how; the crate's own dev-dependency on itself turns it on
 //! for its tests, and no other build has it.
-use crate::keyring::Key;
-use crate::model::{ChannelEntry, Codeplug};
+use crate::keyring::{Key, KeyAlg};
+use crate::kv::KvArea;
+use crate::model::{ChannelEntry, Codeplug, EditError};
 use crate::records::{AprsConfig, Channel, Contact, Dangling, DtmfContact, RxList, Zone};
 use crate::systems::{FallbackRef, System};
 
@@ -140,4 +141,29 @@ pub fn set_key_slot(k: &mut Key, slot: Option<u16>) {
 /// A key's ID, as is.
 pub fn set_key_id(k: &mut Key, id: u16) {
     k.id = id;
+}
+
+/// A key's algorithm, as is (the editor never changes it on a key; JS goldens set it on the object).
+pub fn set_key_alg(k: &mut Key, alg: KeyAlg) {
+    k.alg = alg;
+}
+
+/// Channel `n`'s system link without the check: a number no system holds becomes a dangling link.
+pub fn set_system(cp: &mut Codeplug, n: u16, system: Option<u8>) -> Result<(), EditError> {
+    cp.set_system_unchecked(n, system)
+}
+
+/// Channel `n`'s fallback without the check (a `Number` the channel did not have, a channel that is not there).
+pub fn set_fallback(cp: &mut Codeplug, n: u16, fb: Option<FallbackRef>) -> Result<(), EditError> {
+    cp.set_fallback_unchecked(n, fb)
+}
+
+/// The settings area as stored, writable.
+pub fn kv_mut(cp: &mut Codeplug) -> &mut KvArea {
+    &mut cp.kv
+}
+
+/// The orphan entries, writable.
+pub fn orphan_entries_mut(cp: &mut Codeplug) -> &mut Vec<Vec<u8>> {
+    &mut cp.orphan_entries
 }

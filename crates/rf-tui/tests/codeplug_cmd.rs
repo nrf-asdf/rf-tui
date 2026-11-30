@@ -275,14 +275,17 @@ fn show_reports_rfkv_conditions() {
     let mut img = CORPUS.to_vec();
     let hdr = img[0xE005] as usize;
     img[0xE000 + hdr] ^= 0xFF;
-    assert_eq!(decode(&Image::from_bytes(&img)).kv.state, AreaState::Bad);
+    assert_eq!(decode(&Image::from_bytes(&img)).kv_state(), AreaState::Bad);
     assert!(
         general(&img, "kvbad").contains("settings area: bad (not a valid RFKV area; not decoded)")
     );
     // Our magic with a later version.
     let mut img = CORPUS.to_vec();
     img[0xE004] = 2;
-    assert_eq!(decode(&Image::from_bytes(&img)).kv.state, AreaState::Newer);
+    assert_eq!(
+        decode(&Image::from_bytes(&img)).kv_state(),
+        AreaState::Newer
+    );
     assert!(general(&img, "kvnewer").contains("settings area: newer (not decoded)"));
 }
 
@@ -673,4 +676,52 @@ fn validate_port_checks_the_modes_against_the_radios_features() {
     let p = corpus_file("valfile", MODES);
     let (_, out, _) = validate(Source::File(p));
     assert_eq!(codes(&out, "mode_not_in_radio"), 0, "{out}");
+}
+
+#[test]
+fn validate_port_through_the_cps_shim_has_no_features() {
+    // no debug link: identify falls back to `R 9`, the probe has no features (JS `probe?.features ?? ""`), so every
+    // channel of a kind warns, as the web app's editor does on such a connection
+    let mut cfg = SimConfig::firmware_dm32().with_codeplug(MODES);
+    cfg.debug_link = false;
+    let src = Source::Port {
+        open: Box::new(move |_| Ok(Box::new(SimRadio::new(cfg)) as Box<dyn Transport>)),
+        port: "fake".into(),
+        timing: CpsTiming::fast(),
+    };
+    let (_, out, err) = validate(src);
+    let tagged = decode(&Image::from_bytes(MODES))
+        .channels()
+        .iter()
+        .filter(|e| e.kind().is_some())
+        .count();
+    assert_eq!(codes(&out, "mode_not_in_radio"), tagged, "{out}\n{err}");
+}
+
+#[test]
+fn validate_port_on_stock_firmware_or_a_silent_radio_exits_3_reading_nothing() {
+    use dm32_proto::stock::PSEARCH;
+    use dm32_proto::testutil::ScriptedTransport;
+    let run = |t: ScriptedTransport| {
+        let src = Source::Port {
+            open: Box::new(move |_| Ok(Box::new(t) as Box<dyn Transport>)),
+            port: "fake".into(),
+            timing: CpsTiming::fast(),
+        };
+        validate(src)
+    };
+    // stock firmware: identify answers PSEARCH only; no CPS read follows
+    let mut t = ScriptedTransport::new();
+    t.on(PSEARCH, &[0x06, b'D', b'P', b'5', b'7', b'0', b'U', b'V']);
+    let (code, out, err) = run(t);
+    assert_eq!(code, 3, "{out}\n{err}");
+    assert!(err.contains("stock firmware"), "{err}");
+    assert!(out.is_empty() && !err.contains("read: "), "{out}\n{err}");
+    // no answer at all: exit 3, as `codeplug read` exits on a radio that does not answer
+    let mut t = ScriptedTransport::new();
+    t.silent();
+    let (code, out, err) = run(t);
+    assert_eq!(code, 3, "{out}\n{err}");
+    assert!(err.contains("no answer"), "{err}");
+    assert!(out.is_empty(), "{out}");
 }

@@ -83,7 +83,7 @@ fn keys_of(img: &Image) -> Vec<u16> {
 }
 
 fn ring_key(cp: &Codeplug, alg: KeyAlg) -> &Key {
-    cp.keyring().keys().iter().find(|k| k.alg == alg).unwrap()
+    cp.keyring().keys().iter().find(|k| k.alg() == alg).unwrap()
 }
 
 /// A key record as the radio stores it.
@@ -184,7 +184,7 @@ fn decode_reads_every_algorithm_and_leaves_what_it_cannot_decode_alone() {
     assert_eq!(cp.keyring().keys().len(), want.len());
     for (k, (slot, alg, id, flags, key)) in cp.keyring().keys().iter().zip(want) {
         assert_eq!(
-            (k.slot(), k.alg, k.id(), k.flags),
+            (k.slot(), k.alg(), k.id(), k.flags),
             (Some(slot), alg, id, flags),
             "key at slot {slot}"
         );
@@ -199,7 +199,7 @@ fn decode_reads_every_algorithm_and_leaves_what_it_cannot_decode_alone() {
             .all(|k| !matches!(k.slot(), Some(7..=9)))
     );
     for slot in [7u16, 8, 9] {
-        assert!(get_value(&cp.kv.entries, KEY_BASE + slot).is_some());
+        assert!(get_value(&cp.kv().entries, KEY_BASE + slot).is_some());
     }
 }
 
@@ -355,17 +355,15 @@ fn trailing_bytes_are_kept_while_the_algorithm_is_the_same() {
     // another algorithm drops them
     let mut cp = decode(&img);
     let i = ring_index(&cp, KeyAlg::Nxdn);
-    cp.edit_key(i, |k| k.alg = KeyAlg::Dmr).unwrap();
+    // the editor never changes a key's algorithm (edit_key restores it): a direct write, `raw` (tests only)
+    raw::set_key_alg(&mut raw::tables(&mut cp).keys[i], KeyAlg::Dmr);
     let v = value_at(&encode(&cp).unwrap(), KEY_BASE + 3).unwrap();
     assert!(v.len() == 37, "the algorithm changed: no trailing bytes");
     // a record shorter than the new one has nothing to keep
     let img = image_with(vec![(KEY_BASE, record(0x21, 1, 0, &[1; 5]))]);
     let mut cp = decode(&img);
-    cp.edit_key(0, |k| {
-        k.alg = KeyAlg::P25;
-        k.set_hex(P25);
-    })
-    .unwrap();
+    raw::set_key_alg(&mut raw::tables(&mut cp).keys[0], KeyAlg::P25);
+    cp.edit_key(0, |k| k.set_hex(P25)).unwrap();
     assert!(value_at(&encode(&cp).unwrap(), KEY_BASE).unwrap().len() == 37);
 }
 
@@ -395,7 +393,7 @@ fn ring_index(cp: &Codeplug, alg: KeyAlg) -> usize {
     cp.keyring()
         .keys()
         .iter()
-        .position(|k| k.alg == alg)
+        .position(|k| k.alg() == alg)
         .unwrap()
 }
 
@@ -681,8 +679,8 @@ fn the_redacted_model_has_no_secret_and_refuses_to_encode() {
     assert_eq!(r.keyring().keys().len(), cp.keyring().keys().len());
     for (a, b) in r.keyring().keys().iter().zip(cp.keyring().keys()) {
         assert_eq!(
-            (a.slot(), a.alg, a.id(), a.flags),
-            (b.slot(), b.alg, b.id(), b.flags)
+            (a.slot(), a.alg(), a.id(), a.flags),
+            (b.slot(), b.alg(), b.id(), b.flags)
         );
         assert!(!a.is_valid() && a.expose_hex().is_empty());
     }
@@ -724,10 +722,10 @@ fn the_redacted_model_carries_no_secret_in_its_base_or_settings_area() {
     let r = redacted(&decode(&corpus()));
     let base = r.base();
     assert!(base == &without_secrets(&corpus()));
-    for k in r.kv.entries.iter().map(|(k, _)| *k) {
+    for k in r.kv().entries.iter().map(|(k, _)| *k) {
         assert!(!(0x0300..0x0400).contains(&k) && !(0x1900..0x1D00).contains(&k));
     }
-    assert!(r.kv.state == AreaState::Valid);
+    assert!(r.kv_state() == AreaState::Valid);
     // a model the radio never had a keyring in
     let blank = redacted(&decode(&Image::blank()));
     assert!(*blank.keyring() == Keyring::default());

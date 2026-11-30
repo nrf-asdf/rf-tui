@@ -494,7 +494,8 @@ fn a_dangling_system_link_stays_a_number_when_a_system_takes_it() {
         .channel
         .number();
     assert!(!cp.systems().iter().any(|s| s.number() == 4));
-    cp.set_system(n, Some(4)).unwrap();
+    // a link to a number no system holds is what `decode` makes of one; the API refuses it (`raw`, tests only)
+    raw::set_system(&mut cp, n, Some(4)).unwrap();
     let missing = |cp: &Codeplug| {
         validate(cp, &ValidateOpts::dm32_default())
             .iter()
