@@ -341,15 +341,28 @@ pub fn stream_hazard(frame: &[u8]) -> Option<(usize, &'static str)> {
 }
 
 /// No `X 2` framing of the run at image address `run` keeps every frame clear of a hazard: a frame has to start at
-/// image address `addr`, and that address's own bytes (or the run's) form one.
+/// image address `addr` (the run starts there, or a hazard pair in the data forces a split there), and that address's
+/// own bytes form one ([`frame_start_ok`] is false).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error(
-    "the run at 0x{run:05X} cannot be sent: an X 2 frame would have to start at 0x{addr:05X}, and its header would hold \
-     a byte pair the radio could read as a write or reboot command"
+    "this edit can't be sent safely over the CPS shim at 0x{addr:05X} (in the run at 0x{run:05X}): a write frame would \
+     have to start at that address, and its address bytes could be read by the radio as a write or reboot command. \
+     Change the value, or report it"
 )]
 pub struct HazardError {
     pub run: u32,
     pub addr: u32,
+}
+
+/// Whether an `X 2` frame may start at image address `image_addr`: its address bytes (`02 a3 a2 a1 a0` in the
+/// header) hold no hazard pair. Every other header pair can be avoided by the choice of length, so this is exactly
+/// the set of addresses a frame can start at: false for low 16 bits `5801`, `5802`, `5803` and `4306`. For the
+/// planner, which can extend a run that would start at such an address back over unchanged bytes.
+pub fn frame_start_ok(image_addr: u32) -> bool {
+    u32::try_from(u64::from(image_addr) + u64::from(DM32_FLASH_BASE)).is_ok_and(|p| {
+        let a = p.to_be_bytes();
+        !is_hazard(0x02, a[0]) && (0..3).all(|k| !is_hazard(a[k], a[k + 1]))
+    })
 }
 
 /// The `X 2` frames that write `data` at image address `image_addr`: at most [`X_MERGE_MAX`] bytes each, together
@@ -364,8 +377,12 @@ pub struct HazardError {
 /// lone `58` or `43` is preferred: such a byte, held after a cut, is handled as `X 0` (drops the pending sector, fails
 /// safe) or `C 0` (arms nothing we send, as no frame holds `43 06`).
 ///
+/// The run must lie in one 4 KB sector (the planner's contract, which [`preflight`] checks): every frame goes into
+/// the one pending sector.
+///
 /// The only failure is a frame that must start at an address whose low 16 bits are `5801`, `5802`, `5803` or
-/// `4306` (the run starts there, or a hazard pair in the data forces a split there).
+/// `4306` (the run starts there, or a hazard pair in the data forces a split there). Stage 4 refuses such a plan at
+/// [`preflight`], before anything is sent.
 pub fn merge_frames(image_addr: u32, data: &[u8]) -> Result<Vec<Vec<u8>>, HazardError> {
     let n = data.len();
     let phys = |i: usize| -> Option<u32> {
@@ -399,9 +416,8 @@ pub fn merge_frames(image_addr: u32, data: &[u8]) -> Result<Vec<Vec<u8>>, Hazard
     // the header and its junction with the first data byte: `58 02 a3 a2 a1 a0 l1 l0 d0`. The address pairs depend
     // on the start only; the rest on the length too.
     let addr_ok = |i: usize| -> Option<[u8; 4]> {
-        let a = phys(i)?.to_be_bytes();
-        let clean = !is_hazard(0x02, a[0]) && (0..3).all(|k| !is_hazard(a[k], a[k + 1]));
-        clean.then_some(a)
+        let a = phys(i)?;
+        frame_start_ok(image_addr + i as u32).then(|| a.to_be_bytes())
     };
     let len_ok = |a: [u8; 4], i: usize, len: usize| -> bool {
         let l = (len as u16).to_be_bytes();
@@ -464,11 +480,29 @@ pub fn merge_frames(image_addr: u32, data: &[u8]) -> Result<Vec<Vec<u8>>, Hazard
     Ok(frames)
 }
 
-/// Every run of a plan can be framed ([`merge_frames`]): checked before the backup and the confirmation, so a plan
-/// the writer could not send whole is refused with nothing sent. `runs` are `(image address, bytes)`.
-pub fn preflight(runs: &[(u32, &[u8])]) -> Result<(), HazardError> {
-    runs.iter()
-        .try_for_each(|&(a, d)| merge_frames(a, d).map(drop))
+/// Why [`preflight`] refused a plan.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PreflightError {
+    #[error(
+        "the run at 0x{addr:05X} ({len} bytes) crosses a 4 KB sector; a planner bug, nothing was sent"
+    )]
+    CrossesSector { addr: u32, len: usize },
+    #[error(transparent)]
+    Hazard(#[from] HazardError),
+}
+
+/// Every run of a plan lies in one 4 KB sector and can be framed ([`merge_frames`]): checked before the backup and
+/// the confirmation, so a plan the writer could not send whole is refused with nothing sent. `runs` are
+/// `(image address, bytes)`.
+pub fn preflight(runs: &[(u32, &[u8])]) -> Result<(), PreflightError> {
+    for &(addr, d) in runs {
+        let last = u64::from(addr) + (d.len() as u64).max(1) - 1;
+        if u64::from(addr) / 4096 != last / 4096 {
+            return Err(PreflightError::CrossesSector { addr, len: d.len() });
+        }
+        merge_frames(addr, d)?;
+    }
+    Ok(())
 }
 
 /// An `X 2` frame's physical address and data, if `frame` is exactly one well-formed `X 2`.

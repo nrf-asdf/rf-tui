@@ -3,7 +3,8 @@
 
 use dm32_codeplug::fields::{bcd_id_encode, freq_encode};
 use dm32_proto::cps::{
-    HazardError, X_MERGE_MAX, merge_frames, parse_merge, preflight, stream_hazard, x_merge,
+    HazardError, PreflightError, X_MERGE_MAX, frame_start_ok, merge_frames, parse_merge, preflight,
+    stream_hazard, x_merge,
 };
 
 const PHYS: u32 = 0x700000;
@@ -128,13 +129,58 @@ fn a_run_starting_at_an_unframeable_address_is_refused_by_preflight() {
     }
     let good: &[u8] = &[0; 4];
     assert!(preflight(&[(0x8000, good), (0x9000, good)]).is_ok());
+    let e = preflight(&[(0x8000, good), (0x4306, good)]).unwrap_err();
     assert_eq!(
-        preflight(&[(0x8000, good), (0x4306, good)]),
-        Err(HazardError {
+        e,
+        PreflightError::Hazard(HazardError {
             run: 0x4306,
             addr: 0x4306
         })
     );
+    // the message says where, and what the user can do
+    let m = e.to_string();
+    assert!(
+        m.contains("can't be sent safely over the CPS shim at 0x04306"),
+        "{m}"
+    );
+    assert!(m.contains("Change the value, or report it"), "{m}");
+}
+
+#[test]
+fn frame_start_ok_is_exactly_the_clean_address_set() {
+    for addr in [0x5801u32, 0x5802, 0x5803, 0x4306, 0xA5801, 0xA4306, 0x15803] {
+        assert!(!frame_start_ok(addr), "0x{addr:X}");
+    }
+    for addr in [
+        0x5800u32, 0x5804, 0x4305, 0x4307, 0x8000, 0x8058, 0x80, 0x9B000,
+    ] {
+        assert!(frame_start_ok(addr), "0x{addr:X}");
+    }
+    // agrees with the chunker: a run can start exactly where frame_start_ok says
+    for low in 0..=0xFFFFu32 {
+        let addr = 0x10000 + low;
+        assert_eq!(
+            merge_frames(addr, &[0x00]).is_ok(),
+            frame_start_ok(addr),
+            "0x{addr:X}"
+        );
+    }
+}
+
+#[test]
+fn preflight_refuses_a_run_that_crosses_a_sector() {
+    let d = [0u8; 0x20];
+    assert_eq!(
+        preflight(&[(0x8FF0, &d)]),
+        Err(PreflightError::CrossesSector {
+            addr: 0x8FF0,
+            len: 0x20
+        })
+    );
+    // a run that ends exactly at a sector's end is fine, as is one starting at the next
+    assert!(preflight(&[(0x8FE0, &d), (0x9000, &d)]).is_ok());
+    assert!(preflight(&[(0x8000, &[0u8; 4096][..])]).is_ok());
+    assert!(preflight(&[(0x8001, &[0u8; 4096][..])]).is_err());
 }
 
 #[test]

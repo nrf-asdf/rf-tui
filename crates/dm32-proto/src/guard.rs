@@ -194,7 +194,7 @@ pub use crate::cps::stream_hazard;
 /// eight gates of the stage 4 plan passed (encode_checked, identify, STORAGE INFO, UID re-read and fresh read,
 /// settings-area merge, plan, backup saved, typed confirmation), and nowhere else. The one implementor that ships
 /// lives in `crates/rf-tui/src/gates.rs`, and nothing else implements it, tests included: tests build their guard
-/// with [`WriteGuard::new_for_test`], which takes no permit and no serial port. See [`WritePermit`] for why this is an
+/// with `WriteGuard::new_for_test` (feature `test-util`), which takes no permit and no serial port. See [`WritePermit`] for why this is an
 /// `unsafe trait`.
 #[allow(unsafe_code)] // declaring it, which is the point; implementing it is what the lints fence
 pub unsafe trait GatesPassed {}
@@ -217,15 +217,26 @@ pub unsafe trait GatesPassed {}
 /// 3. **Inside `rf-tui`, privacy does the rest**: the implementing type is private to `gates.rs`, so no other
 ///    module can construct it, and so no other module can mint a permit.
 /// 4. **Tests cannot reach a real port.** dev-dependencies (and so `test-util`) apply to `tests/`, `examples/` and
-///    `benches/` too, so the tests' way in is not a permit at all: [`WriteGuard::new_for_test`] takes the test token
+///    `benches/` too, so the tests' way in is not a permit at all: `WriteGuard::new_for_test` (feature `test-util`) takes the test token
 ///    `TestGates` (feature `test-util` only; CI's `cargo check -p rf-tui --release` builds without it) and only a
 ///    transport implementing [`TestTransport`], which `SerialTransport` does not and, by the orphan rule, no crate
 ///    but this one could make it.
 /// 5. **`tests/permit_callers.rs` scans every `.rs` file of every crate** (`src`, `tests`, `examples`, `benches`,
-///    `build.rs`) and fails if `WritePermit::new`, an implementation of `GatesPassed`, or an `allow(unsafe_code)`
-///    turns up outside the files named above, if `TestGates` is named in `src/` outside this crate, if a file outside
-///    `src/` names `TestGates` together with `open_readonly`, `serial::` or `SerialTransport`, or if one of the lint
-///    attributes is removed.
+///    `build.rs`) and fails if:
+///    - `WritePermit::new`, an implementation of `GatesPassed`, or an `allow(unsafe_code)` turns up outside the files
+///      named above;
+///    - `TestTransport` is implemented anywhere but `dm32-proto/src/testutil.rs`, `dm32-sim/src/radio.rs` and
+///      `dm32-proto/tests/write_guard.rs` (an allowlist: a wrapper around `serialport` or a device file would
+///      otherwise let the test token drive a radio);
+///    - `TestGates` is named in `src/` outside this crate;
+///    - a non-src target (a top-level file of `tests/`, `examples/` or `benches/`, with the files in that
+///      directory's subdirectories it can include) names `TestGates` or `new_for_test` and also `open_readonly`,
+///      `serial::`, `SerialTransport` or `serialport`;
+///    - one of the lint attributes is removed.
+///
+/// **What this does not do.** It stops a careless caller, not a determined one. Someone who renames the trait on
+/// import, builds a needle out of pieces, or adds their file to an allowlist can get past the scan; the scan's job is
+/// to make that a deliberate act a reviewer sees in the diff, not an accident.
 ///
 /// A sealed trait cannot do this (its implementor would have to live in this crate, which cannot see the gates),
 /// and a private field alone protects only within one crate.
@@ -248,14 +259,15 @@ impl fmt::Debug for WritePermit {
     }
 }
 
-/// A transport that is not a serial port: the only kind [`WriteGuard::new_for_test`] takes. Implemented by
+/// A transport that is not a serial port: the only kind `WriteGuard::new_for_test` (feature `test-util`) takes. Implemented by
 /// `testutil`'s scripted transports and by the sim's radio; test files implement it for their own wrappers.
 ///
-/// It cannot be sealed (the sim, downstream of this crate, implements it), but the one type that matters is safe by
-/// construction: `SerialTransport` is defined in this crate, so the orphan rule lets no other crate implement this
-/// trait for it, and this crate does not. A wrapper around an open port can only hold the `ReadOnlyGuard` that
-/// `open_readonly` returns (there is no way to unwrap it), and that guard refuses every write before it reaches the
-/// wire.
+/// It cannot be sealed (the sim, downstream of this crate, implements it). `SerialTransport` is safe by construction:
+/// it is defined in this crate, so the orphan rule lets no other crate implement this trait for it, and this crate
+/// does not. But any crate can implement it for its own wrapper around a `serialport` port or a device file, and the
+/// compiler cannot tell such a wrapper from a test double. That is held by `tests/permit_callers.rs`, which allows
+/// implementations in three named files only (see [`WritePermit`], layer 5): a check against a careless caller, not
+/// a determined one.
 ///
 /// ```compile_fail
 /// fn takes<T: dm32_proto::guard::TestTransport>() {}
@@ -537,12 +549,22 @@ impl<T: Transport> WriteGuard<T> {
     }
 
     /// Waits out the gap, writes, restamps (even on failure: a partial write may have reached the wire).
-    fn send_frame(&mut self, bytes: &[u8]) -> io::Result<()> {
+    /// With `clear` (every typed step), the input is drained after the gap and right before the write, as link.js
+    /// clears it before every X: a late byte of the step before, even one that arrives during the gap, is never read
+    /// as this step's reply. Bounded, so a line that never goes quiet cannot hold the write.
+    fn send_frame(&mut self, bytes: &[u8], clear: bool) -> io::Result<()> {
         if let Some(t) = self.last_write_end {
             let left = MIN_WRITE_GAP.saturating_sub(t.elapsed());
             if !left.is_zero() {
                 std::thread::sleep(left);
             }
+        }
+        if clear {
+            drain_bounded(
+                &mut self.inner,
+                Duration::from_millis(20),
+                Duration::from_millis(100),
+            )?;
         }
         let r = self.inner.write_all(bytes);
         self.last_write_end = Some(Instant::now());
@@ -557,15 +579,7 @@ impl<T: Transport> WriteGuard<T> {
         let want = cps::expected_echo(frame)
             .map_err(|source| GuardError::Proto { step, source })?
             .len();
-        // clear the input first, as link.js does before every X: a late echo of the step before is never read as
-        // this step's reply. Bounded, so a line that never goes quiet cannot hold the write.
-        drain_bounded(
-            &mut self.inner,
-            Duration::from_millis(20),
-            Duration::from_millis(100),
-        )
-        .map_err(|source| GuardError::Io { step, source })?;
-        self.send_frame(frame)
+        self.send_frame(frame, true)
             .map_err(|source| GuardError::Io { step, source })?;
         let got = self
             .read_reply(want)
@@ -616,7 +630,7 @@ impl<T: Transport> Transport for WriteGuard<T> {
                 "refused by write guard: byte {offset} of the frame could be read as {pattern}"
             ));
         }
-        self.send_frame(bytes)
+        self.send_frame(bytes, false)
     }
     fn read(&mut self, buf: &mut [u8], timeout: Duration) -> io::Result<usize> {
         self.inner.read(buf, timeout)

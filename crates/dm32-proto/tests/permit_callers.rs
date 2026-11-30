@@ -110,17 +110,115 @@ fn the_test_token_stays_out_of_shipped_code() {
     }
 }
 
-#[test]
-fn no_file_holds_the_test_token_and_a_serial_port() {
-    for (f, text) in sources() {
-        if in_src(&f) || !code_has(&text, "TestGates") {
-            continue;
+/// What names a real port, or the means to open one.
+const PORT_NEEDLES: [&str; 4] = ["open_readonly", "serial::", "SerialTransport", "serialport"];
+
+/// Code with comment lines dropped and all whitespace collapsed to single spaces.
+fn flat(text: &str) -> String {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.starts_with("//"))
+        .flat_map(str::split_whitespace)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Whether `text` implements `TestTransport` for anything: `impl TestTransport for`, `impl<..> TestTransport for`,
+/// a path-qualified trait, any spacing or line breaks.
+fn implements_test_transport(text: &str) -> bool {
+    let f = flat(text);
+    let mut at = 0;
+    while let Some(k) = f[at..].find("TestTransport for ") {
+        let end = at + k;
+        // the item header: back to the end of the previous item or block
+        let start = f[..end].rfind([';', '}', '{']).map_or(0, |i| i + 1);
+        let head = f[start..end].trim_start();
+        let head = head.strip_prefix("unsafe ").unwrap_or(head);
+        if head.starts_with("impl ") || head.starts_with("impl<") {
+            return true;
         }
-        for port in ["open_readonly", "serial::", "SerialTransport"] {
+        at = end + 1;
+    }
+    false
+}
+
+/// The files that may make a transport eligible for `WriteGuard::new_for_test`: the scripted transports, the sim's
+/// radio, and the guard tests' recording wrapper. An allowlist: every other implementation, anywhere, fails.
+const TEST_TRANSPORT_IMPLS: [&str; 3] = [
+    "crates/dm32-proto/src/testutil.rs",
+    "crates/dm32-sim/src/radio.rs",
+    "crates/dm32-proto/tests/write_guard.rs",
+];
+
+#[test]
+fn only_the_allowlisted_files_implement_test_transport() {
+    let mut seen = Vec::new();
+    for (f, text) in sources() {
+        if implements_test_transport(&text) {
             assert!(
-                !code_has(&text, port),
-                "{f} names TestGates and {port}: a test guard must never meet a real port"
+                TEST_TRANSPORT_IMPLS.contains(&f.as_str()),
+                "{f} implements TestTransport: only {TEST_TRANSPORT_IMPLS:?} may (a wrapper around a port would let \
+                 the test token drive a real radio)"
             );
+            seen.push(f);
+        }
+    }
+    // the detector itself works: every allowlisted file is found
+    for f in TEST_TRANSPORT_IMPLS {
+        assert!(
+            seen.iter().any(|s| s == f),
+            "{f} no longer implements TestTransport, or the scan misses it"
+        );
+    }
+    assert!(implements_test_transport(
+        "impl<T: X>\n  dm32_proto::guard::TestTransport\n for P<T> {}"
+    ));
+    assert!(!implements_test_transport(
+        "fn f<T: TestTransport>() {} // TestTransport for tests"
+    ));
+}
+
+/// Non-src targets, each with the files it can include: a top-level file of `tests/`, `examples/` or `benches/`
+/// (or `build.rs`) together with every file in a subdirectory of that directory (`tests/common/`, a multi-file
+/// example), as any of its targets can `mod` them.
+fn non_src_targets() -> Vec<(String, Vec<(String, String)>)> {
+    let all: Vec<(String, String)> = sources().into_iter().filter(|(f, _)| !in_src(f)).collect();
+    let dir_of = |f: &str| f.split('/').take(3).collect::<Vec<_>>().join("/");
+    let top = |f: &str| f.split('/').count() <= 4;
+    all.iter()
+        .filter(|(f, _)| top(f))
+        .map(|(f, text)| {
+            let d = dir_of(f);
+            let mut files = vec![(f.clone(), text.clone())];
+            files.extend(
+                all.iter()
+                    .filter(|(g, _)| !top(g) && dir_of(g) == d)
+                    .cloned(),
+            );
+            (f.clone(), files)
+        })
+        .collect()
+}
+
+#[test]
+fn no_target_holds_the_test_token_and_a_port() {
+    for (target, files) in non_src_targets() {
+        let has = |needle: &str| {
+            files
+                .iter()
+                .find(|(_, t)| code_has(t, needle))
+                .map(|(f, _)| f.clone())
+        };
+        let Some(token) = has("TestGates").or_else(|| has("new_for_test")) else {
+            continue;
+        };
+        for port in PORT_NEEDLES {
+            if let Some(f) = has(port) {
+                panic!(
+                    "target {target}: {token} names the test token and {f} names {port}: a test guard must never \
+                     meet a real port"
+                );
+            }
         }
     }
 }

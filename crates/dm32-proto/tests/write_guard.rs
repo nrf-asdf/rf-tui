@@ -11,20 +11,40 @@ use dm32_proto::transport::Transport;
 use std::io::ErrorKind;
 use std::time::{Duration, Instant};
 
+/// Bytes due to arrive at an instant.
+type Late = Vec<(Instant, Vec<u8>)>;
+
 /// A recording transport the test keeps a handle to.
+///
+/// The second field holds bytes that become readable only at a given time (a late byte arriving mid-gap).
 #[derive(Clone)]
-struct Shared(std::rc::Rc<std::cell::RefCell<ScriptedTransport>>);
+struct Shared(
+    std::rc::Rc<std::cell::RefCell<ScriptedTransport>>,
+    std::rc::Rc<std::cell::RefCell<Late>>,
+);
 
 impl Shared {
     fn new() -> Self {
-        Self(Default::default())
+        Self(Default::default(), Default::default())
+    }
+    /// Late bytes now due join the input, in arrival order.
+    fn deliver_late(&self) {
+        let now = Instant::now();
+        let mut late = self.1.borrow_mut();
+        for (_, b) in late.iter().filter(|(due, _)| *due <= now) {
+            self.0.borrow_mut().noise(b);
+        }
+        late.retain(|(due, _)| *due > now);
+    }
+    /// `bytes` become readable once `after` has passed from now.
+    fn late(&self, after: Duration, bytes: &[u8]) {
+        self.1
+            .borrow_mut()
+            .push((Instant::now() + after, bytes.to_vec()));
     }
     fn on(&self, req: &[u8], reply: &[u8]) -> &Self {
         self.0.borrow_mut().on(req, reply);
         self
-    }
-    fn noise(&self, b: &[u8]) {
-        self.0.borrow_mut().noise(b);
     }
     fn written(&self) -> Vec<Vec<u8>> {
         self.0.borrow().written().to_vec()
@@ -38,9 +58,12 @@ impl TestTransport for Shared {}
 
 impl Transport for Shared {
     fn write_all(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        // a late byte that arrived before this write is ahead of its reply on the line
+        self.deliver_late();
         self.0.borrow_mut().write_all(bytes)
     }
     fn read(&mut self, buf: &mut [u8], timeout: Duration) -> std::io::Result<usize> {
+        self.deliver_late();
         self.0.borrow_mut().read(buf, timeout)
     }
 }
@@ -643,17 +666,19 @@ fn a_refused_frame_does_not_restart_the_gap() {
 
 #[test]
 fn a_late_echo_is_cleared_before_the_next_step() {
-    // link.js clears the input before every X; so does the guard, so a late byte of the step before is not read as
-    // this step's reply
+    // link.js clears the input before every X; so does the guard, after the gap and right before the write, so a
+    // late byte of the step before is not read as this step's reply, even one that arrives during the gap
     let t = Shared::new();
     let data = [0x11u8; 4];
     script_sector(&t, 0x8000, &[(0x8000, &data)]);
     let mut g = guard(&t, &[(0x8000, 0x10)]);
     g.prepare(0x8000).unwrap();
-    t.noise(&[0x58, 0x01]); // a duplicate X 1 echo, late
+    // a duplicate X 1 echo arriving 60 ms into the 120 ms gap before the merge: a clear before the gap would miss it
+    t.late(Duration::from_millis(60), &[0x58, 0x01]);
     g.merge(0x8000, &data).unwrap();
-    t.noise(&[0x2D]); // a late refusal byte
+    t.late(Duration::from_millis(60), &[0x2D]); // a late refusal byte, mid-gap
     assert_eq!(g.commit().unwrap(), 0x8000);
+    assert!(MIN_WRITE_GAP > Duration::from_millis(60));
 }
 
 #[test]
