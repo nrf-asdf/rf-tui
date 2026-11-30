@@ -4,11 +4,17 @@
 
 #![forbid(unsafe_code)]
 
+pub mod flash;
 pub mod image;
+pub mod journal;
 pub mod radio;
+pub mod shim;
 
+pub use flash::FlashMap;
 pub use image::synthetic_image;
-pub use radio::{Faults, SimConfig, SimRadio, StorageModel};
+pub use journal::{JournalStep, PowerCut, StorageStats};
+pub use radio::{Faults, SimConfig, SimHandle, SimRadio, StorageModel};
+pub use shim::CpsStats;
 
-// Writes (`X`) are not modelled: the sim answers `-` where the JS fake is stateful.
-// That is safe because the read-only guard blocks writes before they reach a radio.
+// Writes (`X`): the firmware profile ports the CPS shim's write path (shim.rs) onto a flash and journal model; the
+// JS-fake profile refuses them.

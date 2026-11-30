@@ -1,14 +1,26 @@
-//! The simulated radio. One `write_all` is one complete request (as in the JS
-//! fake's `stream().write`); the reply is queued for later reads.
+//! The simulated radio.
+//!
+//! Two CPS paths. The JS-fake profile answers each `write_all` as one complete request, as the web app's
+//! `FakeCpsRadio.stream().write` does. The firmware profile (`firmware_cps`) feeds the bytes into a port of the
+//! firmware's CPS shim (`shim.rs`), which assembles requests from the byte stream. That port runs on a virtual
+//! clock, and writes go through the flash and journal models (`flash.rs`, `journal.rs`). Replies are queued for later
+//! reads.
+//!
+//! The state sits behind an `Arc<Mutex<..>>`, so a test keeps a [`SimHandle`] to it after a `WriteGuard` takes the
+//! radio.
 
 use std::collections::VecDeque;
 use std::io;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use dm32_proto::crc::crc16_ccitt_false;
 use dm32_proto::transport::Transport;
 
+use crate::flash::{Flash, FlashMap};
 use crate::image::synthetic_image;
+use crate::journal::{PowerCut, Storage, StorageStats};
+use crate::shim::{CPS_STALL_MS, CpsStats, Engine};
 
 const SPI_LEN: usize = 0x100_0000;
 const PROGMEM_LEN: usize = 0x10_0000;
@@ -47,6 +59,21 @@ pub struct Faults {
     pub refuse_area1_from: Option<u32>,
     /// After this many answered `R` reads, every later write or read fails with an I/O error.
     pub io_error_after_reads: Option<u32>,
+
+    // The write faults (firmware profile). "The nth X" counts the `write_all` calls whose first byte is `X`
+    // (1-based).
+    /// The power dies during a step of a journaled sector rewrite; [`SimHandle::boot`] powers on again.
+    pub power_cut: Option<PowerCut>,
+    /// The nth X is executed, but its reply is lost.
+    pub lose_reply_on_x: Option<u32>,
+    /// The nth X is refused (`2D`) and its pending sector dropped, as the firmware's failure paths do.
+    pub refuse_x: Option<u32>,
+    /// Bytes queued before the nth X's reply (`2D` noise, say).
+    pub noise_before_x: Option<(u32, Vec<u8>)>,
+    /// A late byte queued right after the nth X's reply.
+    pub late_byte_after_x: Option<(u32, u8)>,
+    /// The line stalls for `CPS_STALL_MS` after this many bytes of the nth X frame.
+    pub stall_in_x: Option<(u32, usize)>,
 }
 
 #[derive(Debug, Clone)]
@@ -73,9 +100,22 @@ pub struct SimConfig {
     pub area2: bool,
     /// Answer READ_MEM and STORAGE READ.
     pub read_mem: bool,
-    /// Bytes overlaid on EEPROM `0x7590` (the live VFO block).
+    /// The live VFO record (56 bytes), overlaid on reads of EEPROM `0x7590`. `None`: no live VFO (the
+    /// settings' VFO frequency is 0), so nothing is overlaid. A commit can change it (the VFO side effect).
     pub vfo_overlay: Option<Vec<u8>>,
     pub faults: Faults,
+    /// Run the firmware's CPS shim (`shim.rs`) instead of the JS fake's one-reply-per-write answers.
+    pub firmware_cps: bool,
+    /// The board's flash map. `None` means no map, so nothing is writable (`writable()` needs `storage_map()`).
+    pub flash_map: Option<FlashMap>,
+    /// `CONFIG_STARTUP_PIN` with the programming lock closed: the shim refuses every request (cps_openfw.c :581-586).
+    pub programming_locked: bool,
+    /// `codeplug_foreign()`: `area_addr` fails, so the settings-area keep rule never applies (codeplug_kv.c :22-24).
+    pub codeplug_foreign: bool,
+    /// With `true`, each `write_all` is one request followed by the host waiting for its reply. The virtual clock
+    /// advances by `CPS_STALL_MS` after the write, and the shim ticks, so a short request is taken at the stall as the
+    /// firmware takes it. With `false`, the clock moves only through [`SimHandle::advance`].
+    pub auto_clock: bool,
 }
 
 impl SimConfig {
@@ -107,6 +147,11 @@ impl SimConfig {
             read_mem: false,
             vfo_overlay: None,
             faults: Faults::default(),
+            firmware_cps: false,
+            flash_map: None,
+            programming_locked: false,
+            codeplug_foreign: false,
+            auto_clock: true,
         }
     }
 
@@ -136,7 +181,25 @@ impl SimConfig {
         c.area2 = true;
         c.read_mem = true;
         c.vfo_overlay = Some(synthetic_image(56, 0x00C0_FFEE));
+        c.firmware_cps = true;
+        c.flash_map = Some(FlashMap::dm32());
         c
+    }
+
+    /// No flash map: STORAGE answers status 4, area 2 is refused, nothing is writable.
+    pub fn no_flash_map(mut self) -> Self {
+        self.storage = None;
+        self.flash_map = None;
+        self.area2 = false;
+        self
+    }
+
+    /// The storage region holds another firmware's data: `storage_ready()` is false, so every X 1 is refused.
+    pub fn foreign_region(mut self) -> Self {
+        if let Some(s) = &mut self.storage {
+            s.region = 2;
+        }
+        self
     }
 }
 
@@ -146,11 +209,44 @@ impl Default for SimConfig {
     }
 }
 
-pub struct SimRadio {
-    cfg: SimConfig,
+/// The radio's whole state.
+pub(crate) struct Sim {
+    pub(crate) cfg: SimConfig,
+    pub(crate) flash: Flash,
     written: Vec<Vec<u8>>,
     out: VecDeque<u8>,
     answered_reads: u32,
+    // the firmware model
+    pub(crate) now_ms: u32,
+    pub(crate) powered: bool,
+    pub(crate) eng: Engine,
+    pub(crate) storage: StorageStats,
+    pub(crate) live_vfo: Option<Vec<u8>>,
+    pub(crate) journaled: u32,
+    pub(crate) reboots: Vec<bool>,
+    pub(crate) reloads: u32,
+    pub(crate) vfo_settings_writes: u32,
+    pub(crate) kv_kept: u32,
+    pub(crate) x2_overread: u32,
+    pub(crate) log: Vec<Vec<u8>>,
+    pub(crate) reply: Vec<u8>,
+    pub(crate) refuse_armed: bool,
+    x_writes: u32,
+}
+
+/// The simulated radio: a [`Transport`].
+pub struct SimRadio {
+    sim: Arc<Mutex<Sim>>,
+}
+
+/// The test API: a second reference to a [`SimRadio`]'s state, for use after the radio has been moved into a guard.
+#[derive(Clone)]
+pub struct SimHandle {
+    sim: Arc<Mutex<Sim>>,
+}
+
+fn lock(m: &Mutex<Sim>) -> MutexGuard<'_, Sim> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// `A5 5A cmd seq len_le16 payload crc16_le`, with no payload cap (`fakecps.js` `frame`).
@@ -193,16 +289,52 @@ fn le32(b: &[u8]) -> u32 {
 impl SimRadio {
     pub fn new(cfg: SimConfig) -> Self {
         Self {
-            cfg,
-            written: Vec::new(),
-            out: VecDeque::new(),
-            answered_reads: 0,
+            sim: Arc::new(Mutex::new(Sim::new(cfg))),
         }
     }
 
     /// Every request written so far, one entry per `write_all`.
-    pub fn written(&self) -> &[Vec<u8>] {
-        &self.written
+    pub fn written(&self) -> Vec<Vec<u8>> {
+        lock(&self.sim).written.clone()
+    }
+
+    pub fn handle(&self) -> SimHandle {
+        SimHandle {
+            sim: Arc::clone(&self.sim),
+        }
+    }
+}
+
+impl Sim {
+    fn new(mut cfg: SimConfig) -> Self {
+        let write_floor = cfg.flash_map.as_ref().map_or(0, |m| m.write_floor);
+        let flash = Flash {
+            data: std::mem::take(&mut cfg.spi),
+            write_floor,
+        };
+        let live_vfo = cfg.vfo_overlay.clone();
+        Self {
+            cfg,
+            flash,
+            written: Vec::new(),
+            out: VecDeque::new(),
+            answered_reads: 0,
+            now_ms: 0,
+            powered: true,
+            eng: Engine::new(),
+            storage: StorageStats::default(),
+            live_vfo,
+            journaled: 0,
+            reboots: Vec::new(),
+            reloads: 0,
+            vfo_settings_writes: 0,
+            kv_kept: 0,
+            x2_overread: 0,
+            log: Vec::new(),
+            reply: Vec::new(),
+            refuse_armed: false,
+            x_writes: 0,
+        }
     }
 
     fn io_dead(&self) -> bool {
@@ -212,12 +344,74 @@ impl SimRadio {
             .is_some_and(|n| self.answered_reads >= n)
     }
 
+    /// The power goes (a cut mid-journal): no more replies until [`Sim::boot`].
+    pub(crate) fn power_off(&mut self) {
+        self.powered = false;
+    }
+
+    /// A start: `storage_init` (storage.c :375-394, the region taken from the config, then `replay`) and `cps_init`.
+    /// The RAM counters start from zero, as on the radio.
+    pub(crate) fn boot(&mut self) {
+        self.powered = true;
+        self.eng.init();
+        self.storage = StorageStats::default();
+        if self.storage_ready() {
+            let map = self.cfg.flash_map.clone().expect("ready means a map");
+            Storage {
+                flash: &mut self.flash,
+                map: &map,
+                stats: &mut self.storage,
+            }
+            .replay();
+        }
+    }
+
+    /// One `write_all` on the firmware path: the bytes into the shim (with the X faults), the replies out.
+    fn write_firmware(&mut self, bytes: &[u8]) {
+        let nth = (bytes.first() == Some(&b'X')).then(|| {
+            self.x_writes += 1;
+            self.x_writes
+        });
+        let f = self.cfg.faults.clone();
+        let hit = |o: Option<u32>| nth.is_some() && o == nth;
+        let on_nth = |n: u32| Some(n) == nth;
+        self.refuse_armed = hit(f.refuse_x);
+        self.reply.clear();
+        match f.stall_in_x.filter(|&(n, k)| on_nth(n) && k < bytes.len()) {
+            Some((_, k)) => {
+                self.cps_feed(&bytes[..k]);
+                self.now_ms = self.now_ms.wrapping_add(CPS_STALL_MS);
+                self.cps_feed(&[]);
+                self.cps_feed(&bytes[k..]);
+            }
+            None => self.cps_feed(bytes),
+        }
+        if self.cfg.auto_clock {
+            self.now_ms = self.now_ms.wrapping_add(CPS_STALL_MS);
+            self.cps_feed(&[]);
+        }
+        self.refuse_armed = false;
+        let reply = std::mem::take(&mut self.reply);
+        if reply.is_empty() || hit(f.lose_reply_on_x) {
+            return;
+        }
+        self.out
+            .extend(self.cfg.faults.noise_before_reply.iter().copied());
+        if let Some((_, b)) = f.noise_before_x.filter(|(n, _)| on_nth(*n)) {
+            self.out.extend(b);
+        }
+        self.out.extend(reply);
+        if let Some((_, b)) = f.late_byte_after_x.filter(|(n, _)| on_nth(*n)) {
+            self.out.push_back(b);
+        }
+    }
+
     fn answer(&mut self, req: &[u8]) -> Option<Vec<u8>> {
         match req.first() {
             Some(0xA5) if self.cfg.debug_link => Some(self.answer_debug(req)),
             Some(0x52) => Some(self.answer_read(req)),
             // fakecps.js line 102: any other first byte (X, C, P of PSEARCH, ...) is refused with '-'.
-            // `X` writes are not modelled: the JS fake is stateful there, the sim just refuses.
+            // The JS-fake profile models reads only: its `X` is refused (the firmware profile writes).
             Some(_) | None => Some(vec![0x2D]),
         }
     }
@@ -279,7 +473,7 @@ impl SimRadio {
                             return status(&[2]);
                         }
                         let a = addr as usize;
-                        match a.checked_add(len).and_then(|e| self.cfg.spi.get(a..e)) {
+                        match a.checked_add(len).and_then(|e| self.flash.data.get(a..e)) {
                             Some(d) => ok(&[&addr.to_le_bytes()[..], d].concat()),
                             None => status(&[7]),
                         }
@@ -289,6 +483,7 @@ impl SimRadio {
                     _ => status(&[1]),
                 }
             }
+            0x09 if self.cfg.firmware_cps => self.get_view(cmd, seq, &p),
             // fakecps.js line 52: unknown command, status 1
             _ => status(&[1]),
         }
@@ -299,7 +494,7 @@ impl SimRadio {
         self.cfg.progmem.get(off..off.checked_add(len)?)
     }
 
-    fn answer_read(&mut self, req: &[u8]) -> Vec<u8> {
+    pub(crate) fn answer_read(&mut self, req: &[u8]) -> Vec<u8> {
         const REFUSE: [u8; 1] = [0x2D];
         if req.len() < 8 {
             return REFUSE.to_vec();
@@ -321,7 +516,7 @@ impl SimRadio {
             }
             _ => return REFUSE.to_vec(),
         };
-        if len == 0 || phys + len as u64 > self.cfg.spi.len() as u64 {
+        if len == 0 || phys + len as u64 > self.flash.data.len() as u64 {
             return REFUSE.to_vec();
         }
         if area == 1
@@ -337,8 +532,11 @@ impl SimRadio {
             len = len.min(usize::from(self.cfg.cps_clip));
         }
         let p = phys as usize;
-        let mut data = self.cfg.spi[p..p + len].to_vec();
-        if let Some(ov) = &self.cfg.vfo_overlay {
+        let mut data = self.flash.data[p..p + len].to_vec();
+        if self.cfg.firmware_cps {
+            // cps_openfw.c `read_flash` (:246-272): the live VFO over the VFO A record, area 1 and 2 alike
+            self.overlay_vfo(phys, &mut data);
+        } else if let Some(ov) = &self.cfg.vfo_overlay {
             let ov_start = u64::from(CODEPLUG_BASE + VFO_ADDR);
             let ov_end = ov_start + ov.len() as u64;
             let (lo, hi) = (phys.max(ov_start), (phys + len as u64).min(ov_end));
@@ -363,7 +561,7 @@ impl SimRadio {
         d[4] = 6;
         d[8..16].copy_from_slice(b"0123abcd");
         d[24..38].copy_from_slice(b"20261101120000");
-        d[40] = self.cfg.spi.len().checked_ilog2().unwrap_or(0) as u8;
+        d[40] = self.flash.data.len().checked_ilog2().unwrap_or(0) as u8;
         d[41] = 0x40;
         [&[0x52, 0, 46][..], &d].concat()
     }
@@ -372,7 +570,7 @@ impl SimRadio {
 /// The sim is not a serial port: a `WriteGuard` built for tests may drive it.
 impl dm32_proto::guard::TestTransport for SimRadio {}
 
-impl Transport for SimRadio {
+impl Sim {
     fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
         if self.io_dead() {
             return Err(io::Error::new(
@@ -381,7 +579,11 @@ impl Transport for SimRadio {
             ));
         }
         self.written.push(bytes.to_vec());
-        if self.cfg.faults.silent {
+        if self.cfg.faults.silent || !self.powered {
+            return Ok(());
+        }
+        if self.cfg.firmware_cps && !(bytes.first() == Some(&0xA5) && self.cfg.debug_link) {
+            self.write_firmware(bytes);
             return Ok(());
         }
         if let Some(reply) = self.answer(bytes) {
@@ -392,7 +594,7 @@ impl Transport for SimRadio {
         Ok(())
     }
 
-    fn read(&mut self, buf: &mut [u8], _timeout: Duration) -> io::Result<usize> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if self.out.is_empty() && self.io_dead() {
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
@@ -404,5 +606,236 @@ impl Transport for SimRadio {
             *slot = self.out.pop_front().expect("n <= len");
         }
         Ok(n)
+    }
+
+    /// GET_VIEW (debuglink.c `cmd_get_view` :432-452): status, `hal_millis` (the virtual clock), the next section,
+    /// then the section's text. Only the sections the sim models: `storage` (9) and `cps` (27); others are an empty
+    /// section with their name.
+    fn get_view(&self, cmd: u8, seq: u8, p: &[u8]) -> Vec<u8> {
+        const COUNT: u8 = 41; // DL_VIEW_COUNT (debuglink.h :20-63)
+        const STORAGE: u8 = 9;
+        const CPS: u8 = 27;
+        let section = p.first().copied().unwrap_or(0);
+        if section >= COUNT {
+            return frame(cmd | 0x80, seq, &[2]); // DL_ST_BAD_ARG
+        }
+        let mut t = String::new();
+        match section {
+            STORAGE => {
+                t.push_str("section=storage\n");
+                // debuglink_view.c :511-519, the storage and codeplug keys the sim keeps
+                let st = &self.storage;
+                let rg = self.region();
+                t.push_str(&format!(
+                    "storage.sector_writes={}\nstorage.sector_skips={}\n",
+                    st.sector_writes, st.sector_skips
+                ));
+                t.push_str(&format!(
+                    "storage.replays={}\nstorage.errors={}\n",
+                    st.replays, st.errors
+                ));
+                let journal = match rg {
+                    crate::journal::Region::Foreign => "foreign",
+                    crate::journal::Region::Ours => "ok",
+                    crate::journal::Region::None => "none",
+                };
+                t.push_str(&format!(
+                    "storage.region={}\nstorage.journal={}\n",
+                    rg.key(),
+                    journal
+                ));
+                t.push_str(&format!(
+                    "storage.foreign_slots=0\nstorage.foreign_refusals={}\nstorage.claim_pending=0\n",
+                    st.foreign_refusals
+                ));
+                t.push_str(&format!(
+                    "codeplug.source=open-firmware\ncodeplug.serial={}\n",
+                    self.reloads
+                ));
+            }
+            CPS => {
+                // debuglink_view.c :535-550
+                let c = &self.eng.stats;
+                let ee = self.cfg.flash_map.as_ref().map_or(0, |m| m.openfw_eeprom);
+                t.push_str("section=cps\n");
+                t.push_str(&format!("cps.built=1\ncps.openfw_eeprom=0x{ee:x}\n"));
+                t.push_str(&format!(
+                    "cps.requests={}\ncps.reads={}\ncps.commits={}\n",
+                    c.requests, c.reads, c.commits
+                ));
+                t.push_str(&format!(
+                    "cps.refused={}\ncps.overflows={}\ncps.last=0x{:02x}\n",
+                    c.refused, c.overflows, c.last
+                ));
+                t.push_str(&format!(
+                    "cps.session={}\ncps.pending={}\ncps.junk={}\n",
+                    u8::from(c.session),
+                    u8::from(c.pending),
+                    c.junk
+                ));
+                t.push_str(&format!("cps.reboots_ignored={}\n", c.reboots_ignored));
+            }
+            _ => t.push_str("section=\n"),
+        }
+        let mut b = vec![0];
+        b.extend_from_slice(&self.now_ms.to_le_bytes());
+        b.push(if section + 1 < COUNT {
+            section + 1
+        } else {
+            0xFF
+        });
+        b.extend_from_slice(t.as_bytes());
+        frame(cmd | 0x80, seq, &b)
+    }
+}
+
+impl Transport for SimRadio {
+    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        lock(&self.sim).write_all(bytes)
+    }
+
+    fn read(&mut self, buf: &mut [u8], _timeout: Duration) -> io::Result<usize> {
+        lock(&self.sim).read(buf)
+    }
+}
+
+/// What a test can see and do to the radio.
+impl SimHandle {
+    fn sim(&self) -> MutexGuard<'_, Sim> {
+        lock(&self.sim)
+    }
+
+    /// The whole 16 MiB data flash.
+    pub fn flash(&self) -> Vec<u8> {
+        self.sim().flash.data.clone()
+    }
+
+    /// The codeplug image as stored (physical 0x700000, `CODEPLUG_SPAN` 0x120000 bytes), no VFO overlay.
+    pub fn image(&self) -> Vec<u8> {
+        let base = CODEPLUG_BASE as usize;
+        self.sim().flash.data[base..base + 0x12_0000].to_vec()
+    }
+
+    /// `cps.commits` (RAM: from zero at each boot).
+    pub fn commits(&self) -> u32 {
+        self.sim().eng.stats.commits
+    }
+
+    /// `storage.sector_skips` (RAM: from zero at each boot).
+    pub fn sector_skips(&self) -> u32 {
+        self.sim().storage.sector_skips
+    }
+
+    pub fn cps_stats(&self) -> CpsStats {
+        self.sim().eng.stats.clone()
+    }
+
+    pub fn storage_stats(&self) -> StorageStats {
+        self.sim().storage.clone()
+    }
+
+    /// Every reboot `C 6` asked for after a `C 0` (`true`: save first), over the sim's life.
+    pub fn reboots(&self) -> Vec<bool> {
+        self.sim().reboots.clone()
+    }
+
+    /// Codeplug reloads: a session end (`C 5` or the timeout) after a commit, over the sim's life.
+    pub fn reloads(&self) -> u32 {
+        self.sim().reloads
+    }
+
+    /// VFO A records that gave the VFO its settings (`cps_openfw_vfo_written`).
+    pub fn vfo_settings_writes(&self) -> u32 {
+        self.sim().vfo_settings_writes
+    }
+
+    /// Settings-area commits acknowledged and left as stored (the keep rule).
+    pub fn kv_kept(&self) -> u32 {
+        self.sim().kv_kept
+    }
+
+    /// Bytes an `X 2` merged from past the 2048-byte request buffer (the X 2 underflow bug; read as 0 here).
+    pub fn x2_overread(&self) -> u32 {
+        self.sim().x2_overread
+    }
+
+    /// The live VFO record.
+    pub fn live_vfo(&self) -> Option<Vec<u8>> {
+        self.sim().live_vfo.clone()
+    }
+
+    /// Every request the shim handled, as it assembled it from the stream, over the sim's life.
+    pub fn log(&self) -> Vec<Vec<u8>> {
+        self.sim().log.clone()
+    }
+
+    /// Every `write_all`, as written.
+    pub fn written(&self) -> Vec<Vec<u8>> {
+        self.sim().written.clone()
+    }
+
+    /// How many handled requests start with `X`.
+    pub fn x_requests(&self) -> usize {
+        self.sim()
+            .log
+            .iter()
+            .filter(|r| r.first() == Some(&b'X'))
+            .count()
+    }
+
+    /// The pending sector's physical address.
+    pub fn pending(&self) -> Option<u32> {
+        self.sim().eng.pending()
+    }
+
+    pub fn powered(&self) -> bool {
+        self.sim().powered
+    }
+
+    /// The virtual clock (`hal_millis`).
+    pub fn now_ms(&self) -> u32 {
+        self.sim().now_ms
+    }
+
+    /// Let `ms` of virtual time pass, then tick the shim (`cps_feed(NULL, 0, now)`).
+    pub fn advance(&self, ms: u32) {
+        let mut s = self.sim();
+        s.now_ms = s.now_ms.wrapping_add(ms);
+        s.reply.clear();
+        s.cps_feed(&[]);
+        // what a tick answers (a request taken at the gap or the stall, an overflow's '-') goes out as it is
+        let reply = std::mem::take(&mut s.reply);
+        s.out.extend(reply);
+    }
+
+    /// Bytes arriving from the line, as a `write_all` would deliver them.
+    pub fn feed(&self, bytes: &[u8]) -> io::Result<()> {
+        self.sim().write_all(bytes)
+    }
+
+    /// Power on after a cut, or reset: replay the journal, start the shim afresh.
+    pub fn boot(&self) {
+        self.sim().boot();
+    }
+
+    /// Arm (or with `None`, disarm) a power cut.
+    pub fn power_cut_at(&self, cut: Option<PowerCut>) {
+        self.sim().cfg.faults.power_cut = cut;
+    }
+
+    /// Replace the faults.
+    pub fn set_faults(&self, f: Faults) {
+        self.sim().cfg.faults = f;
+    }
+
+    /// Change the config's knobs after construction (the flash itself is not taken from it).
+    pub fn configure(&self, f: impl FnOnce(&mut SimConfig)) {
+        f(&mut self.sim().cfg);
+    }
+
+    /// Write bytes straight into the flash (test setup).
+    pub fn poke(&self, addr: u32, bytes: &[u8]) {
+        let a = addr as usize;
+        self.sim().flash.data[a..a + bytes.len()].copy_from_slice(bytes);
     }
 }
