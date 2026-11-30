@@ -109,6 +109,7 @@ pub fn run_dump_with(
     let mut hasher = Sha256::new();
     let mut done: u32 = 0;
     let mut last = Instant::now() - PROGRESS_EVERY;
+    let mut shown = 0;
     while done < len {
         let ask = (len - done).min(u32::from(CHUNK));
         let block = match reader.read_range(1, addr + done, ask, CHUNK, &mut |_, _| {}) {
@@ -127,6 +128,7 @@ pub fn run_dump_with(
         done += block.len() as u32;
         if last.elapsed() >= PROGRESS_EVERY {
             last = Instant::now();
+            shown = done;
             let _ = writeln!(
                 err,
                 "dump: 0x{addr:X} +{done}/{len} ({}%)",
@@ -134,7 +136,9 @@ pub fn run_dump_with(
             );
         }
     }
-    let _ = writeln!(err, "dump: 0x{addr:X} +{done}/{len} (100%)");
+    if shown != done {
+        let _ = writeln!(err, "dump: 0x{addr:X} +{done}/{len} (100%)");
+    }
 
     if let Err(e) = file.sync_all() {
         let _ = writeln!(err, "cannot sync {}: {e}", partial.display());
