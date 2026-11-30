@@ -1,7 +1,11 @@
-//! Real-radio acceptance: a codeplug read from the radio must decode, export and round-trip the way the web app's
+//! Real-radio acceptance: a codeplug read from the radio must decode, export and re-encode the way the web app's
 //! own JS does. Gated on two env vars, so a normal `cargo test` skips it:
 //!   DM32_CODEPLUG_FILE     the image (`rf-tui codeplug read --out`)
-//!   DM32_CODEPLUG_JS_DIR   the output of `conformance/codeplug/decode-local.sh IMAGE DIR`
+//!   DM32_CODEPLUG_JS_DIR   the output of `conformance/codeplug/decode-local.sh IMAGE DIR`: decoded.json (with the
+//!                          settings area's `kv_state`), encoded.bin (the JS `encode(decode(image))`) and four CSVs
+//! The round trip is compared with the JS's own encode, not with the image: a codeplug the web app itself rewrites
+//! (a packed zone table, a cleared stale bit) must match what the web app writes, not what was read.
+//! `harness_self_test` runs the same check on the corpus when Node and the pinned web app are available.
 //! The image is a person's data and test output can land in logs: every failure here names a JSON pointer, a CSV
 //! row and column, or a byte offset, never a value.
 use dm32_codeplug::csv::export_all;
@@ -9,7 +13,7 @@ use dm32_codeplug::image::Image;
 use dm32_codeplug::model::{decode, encode};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 mod common;
 use common::{canon, rows, tagged_row_diffs};
@@ -80,26 +84,13 @@ fn cell_diffs(
     out
 }
 
-#[test]
-fn real_codeplug_matches_the_web_apps_decoder() {
-    let (file, js_dir) = match (
-        std::env::var_os("DM32_CODEPLUG_FILE"),
-        std::env::var_os("DM32_CODEPLUG_JS_DIR"),
-    ) {
-        (Some(f), Some(d)) => (PathBuf::from(f), PathBuf::from(d)),
-        _ => {
-            eprintln!(
-                "skipping: set DM32_CODEPLUG_FILE and DM32_CODEPLUG_JS_DIR to run the real-radio check"
-            );
-            return;
-        }
-    };
-    let bytes = std::fs::read(&file).expect("read DM32_CODEPLUG_FILE");
+/// Holds the Rust crate to the web app's output for `bytes`, as written into `js_dir` by decode-local.sh.
+fn check(bytes: &[u8], js_dir: &Path) {
     let golden: Value = serde_json::from_slice(
         &std::fs::read(js_dir.join("decoded.json")).expect("read decoded.json"),
     )
     .expect("decoded.json is JSON");
-    let sha: String = Sha256::digest(&bytes)
+    let sha: String = Sha256::digest(bytes)
         .iter()
         .map(|x| format!("{x:02x}"))
         .collect();
@@ -108,8 +99,15 @@ fn real_codeplug_matches_the_web_apps_decoder() {
         golden["corpus_sha256"].as_str(),
         "decoded.json was made from a different image than DM32_CODEPLUG_FILE"
     );
-    let img = Image::from_bytes(&bytes);
+    let img = Image::from_bytes(bytes);
     let cp = decode(&img);
+
+    // 0. the settings area's condition (valid / empty / bad / newer), as the web app's decodeArea says
+    assert_eq!(
+        serde_json::to_value(cp.kv.state).unwrap(),
+        golden["kv_state"],
+        "settings area condition differs from decoded.json kv_state"
+    );
 
     // 1. decode
     let ours = canon(serde_json::to_value(&cp).unwrap());
@@ -160,18 +158,27 @@ fn real_codeplug_matches_the_web_apps_decoder() {
     }
     report("channels.csv vs the JS export", found);
 
-    // 3. round trip
+    // 3. re-encode: the Rust encode(decode(image)) against the web app's own encode(decode(image))
+    let js_encoded =
+        std::fs::read(js_dir.join("encoded.bin")).expect("read encoded.bin from the JS dir");
     let out = encode(&cp).expect("encode(decode(image))");
-    assert_eq!(out.bytes().len(), bytes.len(), "re-encoded image length");
-    let found: Vec<String> = out
-        .bytes()
-        .iter()
-        .zip(&bytes)
-        .enumerate()
-        .filter(|(_, (a, b))| a != b)
-        .map(|(i, _)| format!("byte offset {i:#x}"))
-        .collect();
-    report("encode(decode(image)) vs image", found);
+    let mut found = vec![];
+    if out.bytes().len() != js_encoded.len() {
+        found.push(format!(
+            "length {} vs {}",
+            out.bytes().len(),
+            js_encoded.len()
+        ));
+    }
+    found.extend(
+        out.bytes()
+            .iter()
+            .zip(&js_encoded)
+            .enumerate()
+            .filter(|(_, (a, b))| a != b)
+            .map(|(i, _)| format!("byte offset {i:#x}")),
+    );
+    report("encode(decode(image)) vs the JS encoded.bin", found);
     eprintln!(
         "real codeplug OK: {} channels ({} tagged), {} zones, {} contacts, {} rx lists",
         cp.channels.len(),
@@ -180,4 +187,97 @@ fn real_codeplug_matches_the_web_apps_decoder() {
         cp.contacts.len(),
         cp.rx_lists.len()
     );
+}
+
+#[test]
+fn real_codeplug_matches_the_web_apps_decoder() {
+    let (file, js_dir) = match (
+        std::env::var_os("DM32_CODEPLUG_FILE"),
+        std::env::var_os("DM32_CODEPLUG_JS_DIR"),
+    ) {
+        (Some(f), Some(d)) => (PathBuf::from(f), PathBuf::from(d)),
+        _ => {
+            eprintln!(
+                "skipping: set DM32_CODEPLUG_FILE and DM32_CODEPLUG_JS_DIR to run the real-radio check"
+            );
+            return;
+        }
+    };
+    let bytes = std::fs::read(&file).expect("read DM32_CODEPLUG_FILE");
+    check(&bytes, &js_dir);
+}
+
+const CORPUS: &[u8] = include_bytes!("../../../conformance/codeplug/corpus.bin");
+
+/// Runs decode-local.sh on the corpus and the check on its output, then breaks encoded.bin and decoded.json's
+/// kv_state and expects the check to fail naming offsets or pointers only. Skipped without Node
+/// or the pinned web app checkout (conformance/regen.sh needs them too).
+#[test]
+fn harness_self_test() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let webapp = std::env::var_os("DM32_WEBAPP_DIR")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME").map(|h| {
+                PathBuf::from(h).join("Projects/github.com/donttellmeimcute/dm32-web-cps-flasher")
+            })
+        })
+        .unwrap();
+    let node = std::process::Command::new("node").arg("--version").output();
+    if !webapp.is_dir() || !node.is_ok_and(|o| o.status.success()) {
+        eprintln!("skipping: needs node and the web app checkout");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("dm32-selftest-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let image = dir.join("corpus.bin");
+    std::fs::write(&image, CORPUS).unwrap();
+    let js = dir.join("js");
+    let run = std::process::Command::new(root.join("conformance/codeplug/decode-local.sh"))
+        .arg(&image)
+        .arg(&js)
+        .output()
+        .expect("run decode-local.sh");
+    assert!(
+        run.status.success(),
+        "decode-local.sh failed: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    check(CORPUS, &js);
+
+    // a broken encoded.bin must be reported by byte offset, and only by offset
+    let mut enc = std::fs::read(js.join("encoded.bin")).unwrap();
+    enc[0x80] ^= 0xFF;
+    enc[0x3000] ^= 0x01;
+    std::fs::write(js.join("encoded.bin"), &enc).unwrap();
+    let msg = panic_message(|| check(CORPUS, &js));
+    assert!(
+        msg.contains("byte offset 0x80") && msg.contains("byte offset 0x3000"),
+        "{msg}"
+    );
+    enc[0x80] ^= 0xFF;
+    enc[0x3000] ^= 0x01;
+    std::fs::write(js.join("encoded.bin"), &enc).unwrap();
+
+    // a different settings area condition must be caught
+    let mut golden: Value =
+        serde_json::from_slice(&std::fs::read(js.join("decoded.json")).unwrap()).unwrap();
+    golden["kv_state"] = Value::from("bad");
+    std::fs::write(
+        js.join("decoded.json"),
+        serde_json::to_vec(&golden).unwrap(),
+    )
+    .unwrap();
+    let msg = panic_message(|| check(CORPUS, &js));
+    assert!(msg.contains("settings area condition"), "{msg}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn panic_message(f: impl FnOnce() + std::panic::UnwindSafe) -> String {
+    let err = std::panic::catch_unwind(f).expect_err("the check should have failed");
+    err.downcast_ref::<String>()
+        .cloned()
+        .or_else(|| err.downcast_ref::<&str>().map(|s| s.to_string()))
+        .unwrap_or_default()
 }

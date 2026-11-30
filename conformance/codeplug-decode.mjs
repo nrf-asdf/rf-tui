@@ -1,5 +1,6 @@
 // Decode one local codeplug image with the web app's own modules: decoded.json (the same normalize() as corpus.json,
-// plus the image's sha256) and the four CSVs of exportAll. Prints counts only, never contents.
+// plus the image's sha256 and kv_state, the settings area's condition spelled as the Rust AreaState serde),
+// encoded.bin (the web app's encode(decode(image))) and the four CSVs of exportAll. Prints counts only, never contents.
 // usage: node codeplug-decode.mjs <static/js dir, ?v= stripped> <image> <out dir>
 import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
@@ -14,7 +15,8 @@ if (!jsDir || !imagePath || !outDir) {
 }
 const load = (p) => import(pathToFileURL(join(jsDir, p)).href);
 const { CodeplugImage, CODEPLUG_SPAN } = await load("codeplug/image.js");
-const { decode } = await load("codeplug/model.js");
+const { decode, encode } = await load("codeplug/model.js");
+const { decodeArea } = await load("codeplug/kv.js");
 const { exportAll } = await load("codeplug/csv.js");
 const normalize = await loadNormalize(load);
 
@@ -24,7 +26,10 @@ if (bytes.length !== CODEPLUG_SPAN) {
 	process.exit(1);
 }
 const m = decode(new CodeplugImage(bytes.slice()));
-const json = { corpus_sha256: createHash("sha256").update(bytes).digest("hex"), codeplug: normalize(m, bytes) };
+const kvState = decodeArea(bytes).state;
+if (!["valid", "empty", "bad", "newer"].includes(kvState)) throw new Error("unexpected settings area state");
+const json = { corpus_sha256: createHash("sha256").update(bytes).digest("hex"), kv_state: kvState, codeplug: normalize(m, bytes) };
+writeFileSync(join(outDir, "encoded.bin"), encode(decode(new CodeplugImage(bytes.slice()))).bytes);
 writeFileSync(join(outDir, "decoded.json"), JSON.stringify(json, null, 1) + "\n");
 const names = ["contacts.csv", "rx-group-lists.csv", "zones.csv", "channels.csv"];
 for (const f of exportAll(m).filter((f) => names.includes(f.name))) writeFileSync(join(outDir, f.name), f.data);
