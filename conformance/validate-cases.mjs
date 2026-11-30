@@ -69,7 +69,13 @@ export async function writeValidateCases(load, outDir, commit) {
     img.bytes.set(encodeArea([{ key: 0x0400, value: tag }]), KV_ADDR);
     return img;
   }
+  // short stored general keys (a 2-byte arsServer, a 17-byte sigBegin) and 97 FAKE keys: 4004 octets of the 4080
+  function kvShortImage() {
+    const keys = Array.from({ length: 97 }, (_, i) => ({ key: 0x1900 + i, value: Uint8Array.from([0xFF, 0x25, (i + 1) & 255, 0, 0, ...Array(32).fill(0xA5)]) }));
+    return kvImage([{ key: 0x0001, value: Uint8Array.of(5, 0) }, { key: 0x0007, value: new Uint8Array(17) }, ...keys]);
+  }
   const imageOf = (base) => {
+    if (base === "kv_short") return kvShortImage();
     if (base === "blank") return blank();
     if (base === "newer") return newerImage();
     if (base === "unknown_system") return unknownSystemImage();
@@ -199,6 +205,8 @@ export async function writeValidateCases(load, outDir, commit) {
   const exact = [t3(1, "S1"), ["keys", "dmr", 96, KEY(32)], ["key", "nxdn_scrambler", 1, "3412"], ["key", "arc4", 1, KEY(5)], ["key", "arc4", 2, KEY(5)], ["key", "p25des", 1, KEY(8)], ["key", "p25des", 2, KEY(8)]];
   C("settings_area_exact", "the settings area filled to its last byte (4080 of 4080): fits", exact);
   C("settings_area_one_over", "one more key (11 bytes) than that: full", [...exact, ["key", "nxdn_scrambler", 2, "3412"]]);
+  C("settings_area_short_keys", "short stored general keys keep their stored length: 4075 of 4080 with a system, no settings_area_full", [t3(1, "S1")], { base: "kv_short" });
+  C("settings_area_short_keys_set", "the same, then the keys are set to other values: they are rewritten at full size and overflow", [t3(1, "S1"), ["area_key", "arsServer", 6], ["sig", "sigBegin", sig({ dmr: 1 })]], { base: "kv_short" });
   C("settings_area_fits", "a system and 20 FAKE keys fit", [t3(1, "S1"), ["keys", "dmr", 20, KEY(32)]]);
 
   // counts
@@ -366,6 +374,8 @@ export async function writeValidateCases(load, outDir, commit) {
   }
   const names = new Set();
   for (const c of out) { if (names.has(c.name)) throw new Error("duplicate case " + c.name); names.add(c.name); }
-  writeFileSync(join(outDir, "validate-cases.json"), JSON.stringify({ webapp_commit: commit, cases: out }, null, 1) + "\n");
+  // the English catalogue's problem and field strings, for the Rust messages table to be held to
+  const catalogue = Object.fromEntries(Object.entries(strings).filter(([k]) => /^editor\.(problem|field)\./.test(k)));
+  writeFileSync(join(outDir, "validate-cases.json"), JSON.stringify({ webapp_commit: commit, catalogue, cases: out }, null, 1) + "\n");
   return out;
 }

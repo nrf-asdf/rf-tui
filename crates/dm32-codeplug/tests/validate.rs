@@ -469,79 +469,106 @@ fn every_case_matches_the_web_app_in_order() {
 /// ones that cannot are listed below, each with its reason.)
 #[test]
 fn the_cases_cover_every_check() {
-    let seen: BTreeSet<(String, String)> = cases()
+    // (table, level, code): dropping the case that raises a check in one table fails here even if another table
+    // raises the same code
+    let seen: BTreeSet<(String, String, String)> = cases()
         .iter()
         .flat_map(|c| c["problems"].as_array().unwrap().clone())
         .map(|p| {
             (
+                p["table"].as_str().unwrap().to_string(),
                 p["level"].as_str().unwrap().to_string(),
                 p["code"].as_str().unwrap().to_string(),
             )
         })
         .collect();
     let want = [
-        ("warning", "no_dmr_id"),
-        ("error", "id_range"),
-        ("error", "too_long"),
-        ("error", "range"),
-        ("error", "sig_range"),
-        ("error", "settings_area_newer"),
-        ("warning", "settings_area_newer"),
-        ("error", "too_many"),
-        ("error", "no_name"),
-        ("error", "bad_freq"),
-        ("warning", "out_of_band"),
-        ("error", "bad_tone"),
-        ("warning", "no_contact"),
-        ("warning", "listen_dmr_low_fm"),
-        ("warning", "listen_dmr_air"),
-        ("warning", "listen_dmr_bcast"),
-        ("warning", "listen_tx_low_fm"),
-        ("warning", "listen_tx_air"),
-        ("warning", "listen_tx_bcast"),
-        ("warning", "dangling"),
-        ("warning", "duplicate"),
-        ("warning", "empty"),
-        ("error", "bad_dtmf"),
-        ("error", "mode_entries_too_many"),
-        ("warning", "mode_type_unknown"),
-        ("error", "t3_net_range"),
-        ("warning", "t3_ctrl_extra"),
-        ("error", "p25_site_twice"),
-        ("error", "p25_iden_twice"),
-        ("warning", "p25_ctl_no_site"),
-        ("warning", "mode_no_control"),
-        ("warning", "mode_no_secret"),
-        ("warning", "mode_fallback_stale"),
-        ("warning", "mode_fallback_kind"),
-        ("warning", "mode_same_identity"),
-        ("warning", "mode_kind_unknown"),
-        ("warning", "mode_not_in_radio"),
-        ("error", "mode_no_system"),
-        ("warning", "mode_system_missing"),
-        ("error", "mode_system_type"),
-        ("warning", "nxdn_scrambler_key_missing"),
-        ("warning", "p25_tg_range"),
-        ("error", "p25_nac_repeat"),
-        ("error", "p25_nac_any_tx"),
-        ("warning", "nxdn_group_range"),
-        ("warning", "nxdn_unit_range"),
-        ("warning", "ysf_dest_chars"),
-        ("warning", "m17_call_chars"),
-        ("error", "dstar_ur_chars"),
-        ("error", "dstar_route_pair"),
-        ("error", "dstar_rpt_format"),
-        ("warning", "p25_unit_long"),
-        ("error", "key_bad"),
-        ("error", "key_id_range"),
-        ("error", "key_duplicate"),
-        ("warning", "mode_area_newer"),
-        ("error", "mode_area_newer"),
-        ("error", "settings_area_full"),
+        ("aprs", "error", "no_name"),
+        ("aprs", "error", "too_long"),
+        ("aprs", "error", "too_many"),
+        ("channels", "error", "bad_freq"),
+        ("channels", "error", "bad_tone"),
+        ("channels", "error", "dstar_route_pair"),
+        ("channels", "error", "dstar_rpt_format"),
+        ("channels", "error", "dstar_ur_chars"),
+        ("channels", "error", "id_range"),
+        ("channels", "error", "mode_no_system"),
+        ("channels", "error", "mode_system_type"),
+        ("channels", "error", "no_name"),
+        ("channels", "error", "p25_nac_any_tx"),
+        ("channels", "error", "p25_nac_repeat"),
+        ("channels", "error", "range"),
+        ("channels", "error", "too_long"),
+        ("channels", "error", "too_many"),
+        ("channels", "warning", "dangling"),
+        ("channels", "warning", "duplicate"),
+        ("channels", "warning", "listen_dmr_air"),
+        ("channels", "warning", "listen_dmr_bcast"),
+        ("channels", "warning", "listen_dmr_low_fm"),
+        ("channels", "warning", "listen_tx_air"),
+        ("channels", "warning", "listen_tx_bcast"),
+        ("channels", "warning", "listen_tx_low_fm"),
+        ("channels", "warning", "m17_call_chars"),
+        ("channels", "warning", "mode_fallback_kind"),
+        ("channels", "warning", "mode_fallback_stale"),
+        ("channels", "warning", "mode_kind_unknown"),
+        ("channels", "warning", "mode_not_in_radio"),
+        ("channels", "warning", "mode_system_missing"),
+        ("channels", "warning", "no_contact"),
+        ("channels", "warning", "nxdn_group_range"),
+        ("channels", "warning", "nxdn_scrambler_key_missing"),
+        ("channels", "warning", "nxdn_unit_range"),
+        ("channels", "warning", "out_of_band"),
+        ("channels", "warning", "p25_tg_range"),
+        ("channels", "warning", "ysf_dest_chars"),
+        ("contacts", "error", "id_range"),
+        ("contacts", "error", "no_name"),
+        ("contacts", "error", "too_long"),
+        ("contacts", "error", "too_many"),
+        ("dtmfContacts", "error", "bad_dtmf"),
+        ("dtmfContacts", "error", "no_name"),
+        ("dtmfContacts", "error", "too_many"),
+        ("general", "error", "id_range"),
+        ("general", "error", "key_bad"),
+        ("general", "error", "key_duplicate"),
+        ("general", "error", "key_id_range"),
+        ("general", "error", "mode_area_newer"),
+        ("general", "error", "range"),
+        ("general", "error", "settings_area_newer"),
+        ("general", "error", "sig_range"),
+        ("general", "error", "too_long"),
+        ("general", "warning", "m17_call_chars"),
+        ("general", "warning", "no_dmr_id"),
+        ("general", "warning", "p25_unit_long"),
+        ("general", "warning", "settings_area_newer"),
+        ("rxLists", "error", "no_name"),
+        ("rxLists", "error", "too_many"),
+        ("systems", "error", "mode_entries_too_many"),
+        ("systems", "error", "no_name"),
+        ("systems", "error", "p25_iden_twice"),
+        ("systems", "error", "p25_site_twice"),
+        ("systems", "error", "range"),
+        ("systems", "error", "settings_area_full"),
+        ("systems", "error", "t3_net_range"),
+        ("systems", "error", "too_long"),
+        ("systems", "error", "too_many"),
+        ("systems", "warning", "mode_area_newer"),
+        ("systems", "warning", "mode_fallback_kind"),
+        ("systems", "warning", "mode_fallback_stale"),
+        ("systems", "warning", "mode_no_control"),
+        ("systems", "warning", "mode_no_secret"),
+        ("systems", "warning", "mode_same_identity"),
+        ("systems", "warning", "mode_type_unknown"),
+        ("systems", "warning", "p25_ctl_no_site"),
+        ("systems", "warning", "t3_ctrl_extra"),
+        ("zones", "error", "no_name"),
+        ("zones", "error", "too_long"),
+        ("zones", "error", "too_many"),
+        ("zones", "warning", "empty"),
     ];
     let missing: Vec<_> = want
         .iter()
-        .filter(|(l, c)| !seen.contains(&(l.to_string(), c.to_string())))
+        .filter(|(t, l, c)| !seen.contains(&(t.to_string(), l.to_string(), c.to_string())))
         .collect();
     assert!(missing.is_empty(), "no case raises {missing:?}");
     // Not reachable on the Rust model, so not in the cases: `mode_secret_bad` (a decoded `Secret` is valid by
@@ -758,4 +785,63 @@ fn extras_of_reads_what_decode_reads() {
     assert_eq!(x.aprs.len(), cp.aprs_names.len());
     assert!(x.boot_image.is_none());
     let _ = (EntryFields::T3Channel { cc: None }, Level::Error);
+}
+
+/// The Rust English table is the pinned web app's catalogue (`editor.problem.*`, `editor.field.*`), no more, no less.
+#[test]
+fn messages_table_is_the_pinned_catalogue() {
+    use dm32_codeplug::messages::{FIELDS, PROBLEMS};
+    let all: Value = serde_json::from_str(CASES).unwrap();
+    let cat = all["catalogue"].as_object().expect("a catalogue");
+    let ours: std::collections::BTreeMap<String, &str> = PROBLEMS
+        .iter()
+        .map(|(k, v)| (format!("editor.problem.{k}"), *v))
+        .chain(
+            FIELDS
+                .iter()
+                .map(|(k, v)| (format!("editor.field.{k}"), *v)),
+        )
+        .collect();
+    assert_eq!(ours.len(), PROBLEMS.len() + FIELDS.len(), "a key twice");
+    let theirs: std::collections::BTreeMap<String, &str> = cat
+        .iter()
+        .map(|(k, v)| (k.clone(), v.as_str().unwrap()))
+        .collect();
+    let differ: Vec<&String> = ours
+        .keys()
+        .chain(theirs.keys())
+        .filter(|k| ours.get(*k) != theirs.get(*k))
+        .collect();
+    assert!(
+        differ.is_empty(),
+        "messages.rs differs from the catalogue at {differ:?}"
+    );
+}
+
+/// JS `modeEntries` leaves a general key that reads as stored: short stored values keep their length, so the area is
+/// not over-counted (a false `settings_area_full`), and the image is the one JS writes.
+#[test]
+fn short_stored_general_keys_are_not_overcounted() {
+    let c = case("settings_area_short_keys");
+    let (cp, x) = build(&c);
+    assert_eq!(x.area_keys.len(), 1, "the stored 2-byte arsServer reads");
+    assert_eq!(x.record_keys.len(), 1, "the stored 17-byte sigBegin reads");
+    let got = validate_with(&cp, &ValidateOpts::dm32_default(), &x);
+    assert!(
+        got.iter().all(|p| p.code != "settings_area_full"),
+        "{:?}",
+        codes(&got)
+    );
+    let mut cp = cp;
+    let img = encode_checked(&mut cp, &ValidateOpts::dm32_default()).unwrap();
+    let mut want = base_image(&c["base"]);
+    for r in c["encoded"].as_array().unwrap() {
+        let (off, v) = (r[0].as_u64().unwrap() as usize, h(r[1].as_str().unwrap()));
+        want.bytes_mut()[off..off + v.len()].copy_from_slice(&v);
+    }
+    let bad: Vec<usize> = (0..want.bytes().len())
+        .filter(|&i| want.bytes()[i] != img.bytes()[i])
+        .take(8)
+        .collect();
+    assert!(bad.is_empty(), "image differs at offsets {bad:x?}");
 }

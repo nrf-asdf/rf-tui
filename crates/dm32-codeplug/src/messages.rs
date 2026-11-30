@@ -3,7 +3,7 @@
 //! `message()` against the web app's own rendering for every problem of every golden.
 
 /// `editor.problem.<code>`, by code.
-pub(crate) const PROBLEMS: &[(&str, &str)] = &[
+pub const PROBLEMS: &[(&str, &str)] = &[
     (
         "sig_range",
         "Use 0–3400 Hz and 0–900 ms in increments of 10. The full sequence must fit within 900 ms.",
@@ -188,7 +188,7 @@ pub(crate) const PROBLEMS: &[(&str, &str)] = &[
 ];
 
 /// `editor.field.<field>`, by field name.
-pub(crate) const FIELDS: &[(&str, &str)] = &[
+pub const FIELDS: &[(&str, &str)] = &[
     ("name", "name"),
     ("dmrId", "DMR ID"),
     ("radioName", "radio name"),

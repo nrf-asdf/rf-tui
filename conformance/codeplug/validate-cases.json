@@ -1,5 +1,101 @@
 {
  "webapp_commit": "c33a716",
+ "catalogue": {
+  "editor.problem.sig_range": "Use 0–3400 Hz and 0–900 ms in increments of 10. The full sequence must fit within 900 ms.",
+  "editor.problem.dstar_ur_chars": "Use up to eight characters from A–Z, 0–9, slash and space.",
+  "editor.problem.dstar_route_pair": "Fill in both RPT1 and RPT2, or leave both blank.",
+  "editor.problem.dstar_rpt_format": "Enter a callsign followed by its module letter, for example N0CALL B.",
+  "editor.problem.ysf_dest_chars": "Use up to 10 printable ASCII characters.",
+  "editor.problem.ysf_dev_mismatch": "DN, V/D-1 and Data FR use narrow deviation; VW uses wide.",
+  "editor.problem.no_dmr_id": "The radio has no DMR ID. DMR calls need one.",
+  "editor.problem.id_range": "The {field} must be between 1 and 16777215.",
+  "editor.problem.too_long": "The {field} is longer than {max} characters.",
+  "editor.problem.too_many": "{count} entries; the radio holds {max}.",
+  "editor.problem.no_name": "The name is empty.",
+  "editor.problem.bad_freq": "The {field} is not a valid frequency.",
+  "editor.problem.listen_dmr_air": "The RX frequency is in the air band, which radios receive in AM. Set the mode to FM.",
+  "editor.problem.listen_dmr_bcast": "The RX frequency is in the broadcast FM band, which only an FM channel plays. Set the mode to FM.",
+  "editor.problem.listen_tx_air": "The TX frequency is in the air band, where radios only receive. Turn on RX Only.",
+  "editor.problem.listen_tx_bcast": "The TX frequency is in the broadcast FM band, where radios only receive. Turn on RX Only.",
+  "editor.problem.out_of_band": "The {field} is outside the radio's bands.",
+  "editor.problem.bad_tone": "The {field} is not a valid CTCSS or DCS tone.",
+  "editor.problem.range": "The {field} must be between {min} and {max}.",
+  "editor.problem.no_contact": "A DMR channel without a TX contact cannot transmit.",
+  "editor.problem.dangling": "The {field} refers to record {number}, which is not stored.",
+  "editor.problem.duplicate": "Another channel has the same name.",
+  "editor.problem.empty": "The zone has no channels.",
+  "editor.problem.bad_dtmf": "The DTMF code may hold only 0-9, A-D, * and #, up to 16 digits.",
+  "editor.problem.settings_area_newer": "The codeplug's settings area has a newer format than this editor knows. The ARS server and IP gateway are not saved.",
+  "editor.problem.settings_area_full": "The codeplug settings area is full: {used} of {max} bytes.",
+  "editor.problem.mode_entries_too_many": "{count} system channels, sites and plan rows; the codeplug holds {max}.",
+  "editor.problem.mode_type_unknown": "A system of a type this editor doesn't know ({type}). It is kept as it is.",
+  "editor.problem.mode_kind_unknown": "A channel of a mode this editor doesn't know ({kind}). It is kept as it is.",
+  "editor.problem.mode_not_in_radio": "The connected radio's firmware doesn't run {mode}: the radio shows this channel as a mode not in this build and stays silent on it.",
+  "editor.problem.mode_no_system": "The channel has no system.",
+  "editor.problem.mode_system_missing": "The channel's system {number} is not in the codeplug.",
+  "editor.problem.mode_system_type": "The channel's system is of another mode.",
+  "editor.problem.mode_no_control": "The system has no control channel: the radio can't use it.",
+  "editor.problem.mode_no_secret": "The system needs its key and has none: the radio can't use it.",
+  "editor.problem.mode_secret_bad": "The system's key is not valid.",
+  "editor.problem.key_bad": "The key length does not match its algorithm.",
+  "editor.problem.key_id_range": "A key ID goes up to {max}.",
+  "editor.problem.key_duplicate": "Two keys have the same algorithm and key ID.",
+  "editor.problem.mode_fallback_stale": "The fallback channel {number} was changed or deleted: the radio ignores it.",
+  "editor.problem.mode_fallback_kind": "The fallback channel must be a plain FM or DMR channel.",
+  "editor.problem.mode_same_identity": "The same system as {other}: a share or the radio may take either.",
+  "editor.problem.mode_area_newer": "The codeplug's settings area has a newer format than this editor knows. Systems and channel modes are not saved.",
+  "editor.problem.t3_net_range": "The NET must be between 0 and {max} for this network model.",
+  "editor.problem.t3_ctrl_extra": "More than {max} control channels: the radio hunts the first {max}.",
+  "editor.problem.p25_nac_repeat": "F7F is a repeater's NAC, never a radio's: the radio uses 293.",
+  "editor.problem.p25_nac_any_tx": "F7E and F7F can't be sent: the radio sends the RX NAC.",
+  "editor.problem.p25_unit_long": "The P25 unit ID is above {max}: check that the system takes an ID this long.",
+  "editor.problem.p25_tg_range": "A P25 talk group is 1 to 65535: this contact's ID calls talk group 1.",
+  "editor.problem.p25_site_twice": "Two sites have the same number.",
+  "editor.problem.p25_iden_twice": "Two channel plan rows have the same identifier.",
+  "editor.problem.p25_ctl_no_site": "A control channel names site {site}, which the system doesn't list.",
+  "editor.problem.nxdn_group_range": "An NXDN group is 1 to 65535: this contact's ID calls group 1.",
+  "editor.problem.nxdn_unit_range": "An NXDN unit ID is 1 to {max}: the radio doesn't use this one.",
+  "editor.field.name": "name",
+  "editor.field.dmrId": "DMR ID",
+  "editor.field.radioName": "radio name",
+  "editor.field.mode": "mode",
+  "editor.field.rxOnly": "RX Only setting",
+  "editor.field.rxHz": "RX frequency",
+  "editor.field.txHz": "TX frequency",
+  "editor.field.rxTone": "RX tone",
+  "editor.field.txTone": "TX tone",
+  "editor.field.colorCode": "color code",
+  "editor.field.contact": "TX contact",
+  "editor.field.rxList": "RX group list",
+  "editor.field.aprs": "APRS configuration",
+  "editor.field.id": "DMR ID",
+  "editor.field.channels": "channel list",
+  "editor.field.contacts": "contact list",
+  "editor.field.code": "DTMF code",
+  "editor.field.comment": "comment",
+  "editor.field.arsServer": "ARS server",
+  "editor.field.ipGateway": "IP gateway",
+  "editor.field.callEndTone": "call end tone",
+  "editor.field.totWarnTone": "TOT warning tone",
+  "editor.field.batteryTone": "battery tone",
+  "editor.field.txDenyTone": "TX denied tone",
+  "editor.field.system": "system",
+  "editor.field.fallback": "fallback channel",
+  "editor.field.rxNac": "RX NAC",
+  "editor.field.txNac": "TX NAC",
+  "editor.field.unitId": "P25 unit ID",
+  "editor.field.entries": "channels and sites",
+  "editor.field.secret": "key",
+  "editor.field.ownId": "radio ID on the system",
+  "editor.field.net": "NET",
+  "editor.field.sites": "site list",
+  "editor.field.type": "type",
+  "editor.field.fields": "identity",
+  "editor.problem.nxdn_scrambler_key_missing": "The NXDN scrambler key is missing. This channel cannot transmit.",
+  "editor.problem.m17_call_chars": "Use up to 9 characters: A-Z, 0-9, - / . and space.",
+  "editor.problem.listen_dmr_low_fm": "The 66–88 MHz band receives in FM. Set the mode to FM.",
+  "editor.problem.listen_tx_low_fm": "The 66–88 MHz band is receive-only. Turn on RX Only."
+ },
  "cases": [
   {
    "name": "no_dmr_id",
@@ -1543,6 +1639,940 @@
      },
      "item_index": null,
      "message": "The codeplug settings area is full: 4091 of 4080 bytes."
+    }
+   ]
+  },
+  {
+   "name": "settings_area_short_keys",
+   "desc": "short stored general keys keep their stored length: 4075 of 4080 with a system, no settings_area_full",
+   "base": {
+    "patch": [
+     [
+      57344,
+      "52464b560110a40f8fa11da80000000001000200050007001100000000000000000000000000000000000000192500"
+     ],
+     [
+      57392,
+      "25010000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a501192500"
+     ],
+     [
+      57433,
+      "25020000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a502192500"
+     ],
+     [
+      57474,
+      "25030000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a503192500"
+     ],
+     [
+      57515,
+      "25040000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a504192500"
+     ],
+     [
+      57556,
+      "25050000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a505192500"
+     ],
+     [
+      57597,
+      "25060000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a506192500"
+     ],
+     [
+      57638,
+      "25070000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a507192500"
+     ],
+     [
+      57679,
+      "25080000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a508192500"
+     ],
+     [
+      57720,
+      "25090000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a509192500"
+     ],
+     [
+      57761,
+      "250a0000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a50a192500"
+     ],
+     [
+      57802,
+      "250b0000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a50b192500"
+     ],
+     [
+      57843,
+      "250c0000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a50c192500"
+     ],
+     [
+      57884,
+      "250d0000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a50d192500"
+     ],
+     [
+      57925,
+      "250e0000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a50e192500"
+     ],
+     [
+      57966,
+      "250f0000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a50f192500"
+     ],
+     [
+      58007,
+      "25100000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a510192500"
+     ],
+     [
+      58048,
+      "25110000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a511192500"
+     ],
+     [
+      58089,
+      "25120000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a512192500"
+     ],
+     [
+      58130,
+      "25130000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a513192500"
+     ],
+     [
+      58171,
+      "25140000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a514192500"
+     ],
+     [
+      58212,
+      "25150000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a515192500"
+     ],
+     [
+      58253,
+      "25160000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a516192500"
+     ],
+     [
+      58294,
+      "25170000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a517192500"
+     ],
+     [
+      58335,
+      "25180000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a518192500"
+     ],
+     [
+      58376,
+      "25190000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a519192500"
+     ],
+     [
+      58417,
+      "251a0000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a51a192500"
+     ],
+     [
+      58458,
+      "251b0000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a51b192500"
+     ],
+     [
+      58499,
+      "251c0000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a51c192500"
+     ],
+     [
+      58540,
+      "251d0000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a51d192500"
+     ],
+     [
+      58581,
+      "251e0000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a51e192500"
+     ],
+     [
+      58622,
+      "251f0000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a51f192500"
+     ],
+     [
+      58663,
+      "25200000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a520192500"
+     ],
+     [
+      58704,
+      "25210000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a521192500"
+     ],
+     [
+      58745,
+      "25220000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a522192500"
+     ],
+     [
+      58786,
+      "25230000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a523192500"
+     ],
+     [
+      58827,
+      "25240000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a524192500"
+     ],
+     [
+      58868,
+      "25250000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a525192500"
+     ],
+     [
+      58909,
+      "25260000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a526192500"
+     ],
+     [
+      58950,
+      "25270000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a527192500"
+     ],
+     [
+      58991,
+      "25280000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a528192500"
+     ],
+     [
+      59032,
+      "25290000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a529192500"
+     ],
+     [
+      59073,
+      "252a0000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a52a192500"
+     ],
+     [
+      59114,
+      "252b0000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a52b192500"
+     ],
+     [
+      59155,
+      "252c0000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a52c192500"
+     ],
+     [
+      59196,
+      "252d0000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a52d192500"
+     ],
+     [
+      59237,
+      "252e0000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a52e192500"
+     ],
+     [
+      59278,
+      "252f0000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a52f192500"
+     ],
+     [
+      59319,
+      "25300000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a530192500"
+     ],
+     [
+      59360,
+      "25310000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a531192500"
+     ],
+     [
+      59401,
+      "25320000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a532192500"
+     ],
+     [
+      59442,
+      "25330000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a533192500"
+     ],
+     [
+      59483,
+      "25340000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a534192500"
+     ],
+     [
+      59524,
+      "25350000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a535192500"
+     ],
+     [
+      59565,
+      "25360000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a536192500"
+     ],
+     [
+      59606,
+      "25370000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a537192500"
+     ],
+     [
+      59647,
+      "25380000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a538192500"
+     ],
+     [
+      59688,
+      "25390000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a539192500"
+     ],
+     [
+      59729,
+      "253a0000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a53a192500"
+     ],
+     [
+      59770,
+      "253b0000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a53b192500"
+     ],
+     [
+      59811,
+      "253c0000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a53c192500"
+     ],
+     [
+      59852,
+      "253d0000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a53d192500"
+     ],
+     [
+      59893,
+      "253e0000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a53e192500"
+     ],
+     [
+      59934,
+      "253f0000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a53f192500"
+     ],
+     [
+      59975,
+      "25400000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a540192500"
+     ],
+     [
+      60016,
+      "25410000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a541192500"
+     ],
+     [
+      60057,
+      "25420000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a542192500"
+     ],
+     [
+      60098,
+      "25430000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a543192500"
+     ],
+     [
+      60139,
+      "25440000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a544192500"
+     ],
+     [
+      60180,
+      "25450000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a545192500"
+     ],
+     [
+      60221,
+      "25460000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a546192500"
+     ],
+     [
+      60262,
+      "25470000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a547192500"
+     ],
+     [
+      60303,
+      "25480000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a548192500"
+     ],
+     [
+      60344,
+      "25490000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a549192500"
+     ],
+     [
+      60385,
+      "254a0000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a54a192500"
+     ],
+     [
+      60426,
+      "254b0000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a54b192500"
+     ],
+     [
+      60467,
+      "254c0000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a54c192500"
+     ],
+     [
+      60508,
+      "254d0000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a54d192500"
+     ],
+     [
+      60549,
+      "254e0000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a54e192500"
+     ],
+     [
+      60590,
+      "254f0000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a54f192500"
+     ],
+     [
+      60631,
+      "25500000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a550192500"
+     ],
+     [
+      60672,
+      "25510000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a551192500"
+     ],
+     [
+      60713,
+      "25520000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a552192500"
+     ],
+     [
+      60754,
+      "25530000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a553192500"
+     ],
+     [
+      60795,
+      "25540000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a554192500"
+     ],
+     [
+      60836,
+      "25550000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a555192500"
+     ],
+     [
+      60877,
+      "25560000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a556192500"
+     ],
+     [
+      60918,
+      "25570000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a557192500"
+     ],
+     [
+      60959,
+      "25580000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a558192500"
+     ],
+     [
+      61000,
+      "25590000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a559192500"
+     ],
+     [
+      61041,
+      "255a0000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a55a192500"
+     ],
+     [
+      61082,
+      "255b0000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a55b192500"
+     ],
+     [
+      61123,
+      "255c0000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a55c192500"
+     ],
+     [
+      61164,
+      "255d0000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a55d192500"
+     ],
+     [
+      61205,
+      "255e0000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a55e192500"
+     ],
+     [
+      61246,
+      "255f0000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a55f192500"
+     ],
+     [
+      61287,
+      "25600000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a560192500"
+     ],
+     [
+      61328,
+      "25610000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+     ]
+    ]
+   },
+   "ops": [
+    [
+     "general",
+     "dmrId",
+     9990001
+    ],
+    [
+     "sys",
+     {
+      "number": 1,
+      "type": 1,
+      "name": "S1"
+     }
+    ]
+   ],
+   "opts": {
+    "bands": null,
+    "features": null
+   },
+   "problems": [
+    {
+     "level": "warning",
+     "table": "systems",
+     "item": 1,
+     "field": "entries",
+     "code": "mode_no_control",
+     "params": {},
+     "item_index": 0,
+     "message": "The system has no control channel: the radio can't use it."
+    }
+   ],
+   "encoded": [
+    [
+     232,
+     "09990001"
+    ],
+    [
+     57350,
+     "eb"
+    ],
+    [
+     57352,
+     "4fc94880"
+    ],
+    [
+     61364,
+     "000143000102010400000000000000005331"
+    ],
+    [
+     61396,
+     "000000010120000000000000000000000000000000000000000000000000000000000000000000"
+    ]
+   ]
+  },
+  {
+   "name": "settings_area_short_keys_set",
+   "desc": "the same, then the keys are set to other values: they are rewritten at full size and overflow",
+   "base": {
+    "patch": [
+     [
+      57344,
+      "52464b560110a40f8fa11da80000000001000200050007001100000000000000000000000000000000000000192500"
+     ],
+     [
+      57392,
+      "25010000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a501192500"
+     ],
+     [
+      57433,
+      "25020000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a502192500"
+     ],
+     [
+      57474,
+      "25030000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a503192500"
+     ],
+     [
+      57515,
+      "25040000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a504192500"
+     ],
+     [
+      57556,
+      "25050000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a505192500"
+     ],
+     [
+      57597,
+      "25060000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a506192500"
+     ],
+     [
+      57638,
+      "25070000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a507192500"
+     ],
+     [
+      57679,
+      "25080000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a508192500"
+     ],
+     [
+      57720,
+      "25090000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a509192500"
+     ],
+     [
+      57761,
+      "250a0000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a50a192500"
+     ],
+     [
+      57802,
+      "250b0000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a50b192500"
+     ],
+     [
+      57843,
+      "250c0000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a50c192500"
+     ],
+     [
+      57884,
+      "250d0000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a50d192500"
+     ],
+     [
+      57925,
+      "250e0000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a50e192500"
+     ],
+     [
+      57966,
+      "250f0000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a50f192500"
+     ],
+     [
+      58007,
+      "25100000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a510192500"
+     ],
+     [
+      58048,
+      "25110000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a511192500"
+     ],
+     [
+      58089,
+      "25120000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a512192500"
+     ],
+     [
+      58130,
+      "25130000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a513192500"
+     ],
+     [
+      58171,
+      "25140000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a514192500"
+     ],
+     [
+      58212,
+      "25150000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a515192500"
+     ],
+     [
+      58253,
+      "25160000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a516192500"
+     ],
+     [
+      58294,
+      "25170000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a517192500"
+     ],
+     [
+      58335,
+      "25180000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a518192500"
+     ],
+     [
+      58376,
+      "25190000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a519192500"
+     ],
+     [
+      58417,
+      "251a0000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a51a192500"
+     ],
+     [
+      58458,
+      "251b0000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a51b192500"
+     ],
+     [
+      58499,
+      "251c0000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a51c192500"
+     ],
+     [
+      58540,
+      "251d0000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a51d192500"
+     ],
+     [
+      58581,
+      "251e0000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a51e192500"
+     ],
+     [
+      58622,
+      "251f0000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a51f192500"
+     ],
+     [
+      58663,
+      "25200000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a520192500"
+     ],
+     [
+      58704,
+      "25210000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a521192500"
+     ],
+     [
+      58745,
+      "25220000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a522192500"
+     ],
+     [
+      58786,
+      "25230000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a523192500"
+     ],
+     [
+      58827,
+      "25240000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a524192500"
+     ],
+     [
+      58868,
+      "25250000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a525192500"
+     ],
+     [
+      58909,
+      "25260000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a526192500"
+     ],
+     [
+      58950,
+      "25270000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a527192500"
+     ],
+     [
+      58991,
+      "25280000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a528192500"
+     ],
+     [
+      59032,
+      "25290000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a529192500"
+     ],
+     [
+      59073,
+      "252a0000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a52a192500"
+     ],
+     [
+      59114,
+      "252b0000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a52b192500"
+     ],
+     [
+      59155,
+      "252c0000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a52c192500"
+     ],
+     [
+      59196,
+      "252d0000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a52d192500"
+     ],
+     [
+      59237,
+      "252e0000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a52e192500"
+     ],
+     [
+      59278,
+      "252f0000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a52f192500"
+     ],
+     [
+      59319,
+      "25300000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a530192500"
+     ],
+     [
+      59360,
+      "25310000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a531192500"
+     ],
+     [
+      59401,
+      "25320000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a532192500"
+     ],
+     [
+      59442,
+      "25330000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a533192500"
+     ],
+     [
+      59483,
+      "25340000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a534192500"
+     ],
+     [
+      59524,
+      "25350000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a535192500"
+     ],
+     [
+      59565,
+      "25360000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a536192500"
+     ],
+     [
+      59606,
+      "25370000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a537192500"
+     ],
+     [
+      59647,
+      "25380000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a538192500"
+     ],
+     [
+      59688,
+      "25390000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a539192500"
+     ],
+     [
+      59729,
+      "253a0000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a53a192500"
+     ],
+     [
+      59770,
+      "253b0000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a53b192500"
+     ],
+     [
+      59811,
+      "253c0000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a53c192500"
+     ],
+     [
+      59852,
+      "253d0000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a53d192500"
+     ],
+     [
+      59893,
+      "253e0000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a53e192500"
+     ],
+     [
+      59934,
+      "253f0000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a53f192500"
+     ],
+     [
+      59975,
+      "25400000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a540192500"
+     ],
+     [
+      60016,
+      "25410000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a541192500"
+     ],
+     [
+      60057,
+      "25420000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a542192500"
+     ],
+     [
+      60098,
+      "25430000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a543192500"
+     ],
+     [
+      60139,
+      "25440000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a544192500"
+     ],
+     [
+      60180,
+      "25450000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a545192500"
+     ],
+     [
+      60221,
+      "25460000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a546192500"
+     ],
+     [
+      60262,
+      "25470000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a547192500"
+     ],
+     [
+      60303,
+      "25480000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a548192500"
+     ],
+     [
+      60344,
+      "25490000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a549192500"
+     ],
+     [
+      60385,
+      "254a0000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a54a192500"
+     ],
+     [
+      60426,
+      "254b0000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a54b192500"
+     ],
+     [
+      60467,
+      "254c0000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a54c192500"
+     ],
+     [
+      60508,
+      "254d0000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a54d192500"
+     ],
+     [
+      60549,
+      "254e0000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a54e192500"
+     ],
+     [
+      60590,
+      "254f0000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a54f192500"
+     ],
+     [
+      60631,
+      "25500000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a550192500"
+     ],
+     [
+      60672,
+      "25510000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a551192500"
+     ],
+     [
+      60713,
+      "25520000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a552192500"
+     ],
+     [
+      60754,
+      "25530000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a553192500"
+     ],
+     [
+      60795,
+      "25540000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a554192500"
+     ],
+     [
+      60836,
+      "25550000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a555192500"
+     ],
+     [
+      60877,
+      "25560000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a556192500"
+     ],
+     [
+      60918,
+      "25570000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a557192500"
+     ],
+     [
+      60959,
+      "25580000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a558192500"
+     ],
+     [
+      61000,
+      "25590000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a559192500"
+     ],
+     [
+      61041,
+      "255a0000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a55a192500"
+     ],
+     [
+      61082,
+      "255b0000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a55b192500"
+     ],
+     [
+      61123,
+      "255c0000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a55c192500"
+     ],
+     [
+      61164,
+      "255d0000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a55d192500"
+     ],
+     [
+      61205,
+      "255e0000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a55e192500"
+     ],
+     [
+      61246,
+      "255f0000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a55f192500"
+     ],
+     [
+      61287,
+      "25600000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a560192500"
+     ],
+     [
+      61328,
+      "25610000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+     ]
+    ]
+   },
+   "ops": [
+    [
+     "general",
+     "dmrId",
+     9990001
+    ],
+    [
+     "sys",
+     {
+      "number": 1,
+      "type": 1,
+      "name": "S1"
+     }
+    ],
+    [
+     "area_key",
+     "arsServer",
+     6
+    ],
+    [
+     "sig",
+     "sigBegin",
+     {
+      "dmr": 1,
+      "fm": 0,
+      "hz": [
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0
+      ],
+      "ms": [
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0
+      ]
+     }
+    ]
+   ],
+   "opts": {
+    "bands": null,
+    "features": null
+   },
+   "problems": [
+    {
+     "level": "warning",
+     "table": "systems",
+     "item": 1,
+     "field": "entries",
+     "code": "mode_no_control",
+     "params": {},
+     "item_index": 0,
+     "message": "The system has no control channel: the radio can't use it."
+    },
+    {
+     "level": "error",
+     "table": "systems",
+     "item": null,
+     "field": null,
+     "code": "settings_area_full",
+     "params": {
+      "used": 4092,
+      "max": 4080
+     },
+     "item_index": null,
+     "message": "The codeplug settings area is full: 4092 of 4080 bytes."
     }
    ]
   },

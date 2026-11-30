@@ -5,7 +5,7 @@ pub mod fields;
 pub mod image;
 pub mod keyring;
 pub mod kv;
-mod messages;
+pub mod messages;
 pub mod model;
 pub mod modes;
 pub mod records;

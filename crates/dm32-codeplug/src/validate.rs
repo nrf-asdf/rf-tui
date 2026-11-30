@@ -1130,6 +1130,10 @@ fn general_entries(x: &Extras, out: &mut crate::systems::Entries) {
             AreaValue::Bool(b) => i64::from(b),
             AreaValue::Int(n) => n,
         };
+        // channelmodes.js:381 `getKey(out, row) === value`: a key that reads as it is stored is left as stored
+        if get_key(&out.list, row) == Some(*v) {
+            continue;
+        }
         let bytes = (0..row.size)
             .map(|i| ((n >> (8 * i)) & 0xFF) as u8)
             .collect();
@@ -1140,6 +1144,11 @@ fn general_entries(x: &Extras, out: &mut crate::systems::Entries) {
             continue;
         };
         if !record_valid(row, r) {
+            continue;
+        }
+        // channelmodes.js:388 `sameRecord(getRecord(out, row), value)`: unchanged, so left as stored (a short value
+        // keeps its length)
+        if get_record(&out.list, row).as_ref() == Some(r) {
             continue;
         }
         // `recordValue(value, old)`: the record's 32 octets, longer when the stored value was
