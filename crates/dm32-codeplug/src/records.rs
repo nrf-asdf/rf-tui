@@ -487,3 +487,18 @@ pub fn encode_rx_list(l: &RxList, _stored: &[u8; LIST_SIZE]) -> [u8; LIST_SIZE] 
     }
     r
 }
+
+pub const APRS_BASE: usize = 0x1588;
+pub const APRS_SIZE: usize = 0x40;
+pub const MAX_APRS: u8 = 8;
+const APRS_MAGIC: u16 = 0x4153;
+
+/// The name of an APRS configuration (records.js `decodeAprs`, name only; the rest is stage 3b).
+/// `None` for an empty slot: first byte 0xFF or 0x00, or neither magic (current or the old one).
+pub fn decode_aprs_name(r: &[u8; APRS_SIZE]) -> Option<String> {
+    let magic = u16le(r, 0x3E);
+    if r[0] == 0xFF || r[0] == 0x00 || (magic != APRS_MAGIC && magic != APRS_MAGIC - 1) {
+        return None;
+    }
+    Some(name_decode(&r[0..8]))
+}

@@ -1,5 +1,5 @@
 ﻿Number,Name,Mode,RX Frequency (MHz),TX Frequency (MHz),Power,Timeout (s),Bandwidth (kHz),RX Tone,TX Tone,Squelch,Color Code,Timeslot,RX RAN,TX RAN,M17 CAN,M17 Destination,Accept Invalid CRC,YSF DT,Deviation,RX DG-ID,TX DG-ID,Destination,D-STAR URCALL,D-STAR RPT1,D-STAR RPT2,TX Contact,RX Group List,APRS,DMR ID,RX Only,NXDN Scrambler Key ID,NXDN Scrambler TX,All Skip,Zone Skip,VOX,Tone Burst,No Beep,No Eco,DMO,Roaming,Talker Alias TS1,Talker Alias TS2,Use Location,Latitude,Longitude,SFR,SFR A,SFR B
-1,Simplex 1,FM,146.520,146.520,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0
+1,Simplex 1,FM,146.520,146.520,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,APRS One,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0
 2,CTCSS Rpt,FM,147.000,147.600,2,0,12.5,88.5,88.5,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0
 3,DCS Normal,FM,147.025,147.625,Default,0,12.5,D023N,D023N,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0
 4,DCS Inverted,FM,147.050,147.650,Default,0,12.5,D023I,D023I,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0
@@ -18,4 +18,8 @@
 20,NXDN Live,NXDN 9600,440.000,440.000,Default,0,12.5,,,0,1,1,0,,,,,,,,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0
 21,YSF New,DMR,440.100,440.100,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0
 22,AM Live,AM,125.000,125.000,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0
+23,NXDN Scr RX,NXDN 9600 Scrambler,440.200,440.200,Default,0,12.5,,,0,1,1,0,,,,,,,,,,,,,,,,,Yes,,No,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0
+24,NXDN Scr TX,NXDN 9600 Scrambler,440.300,440.300,Default,0,12.5,,,0,1,1,0,,,,,,,,,,,,,,,,,Yes,,Yes,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0
+25,YSF Tx,YSF,440.400,440.400,Default,0,12.5,,,0,1,1,,,,,,V/D-1,Narrow,0,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0
+26,YSF Rx,YSF,440.500,440.500,Default,0,12.5,,,0,1,1,,,,,,V/D-1,Narrow,0,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0
 200,Bank One,FM,145.500,145.500,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0

@@ -138,9 +138,31 @@ fn csv_duplicate_name_uses_hash_n() {
         "{text}"
     );
     let text = String::from_utf8(get(&cp, "channels.csv")).unwrap();
-    assert!(text.contains(",#3,"), "name with | uses #n: {text}");
+    let row = text.lines().find(|l| l.starts_with("7,DMR TS1,")).unwrap();
+    // channel 7's TX contact is contact 1 (unchanged); channel 8's is contact 3, now named "A|B"
+    assert_eq!(row.split(',').nth(26), Some("TG91 World"));
+    let row = text.lines().find(|l| l.starts_with("8,DMR TS2,")).unwrap();
+    assert_eq!(row.split(',').nth(26), Some("#3"), "name with | uses #n");
+    // a leading space is quoted too
+    cp.contacts[0].name = " x".to_string();
+    let text = String::from_utf8(get(&cp, "contacts.csv")).unwrap();
+    assert!(text.lines().any(|l| l == "1,\" x\",91,Group,"), "{text}");
     // quotes and commas
     cp.contacts[0].name = "a,\"b\"".to_string();
     let text = String::from_utf8(get(&cp, "contacts.csv")).unwrap();
     assert!(text.contains("\r\n1,\"a,\"\"b\"\"\",91,"));
+}
+
+#[test]
+fn csv_aprs_names_and_scrambler_tx() {
+    let cp = corpus();
+    let text = String::from_utf8(get(&cp, "channels.csv")).unwrap();
+    let col = |n: &str, i: usize| {
+        let l = text.lines().find(|l| l.starts_with(n)).unwrap();
+        l.split(',').nth(i).unwrap().to_string()
+    };
+    assert_eq!(col("1,Simplex 1,", 28), "APRS One");
+    assert_eq!(col("24,NXDN Scr TX,", 32), "Yes");
+    assert_eq!(col("23,NXDN Scr RX,", 32), "No");
+    assert_eq!(col("1,Simplex 1,", 32), "");
 }

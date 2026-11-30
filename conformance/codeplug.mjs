@@ -69,6 +69,18 @@ export async function writeCorpus(load, outDir, commit) {
 	const rx1 = list(1, "Local Net", [tg9, tg2, tg3]);
 	const rx2 = list(2, "World", [tg91, tg2]);
 
+	// APRS configurations: names only are modelled by the Rust side (3a); the JS model carries the rest
+	const aprs = (number, name) => {
+		const a = {
+			number, name, ssid: 7, lat: 0, lon: 0, path1: "WIDE1-1", path2: "", symTable: "/", symCode: ">", comment: "fake",
+			txHz: 144390000, baud300: false, useFixed: false, qsy: false, silent: false, ambiguity: 0,
+		};
+		m.aprs.push(a);
+		return a;
+	};
+	const aprs1 = aprs(1, "APRS One");
+	aprs(3, "APRS Three");	// slot 2 stays empty; the corpus channel refers to slot 1
+
 	const ch = (number, f) => {
 		const c = newChannel({ number, ...f });
 		m.channels.push(c);
@@ -76,7 +88,7 @@ export async function writeCorpus(load, outDir, commit) {
 	};
 	const fm = (n, name, rx, tx, f = {}) => ch(n, { name, rxHz: rx, txHz: tx, ...f });
 	// 12 channels of the brief
-	fm(1, "Simplex 1", 146520000, 146520000);
+	fm(1, "Simplex 1", 146520000, 146520000, { aprs: aprs1 });
 	fm(2, "CTCSS Rpt", 147000000, 147600000, { rxTone: "88.5", txTone: "88.5", power: 2 });
 	fm(3, "DCS Normal", 147025000, 147625000, { rxTone: "D023N", txTone: "D023N" });
 	fm(4, "DCS Inverted", 147050000, 147650000, { rxTone: "D023I", txTone: "D023I" });
@@ -99,6 +111,16 @@ export async function writeCorpus(load, outDir, commit) {
 	tagged(20, "NXDN Live", 4, 440000000);
 	tagged(21, "YSF Old", 6, 440100000);	// renamed in the image below: a stale tag
 	tagged(22, "AM Live", 5, 125000000);
+	// kinds whose RX Only and TX columns come from the tag's TX flag: one transmitting, one not
+	const tx = (n, name, kind, rx) => {
+		const c = ch(n, { name, mode: "dmr", rxHz: rx, txHz: rx });
+		setKind(m, c, kind, "dmr");
+		return c;
+	};
+	tagged(23, "NXDN Scr RX", 8, 440200000);
+	tx(24, "NXDN Scr TX", 8, 440300000);
+	tx(25, "YSF Tx", 6, 440400000);
+	tagged(26, "YSF Rx", 6, 440500000);
 
 	const chans = (...ns) => ns.map((n) => m.channels.find((c) => c.number === n));
 	m.zones.push({ name: "Local FM", channels: chans(1, 2, 3, 4, 5, 6), slot: 0 });

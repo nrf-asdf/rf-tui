@@ -23,8 +23,8 @@ pub struct CsvFile {
 /// - M17 CAN, M17 Destination: M17 params.
 /// - YSF DT, Deviation, RX DG-ID, TX DG-ID, Destination: YSF params.
 /// - D-STAR URCALL, RPT1, RPT2: D-STAR params.
-/// - NXDN Scrambler Key ID: scrambler params; NXDN Scrambler TX: the scrambler's tag TX flag, a
-///   scrambler-only column that the ruling keeps with the rest of the scrambler parameters.
+/// - NXDN Scrambler Key ID: scrambler params. (NXDN Scrambler TX is the tag's TX flag, not a
+///   parameter, so it is emitted.)
 pub const PARAM_COLUMNS: &[&str] = &[
     "RX RAN",
     "TX RAN",
@@ -39,7 +39,6 @@ pub const PARAM_COLUMNS: &[&str] = &[
     "D-STAR RPT1",
     "D-STAR RPT2",
     "NXDN Scrambler Key ID",
-    "NXDN Scrambler TX",
 ];
 
 const SEP: &str = "|";
@@ -355,16 +354,18 @@ fn channels(cp: &Codeplug) -> Vec<Vec<String>> {
                     .iter()
                     .map(|l| (l.number as u32, l.name.as_str())),
             ),
-            // APRS configurations are not modelled in 3a: a set reference shows as `#n`
-            if c.aprs == 0 {
-                blank()
-            } else {
-                format!("#{}", c.aprs)
-            },
+            ref_by_number(
+                c.aprs as u32,
+                cp.aprs_names.iter().map(|(n, s)| (*n as u32, s.as_str())),
+            ),
             c.dmr_id_override.map(|v| v.to_string()).unwrap_or_default(),
             yes_no(rx_only(e)),
             blank(), // NXDN Scrambler Key ID
-            blank(), // NXDN Scrambler TX
+            if e.kind == Some(Kind::NxdnS) {
+                yes_no(tag_tx(e))
+            } else {
+                blank()
+            },
             yes_no(f.all_skip),
             yes_no(f.zone_skip),
             yes_no(f.vox),

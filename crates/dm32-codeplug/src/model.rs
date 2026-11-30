@@ -22,10 +22,11 @@ use crate::kv::{
     AreaFull, AreaState, KV_ADDR, KV_SIZE, KvArea, dedupe, encode_area, get_value, parse_area,
 };
 use crate::records::{
-    CH_SIZE, CONTACT_SIZE, CONTACTS, Channel, Contact, LIST_COUNTS, LIST_SIZE, LISTS, MAX_CHANNELS,
-    MAX_CONTACTS, MAX_RX_LISTS, MAX_ZONES, RxList, ZONE_BITMAP, ZONE_DATA, ZONE_LAYOUT,
-    ZONE_RECORD, Zone, channel_offset, decode_channel, decode_contact, decode_rx_list, decode_zone,
-    encode_channel, encode_contact, encode_rx_list, encode_zone, zone_is_80,
+    APRS_BASE, APRS_SIZE, CH_SIZE, CONTACT_SIZE, CONTACTS, Channel, Contact, LIST_COUNTS,
+    LIST_SIZE, LISTS, MAX_APRS, MAX_CHANNELS, MAX_CONTACTS, MAX_RX_LISTS, MAX_ZONES, RxList,
+    ZONE_BITMAP, ZONE_DATA, ZONE_LAYOUT, ZONE_RECORD, Zone, channel_offset, decode_aprs_name,
+    decode_channel, decode_contact, decode_rx_list, decode_zone, encode_channel, encode_contact,
+    encode_rx_list, encode_zone, zone_is_80,
 };
 use crate::tags::{
     ChannelTag, Kind, TAG_BASE_OWN, TAG_FALLBACK, TAG_KEY_BASE, TAG_TX, name_check, parse_tag,
@@ -115,6 +116,10 @@ pub struct Codeplug {
     pub zones: Vec<Zone>,
     pub contacts: Vec<Contact>,
     pub rx_lists: Vec<RxList>,
+    /// APRS configuration numbers and names, read-only (names only until stage 3b); the CSV
+    /// APRS column refers to them. Not serialised and not written by `encode`.
+    #[serde(skip)]
+    pub aprs_names: Vec<(u8, String)>,
     /// The settings area as stored, carried untouched unless an entry changes.
     #[serde(skip)]
     pub kv: KvArea,
@@ -173,6 +178,14 @@ pub fn decode(img: &Image) -> Codeplug {
         }
     }
 
+    let mut aprs_names = Vec::new();
+    for n in 1..=MAX_APRS {
+        let off = APRS_BASE + (n as usize - 1) * APRS_SIZE;
+        if let Some(name) = decode_aprs_name(&arr(b, off)) {
+            aprs_names.push((n, name));
+        }
+    }
+
     let kv = parse_area(&kv_sector(b));
     let mut channels = Vec::new();
     for n in 1..=MAX_CHANNELS {
@@ -218,6 +231,7 @@ pub fn decode(img: &Image) -> Codeplug {
         zones,
         contacts,
         rx_lists,
+        aprs_names,
         kv,
         base: img.clone(),
     }

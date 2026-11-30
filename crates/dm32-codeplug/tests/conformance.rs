@@ -189,8 +189,15 @@ fn corpus_covers_the_brief() {
     use dm32_codeplug::tags::Kind;
     assert_eq!(
         kinds,
-        vec![Kind::Nxdn, Kind::Am],
-        "NXDN and AM live, YSF stale (shows as base)"
+        vec![
+            Kind::Nxdn,
+            Kind::Am,
+            Kind::NxdnS,
+            Kind::NxdnS,
+            Kind::Ysf,
+            Kind::Ysf
+        ],
+        "NXDN, AM, two scramblers and two YSF live; the stale YSF shows as base"
     );
     assert!(cp.channels.iter().any(|c| c.channel.number == 200));
     assert!(cp.contacts.iter().any(|c| c.call == CallType::All));
