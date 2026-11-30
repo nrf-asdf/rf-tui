@@ -5,5 +5,6 @@ pub mod fields;
 pub mod image;
 pub mod kv;
 pub mod model;
+pub mod modes;
 pub mod records;
 pub mod tags;
