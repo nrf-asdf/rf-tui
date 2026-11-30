@@ -95,6 +95,8 @@ pub enum CpsError {
     Refused { area: u8, addr: u32, len: u16 },
     #[error("no reply to R {area} 0x{addr:06X} after {tries} tries")]
     NoReply { area: u8, addr: u32, tries: u8 },
+    #[error("range R {area} 0x{addr:06X}+0x{len:X} runs past the 32-bit address space")]
+    OutOfRange { area: u8, addr: u32, len: u32 },
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -198,10 +200,13 @@ impl<'t> CpsReader<'t> {
         progress: &mut dyn FnMut(u32, u32),
     ) -> Result<Vec<u8>, CpsError> {
         let chunk = u32::from(chunk.clamp(1, CPS_REPLY_MAX));
-        let mut out = Vec::with_capacity(len as usize);
+        if u64::from(addr) + u64::from(len) > 1 << 32 {
+            return Err(CpsError::OutOfRange { area, addr, len });
+        }
+        let mut out = Vec::with_capacity(len.min(1 << 20) as usize);
         while (out.len() as u32) < len {
             let done = out.len() as u32;
-            let at = addr.wrapping_add(done);
+            let at = addr + done;
             let ask = (len - done).min(chunk) as u16;
             let got = self.read(area, at, ask)?;
             if got.is_empty() {

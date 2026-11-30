@@ -128,7 +128,14 @@ fn range_zero_length_reply_is_no_reply() {
     let mut t = scripted();
     t.on(&read_request(1, 0x1000, 4), &[0x52, 0, 0]);
     let r = CpsReader::new(&mut t, CpsTiming::fast()).read_range(1, 0x1000, 4, 4, &mut |_, _| {});
-    assert!(matches!(r, Err(CpsError::NoReply { addr: 0x1000, .. })));
+    assert!(matches!(
+        r,
+        Err(CpsError::NoReply {
+            addr: 0x1000,
+            tries: 1,
+            ..
+        })
+    ));
 }
 
 #[test]
@@ -167,15 +174,44 @@ fn continuous_noise_still_times_out_on_deadline() {
 }
 
 #[test]
-fn single_try_under_noise_respects_reply_deadline() {
+fn each_try_under_noise_is_bounded_by_reply_plus_drain_cap() {
+    // With zero waits, 5 tries cost 5 x (drain cap 100 ms + reply 100 ms).
+    // One try overrunning its deadline would break the upper bound.
     let timing = CpsTiming {
         reply: Duration::from_millis(100),
         retry_waits: [Duration::ZERO; 4],
     };
     let mut t = NoisyTransport::new(Duration::from_millis(5), 0xFE);
-    let mut r = CpsReader::new(&mut t, timing);
     let start = Instant::now();
-    let _ = r.read(1, 0x700000, 4);
-    // Whole read: 5 tries, each <= reply + 200 ms (try plus its drain).
-    assert!(start.elapsed() < Duration::from_millis(5 * 300 + 200));
+    let r = CpsReader::new(&mut t, timing).read(1, 0x700000, 4);
+    let el = start.elapsed();
+    assert!(matches!(r, Err(CpsError::NoReply { tries: 5, .. })));
+    assert!(el <= Duration::from_millis(5 * 200 + 150), "took {el:?}");
+    assert!(el >= Duration::from_millis(5 * 100), "took {el:?}");
+}
+
+#[test]
+fn range_past_32_bit_space_sends_nothing() {
+    let mut t = scripted();
+    let r = CpsReader::new(&mut t, CpsTiming::fast()).read_range(
+        1,
+        0xFFFF_FFF0,
+        0x20,
+        16,
+        &mut |_, _| {},
+    );
+    let e = r.unwrap_err();
+    assert!(matches!(
+        e,
+        CpsError::OutOfRange {
+            area: 1,
+            addr: 0xFFFF_FFF0,
+            len: 0x20
+        }
+    ));
+    assert_eq!(
+        e.to_string(),
+        "range R 1 0xFFFFFFF0+0x20 runs past the 32-bit address space"
+    );
+    assert!(t.written().is_empty());
 }
