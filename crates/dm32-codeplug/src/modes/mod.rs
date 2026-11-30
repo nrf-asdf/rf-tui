@@ -17,7 +17,7 @@ pub use nxdn::NxdnSettings;
 pub use p25::P25Settings;
 pub use ysf::YsfSettings;
 
-use crate::records::Channel;
+use crate::records::{Channel, Contact};
 
 /// A kind's decoded parameter block. Field names are the JS's, camelCase to snake_case (`rxRan` is
 /// `rx_ran`, `keyId` is `key_id`); the serde tag is the `Kind` name.
@@ -199,7 +199,17 @@ pub trait KindCodec: Sync {
     fn decode(&self, b: &[u8]) -> Params;
     /// The block bytes, written over `prev` (bytes no field covers are kept).
     fn encode(&self, p: &Params, prev: Option<&[u8]>) -> Result<Vec<u8>, ParamsMismatch>;
-    fn validate(&self, ch: &Channel, p: &Params, out: &mut Vec<Problem>);
+    /// JS `validate(c, p, problem)`. `ctx` carries what the JS reads off the live model object: the channel's
+    /// resolved contact (`c.contact` when it is a record, not a dangling number).
+    fn validate(&self, ch: &Channel, p: &Params, ctx: &KindCtx, out: &mut Vec<Problem>);
+}
+
+/// What a kind's `validate` reads beyond the channel record and its parameters: the JS channel object holds its
+/// contact as an object, the Rust record holds a number, so the validator resolves it. `Default` is no contact (none,
+/// or a dangling number, as JS `typeof c.contact === "object"` is false for both).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct KindCtx<'a> {
+    pub contact: Option<&'a Contact>,
 }
 
 /// The codec for a kind id, for the kinds ported so far (1 T3, 2 P25, 3 P25T, 4 NXDN, 5 AM, 6 YSF, 7 M17, 8 NXDN scrambler,
@@ -415,8 +425,9 @@ pub trait SystemType: Sync {
     fn secret(&self) -> Option<&dyn SecretCodec>;
     /// The tag/secret keys system `n` owns beyond the generic ones (JS `ownedKeys`).
     fn owned_keys(&self, n: u8) -> Vec<u16>;
-    /// JS `validate(s, f, entries, problem)`; `f` of another type reports nothing.
-    fn validate(&self, f: &SysFields, entries: &[EntryRef], out: &mut Vec<Problem>);
+    /// JS `validate(s, f, entries, problem)`; `f` of another type reports nothing. `own_id` is the header's `s.ownId`
+    /// (T3 checks it against `ID_MAX`, last, as the JS does).
+    fn validate(&self, f: &SysFields, own_id: u32, entries: &[EntryRef], out: &mut Vec<Problem>);
 }
 
 /// The system type for an id (1 T3, 3 P25 trunked).

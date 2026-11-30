@@ -1,6 +1,6 @@
 //! mode_dstar.js: kind 9. Three 8-byte space-padded calls: URCALL, RPT1, RPT2.
 use super::bytes::{grow, is_js_space};
-use super::{KindCodec, Params, ParamsMismatch, Problem};
+use super::{KindCodec, KindCtx, Params, ParamsMismatch, Problem};
 use crate::records::Channel;
 
 const CALL_LEN: usize = 8;
@@ -137,7 +137,7 @@ impl KindCodec for Dstar {
         }
         Ok(v)
     }
-    fn validate(&self, _ch: &Channel, p: &Params, out: &mut Vec<Problem>) {
+    fn validate(&self, _ch: &Channel, p: &Params, _ctx: &KindCtx, out: &mut Vec<Problem>) {
         let Params::Dstar { ur, rpt1, rpt2 } = p else {
             return;
         };

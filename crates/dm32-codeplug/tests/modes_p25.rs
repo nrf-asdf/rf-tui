@@ -2,7 +2,7 @@
 //! from conformance/codeplug/mode-vectors.json (the web app's own mode_p25.js), plus hand tests.
 use dm32_codeplug::modes::p25::{self, P25Settings};
 use dm32_codeplug::modes::{
-    EntryFields, EntryRef, Level, Params, Problem, SysFields, kind_codec, system_type,
+    EntryFields, EntryRef, KindCtx, Level, Params, Problem, SysFields, kind_codec, system_type,
 };
 use serde_json::{Value, json};
 
@@ -244,7 +244,9 @@ fn kind_validate_nac_errors() {
     let run = |id: u8, v: Value| {
         let p: Params = serde_json::from_value(v).unwrap();
         let mut out = Vec::new();
-        kind_codec(id).unwrap().validate(&ch, &p, &mut out);
+        kind_codec(id)
+            .unwrap()
+            .validate(&ch, &p, &KindCtx::default(), &mut out);
         out
     };
     let conv = |rx: u16, tx: u16| json!({"kind":"p25","squelch":0,"rx_nac":rx,"tx_nac":tx,"aes":false,"key_id":0,"des":false});
@@ -268,18 +270,28 @@ fn kind_validate_nac_errors() {
             (Level::Error, "txNac", "p25_nac_any_tx")
         ]
     );
-    // kind 3 has no NAC checks of its own; its only check (p25_tg_range) needs the contact (Task 7)
+    // kind 3 has no NAC checks of its own; its only check is p25_tg_range, on the contact
     let t = json!({"kind":"p25t","follow_all":false,"aes":false,"des":false,"key_id":0});
     assert!(run(3, t).is_empty());
 }
 
 #[test]
 fn tg_range_is_a_warning_above_16_bits() {
+    use dm32_codeplug::records::{CallType, Contact};
+    let contact = |call, id| Contact {
+        number: 1,
+        name: "T".into(),
+        id,
+        call,
+        ts: None,
+        raw_ring: [0, 0],
+    };
     let mut out = Vec::new();
-    p25::tg_range(Some(0xFFFF), &mut out);
+    p25::tg_range(Some(&contact(CallType::Group, 0xFFFF)), &mut out);
     p25::tg_range(None, &mut out);
+    p25::tg_range(Some(&contact(CallType::Private, 0x1_0000)), &mut out);
     assert!(out.is_empty());
-    p25::tg_range(Some(0x1_0000), &mut out);
+    p25::tg_range(Some(&contact(CallType::Group, 0x1_0000)), &mut out);
     assert_eq!(out, vec![Problem::warn("contact", "p25_tg_range")]);
 }
 
@@ -297,7 +309,7 @@ fn system_validate_entry_checks() {
     let f = s.new_fields();
     let run = |e: &[EntryRef]| {
         let mut out = Vec::new();
-        s.validate(&f, e, &mut out);
+        s.validate(&f, 0, e, &mut out);
         out
     };
     assert!(run(&[]).is_empty());

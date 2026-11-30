@@ -1,6 +1,6 @@
 //! mode_am.js: kind 5, a receive-only channel with no parameter block and no target.
 use super::bytes::grow;
-use super::{KindCodec, Params, ParamsMismatch, Problem};
+use super::{KindCodec, KindCtx, Params, ParamsMismatch, Problem};
 use crate::records::Channel;
 
 pub struct Am;
@@ -27,5 +27,5 @@ impl KindCodec for Am {
             other => Err(ParamsMismatch::new(5, other)),
         }
     }
-    fn validate(&self, _ch: &Channel, _p: &Params, _out: &mut Vec<Problem>) {}
+    fn validate(&self, _ch: &Channel, _p: &Params, _ctx: &KindCtx, _out: &mut Vec<Problem>) {}
 }

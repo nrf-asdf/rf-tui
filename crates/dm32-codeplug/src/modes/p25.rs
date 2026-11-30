@@ -4,10 +4,10 @@ use serde::{Deserialize, Serialize};
 
 use super::bytes::{grow, put16, s8, u8, u16, u24, u32};
 use super::{
-    EntryClass, EntryCodec, EntryFields, EntryRef, FieldsMismatch, KindCodec, KindFlags, Params,
-    ParamsMismatch, Problem, SecretCodec, SysFields, SystemType,
+    EntryClass, EntryCodec, EntryFields, EntryRef, FieldsMismatch, KindCodec, KindCtx, KindFlags,
+    Params, ParamsMismatch, Problem, SecretCodec, SysFields, SystemType,
 };
-use crate::records::Channel;
+use crate::records::{CallType, Channel, Contact};
 
 pub const NAC_DEFAULT: u16 = 0x293;
 pub const NAC_ANY: u16 = 0xF7E;
@@ -46,10 +46,9 @@ fn put32(b: &mut [u8], o: usize, v: u32) {
     b[o..o + 4].copy_from_slice(&v.to_le_bytes());
 }
 
-/// `tgRange`: a group contact above 16 bits calls talk group 1. The channel model has no resolved contact
-/// yet, so the check is exposed for the validator (Task 7), which owns the contact lookup.
-pub fn tg_range(group_contact_id: Option<u32>, out: &mut Vec<Problem>) {
-    if group_contact_id.is_some_and(|id| id > 0xFFFF) {
+/// `tgRange`: a group contact above 16 bits calls talk group 1. `contact` is the channel's resolved contact.
+pub fn tg_range(contact: Option<&Contact>, out: &mut Vec<Problem>) {
+    if contact.is_some_and(|c| c.call == CallType::Group && c.id > 0xFFFF) {
         out.push(Problem::warn("contact", "p25_tg_range"));
     }
 }
@@ -121,8 +120,8 @@ impl KindCodec for P25 {
         put16(&mut v, 6, if *aes || *des { *key_id } else { 0 });
         Ok(v)
     }
-    fn validate(&self, _ch: &Channel, p: &Params, out: &mut Vec<Problem>) {
-        // p25_tg_range needs the resolved contact: see `tg_range` (Task 7).
+    fn validate(&self, _ch: &Channel, p: &Params, ctx: &KindCtx, out: &mut Vec<Problem>) {
+        tg_range(ctx.contact, out);
         if let Params::P25 { rx_nac, tx_nac, .. } = p {
             if *rx_nac == NAC_REPEAT_ANY {
                 out.push(Problem::err("rxNac", "p25_nac_repeat"));
@@ -205,8 +204,8 @@ impl KindCodec for P25Trunk {
         }
         Ok(v)
     }
-    fn validate(&self, _ch: &Channel, _p: &Params, _out: &mut Vec<Problem>) {
-        // only p25_tg_range, which needs the resolved contact: `tg_range` (Task 7)
+    fn validate(&self, _ch: &Channel, _p: &Params, ctx: &KindCtx, out: &mut Vec<Problem>) {
+        tg_range(ctx.contact, out);
     }
 }
 
@@ -441,7 +440,7 @@ impl SystemType for P25System {
     fn owned_keys(&self, _n: u8) -> Vec<u16> {
         Vec::new()
     }
-    fn validate(&self, _f: &SysFields, entries: &[EntryRef], out: &mut Vec<Problem>) {
+    fn validate(&self, _f: &SysFields, _own_id: u32, entries: &[EntryRef], out: &mut Vec<Problem>) {
         let sites: Vec<&EntryRef> = entries.iter().filter(|e| e.cls == 1).collect();
         let groups: std::collections::BTreeSet<u8> = sites.iter().map(|e| e.group).collect();
         if groups.len() != sites.len() {

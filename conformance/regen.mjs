@@ -5,6 +5,8 @@
 //                              and mode-vectors.json (the channel-kind codec vectors), see mode-vectors.mjs
 //                              and modes-corpus.{bin,json} + modes-edits.json (systems, entries, secrets, kinds),
 //                              see modes-corpus.mjs
+//                              and validate-cases.json (validate() of the web app, with the ops that build each model),
+//                              see validate-cases.mjs
 // usage: node regen.mjs <static/js dir, ?v= stripped> <out dir> <pinned web app commit>
 import { createHash } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
@@ -94,3 +96,5 @@ const { writeModeVectors } = await import("./mode-vectors.mjs");
 await writeModeVectors(load, join(outDir, "codeplug"), commit);
 const { writeModesCorpus } = await import("./modes-corpus.mjs");
 await writeModesCorpus(load, join(outDir, "codeplug"), commit);
+const { writeValidateCases } = await import("./validate-cases.mjs");
+await writeValidateCases(load, join(outDir, "codeplug"), commit);

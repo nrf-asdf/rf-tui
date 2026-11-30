@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::bytes::{grow, pack_call, u8, unpack_call};
-use super::{KindCodec, Params, ParamsMismatch, Problem};
+use super::{KindCodec, KindCtx, Params, ParamsMismatch, Problem};
 use crate::records::Channel;
 
 pub const DGID_MAX: u8 = 127;
@@ -82,7 +82,7 @@ impl KindCodec for Ysf {
         pack_call(&mut v, 3, CALLSIGN_LEN, d);
         Ok(v)
     }
-    fn validate(&self, _ch: &Channel, p: &Params, out: &mut Vec<Problem>) {
+    fn validate(&self, _ch: &Channel, p: &Params, _ctx: &KindCtx, out: &mut Vec<Problem>) {
         if let Params::Ysf { dest, .. } = p
             && !dest.is_empty()
             && (dest.encode_utf16().count() > CALLSIGN_LEN

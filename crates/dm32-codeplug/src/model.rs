@@ -883,22 +883,9 @@ fn encode_numbered(cp: &Codeplug) -> Result<(Image, Vec<Option<u16>>), EncodeErr
     let sector = kv_sector(b);
     let area = parse_area(&sector);
     if area.state != AreaState::Newer {
-        let mut out = Entries {
-            list: dedupe(&cp.kv.entries),
-            changed: cp.kv != area,
-        };
-        let base_names = channel_names(cp.base.bytes());
-        let names: HashMap<u16, (u16, &str)> = numbered
-            .iter()
-            .map(|&(e, n)| (n, (n, e.channel.name.as_str())))
-            .collect();
         let numbered_systems = systems::numbered(&cp.systems);
-        systems::apply_systems(&mut out, &numbered_systems, &names)?;
-        // the keyring sits between the systems and the entries, as in `modeEntries`
-        slots = keyring::apply_keyring(&mut out, &cp.keyring);
-        systems::apply_entries(&mut out, &numbered_systems, &cp.orphan_entries)?;
-        apply_tags(&mut out, &numbered, &base_names, &names)?;
-        systems::apply_kind_settings(&mut out, &cp.kind_settings);
+        let (out, new_slots) = mode_entries(cp, &area, &numbered, &numbered_systems)?;
+        slots = new_slots;
         if out.changed {
             let next = KvArea {
                 state: AreaState::Valid,
@@ -914,6 +901,68 @@ fn encode_numbered(cp: &Codeplug) -> Result<(Image, Vec<Option<u16>>), EncodeErr
 
     fix_lucz(b, &cp.zones, &numbered);
     Ok((img, slots))
+}
+
+/// channelmodes.js `modeEntries`: the settings area's entries with the model's systems, keyring, entries, tags and
+/// kind settings applied, and the keyring's slots. `numbered` and `numbered_systems` are the channels and systems with
+/// the number each is written at; `area` is the sector as stored.
+fn mode_entries(
+    cp: &Codeplug,
+    area: &KvArea,
+    numbered: &[(&ChannelEntry, u16)],
+    numbered_systems: &[(&System, u8)],
+) -> Result<(Entries, Vec<Option<u16>>), EncodeError> {
+    let mut out = Entries {
+        list: dedupe(&cp.kv.entries),
+        changed: cp.kv != *area,
+    };
+    let base_names = channel_names(cp.base.bytes());
+    let names: HashMap<u16, (u16, &str)> = numbered
+        .iter()
+        .map(|&(e, n)| (n, (n, e.channel.name.as_str())))
+        .collect();
+    systems::apply_systems(&mut out, numbered_systems, &names)?;
+    // the keyring sits between the systems and the entries, as in `modeEntries`
+    let slots = keyring::apply_keyring(&mut out, &cp.keyring);
+    systems::apply_entries(&mut out, numbered_systems, &cp.orphan_entries)?;
+    apply_tags(&mut out, numbered, &base_names, &names)?;
+    systems::apply_kind_settings(&mut out, &cp.kind_settings);
+    Ok((out, slots))
+}
+
+/// channelmodes.js `modeAreaUse`, for validate: the octets the settings area's entries would take with the model
+/// written, and the most it holds. The model is NOT numbered first (validate does not number it): only records
+/// that carry a number are written. `general` applies the general settings' keys the caller holds (JS `m.general`)
+/// onto the entries before they are counted. `None` when a system, entry or channel holds fields of another type
+/// (the encoder refuses those; JS would throw).
+pub(crate) fn mode_area_use(
+    cp: &Codeplug,
+    general: impl FnOnce(&mut Entries),
+) -> Option<(usize, usize)> {
+    let sector = kv_sector(cp.base.bytes());
+    let area = parse_area(&sector);
+    let numbered: Vec<(&ChannelEntry, u16)> = cp
+        .channels
+        .iter()
+        .filter(|e| e.channel.number != 0)
+        .map(|e| (e, e.channel.number))
+        .collect();
+    let kept: Vec<System> = cp
+        .systems
+        .iter()
+        .filter(|s| s.number >= 1)
+        .cloned()
+        .collect();
+    let numbered_systems = systems::numbered(&kept);
+    let (mut out, _) = mode_entries(cp, &area, &numbered, &numbered_systems).ok()?;
+    general(&mut out);
+    let hdr = if area.state == AreaState::Valid {
+        sector[5] as usize
+    } else {
+        crate::kv::KV_HDR
+    };
+    let used = out.list.iter().map(|(_, v)| 4 + v.len()).sum();
+    Some((used, KV_SIZE - hdr))
 }
 
 /// records.js `encodeGeneral`, the fields modelled: each written only when it differs.

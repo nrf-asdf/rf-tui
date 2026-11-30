@@ -22,6 +22,86 @@ use common::{canon, rows, tagged_row_diffs};
 
 const MAX_REPORTED: usize = 20;
 
+/// `validate` of the model against the web app's `validate` of the same image (validate.json), problem by problem, then
+/// `encode_checked` against the web app's Save rule: it refuses exactly when the web app has an error, else writes
+/// the JS encoded.bin. Failures name the problem's position and its code only; the params can hold names.
+fn check_validate(cp: &dm32_codeplug::model::Codeplug, bytes: &[u8], js_dir: &Path) {
+    use dm32_codeplug::validate::{EncodeRefused, Level, ValidateOpts, encode_checked, validate};
+    let want: Vec<Value> = serde_json::from_slice(
+        &std::fs::read(js_dir.join("validate.json")).expect("read validate.json"),
+    )
+    .expect("validate.json is JSON");
+    let opts = ValidateOpts::dm32_default();
+    let got = validate(cp, &opts);
+    let mut found = vec![];
+    for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+        let gv = canon(serde_json::to_value(g).unwrap());
+        let mut wv = w.clone();
+        wv.as_object_mut().unwrap().remove("item_index");
+        if gv != canon(wv) {
+            found.push(format!(
+                "problem {i} (ours {}, theirs {})",
+                g.code,
+                w["code"].as_str().unwrap_or("?")
+            ));
+        } else if g.index != w["item_index"].as_u64().map(|n| n as usize) {
+            found.push(format!("problem {i} ({}): the item's position", g.code));
+        }
+    }
+    if got.len() != want.len() {
+        found.push(format!("problem count {} vs {}", got.len(), want.len()));
+    }
+    report(
+        "validate vs validate.json (problem positions and codes)",
+        found,
+    );
+    let errors = want.iter().filter(|p| p["level"] == "error").count();
+    let mut counts = std::collections::BTreeMap::new();
+    for p in &want {
+        *counts
+            .entry(format!(
+                "{} {}",
+                p["level"].as_str().unwrap(),
+                p["code"].as_str().unwrap()
+            ))
+            .or_insert(0usize) += 1;
+    }
+    eprintln!(
+        "validate: {} problems ({errors} errors): {counts:?}",
+        want.len()
+    );
+    let mut live = cp.clone();
+    match encode_checked(&mut live, &opts) {
+        Err(EncodeRefused::Problems(ps)) => {
+            assert!(
+                errors > 0,
+                "encode_checked refused where the web app has no error"
+            );
+            assert!(
+                ps.iter().all(|p| p.level == Level::Error) && ps.len() == errors,
+                "refusal lists the errors"
+            );
+        }
+        Err(e) => panic!("encode_checked failed past validation: {e}"),
+        Ok(img) => {
+            assert_eq!(
+                errors, 0,
+                "encode_checked wrote an image where the web app has an error"
+            );
+            let enc = std::fs::read(js_dir.join("encoded.bin")).expect("read encoded.bin");
+            let bad: Vec<usize> = (0..enc.len().min(img.bytes().len()))
+                .filter(|&i| enc[i] != img.bytes()[i])
+                .take(8)
+                .collect();
+            assert!(
+                bad.is_empty() && enc.len() == img.bytes().len(),
+                "encode_checked vs encoded.bin: byte offsets {bad:x?}"
+            );
+        }
+    }
+    let _ = bytes;
+}
+
 /// JSON pointers where `a` and `b` differ (a missing key, a different length or a different leaf).
 fn json_diffs(ptr: &str, a: &Value, b: &Value, out: &mut Vec<String>) {
     match (a, b) {
@@ -215,6 +295,7 @@ fn check(bytes: &[u8], js_dir: &Path) {
             "redacted-encoded.bin",
         ),
     );
+    check_validate(&cp, bytes, js_dir);
     eprintln!(
         "real codeplug OK: {} channels ({} tagged), {} zones, {} contacts, {} rx lists",
         cp.channels.len(),

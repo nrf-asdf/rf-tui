@@ -560,3 +560,29 @@ pub fn decode_aprs_name(r: &[u8; APRS_SIZE]) -> Option<String> {
     }
     Some(name_decode(&r[0..8]))
 }
+
+/// records.js `decodeDtmf` on DTMF contact `n` of an image (1..=63): number, name and code. `None` for an empty slot.
+pub fn dtmf_slot(img: &[u8], n: u16) -> Option<(u16, String, String)> {
+    const DTMF_CONTACTS: usize = 0x2F88;
+    const DTMF: &[u8; 16] = b"0123456789ABCD*#";
+    let at = DTMF_CONTACTS + (n as usize - 1) * 32;
+    let r = img.get(at..at + 32)?;
+    if r[0] == 0xFF || r[0] == 0x00 {
+        return None;
+    }
+    let code = r[16..32]
+        .iter()
+        .take_while(|&&c| c < 16)
+        .map(|&c| DTMF[c as usize] as char)
+        .collect();
+    Some((n, name_decode(&r[0..16]), code))
+}
+
+/// records.js `decodeAprs` on APRS configuration `n` of an image (1..=8): number, name and comment. `None` for an
+/// empty slot (see [`decode_aprs_name`]).
+pub fn aprs_slot(img: &[u8], n: u8) -> Option<(u8, String, String)> {
+    let at = APRS_BASE + (n as usize - 1) * APRS_SIZE;
+    let r: &[u8; APRS_SIZE] = img.get(at..at + APRS_SIZE)?.try_into().ok()?;
+    let name = decode_aprs_name(r)?;
+    Some((n, name, name_decode(&r[0x1F..0x1F + 23])))
+}

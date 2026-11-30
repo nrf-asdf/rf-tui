@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::bytes::{grow, pack_call, u8, unpack_call};
-use super::{KindCodec, Params, ParamsMismatch, Problem};
+use super::{KindCodec, KindCtx, Params, ParamsMismatch, Problem};
 use crate::records::Channel;
 
 pub const CAN_MAX: u8 = 15;
@@ -61,7 +61,7 @@ impl KindCodec for M17 {
             other => Err(ParamsMismatch::new(7, other)),
         }
     }
-    fn validate(&self, _ch: &Channel, p: &Params, out: &mut Vec<Problem>) {
+    fn validate(&self, _ch: &Channel, p: &Params, _ctx: &KindCtx, out: &mut Vec<Problem>) {
         if let Params::M17 { dest, .. } = p
             && !call_ok(dest)
         {

@@ -524,7 +524,7 @@ fn validate_checks() {
     let s = t3sys();
     let run = |f: &SysFields, e: &[EntryRef]| {
         let mut out = Vec::new();
-        s.validate(f, e, &mut out);
+        s.validate(f, 0, e, &mut out);
         out
     };
     assert!(run(&s.new_fields(), &[]).is_empty());
@@ -599,7 +599,16 @@ fn validate_checks() {
     assert!(run(&s.new_fields(), &many).is_empty());
     // another type's fields report nothing
     assert!(run(&system_type(3).unwrap().new_fields(), &ctl(9)).is_empty());
-    // the ID check needs the system's own ID, which this signature lacks: t3::own_id_range (Task 7 calls it)
+    // the ID check is the header's ownId, passed to validate and run last
+    let mut out = Vec::new();
+    s.validate(&s.new_fields(), 16_776_415, &[], &mut out);
+    assert!(out.is_empty());
+    s.validate(&s.new_fields(), 16_776_416, &ctl(5), &mut out);
+    assert_eq!(
+        out.iter().map(|p| p.code).collect::<Vec<_>>(),
+        ["t3_ctrl_extra", "range"],
+        "ownId is checked after the control channels"
+    );
     let mut out = Vec::new();
     t3::own_id_range(16_776_415, &mut out);
     assert!(out.is_empty());

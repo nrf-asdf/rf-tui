@@ -3,8 +3,8 @@
 use serde::{Deserialize, Serialize};
 
 use super::bytes::{grow, put16, u8, u16};
-use super::{KindCodec, Params, ParamsMismatch, Problem};
-use crate::records::Channel;
+use super::{KindCodec, KindCtx, Params, ParamsMismatch, Problem};
+use crate::records::{CallType, Channel, Contact};
 
 pub const RAN_MAX: u8 = 63;
 const TX_RAN_SET: u8 = 0x80;
@@ -64,10 +64,21 @@ fn encode_conv(c: &Conv, prev: Option<&[u8]>) -> Vec<u8> {
     v
 }
 
-/// Both NXDN kinds' `validate`: only the unit-range warning on the DMR ID override is portable here.
-/// (JS also range-checks the contact target's id; the model's channel carries only the contact number,
-/// so that check belongs with the contact resolution in the validator.)
-fn validate_nxdn(ch: &Channel, out: &mut Vec<Problem>) {
+/// `targetRange`: a group is 1 to 65535 and a unit 1 to 65519; a contact out of range calls group 1. `contact` is the
+/// channel's resolved contact (a dangling number is no object in JS, so no check).
+pub fn target_range(contact: Option<&Contact>, out: &mut Vec<Problem>) {
+    let Some(t) = contact else { return };
+    if t.call == CallType::Group && t.id > 0xFFFF {
+        out.push(Problem::warn("contact", "nxdn_group_range"));
+    }
+    if t.call == CallType::Private && t.id > UNIT_MAX {
+        out.push(Problem::warn("contact", "nxdn_unit_range").with("max", UNIT_MAX as i64));
+    }
+}
+
+/// Both NXDN kinds' `validate`: `targetRange` on the contact, then the unit-range warning on the DMR ID override.
+fn validate_nxdn(ch: &Channel, ctx: &KindCtx, out: &mut Vec<Problem>) {
+    target_range(ctx.contact, out);
     if ch.dmr_id_override.is_some_and(|id| id > UNIT_MAX) {
         out.push(Problem::warn("dmrId", "nxdn_unit_range").with("max", UNIT_MAX as i64));
     }
@@ -132,8 +143,8 @@ impl KindCodec for Nxdn {
             other => Err(ParamsMismatch::new(4, other)),
         }
     }
-    fn validate(&self, ch: &Channel, _p: &Params, out: &mut Vec<Problem>) {
-        validate_nxdn(ch, out);
+    fn validate(&self, ch: &Channel, _p: &Params, ctx: &KindCtx, out: &mut Vec<Problem>) {
+        validate_nxdn(ch, ctx, out);
     }
 }
 
@@ -204,8 +215,8 @@ impl KindCodec for NxdnScrambler {
         }
         Ok(v)
     }
-    fn validate(&self, ch: &Channel, _p: &Params, out: &mut Vec<Problem>) {
-        validate_nxdn(ch, out);
+    fn validate(&self, ch: &Channel, _p: &Params, ctx: &KindCtx, out: &mut Vec<Problem>) {
+        validate_nxdn(ch, ctx, out);
     }
 }
 

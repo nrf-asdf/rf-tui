@@ -186,7 +186,7 @@ fn byte_readers_read_zero_past_the_end() {
 
 #[test]
 fn validate_ports_the_kind_checks() {
-    use dm32_codeplug::modes::{Level, Problem};
+    use dm32_codeplug::modes::{KindCtx, Level, Problem};
     let mut rec = dm32_codeplug::records::blank_channel();
     let f = dm32_codeplug::fields::freq_encode(146_520_000); // a valid frequency, so the record decodes
     rec[0x10..0x14].copy_from_slice(&f);
@@ -195,7 +195,9 @@ fn validate_ports_the_kind_checks() {
     let run = |id: u8, v: Value| {
         let p: Params = serde_json::from_value(v).unwrap();
         let mut out: Vec<Problem> = Vec::new();
-        kind_codec(id).unwrap().validate(&ch, &p, &mut out);
+        kind_codec(id)
+            .unwrap()
+            .validate(&ch, &p, &KindCtx::default(), &mut out);
         out.iter()
             .map(|p| (p.level, p.field, p.code))
             .collect::<Vec<_>>()
@@ -210,7 +212,9 @@ fn validate_ports_the_kind_checks() {
         c.dmr_id_override = Some(id);
         let p: Params = serde_json::from_value(v).unwrap();
         let mut out = Vec::new();
-        kind_codec(kind).unwrap().validate(&c, &p, &mut out);
+        kind_codec(kind)
+            .unwrap()
+            .validate(&c, &p, &KindCtx::default(), &mut out);
         out
     };
     let n4 = json!({"kind":"nxdn","rate9600":true,"squelch":0,"rx_ran":0,"tx_ran":1,"aes":false,"key_id":0});

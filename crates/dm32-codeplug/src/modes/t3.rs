@@ -4,8 +4,8 @@ use serde::{Deserialize, Serialize};
 
 use super::bytes::{grow, put16, put32, s8, u8, u16, u32};
 use super::{
-    EntryClass, EntryCodec, EntryFields, EntryRef, FieldsMismatch, KindCodec, KindFlags, Params,
-    ParamsMismatch, Problem, Secret, SecretCodec, SysFields, SystemType,
+    EntryClass, EntryCodec, EntryFields, EntryRef, FieldsMismatch, KindCodec, KindCtx, KindFlags,
+    Params, ParamsMismatch, Problem, Secret, SecretCodec, SysFields, SystemType,
 };
 use crate::records::Channel;
 
@@ -83,8 +83,7 @@ pub fn identity(f: &SysFields) -> String {
     format!("{name} \u{b7} NET {net} \u{b7} {cat}")
 }
 
-/// The ownId check of JS `validate` (`s.ownId > ID_MAX`). The `SystemType::validate` signature carries no system
-/// header, so the validator (Task 7) calls this with the header's `ownId`.
+/// The ownId check of JS `validate` (`s.ownId > ID_MAX`), run last by `T3System::validate` with the header's `ownId`.
 pub fn own_id_range(own_id: u32, out: &mut Vec<Problem>) {
     if own_id > ID_MAX {
         out.push(
@@ -131,7 +130,7 @@ impl KindCodec for T3 {
         };
         Ok(prev.unwrap_or(&[]).to_vec())
     }
-    fn validate(&self, _ch: &Channel, _p: &Params, _out: &mut Vec<Problem>) {}
+    fn validate(&self, _ch: &Channel, _p: &Params, _ctx: &KindCtx, _out: &mut Vec<Problem>) {}
 }
 
 // --- system type 1 ---
@@ -294,8 +293,7 @@ impl SystemType for T3System {
     fn owned_keys(&self, n: u8) -> Vec<u16> {
         vec![0x0800 + u16::from(n), 0x0900 + u16::from(n)]
     }
-    fn validate(&self, f: &SysFields, entries: &[EntryRef], out: &mut Vec<Problem>) {
-        // ownId (> ID_MAX) is the header's: see `own_id_range`
+    fn validate(&self, f: &SysFields, own_id: u32, entries: &[EntryRef], out: &mut Vec<Problem>) {
         let SysFields::T3 {
             model, net, sites, ..
         } = f
@@ -322,6 +320,7 @@ impl SystemType for T3System {
         if entries.iter().filter(|e| e.control).count() > T3_CTRL {
             out.push(Problem::warn("entries", "t3_ctrl_extra").with("max", T3_CTRL as i64));
         }
+        own_id_range(own_id, out);
     }
 }
 
