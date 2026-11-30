@@ -40,11 +40,16 @@ decode), two channels with DMR privacy and two channel records no bitmap bit cla
 an analog record that merely looks like one), the web app's own NXDN-scrambler test, and `withoutSecrets(corpus)` as a
 patch; its `keyring` serialises redacted (slot, algorithm, id, flags; never a key), and a DMR Basic Privacy key
 serialises as 0 on both sides. `tests/keyring.rs` and `tests/leak.rs` hold the crate to it.
-`regen.sh --check` covers the trace, the corpus, the model cases and the modes corpus.
+The corpus's `csv/` holds all six files of `exportAll` (contacts, RX group lists, DTMF contacts, APRS, channels with
+every kind's parameter columns, zones), and `corpus.json` the DTMF contacts and APRS configurations the model now
+carries. `codeplug/csv-values.json` (from `csv-import-cases.mjs`) holds JS `Number()` on the strings a CSV cell may
+hold; `tests/csv.rs` holds `csv::js_number` to it.
+`regen.sh --check` covers the trace, the corpus, the model cases, the modes corpus, the validate cases and the CSV
+values.
 
 ## Local decode (real radio)
 
 `codeplug/decode-local.sh IMAGE OUTDIR` runs the web app's `decode` and `exportAll` on any local image (same pinned
-checkout and `?v=` stripping as `regen.sh`, shared in `lib.sh`) and writes `decoded.json` and the four CSVs to an
+checkout and `?v=` stripping as `regen.sh`, shared in `lib.sh`) and writes `decoded.json` and the six CSVs to an
 empty `OUTDIR` outside the repo. `crates/dm32-codeplug/tests/real_codeplug.rs` then holds the Rust crate to them
 when `DM32_CODEPLUG_FILE` and `DM32_CODEPLUG_JS_DIR` are set. Failures name paths and offsets, never values.

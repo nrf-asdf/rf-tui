@@ -168,7 +168,7 @@ fn the_scan_finds_a_pattern_where_it_is() {
 }
 
 /// Every output of a model that carries no secret: serde (compact, pretty, as a Value), Debug (plain and pretty) of
-/// the model and of each part, and the four CSV files.
+/// the model and of each part, and the six CSV files.
 fn outputs(cp: &Codeplug) -> Vec<(String, Vec<u8>)> {
     let mut v: Vec<(String, Vec<u8>)> = vec![
         (

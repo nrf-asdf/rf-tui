@@ -364,9 +364,9 @@ export async function writeValidateCases(load, outDir, commit) {
     const problems = validate(m, c.opts);
     const rec = { name: c.name, desc: c.desc, base: baseSpec(c.base), ops: c.ops, opts: c.opts, problems: normalise(m, problems) };
     // The image Save writes (app.js:720-724: validate, no errors, encode) for a model with none, as a patch over its
-    // base: the Rust crate does not write the general settings' keys, the startup image, DTMF or APRS, so a case that
-    // edits those carries none
-    const unwritten = c.ops.some(([op, ...a]) => ["area_key", "sig", "boot_image", "dtmf", "aprs"].includes(op) || (op === "pad" && ["dtmfContacts", "aprs"].includes(a[0])));
+    // base: the Rust crate does not write the general settings' keys or the startup image, so a case that edits those
+    // carries none
+    const unwritten = c.ops.some(([op]) => ["area_key", "sig", "boot_image"].includes(op));
     if (!problems.some((p) => p.level === "error") && !unwritten) {
       try { rec.encoded = runs(imageOf(c.base).bytes, encode(m).bytes); } catch { /* the web app's encode refuses it: no image */ }
     }

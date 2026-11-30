@@ -351,7 +351,8 @@ fn renumbering_onto_a_taken_or_dangling_number_is_refused() {
         (Table::Channels, 1, MAX_CHANNELS + 1, "range"),
         (Table::RxLists, 1, 77, "range"),
         (Table::Channels, 8, 20, "missing"),
-        (Table::Aprs, 1, 2, "unsupported"),
+        (Table::Aprs, 1, 2, "missing"),
+        (Table::Dtmf, 1, 2, "missing"),
     ];
     for (t, from, to, why) in refused {
         let r = cp.renumber(t, from, to);
@@ -614,10 +615,10 @@ fn resolve(cp: &Codeplug) -> BTreeMap<String, To> {
     let aprs = |n: u8| match n {
         0 => To::None,
         n => cp
-            .aprs_names
+            .aprs
             .iter()
-            .find(|(a, _)| *a == n)
-            .map_or(To::Dangling(n as u16), |(_, s)| To::Rec(s.clone())),
+            .find(|a| a.number == n)
+            .map_or(To::Dangling(n as u16), |a| To::Rec(a.name.clone())),
     };
     let mut out = BTreeMap::new();
     for (i, v) in cp.vfo().iter().enumerate() {
@@ -701,7 +702,8 @@ fn numbers(cp: &Codeplug, t: Table) -> Vec<u16> {
         Table::Contacts => cp.contacts.iter().map(|c| c.number).collect(),
         Table::RxLists => cp.rx_lists.iter().map(|l| l.number as u16).collect(),
         Table::Systems => cp.systems.iter().map(|s| s.number as u16).collect(),
-        Table::Aprs => Vec::new(),
+        Table::Dtmf => cp.dtmf_contacts.iter().map(|d| d.number as u16).collect(),
+        Table::Aprs => cp.aprs.iter().map(|a| a.number as u16).collect(),
     }
 }
 
@@ -710,6 +712,7 @@ fn max_of(t: Table) -> u32 {
         Table::Channels | Table::Contacts => 1024,
         Table::RxLists => 76,
         Table::Systems => 255,
+        Table::Dtmf => 63,
         Table::Aprs => 8,
     }
 }
@@ -727,6 +730,7 @@ fn every_reference_follows_its_record_through_any_renumbering() {
         Table::Channels,
         Table::Contacts,
         Table::RxLists,
+        Table::Aprs,
         Table::Systems,
     ];
     for (name, img) in corpora {
@@ -741,8 +745,11 @@ fn every_reference_follows_its_record_through_any_renumbering() {
                     continue;
                 };
                 match rng.next() % 8 {
-                    // unnumber, then (sometimes later) assign_numbers
-                    0 if t != Table::Systems => {
+                    // unnumber, then (sometimes later) assign_numbers. Not for APRS: the corpus holds a dangling APRS
+                    // reference (#2), and the lowest free number assign_numbers gives an unnumbered configuration is 2,
+                    // which then aliases it (JS's saved bytes alias it too; its live model does not). That is the
+                    // documented limit of number references (Task 6 concern 1, Task 8 carry-over (a)).
+                    0 if t != Table::Systems && t != Table::Aprs => {
                         cp.unnumber(t, from).unwrap();
                     }
                     1 => cp.assign_numbers(),

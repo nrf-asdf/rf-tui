@@ -35,4 +35,4 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 stage_js "$work/js"
 node "$here/codeplug-decode.mjs" "$work/js" "$image" "$outabs"
-echo "wrote $outabs/decoded.json, encoded.bin, redacted.bin, redacted-encoded.bin, validate.json and 4 CSVs"
+echo "wrote $outabs/decoded.json, encoded.bin, redacted.bin, redacted-encoded.bin, validate.json and 6 CSVs"

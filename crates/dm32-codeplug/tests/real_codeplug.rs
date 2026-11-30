@@ -3,7 +3,7 @@
 //!   DM32_CODEPLUG_FILE     the image (`rf-tui codeplug read --out`)
 //!   DM32_CODEPLUG_JS_DIR   the output of `conformance/codeplug/decode-local.sh IMAGE DIR`: decoded.json (with the
 //!                          settings area's `kv_state`), encoded.bin (the JS `encode(decode(image))`), redacted.bin and
-//!                          redacted-encoded.bin (the JS `withoutSecrets` of the image and of encoded.bin) and four CSVs
+//!                          redacted-encoded.bin (the JS `withoutSecrets` of the image and of encoded.bin) and six CSVs
 //! The round trip is compared with the JS's own encode, not with the image: a codeplug the web app itself rewrites
 //! (a packed zone table, a cleared stale bit) must match what the web app writes, not what was read.
 //! `harness_self_test` runs the same check on the corpus when Node and the pinned web app are available.
@@ -18,7 +18,7 @@ use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
 mod common;
-use common::{canon, rows, tagged_row_diffs};
+use common::{canon, rows};
 
 const MAX_REPORTED: usize = 20;
 
@@ -203,7 +203,14 @@ fn check(bytes: &[u8], js_dir: &Path) {
     let js = |name: &str| {
         std::fs::read(js_dir.join(name)).unwrap_or_else(|_| panic!("read {name} from the JS dir"))
     };
-    for name in ["contacts.csv", "rx-group-lists.csv", "zones.csv"] {
+    for name in [
+        "contacts.csv",
+        "rx-group-lists.csv",
+        "dtmf-contacts.csv",
+        "aprs.csv",
+        "channels.csv",
+        "zones.csv",
+    ] {
         let (got, want) = (get(name), js(name));
         let mut found = cell_diffs(&rows(&got), &rows(&want), |_| false);
         if found.is_empty() && got != want {
@@ -216,29 +223,6 @@ fn check(bytes: &[u8], js_dir: &Path) {
         }
         report(&format!("{name} vs the JS export"), found);
     }
-    let (got, want) = (rows(&get("channels.csv")), rows(&js("channels.csv")));
-    let tagged_rows: Vec<usize> = cp
-        .channels
-        .iter()
-        .enumerate()
-        .filter(|(_, e)| e.kind().is_some())
-        .map(|(i, _)| i + 1)
-        .collect();
-    // Untagged rows must match whole; tagged rows on every column but PARAM_COLUMNS.
-    let mut found = cell_diffs(&got, &want, |r| tagged_rows.contains(&r));
-    if got.len() == want.len() && !want.is_empty() {
-        for &r in &tagged_rows {
-            for c in tagged_row_diffs(&want[0], &got[r], &want[r]) {
-                found.push(format!(
-                    "row {} column {} ({}) [tagged]",
-                    r + 1,
-                    c + 1,
-                    want[0][c]
-                ));
-            }
-        }
-    }
-    report("channels.csv vs the JS export", found);
 
     // 3. re-encode: the Rust encode(decode(image)) against the web app's own encode(decode(image))
     let js_encoded =
@@ -297,12 +281,14 @@ fn check(bytes: &[u8], js_dir: &Path) {
     );
     check_validate(&cp, bytes, js_dir);
     eprintln!(
-        "real codeplug OK: {} channels ({} tagged), {} zones, {} contacts, {} rx lists",
+        "real codeplug OK: {} channels ({} tagged), {} zones, {} contacts, {} rx lists, {} DTMF, {} APRS",
         cp.channels.len(),
-        tagged_rows.len(),
+        cp.channels.iter().filter(|e| e.kind().is_some()).count(),
         cp.zones.len(),
         cp.contacts.len(),
-        cp.rx_lists.len()
+        cp.rx_lists.len(),
+        cp.dtmf_contacts.len(),
+        cp.aprs.len()
     );
 }
 

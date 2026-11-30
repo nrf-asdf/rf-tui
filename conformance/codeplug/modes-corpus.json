@@ -607,6 +607,8 @@
    }
   ],
   "rx_lists": [],
+  "dtmf_contacts": [],
+  "aprs": [],
   "systems": [
    {
     "number": 1,

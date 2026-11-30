@@ -13,12 +13,14 @@ use dm32_codeplug::image::Image;
 use dm32_codeplug::keyring::{Key, KeyAlg, redacted};
 use dm32_codeplug::model::{Codeplug, decode};
 use dm32_codeplug::modes::{EntryFields, Params, SysFields, system_type};
-use dm32_codeplug::records::{CallType, Contact, RxList, Zone, blank_channel, decode_channel};
+use dm32_codeplug::records::{
+    AprsConfig, CallType, Contact, DtmfContact, RxList, Zone, blank_channel, decode_channel,
+};
 use dm32_codeplug::systems::{Entry, EntryFreq, FallbackRef, System};
 use dm32_codeplug::tags::Kind;
 use dm32_codeplug::validate::{
-    AprsConfig, AreaValue, DtmfContact, EncodeRefused, Extras, Level, Problem, SigRecord,
-    ValidateOpts, encode_checked, message, validate, validate_with,
+    AreaValue, EncodeRefused, Extras, Level, Problem, SigRecord, ValidateOpts, encode_checked,
+    message, validate, validate_with,
 };
 use serde_json::{Value, json};
 
@@ -235,15 +237,16 @@ fn build(case: &Value) -> (Codeplug, Extras) {
                     .map(|n| n.as_u64().unwrap() as u16)
                     .collect(),
             }),
-            "dtmf" => x.dtmf.push(DtmfContact {
-                number: a[0]["number"].as_u64().unwrap() as u16,
+            "dtmf" => cp.dtmf_contacts.push(DtmfContact {
+                number: a[0]["number"].as_u64().unwrap() as u8,
                 name: a[0]["name"].as_str().unwrap().to_string(),
                 code: a[0]["code"].as_str().unwrap().to_string(),
             }),
-            "aprs" => x.aprs.push(AprsConfig {
+            "aprs" => cp.aprs.push(AprsConfig {
                 number: a[0]["number"].as_u64().unwrap() as u8,
                 name: a[0]["name"].as_str().unwrap().to_string(),
                 comment: a[0]["comment"].as_str().unwrap().to_string(),
+                ..AprsConfig::new_config()
             }),
             "pad" => {
                 let count = a[1].as_u64().unwrap() as usize;
@@ -265,15 +268,15 @@ fn build(case: &Value) -> (Codeplug, Extras) {
                             name: format!("P{i}"),
                             channels: vec![1],
                         }),
-                        "dtmfContacts" => x.dtmf.push(DtmfContact {
-                            number: i as u16,
+                        "dtmfContacts" => cp.dtmf_contacts.push(DtmfContact {
+                            number: i as u8,
                             name: format!("P{i}"),
                             code: "1".into(),
                         }),
-                        "aprs" => x.aprs.push(AprsConfig {
+                        "aprs" => cp.aprs.push(AprsConfig {
                             number: i as u8,
                             name: format!("P{i}"),
-                            comment: String::new(),
+                            ..AprsConfig::new_config()
                         }),
                         t => panic!("pad {t}"),
                     }
@@ -779,11 +782,12 @@ fn encode_checked_writes_the_web_apps_image() {
 
 #[test]
 fn extras_of_reads_what_decode_reads() {
-    // the corpus holds an APRS configuration and no startup image or area keys of its own
+    // the corpus holds no startup image or area keys of its own; its APRS configurations are the model's
     let cp = decode(&Image::from_bytes(CORPUS));
     let x = Extras::of(&cp);
-    assert_eq!(x.aprs.len(), cp.aprs_names.len());
+    assert_eq!(cp.aprs.len(), 3);
     assert!(x.boot_image.is_none());
+    assert!(x.area_keys.is_empty() && x.record_keys.is_empty());
     let _ = (EntryFields::T3Channel { cc: None }, Level::Error);
 }
 

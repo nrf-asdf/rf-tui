@@ -360,13 +360,14 @@ fn show_bad_file_length_exits_3() {
 }
 
 #[test]
-fn export_csv_writes_four_files() {
+fn export_csv_writes_six_files() {
     let p = corpus_file("csvok", CORPUS);
     let dir = scratch("csvout").join("new/sub");
     let (mut o, mut e) = (Vec::new(), Vec::new());
     let code = run_export_csv_with(Source::File(p), &dir, &mut o, &mut e);
     assert_eq!(code, 0, "{}", String::from_utf8_lossy(&e));
     let cp = decode(&Image::from_bytes(CORPUS));
+    assert_eq!(export_all(&cp).len(), 6);
     for f in export_all(&cp) {
         assert_eq!(
             std::fs::read(dir.join(f.name)).unwrap(),

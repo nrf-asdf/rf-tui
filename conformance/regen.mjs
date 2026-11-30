@@ -7,6 +7,7 @@
 //                              see modes-corpus.mjs
 //                              and validate-cases.json (validate() of the web app, with the ops that build each model),
 //                              see validate-cases.mjs
+//                              and csv-values.json + csv-import-cases.json (csv.js import), see csv-import-cases.mjs
 // usage: node regen.mjs <static/js dir, ?v= stripped> <out dir> <pinned web app commit>
 import { createHash } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
@@ -98,3 +99,5 @@ const { writeModesCorpus } = await import("./modes-corpus.mjs");
 await writeModesCorpus(load, join(outDir, "codeplug"), commit);
 const { writeValidateCases } = await import("./validate-cases.mjs");
 await writeValidateCases(load, join(outDir, "codeplug"), commit);
+const { writeCsvCases } = await import("./csv-import-cases.mjs");
+await writeCsvCases(load, join(outDir, "codeplug"), commit);

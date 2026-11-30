@@ -206,5 +206,5 @@ fn export_csv_carries_no_key() {
         );
         n += 1;
     }
-    assert_eq!(n, 4);
+    assert_eq!(n, 6);
 }

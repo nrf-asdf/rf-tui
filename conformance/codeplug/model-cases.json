@@ -10715,6 +10715,8 @@
     "zones": [],
     "contacts": [],
     "rx_lists": [],
+    "dtmf_contacts": [],
+    "aprs": [],
     "systems": [
      {
       "number": 1,
@@ -11651,6 +11653,8 @@
       ]
      }
     ],
+    "dtmf_contacts": [],
+    "aprs": [],
     "systems": [],
     "orphan_entries": [],
     "keyring": {
@@ -12542,6 +12546,8 @@
       ]
      }
     ],
+    "dtmf_contacts": [],
+    "aprs": [],
     "systems": [],
     "orphan_entries": [],
     "keyring": {

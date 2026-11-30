@@ -4,8 +4,8 @@
 //!
 //! `encode` clones the image the model came from and rewrites only what the model says changed:
 //! a record whose decoded value differs from what is stored, the bank bitmaps, the packed zone
-//! table, the VFOs, and the settings area when an entry changed. Everything the model does not
-//! carry (DTMF, the APRS records but for erasing a removed one, boot images) stays exactly as in
+//! table, the VFOs, the DTMF contacts, the APRS configurations, and the settings area when an entry
+//! changed. Everything the model does not carry (the general settings' keys, boot images) stays exactly as in
 //! `base`.
 //!
 //! Where the web app is lossy by design, so is this: a set bitmap bit over a record that does not
@@ -33,11 +33,12 @@ use crate::kv::{
 };
 use crate::modes::{FieldsMismatch, Params, ParamsMismatch, kind_codec};
 use crate::records::{
-    APRS_BASE, APRS_SIZE, CH_SIZE, CONTACT_SIZE, CONTACTS, Channel, Contact, LIST_COUNTS,
-    LIST_SIZE, LISTS, MAX_APRS, MAX_CHANNELS, MAX_CONTACTS, MAX_RX_LISTS, MAX_ZONES, RxList, VFO,
-    ZONE_BITMAP, ZONE_DATA, ZONE_LAYOUT, ZONE_RECORD, Zone, channel_offset, decode_aprs_name,
-    decode_channel, decode_contact, decode_rx_list, decode_vfo, decode_zone, encode_channel,
-    encode_contact, encode_rx_list, encode_vfo, encode_zone, zone_is_80,
+    APRS_BASE, APRS_SIZE, AprsConfig, CH_SIZE, CONTACT_SIZE, CONTACTS, Channel, Contact,
+    DTMF_CONTACTS, DTMF_SIZE, DtmfContact, LIST_COUNTS, LIST_SIZE, LISTS, MAX_APRS, MAX_CHANNELS,
+    MAX_CONTACTS, MAX_DTMF, MAX_RX_LISTS, MAX_ZONES, RxList, VFO, ZONE_BITMAP, ZONE_DATA,
+    ZONE_LAYOUT, ZONE_RECORD, Zone, channel_offset, decode_aprs, decode_channel, decode_contact,
+    decode_dtmf, decode_rx_list, decode_vfo, decode_zone, encode_aprs, encode_channel,
+    encode_contact, encode_dtmf, encode_rx_list, encode_vfo, encode_zone, same_aprs, zone_is_80,
 };
 use crate::systems::{
     self, Entries, FallbackRef, KindSettings, System, check_of, control_channel, fallback_out,
@@ -178,6 +179,10 @@ pub struct Codeplug {
     pub zones: Vec<Zone>,
     pub contacts: Vec<Contact>,
     pub rx_lists: Vec<RxList>,
+    /// The DTMF contacts (JS `m.dtmfContacts`).
+    pub dtmf_contacts: Vec<DtmfContact>,
+    /// The APRS configurations (JS `m.aprs`); a channel's `aprs` refers to one by number.
+    pub aprs: Vec<AprsConfig>,
     /// Trunking systems by number, with their entries (channelmodes.js `m.systems`).
     pub systems: Vec<System>,
     /// Entry records no system owns, kept as stored (JS `m.orphanEntries`); one whose system
@@ -187,11 +192,6 @@ pub struct Codeplug {
     pub kind_settings: KindSettings,
     /// The radio's own keyring (JS `m.keyring`); the keys' bytes are private to `Key` and never serialised.
     pub keyring: Keyring,
-    /// APRS configuration numbers and names, read-only (names only until Task 8); the CSV
-    /// APRS column refers to them. Not serialised; `encode` erases a record no longer listed (JS
-    /// `remove(m, "aprs", ...)`), and writes no other APRS byte.
-    #[serde(skip)]
-    pub aprs_names: Vec<(u8, String)>,
     /// The two VFO records (JS `m.vfo`), `None` when one does not decode. Only their references
     /// are edited here (by `remove_*` and `renumber`); not serialised.
     #[serde(skip)]
@@ -225,11 +225,12 @@ impl std::fmt::Debug for Codeplug {
             .field("zones", &self.zones)
             .field("contacts", &self.contacts)
             .field("rx_lists", &self.rx_lists)
+            .field("dtmf_contacts", &self.dtmf_contacts)
+            .field("aprs", &self.aprs)
             .field("systems", &self.systems)
             .field("orphan_entries", &self.orphan_entries)
             .field("kind_settings", &self.kind_settings)
             .field("keyring", &self.keyring)
-            .field("aprs_names", &self.aprs_names)
             .field("vfo", &self.vfo)
             .field(
                 "kv",
@@ -328,13 +329,12 @@ pub fn decode(img: &Image) -> Codeplug {
         }
     }
 
-    let mut aprs_names = Vec::new();
-    for n in 1..=MAX_APRS {
-        let off = APRS_BASE + (n as usize - 1) * APRS_SIZE;
-        if let Some(name) = decode_aprs_name(&arr(b, off)) {
-            aprs_names.push((n, name));
-        }
-    }
+    let aprs: Vec<AprsConfig> = (1..=MAX_APRS)
+        .filter_map(|n| decode_aprs(n, &arr(b, APRS_BASE + (n as usize - 1) * APRS_SIZE)))
+        .collect();
+    let dtmf_contacts: Vec<DtmfContact> = (1..=MAX_DTMF)
+        .filter_map(|n| decode_dtmf(n, &arr(b, DTMF_CONTACTS + (n as usize - 1) * DTMF_SIZE)))
+        .collect();
 
     let kv = parse_area(&kv_sector(b));
     let mut channels = Vec::new();
@@ -420,11 +420,12 @@ pub fn decode(img: &Image) -> Codeplug {
         zones,
         contacts,
         rx_lists,
+        dtmf_contacts,
+        aprs,
         systems: modes.systems,
         orphan_entries: modes.orphan_entries,
         kind_settings: modes.kind_settings,
         keyring: keyring::decode_ring(&area),
-        aprs_names,
         vfo,
         kv,
         base: img.clone(),
@@ -869,11 +870,62 @@ fn encode_numbered(cp: &Codeplug) -> Result<(Image, Vec<Option<u16>>), EncodeErr
         }
     }
 
-    // APRS: a configuration the model no longer has is erased, as the radio deletes one
+    // DTMF contacts and APRS configurations: a record rewritten when it differs from the stored one; a number the
+    // model no longer has is erased, as the radio deletes one
+    let dt_nums = js_assign_numbers(
+        &cp.dtmf_contacts
+            .iter()
+            .map(|d| d.number as u32)
+            .collect::<Vec<_>>(),
+        MAX_DTMF as u32,
+    );
+    let dtmf: HashMap<u32, &DtmfContact> = cp
+        .dtmf_contacts
+        .iter()
+        .zip(&dt_nums)
+        .filter_map(|(d, n)| n.map(|n| (n, d)))
+        .collect();
+    for n in 1..=MAX_DTMF {
+        let off = DTMF_CONTACTS + (n as usize - 1) * DTMF_SIZE;
+        let stored: [u8; DTMF_SIZE] = arr(b, off);
+        let have = decode_dtmf(n, &stored);
+        match dtmf.get(&(n as u32)) {
+            Some(d) => {
+                if !have
+                    .as_ref()
+                    .is_some_and(|h| h.name == d.name && h.code == d.code)
+                {
+                    b[off..off + DTMF_SIZE].copy_from_slice(&encode_dtmf(d, &stored));
+                }
+            }
+            None if have.is_some() => b[off] = 0xFF,
+            None => {}
+        }
+    }
+    let ap_nums = js_assign_numbers(
+        &cp.aprs.iter().map(|a| a.number as u32).collect::<Vec<_>>(),
+        MAX_APRS as u32,
+    );
+    let aprs: HashMap<u32, &AprsConfig> = cp
+        .aprs
+        .iter()
+        .zip(&ap_nums)
+        .filter_map(|(a, n)| n.map(|n| (n, a)))
+        .collect();
     for n in 1..=MAX_APRS {
         let off = APRS_BASE + (n as usize - 1) * APRS_SIZE;
-        if !cp.aprs_names.iter().any(|(a, _)| *a == n) && decode_aprs_name(&arr(b, off)).is_some() {
-            b[off] = 0xFF;
+        let stored: [u8; APRS_SIZE] = arr(b, off);
+        let have = decode_aprs(n, &stored);
+        match aprs.get(&(n as u32)) {
+            Some(a) => {
+                if !have.as_ref().is_some_and(|h| same_aprs(h, a)) {
+                    let mut a = (*a).clone();
+                    a.number = n;
+                    b[off..off + APRS_SIZE].copy_from_slice(&encode_aprs(&a, &stored));
+                }
+            }
+            None if have.is_some() => b[off] = 0xFF,
+            None => {}
         }
     }
 
@@ -1020,6 +1072,8 @@ pub enum Table {
     Channels,
     Contacts,
     RxLists,
+    /// DTMF contacts: numbered, never referred to.
+    Dtmf,
     Aprs,
     Systems,
 }
@@ -1031,6 +1085,7 @@ impl Table {
             Table::Channels => MAX_CHANNELS,
             Table::Contacts => MAX_CONTACTS,
             Table::RxLists => MAX_RX_LISTS as u16,
+            Table::Dtmf => MAX_DTMF as u16,
             Table::Aprs => MAX_APRS as u16,
             Table::Systems => systems::MAX_SYSTEMS as u16,
         }
@@ -1040,7 +1095,7 @@ impl Table {
     fn ref_max(self) -> u16 {
         match self {
             Table::Channels | Table::Contacts => u16::MAX,
-            Table::RxLists | Table::Aprs | Table::Systems => u8::MAX as u16,
+            Table::RxLists | Table::Dtmf | Table::Aprs | Table::Systems => u8::MAX as u16,
         }
     }
 }
@@ -1065,7 +1120,7 @@ pub enum EditError {
     NotAKind { channel: u16 },
     /// Parameters of another kind.
     Params(ParamsMismatch),
-    /// Not modelled yet (APRS records are written by Task 8).
+    /// Not offered for this table (`unnumber` of a system: its number has no provisional range).
     Unsupported { table: Table },
 }
 
@@ -1089,12 +1144,22 @@ impl std::fmt::Display for EditError {
             EditError::UnknownKind(id) => write!(f, "unknown kind {id}"),
             EditError::NotAKind { channel } => write!(f, "channel {channel} has no kind"),
             EditError::Params(e) => e.fmt(f),
-            EditError::Unsupported { table } => write!(f, "{table:?} cannot be renumbered yet"),
+            EditError::Unsupported { table } => write!(f, "{table:?} cannot be unnumbered"),
         }
     }
 }
 
 impl std::error::Error for EditError {}
+
+/// The tables model.js `numberAll` numbers, in its order.
+const NUMBERED: [Table; 6] = [
+    Table::Channels,
+    Table::Contacts,
+    Table::RxLists,
+    Table::Dtmf,
+    Table::Aprs,
+    Table::Systems,
+];
 
 /// model.js `assignNumbers` over a table's numbers: each record's new number (0 = none, JS null),
 /// and the references to remap, old number to new. A record that keeps its number, a duplicate of a
@@ -1243,9 +1308,16 @@ impl Codeplug {
 
     /// model.js `remove(m, "channels", [c])`: the channel leaves the zones, and every fallback to it
     /// (a channel's or a system's) goes (channelmodes.js `removeModes`).
+    ///
+    /// References are numbers: when another channel still holds `n` (numbers shared, which only a direct edit of
+    /// the pub fields can make), the references to `n` are left alone, as they now name that channel; the same holds
+    /// for every `remove_*`.
     pub fn remove_channel(&mut self, n: u16) -> Result<(), EditError> {
         let i = self.chan_index(n)?;
         self.channels.remove(i);
+        if self.channels.iter().any(|e| e.channel.number == n) {
+            return Ok(());
+        }
         for z in &mut self.zones {
             z.channels.retain(|&c| c != n);
         }
@@ -1270,6 +1342,9 @@ impl Codeplug {
     pub fn remove_contact(&mut self, n: u16) -> Result<(), EditError> {
         let i = self.contact_index(n)?;
         self.contacts.remove(i);
+        if self.contacts.iter().any(|c| c.number == n) {
+            return Ok(());
+        }
         for c in self.records_mut() {
             if c.tx_contact == n {
                 c.tx_contact = 0;
@@ -1292,6 +1367,9 @@ impl Codeplug {
                 number: n as u16,
             })?;
         self.rx_lists.remove(i);
+        if self.rx_lists.iter().any(|l| l.number == n) {
+            return Ok(());
+        }
         for c in self.records_mut() {
             if c.rx_list == n {
                 c.rx_list = 0;
@@ -1303,19 +1381,35 @@ impl Codeplug {
     /// model.js `remove(m, "aprs", [a])`: no channel or VFO keeps it; `encode` erases its record.
     pub fn remove_aprs(&mut self, n: u8) -> Result<(), EditError> {
         let i = self
-            .aprs_names
+            .aprs
             .iter()
-            .position(|(a, _)| n != 0 && *a == n)
+            .position(|a| n != 0 && a.number == n)
             .ok_or(EditError::NoRecord {
                 table: Table::Aprs,
                 number: n as u16,
             })?;
-        self.aprs_names.remove(i);
-        for c in self.records_mut() {
-            if c.aprs == n {
-                c.aprs = 0;
+        self.aprs.remove(i);
+        if !self.aprs.iter().any(|a| a.number == n) {
+            for c in self.records_mut() {
+                if c.aprs == n {
+                    c.aprs = 0;
+                }
             }
         }
+        Ok(())
+    }
+
+    /// model.js `remove(m, "dtmfContacts", [d])`: nothing refers to a DTMF contact; `encode` erases its record.
+    pub fn remove_dtmf(&mut self, n: u8) -> Result<(), EditError> {
+        let i = self
+            .dtmf_contacts
+            .iter()
+            .position(|d| n != 0 && d.number == n)
+            .ok_or(EditError::NoRecord {
+                table: Table::Dtmf,
+                number: n as u16,
+            })?;
+        self.dtmf_contacts.remove(i);
         Ok(())
     }
 
@@ -1365,7 +1459,8 @@ impl Codeplug {
             Table::Channels => self.channels.iter().map(|e| e.channel.number).collect(),
             Table::Contacts => self.contacts.iter().map(|c| c.number).collect(),
             Table::RxLists => self.rx_lists.iter().map(|l| l.number as u16).collect(),
-            Table::Aprs => self.aprs_names.iter().map(|(n, _)| *n as u16).collect(),
+            Table::Dtmf => self.dtmf_contacts.iter().map(|d| d.number as u16).collect(),
+            Table::Aprs => self.aprs.iter().map(|a| a.number as u16).collect(),
             Table::Systems => self.systems.iter().map(|s| s.number as u16).collect(),
         }
     }
@@ -1375,7 +1470,8 @@ impl Codeplug {
             Table::Channels => self.channels[i].channel.number = n,
             Table::Contacts => self.contacts[i].number = n,
             Table::RxLists => self.rx_lists[i].number = n as u8,
-            Table::Aprs => self.aprs_names[i].0 = n as u8,
+            Table::Dtmf => self.dtmf_contacts[i].number = n as u8,
+            Table::Aprs => self.aprs[i].number = n as u8,
             Table::Systems => self.systems[i].number = n as u8,
         }
     }
@@ -1408,6 +1504,7 @@ impl Codeplug {
                 .chain(self.rx_lists.iter().flat_map(|l| l.members.iter().copied()))
                 .collect(),
             Table::RxLists => recs.map(|c| c.rx_list as u16).collect(),
+            Table::Dtmf => Vec::new(),
             Table::Aprs => recs.map(|c| c.aprs as u16).collect(),
             Table::Systems => self
                 .channels
@@ -1495,6 +1592,7 @@ impl Codeplug {
                     }
                 }
             }
+            Table::Dtmf => {}
             Table::Aprs => {
                 for c in self.records_mut() {
                     if let Some(n) = to(c.aprs as u16) {
@@ -1522,9 +1620,6 @@ impl Codeplug {
     /// (their tags' system byte and stand-in). Refused, the model unchanged, when `to` is out of range,
     /// another record's, or named by a reference to no record (it would silently take that reference).
     pub fn renumber(&mut self, t: Table, from: u16, to: u16) -> Result<(), EditError> {
-        if t == Table::Aprs {
-            return Err(EditError::Unsupported { table: t });
-        }
         let nums = self.numbers(t);
         let i = nums
             .iter()
@@ -1564,7 +1659,7 @@ impl Codeplug {
     /// (or `encode`, which numbers a copy) it holds a provisional number above the table's maximum, which
     /// `is_numbered` reports false for and JS `assignNumbers` treats as none.
     pub fn unnumber(&mut self, t: Table, n: u16) -> Result<(), EditError> {
-        if matches!(t, Table::Aprs | Table::Systems) {
+        if t == Table::Systems {
             return Err(EditError::Unsupported { table: t });
         }
         let nums = self.numbers(t);
@@ -1595,14 +1690,7 @@ impl Codeplug {
 
     /// Whether `encode` must number the model first (JS `numberAll` would change a number).
     fn needs_numbers(&self) -> bool {
-        [
-            Table::Channels,
-            Table::Contacts,
-            Table::RxLists,
-            Table::Systems,
-        ]
-        .into_iter()
-        .any(|t| {
+        NUMBERED.into_iter().any(|t| {
             let nums = self.numbers(t);
             let mut seen = HashSet::new();
             nums.iter()
@@ -1613,17 +1701,17 @@ impl Codeplug {
     /// model.js `numberAll`: every record without a number, or with one an earlier record has, takes
     /// the lowest free one (none past the table's maximum), and every reference to it follows.
     pub fn assign_numbers(&mut self) {
-        for t in [
-            Table::Channels,
-            Table::Contacts,
-            Table::RxLists,
-            Table::Systems,
-        ] {
-            let (new, map) = number_table(&self.numbers(t), t.max());
-            for (i, n) in new.into_iter().enumerate() {
-                self.set_number(t, i, n);
-            }
-            self.remap(t, &map);
+        for t in NUMBERED {
+            self.assign_numbers_of(t);
         }
+    }
+
+    /// model.js `assignNumbers(m[table], LIMITS[table])` for one table, every reference following.
+    pub fn assign_numbers_of(&mut self, t: Table) {
+        let (new, map) = number_table(&self.numbers(t), t.max());
+        for (i, n) in new.into_iter().enumerate() {
+            self.set_number(t, i, n);
+        }
+        self.remap(t, &map);
     }
 }

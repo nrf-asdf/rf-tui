@@ -13,10 +13,10 @@
 //! # What the model does not hold
 //!
 //! The web app's `validate` also reads parts of the model this crate does not carry as editable fields: the general
-//! settings area's scalar and signaling-record keys, the startup image, the DTMF contacts and the APRS
-//! configurations. [`Extras`] is that part, read from the settings area and the image the model came from
-//! ([`Extras::of`], which is exactly what the web app's decode puts in `m.general`, `m.dtmfContacts` and `m.aprs`).
-//! [`validate_with`] takes it explicitly so a caller (or a test) can hold edited values.
+//! settings area's scalar and signaling-record keys and the startup image. [`Extras`] is that part, read from the
+//! settings area ([`Extras::of`], which is exactly what the web app's decode puts in `m.general`). [`validate_with`]
+//! takes it explicitly so a caller (or a test) can hold edited values. The DTMF contacts and APRS configurations are
+//! the model's own (`Codeplug::dtmf_contacts`, `Codeplug::aprs`), which CSV import edits.
 //!
 //! # Names
 //!
@@ -42,7 +42,7 @@ use crate::kv::{AreaState, get_value};
 use crate::messages::{FIELDS, PROBLEMS};
 use crate::model::{Codeplug, EncodeError, mode_area_use};
 use crate::modes::{EntryRef, KindCtx, kind_codec, system_type};
-use crate::records::{MAX_APRS, aprs_slot, dtmf_slot};
+use crate::records::valid_dtmf;
 use crate::systems::{FallbackRef, System, identity_key};
 use crate::tags::Kind;
 
@@ -155,23 +155,7 @@ pub struct SigRecord {
     pub ms: Vec<i64>,
 }
 
-/// A DTMF contact (JS `m.dtmfContacts[]`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DtmfContact {
-    pub number: u16,
-    pub name: String,
-    pub code: String,
-}
-
-/// An APRS configuration (JS `m.aprs[]`: the fields `validate` and reference resolution read).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AprsConfig {
-    pub number: u8,
-    pub name: String,
-    pub comment: String,
-}
-
-/// The settings-area keys of `m.general`, the startup image, the DTMF contacts and the APRS configurations.
+/// The settings-area keys of `m.general` and the startup image.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Extras {
     /// The scalar keys that are set (JS `g[row.name] != null`), by name.
@@ -180,8 +164,6 @@ pub struct Extras {
     pub record_keys: Vec<(String, SigRecord)>,
     /// The startup image (JS `m.general.bootImage`), when set.
     pub boot_image: Option<Vec<u8>>,
-    pub dtmf: Vec<DtmfContact>,
-    pub aprs: Vec<AprsConfig>,
 }
 
 struct ScalarRow {
@@ -357,9 +339,8 @@ fn get_record(entries: &[(u16, Vec<u8>)], row: &RecordRow) -> Option<SigRecord> 
 }
 
 impl Extras {
-    /// What the web app's `decode` puts in `m.general`, `m.dtmfContacts` and `m.aprs` for the image the model came
-    /// from: the settings area's keys that read as present, the startup image, the DTMF contacts and the APRS
-    /// configurations still listed (`cp.aprs_names`).
+    /// What the web app's `decode` puts in `m.general` for the settings area the model holds: the keys that read as
+    /// present and the startup image.
     pub fn of(cp: &Codeplug) -> Extras {
         let entries = &cp.kv.entries;
         let area_keys = KEYS
@@ -373,26 +354,10 @@ impl Extras {
         let boot_image = get_value(entries, BOOT_IMAGE_KEY)
             .filter(|v| v.len() == BOOT_IMAGE_BYTES)
             .map(<[u8]>::to_vec);
-        let b = cp.base().bytes();
-        let dtmf = (1..=63u16)
-            .filter_map(|n| dtmf_slot(b, n))
-            .map(|(number, name, code)| DtmfContact { number, name, code })
-            .collect();
-        let aprs = (1..=MAX_APRS)
-            .filter(|n| cp.aprs_names.iter().any(|(a, _)| a == n))
-            .filter_map(|n| aprs_slot(b, n))
-            .map(|(number, name, comment)| AprsConfig {
-                number,
-                name,
-                comment,
-            })
-            .collect();
         Extras {
             area_keys,
             record_keys,
             boot_image,
-            dtmf,
-            aprs,
         }
     }
 }
@@ -485,11 +450,6 @@ fn tone_ok(t: &Tone) -> bool {
         Tone::Ctcss(tenths) => (300..=3000).contains(&tenths),
         Tone::Dcs { code, .. } => code <= 0o777,
     }
-}
-
-/// records.js `validDtmf`.
-fn valid_dtmf(code: &str) -> bool {
-    (1..=16).contains(&code.len()) && code.chars().all(|c| "0123456789ABCDabcd*#".contains(c))
 }
 
 /// modes.js `radioRuns`: the kind's feature is in the radio's comma list.
@@ -611,8 +571,8 @@ pub fn validate_with(cp: &Codeplug, opts: &ValidateOpts, x: &Extras) -> Vec<Prob
         (T::Contacts, cp.contacts.len(), 1024),
         (T::RxLists, cp.rx_lists.len(), 76),
         (T::Zones, cp.zones.len(), 68),
-        (T::DtmfContacts, x.dtmf.len(), 63),
-        (T::Aprs, x.aprs.len(), 8),
+        (T::DtmfContacts, cp.dtmf_contacts.len(), 63),
+        (T::Aprs, cp.aprs.len(), 8),
     ];
     for (t, len, max) in counts {
         if len > max {
@@ -716,7 +676,7 @@ pub fn validate_with(cp: &Codeplug, opts: &ValidateOpts, x: &Extras) -> Vec<Prob
                 json!({"number": c.rx_list}),
             );
         }
-        if c.aprs != 0 && !x.aprs.iter().any(|a| a.number == c.aprs) {
+        if c.aprs != 0 && !cp.aprs.iter().any(|a| a.number == c.aprs) {
             ch(
                 &mut s,
                 Level::Warning,
@@ -807,9 +767,9 @@ pub fn validate_with(cp: &Codeplug, opts: &ValidateOpts, x: &Extras) -> Vec<Prob
             );
         }
     }
-    for (i, d) in x.dtmf.iter().enumerate() {
+    for (i, d) in cp.dtmf_contacts.iter().enumerate() {
         let it = Some(Item {
-            number: num(d.number),
+            number: num(u16::from(d.number)),
             index: i,
         });
         if d.name.is_empty() {
@@ -819,7 +779,7 @@ pub fn validate_with(cp: &Codeplug, opts: &ValidateOpts, x: &Extras) -> Vec<Prob
             s.err(T::DtmfContacts, it, Some("code"), "bad_dtmf", json!({}));
         }
     }
-    for (i, a) in x.aprs.iter().enumerate() {
+    for (i, a) in cp.aprs.iter().enumerate() {
         let it = Some(Item {
             number: num(u16::from(a.number)),
             index: i,

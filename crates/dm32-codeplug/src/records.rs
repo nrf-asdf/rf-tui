@@ -546,27 +546,25 @@ pub fn encode_rx_list(l: &RxList, _stored: &[u8; LIST_SIZE]) -> [u8; LIST_SIZE] 
     r
 }
 
-pub const APRS_BASE: usize = 0x1588;
-pub const APRS_SIZE: usize = 0x40;
-pub const MAX_APRS: u8 = 8;
-const APRS_MAGIC: u16 = 0x4153;
+// --- DTMF contacts (7.3.7) ---
 
-/// The name of an APRS configuration (records.js `decodeAprs`, name only; the rest is stage 3b).
-/// `None` for an empty slot: first byte 0xFF or 0x00, or neither magic (current or the old one).
-pub fn decode_aprs_name(r: &[u8; APRS_SIZE]) -> Option<String> {
-    let magic = u16le(r, 0x3E);
-    if r[0] == 0xFF || r[0] == 0x00 || (magic != APRS_MAGIC && magic != APRS_MAGIC - 1) {
-        return None;
-    }
-    Some(name_decode(&r[0..8]))
+pub const DTMF_CONTACTS: usize = 0x2F88;
+pub const DTMF_SIZE: usize = 32;
+pub const MAX_DTMF: u8 = 63;
+const DTMF: &[u8; 16] = b"0123456789ABCD*#";
+
+/// A DTMF contact (records.js `decodeDtmf`; JS `m.dtmfContacts[]`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct DtmfContact {
+    /// 1..=63; 0 (JS null) or above 63 is no number yet.
+    pub number: u8,
+    pub name: String,
+    pub code: String,
 }
 
-/// records.js `decodeDtmf` on DTMF contact `n` of an image (1..=63): number, name and code. `None` for an empty slot.
-pub fn dtmf_slot(img: &[u8], n: u16) -> Option<(u16, String, String)> {
-    const DTMF_CONTACTS: usize = 0x2F88;
-    const DTMF: &[u8; 16] = b"0123456789ABCD*#";
-    let at = DTMF_CONTACTS + (n as usize - 1) * 32;
-    let r = img.get(at..at + 32)?;
+/// records.js `decodeDtmf`: `None` for an empty slot (first byte 0xFF or 0x00). The code ends at the first byte
+/// above 15.
+pub fn decode_dtmf(number: u8, r: &[u8; DTMF_SIZE]) -> Option<DtmfContact> {
     if r[0] == 0xFF || r[0] == 0x00 {
         return None;
     }
@@ -575,14 +573,227 @@ pub fn dtmf_slot(img: &[u8], n: u16) -> Option<(u16, String, String)> {
         .take_while(|&&c| c < 16)
         .map(|&c| DTMF[c as usize] as char)
         .collect();
-    Some((n, name_decode(&r[0..16]), code))
+    Some(DtmfContact {
+        number,
+        name: name_decode(&r[0..16]),
+        code,
+    })
 }
 
-/// records.js `decodeAprs` on APRS configuration `n` of an image (1..=8): number, name and comment. `None` for an
-/// empty slot (see [`decode_aprs_name`]).
-pub fn aprs_slot(img: &[u8], n: u8) -> Option<(u8, String, String)> {
-    let at = APRS_BASE + (n as usize - 1) * APRS_SIZE;
-    let r: &[u8; APRS_SIZE] = img.get(at..at + APRS_SIZE)?.try_into().ok()?;
-    let name = decode_aprs_name(r)?;
-    Some((n, name, name_decode(&r[0x1F..0x1F + 23])))
+/// records.js `encodeDtmf`: the name, then the code's digits (characters outside `0-9A-D*#` dropped, at most 16),
+/// 0xFF after them.
+pub fn encode_dtmf(d: &DtmfContact, stored: &[u8; DTMF_SIZE]) -> [u8; DTMF_SIZE] {
+    let mut r = *stored;
+    put_name(&mut r, 16, &d.name);
+    r[16..32].fill(0xFF);
+    let mut n = 0;
+    for ch in d.code.to_uppercase().chars() {
+        if let Some(v) = DTMF.iter().position(|&x| x as char == ch)
+            && n < 16
+        {
+            r[16 + n] = v as u8;
+            n += 1;
+        }
+    }
+    r
+}
+
+/// records.js `validDtmf`: 1..16 of `0-9A-D*#`, either case.
+pub fn valid_dtmf(code: &str) -> bool {
+    (1..=16).contains(&code.chars().count())
+        && code
+            .chars()
+            .all(|c| c.is_ascii_digit() || matches!(c.to_ascii_uppercase(), 'A'..='D' | '*' | '#'))
+}
+
+// --- APRS configurations (7.3.8) ---
+
+pub const APRS_BASE: usize = 0x1588;
+pub const APRS_SIZE: usize = 0x40;
+pub const MAX_APRS: u8 = 8;
+const APRS_MAGIC: u16 = 0x4153;
+
+/// An APRS configuration (records.js `decodeAprs`; JS `m.aprs[]`). Field names are the JS's in snake case.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct AprsConfig {
+    /// 1..=8; 0 (JS null) or above 8 is no number yet.
+    pub number: u8,
+    pub name: String,
+    pub ssid: u8,
+    pub lat: f64,
+    pub lon: f64,
+    pub path1: String,
+    pub path2: String,
+    /// One character as read (JS `String.fromCharCode(byte)`); written as its low byte, `/` when empty.
+    pub sym_table: String,
+    /// As `sym_table`; `>` when empty.
+    pub sym_code: String,
+    pub comment: String,
+    /// 0 = none.
+    pub tx_hz: u32,
+    pub baud300: bool,
+    pub use_fixed: bool,
+    pub qsy: bool,
+    pub silent: bool,
+    pub ambiguity: u8,
+}
+
+impl AprsConfig {
+    /// csv.js `TABLES.aprs.create()`: a new configuration with no number.
+    pub fn new_config() -> AprsConfig {
+        AprsConfig {
+            number: 0,
+            name: String::new(),
+            ssid: 0,
+            lat: 0.0,
+            lon: 0.0,
+            path1: String::new(),
+            path2: String::new(),
+            sym_table: "/".to_string(),
+            sym_code: ">".to_string(),
+            comment: String::new(),
+            tx_hz: 0,
+            baud300: false,
+            use_fixed: false,
+            qsy: false,
+            silent: false,
+            ambiguity: 0,
+        }
+    }
+}
+
+fn get_path(r: &[u8], off: usize) -> String {
+    let call = name_decode(&r[off..off + 6]);
+    let call = call.trim_end_matches(' ');
+    if call.is_empty() {
+        return String::new();
+    }
+    let ssid = r[off + 6];
+    if (1..=15).contains(&ssid) {
+        format!("{call}-{ssid}")
+    } else {
+        call.to_string()
+    }
+}
+
+fn put_path(r: &mut [u8], off: usize, text: &str) {
+    let up = text.to_uppercase();
+    let mut parts = up.split('-');
+    let call: Vec<u16> = parts.next().unwrap_or("").encode_utf16().collect();
+    let ssid = parts.next();
+    r[off..off + 6].fill(0x20);
+    for (i, &c) in call.iter().take(6).enumerate() {
+        r[off + i] = (c & 0x7F) as u8;
+    }
+    // JS Number(ssid): undefined is NaN
+    let s = ssid.and_then(crate::csv::js_number);
+    r[off + 6] = match s {
+        Some(s) if (1.0..=15.0).contains(&s) && s.fract() == 0.0 => s as u8,
+        _ => 0,
+    };
+}
+
+fn latin1(b: u8) -> String {
+    char::from(b).to_string()
+}
+
+/// The low byte of a one-character field's first UTF-16 unit (JS `(s || dflt).charCodeAt(0) & 0xFF`).
+fn char_byte(s: &str, dflt: u8) -> u8 {
+    s.encode_utf16().next().map_or(dflt, |c| c as u8)
+}
+
+/// records.js `decodeAprs`: `None` for an empty slot (first byte 0xFF or 0x00, or neither magic, the current
+/// 0x4153 or the old 0x4152 whose ambiguity sits in bits 4..6).
+pub fn decode_aprs(number: u8, r: &[u8; APRS_SIZE]) -> Option<AprsConfig> {
+    let magic = u16le(r, 0x3E);
+    if r[0] == 0xFF || r[0] == 0x00 || (magic != APRS_MAGIC && magic != APRS_MAGIC - 1) {
+        return None;
+    }
+    let flags = r[0x3D];
+    let amb = if magic == APRS_MAGIC {
+        flags >> 5
+    } else {
+        (flags >> 4) & 7
+    };
+    Some(AprsConfig {
+        number,
+        name: name_decode(&r[0..8]),
+        ssid: if r[0x08] <= 15 { r[0x08] } else { 0 },
+        lat: coord_decode(r[0x09], r[0x0A], r[0x0B]),
+        lon: coord_decode(r[0x0C], r[0x0D], r[0x0E]),
+        path1: get_path(r, 0x0F),
+        path2: get_path(r, 0x16),
+        sym_table: latin1(r[0x1D]),
+        sym_code: latin1(r[0x1E]),
+        comment: name_decode(&r[0x1F..0x1F + 23]),
+        tx_hz: freq_at(r, 0x37).unwrap_or(0),
+        baud300: flags & 0x01 != 0,
+        use_fixed: flags & 0x02 != 0,
+        qsy: flags & 0x04 != 0,
+        silent: flags & 0x08 != 0,
+        ambiguity: amb.min(4),
+    })
+}
+
+/// records.js `encodeAprs`: always the current layout (an old 0x4152 record is upgraded). The location, the
+/// paths and the comment are rewritten only when they differ from the record as stored (a record that does not
+/// decode starts from zeros).
+pub fn encode_aprs(a: &AprsConfig, stored: &[u8; APRS_SIZE]) -> [u8; APRS_SIZE] {
+    let mut r = *stored;
+    let was = decode_aprs(a.number, stored);
+    if was.is_none() {
+        r.fill(0);
+    }
+    put_name(&mut r, 8, &a.name);
+    r[0x08] = a.ssid & 0x0F;
+    if was
+        .as_ref()
+        .is_none_or(|w| w.lat != a.lat || w.lon != a.lon)
+    {
+        r[0x09..0x0C].copy_from_slice(&coord_encode(a.lat));
+        r[0x0C..0x0F].copy_from_slice(&coord_encode(a.lon));
+    }
+    if was.as_ref().is_none_or(|w| w.path1 != a.path1) {
+        put_path(&mut r, 0x0F, &a.path1);
+    }
+    if was.as_ref().is_none_or(|w| w.path2 != a.path2) {
+        put_path(&mut r, 0x16, &a.path2);
+    }
+    r[0x1D] = char_byte(&a.sym_table, b'/');
+    r[0x1E] = char_byte(&a.sym_code, b'>');
+    if was.as_ref().is_none_or(|w| w.comment != a.comment) {
+        r[0x1F..0x1F + 24].copy_from_slice(&name_encode(&a.comment, 24));
+    }
+    if a.tx_hz != 0 {
+        r[0x37..0x3B].copy_from_slice(&freq_encode(a.tx_hz));
+    } else {
+        r[0x37..0x3B].fill(0);
+    }
+    r[0x3D] = (a.baud300 as u8)
+        | if a.use_fixed { 2 } else { 0 }
+        | if a.qsy { 4 } else { 0 }
+        | if a.silent { 8 } else { 0 }
+        | ((a.ambiguity & 7) << 5);
+    put16(&mut r, 0x3E, APRS_MAGIC);
+    r
+}
+
+/// model.js `same(have, a, keys)` for an APRS configuration: every key equal, numbers within 0.00005.
+pub fn same_aprs(have: &AprsConfig, a: &AprsConfig) -> bool {
+    let near = |x: f64, y: f64| x == y || (x - y).abs() < 0.00005;
+    have.name == a.name
+        && have.ssid == a.ssid
+        && near(have.lat, a.lat)
+        && near(have.lon, a.lon)
+        && have.path1 == a.path1
+        && have.path2 == a.path2
+        && have.sym_table == a.sym_table
+        && have.sym_code == a.sym_code
+        && have.comment == a.comment
+        && have.tx_hz == a.tx_hz
+        && have.baud300 == a.baud300
+        && have.use_fixed == a.use_fixed
+        && have.qsy == a.qsy
+        && have.silent == a.silent
+        && have.ambiguity == a.ambiguity
 }

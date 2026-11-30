@@ -104,6 +104,12 @@ export async function loadNormalize(load) {
 				};
 			}),
 			rx_lists: mm.rxLists.map((l) => ({ number: l.number, name: l.name, members: l.contacts.map(num) })),
+			dtmf_contacts: mm.dtmfContacts.map((d) => ({ number: d.number, name: d.name, code: d.code })),
+			aprs: mm.aprs.map((a) => ({
+				number: a.number, name: a.name, ssid: a.ssid, lat: a.lat, lon: a.lon, path1: a.path1, path2: a.path2,
+				sym_table: a.symTable, sym_code: a.symCode, comment: a.comment, tx_hz: a.txHz, baud300: a.baud300,
+				use_fixed: a.useFixed, qsy: a.qsy, silent: a.silent, ambiguity: a.ambiguity,
+			})),
 			systems: mm.systems.map(system),
 			orphan_entries: mm.orphanEntries.map((v) => [...v]),
 			// the keyring REDACTED: slot, algorithm, id and flags; never the key (the Rust Key serialises no bytes)
@@ -156,7 +162,7 @@ export async function writeCorpus(load, outDir, commit) {
 	const rx1 = list(1, "Local Net", [tg9, tg2, tg3]);
 	const rx2 = list(2, "World", [tg91, tg2]);
 
-	// APRS configurations: names only are modelled by the Rust side (3a); the JS model carries the rest
+	// APRS configurations
 	const aprs = (number, name) => {
 		const a = {
 			number, name, ssid: 7, lat: 0, lon: 0, path1: "WIDE1-1", path2: "", symTable: "/", symCode: ">", comment: "fake",
@@ -281,7 +287,7 @@ export async function writeCorpus(load, outDir, commit) {
 	});
 
 	// ---- CSV ----
-	const csv = exportAll(cm).filter((f) => ["contacts.csv", "rx-group-lists.csv", "zones.csv", "channels.csv"].includes(f.name));
+	const csv = exportAll(cm);
 
 	mkdirSync(join(outDir, "csv"), { recursive: true });
 	writeFileSync(join(outDir, "corpus.bin"), corpus);

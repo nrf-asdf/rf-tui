@@ -24,11 +24,13 @@ const EXIT_FAIL: i32 = 3;
 const CHUNK: u16 = 4096;
 const FLASH_16MIB: usize = 0x100_0000;
 const EEPROM_64KIB: usize = 0x1_0000;
-const CSV_NAMES: [&str; 4] = [
+const CSV_NAMES: [&str; 6] = [
     "contacts.csv",
     "rx-group-lists.csv",
-    "zones.csv",
+    "dtmf-contacts.csv",
+    "aprs.csv",
     "channels.csv",
+    "zones.csv",
 ];
 
 #[derive(Subcommand)]
@@ -37,7 +39,7 @@ pub enum CodeplugCmd {
     Read(ReadArgs),
     /// List channels, zones, contacts, RX lists or general settings.
     Show(ShowArgs),
-    /// Write the four CSV files (contacts, RX lists, zones, channels).
+    /// Write the six CSV files (contacts, RX lists, DTMF contacts, APRS, channels, zones).
     ExportCsv(ExportArgs),
 }
 
@@ -554,7 +556,7 @@ pub fn run_show_with(
     0
 }
 
-/// `codeplug export-csv`: creates `dir`, refuses if any of the four files exists there, then
+/// `codeplug export-csv`: creates `dir`, refuses if any of the six files exists there, then
 /// writes each with exclusive create.
 pub fn run_export_csv_with(
     src: Source,

@@ -1322,6 +1322,63 @@
     ]
    }
   ],
+  "dtmf_contacts": [],
+  "aprs": [
+   {
+    "number": 1,
+    "name": "APRS One",
+    "ssid": 7,
+    "lat": 0,
+    "lon": 0,
+    "path1": "WIDE1-1",
+    "path2": "",
+    "sym_table": "/",
+    "sym_code": ">",
+    "comment": "fake",
+    "tx_hz": 144390000,
+    "baud300": false,
+    "use_fixed": false,
+    "qsy": false,
+    "silent": false,
+    "ambiguity": 0
+   },
+   {
+    "number": 3,
+    "name": "APRS Thr",
+    "ssid": 7,
+    "lat": 0,
+    "lon": 0,
+    "path1": "WIDE1-1",
+    "path2": "",
+    "sym_table": "/",
+    "sym_code": ">",
+    "comment": "fake",
+    "tx_hz": 144390000,
+    "baud300": false,
+    "use_fixed": false,
+    "qsy": false,
+    "silent": false,
+    "ambiguity": 0
+   },
+   {
+    "number": 4,
+    "name": "APRS Old",
+    "ssid": 7,
+    "lat": 0,
+    "lon": 0,
+    "path1": "WIDE1-1",
+    "path2": "",
+    "sym_table": "/",
+    "sym_code": ">",
+    "comment": "fake",
+    "tx_hz": 144390000,
+    "baud300": true,
+    "use_fixed": false,
+    "qsy": false,
+    "silent": false,
+    "ambiguity": 2
+   }
+  ],
   "systems": [],
   "orphan_entries": [],
   "keyring": {

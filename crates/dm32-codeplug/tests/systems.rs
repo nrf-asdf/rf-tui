@@ -270,6 +270,7 @@ fn apply(cp: &mut Codeplug, op: &Value) {
                 Table::RxLists => cp.remove_rx_list(n as u8),
                 Table::Systems => cp.remove_system(n as u8),
                 Table::Aprs => cp.remove_aprs(n as u8),
+                Table::Dtmf => cp.remove_dtmf(n as u8),
             }
             .unwrap();
         }

@@ -1,16 +1,21 @@
-//! CSV export against the goldens the web app's `exportAll` produced for the corpus.
-use dm32_codeplug::csv::{PARAM_COLUMNS, export_all};
+//! CSV export against the goldens the web app's `exportAll` produced for the corpus, and `js_number` against
+//! Node's `Number()`.
+use dm32_codeplug::csv::{PARAM_COLUMNS, export_all, js_number};
 use dm32_codeplug::image::Image;
 use dm32_codeplug::model::{Codeplug, decode};
+use serde_json::Value;
 
 mod common;
-use common::{rows, tagged_row_diffs};
+use common::rows;
 
 const CORPUS: &[u8] = include_bytes!("../../../conformance/codeplug/corpus.bin");
 const CONTACTS: &[u8] = include_bytes!("../../../conformance/codeplug/csv/contacts.csv");
 const RX_LISTS: &[u8] = include_bytes!("../../../conformance/codeplug/csv/rx-group-lists.csv");
+const DTMF: &[u8] = include_bytes!("../../../conformance/codeplug/csv/dtmf-contacts.csv");
+const APRS: &[u8] = include_bytes!("../../../conformance/codeplug/csv/aprs.csv");
 const ZONES: &[u8] = include_bytes!("../../../conformance/codeplug/csv/zones.csv");
 const CHANNELS: &[u8] = include_bytes!("../../../conformance/codeplug/csv/channels.csv");
+const VALUES: &str = include_str!("../../../conformance/codeplug/csv-values.json");
 
 fn corpus() -> Codeplug {
     decode(&Image::from_bytes(CORPUS))
@@ -32,68 +37,80 @@ fn csv_order_and_names() {
         [
             "contacts.csv",
             "rx-group-lists.csv",
+            "dtmf-contacts.csv",
+            "aprs.csv",
+            "channels.csv",
             "zones.csv",
-            "channels.csv"
         ]
     );
 }
 
 #[test]
-fn csv_contacts_rx_zones_identical() {
+fn csv_every_file_identical() {
     let cp = corpus();
-    assert_eq!(get(&cp, "contacts.csv"), CONTACTS);
-    assert_eq!(get(&cp, "rx-group-lists.csv"), RX_LISTS);
-    assert_eq!(get(&cp, "zones.csv"), ZONES);
-}
-
-#[test]
-fn csv_channels_fm_dmr_rows_identical() {
-    let cp = corpus();
-    let (got, want) = (rows(&get(&cp, "channels.csv")), rows(CHANNELS));
-    assert_eq!(got[0], want[0], "header");
-    assert_eq!(got.len(), want.len());
-    let mut plain = 0;
-    for (e, (g, w)) in cp.channels.iter().zip(got[1..].iter().zip(&want[1..])) {
-        if e.kind().is_none() {
-            assert_eq!(g, w, "channel {}", e.channel.number);
-            plain += 1;
-        }
-    }
-    assert!(plain > 0);
-    // untagged rows are byte-identical as text too
-    if cp.channels.iter().all(|e| e.kind().is_none()) {
-        assert_eq!(get(&cp, "channels.csv"), CHANNELS);
+    for (name, want) in [
+        ("contacts.csv", CONTACTS),
+        ("rx-group-lists.csv", RX_LISTS),
+        ("dtmf-contacts.csv", DTMF),
+        ("aprs.csv", APRS),
+        ("zones.csv", ZONES),
+        ("channels.csv", CHANNELS),
+    ] {
+        let got = get(&cp, name);
+        assert!(
+            got == want,
+            "{name}:\n{}\nwant\n{}",
+            String::from_utf8_lossy(&got),
+            String::from_utf8_lossy(want)
+        );
     }
 }
 
+/// `js_number` is JS `Number()` on every string of the Node-generated table.
 #[test]
-fn csv_channels_tagged_rows_owned_columns() {
+fn js_number_is_node_number() {
+    let v: Value = serde_json::from_str(VALUES).unwrap();
+    let mut n = 0;
+    for c in v["js_number"].as_array().unwrap() {
+        let s = c["s"].as_str().unwrap();
+        let got = js_number(s);
+        let ok = match &c["n"] {
+            Value::String(w) if w == "NaN" => got.is_none(),
+            Value::String(w) if w == "Infinity" => got == Some(f64::INFINITY),
+            Value::String(w) if w == "-Infinity" => got == Some(f64::NEG_INFINITY),
+            Value::String(w) if w == "-0" => got.is_some_and(|g| g == 0.0 && g.is_sign_negative()),
+            w => {
+                got.is_some_and(|g| g == w.as_f64().unwrap() && !(g == 0.0 && g.is_sign_negative()))
+            }
+        };
+        assert!(ok, "Number({s:?}) = {}, Rust {got:?}", c["n"]);
+        n += 1;
+    }
+    assert!(n >= 75, "{n} vectors");
+}
+
+#[test]
+fn csv_channels_kind_columns_filled() {
+    // the corpus's tagged rows carry their kinds' parameters (NXDN RANs, YSF DT and deviation)
     let cp = corpus();
     let (got, want) = (rows(&get(&cp, "channels.csv")), rows(CHANNELS));
     let head = &want[0];
-    let mut tagged = 0;
-    for (e, (g, w)) in cp.channels.iter().zip(got[1..].iter().zip(&want[1..])) {
-        if e.kind().is_none() {
-            continue;
-        }
-        tagged += 1;
-        for (i, h) in head.iter().enumerate() {
-            if PARAM_COLUMNS.contains(&h.as_str()) {
-                assert_eq!(g[i], "", "{h} blank on tagged channel {}", e.channel.number);
-            }
-        }
-        let bad = tagged_row_diffs(head, g, w);
-        assert!(
-            bad.is_empty(),
-            "{:?} on channel {}",
-            bad.iter().map(|&i| &head[i]).collect::<Vec<_>>(),
-            e.channel.number
-        );
-    }
-    assert!(tagged > 0, "corpus has tagged channels");
     for h in PARAM_COLUMNS {
         assert!(head.iter().any(|x| x == h), "{h} is a real column");
     }
+    let col = |h: &str| head.iter().position(|x| x == h).unwrap();
+    let mut tagged = 0;
+    for (e, (g, w)) in cp.channels.iter().zip(got[1..].iter().zip(&want[1..])) {
+        assert_eq!(g, w, "channel {}", e.channel.number);
+        if e.kind().is_some() {
+            tagged += 1;
+        }
+    }
+    assert!(tagged > 0);
+    let row = |n: &str| got.iter().find(|r| r[0] == n).unwrap();
+    assert_eq!(row("20")[col("RX RAN")], "0");
+    assert_eq!(row("25")[col("YSF DT")], "V/D-1");
+    assert_eq!(row("25")[col("Deviation")], "Narrow");
 }
 
 #[test]

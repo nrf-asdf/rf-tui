@@ -1,7 +1,7 @@
 // Decode one local codeplug image with the web app's own modules: decoded.json (the same normalize() as corpus.json,
 // plus the image's sha256 and kv_state, the settings area's condition spelled as the Rust AreaState serde),
 // encoded.bin (the web app's encode(decode(image))), redacted.bin (withoutSecrets of the image), redacted-encoded.bin
-// (withoutSecrets of encoded.bin), validate.json (the web app's validate of the model, no messages) and the four CSVs
+// (withoutSecrets of encoded.bin), validate.json (the web app's validate of the model, no messages) and the six CSVs
 // of exportAll. Prints counts only, never contents.
 // usage: node codeplug-decode.mjs <static/js dir, ?v= stripped> <image> <out dir>
 import { createHash } from "node:crypto";
@@ -47,7 +47,6 @@ withoutSecrets(redactedEncoded);
 writeFileSync(join(outDir, "redacted.bin"), redacted);
 writeFileSync(join(outDir, "redacted-encoded.bin"), redactedEncoded);
 writeFileSync(join(outDir, "decoded.json"), JSON.stringify(json, null, 1) + "\n");
-const names = ["contacts.csv", "rx-group-lists.csv", "zones.csv", "channels.csv"];
-for (const f of exportAll(m).filter((f) => names.includes(f.name))) writeFileSync(join(outDir, f.name), f.data);
+for (const f of exportAll(m)) writeFileSync(join(outDir, f.name), f.data);
 const c = json.codeplug;
 console.log(`decoded: ${c.channels.length} channels, ${c.zones.length} zones, ${c.contacts.length} contacts, ${c.rx_lists.length} rx lists, ${problems.length} problems (${problems.filter((p) => p.level === "error").length} errors)`);
