@@ -657,6 +657,43 @@ fn gate_5_a_newer_radio_area_with_channel_modes_to_write_refuses() {
     assert!(!backup.exists());
 }
 
+/// RVQ10: a Bad area holding a key, replaced by a plain write. `key_changes` cannot see into it, so the flag is
+/// required on the Bad area itself.
+#[test]
+fn gate_5_a_bad_radio_area_is_replaced_only_with_replace_keys() {
+    let mut radio = corpus_key(&corpus_at(F438600), 201, &"7aa7".repeat(16));
+    radio[0xE000 + 8] ^= 0xFF; // the CRC: Bad
+    assert_eq!(
+        decode(&Image::from_bytes(&radio)).kv_state(),
+        dm32_codeplug::kv::AreaState::Bad
+    );
+    let d = scratch("g5badkeys");
+    let mut r = req(WriteWhat::File(hotspot_file(&d)), &d.join("b0.bin"));
+    let (done, h) = run(SimConfig::firmware_dm32().with_codeplug(&radio), &r);
+    assert_eq!(done.code, EXIT_REFUSED, "{}", done.text());
+    assert!(
+        done.err.contains(rf_tui::gates::BAD_AREA_NEEDS_FLAG),
+        "{}",
+        done.text()
+    );
+    assert_nothing_sent(&done, &h);
+    assert!(!d.join("b0.bin").exists());
+    r.replace_keys = true;
+    r.backup = Some(d.join("b1.bin"));
+    let (done, h) = run(SimConfig::firmware_dm32().with_codeplug(&radio), &r);
+    assert_eq!(done.code, 0, "{}", done.text());
+    assert!(
+        done.out.contains(rf_tui::gates::BAD_AREA_WARNING),
+        "{}",
+        done.text()
+    );
+    assert!(done.out.contains("written and verified"), "{}", done.text());
+    assert_eq!(
+        decode(&Image::from_bytes(&h.image())).kv_state(),
+        dm32_codeplug::kv::AreaState::Valid
+    );
+}
+
 #[test]
 fn gate_5_a_bad_radio_area_being_replaced_is_warned_about() {
     let mut radio = corpus_at(F438600);
@@ -669,6 +706,7 @@ fn gate_5_a_bad_radio_area_being_replaced_is_warned_about() {
     let d = scratch("g5bad");
     let mut r = req(WriteWhat::File(hotspot_file(&d)), &d.join("backup.bin"));
     r.dry_run = true;
+    r.replace_keys = true;
     let (done, h) = run(SimConfig::firmware_dm32().with_codeplug(&radio), &r);
     assert_eq!(done.code, 0, "{}", done.text());
     assert!(

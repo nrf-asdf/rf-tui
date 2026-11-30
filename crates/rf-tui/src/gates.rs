@@ -20,7 +20,8 @@
 //!    sent as it is, the Task 4 note) and the file's channel-mode tags forced; any [`AreaConflict`] refuses, naming
 //!    the key ID where it has one; `apply_area`; then `image_would_keep` refuses a settings sector the firmware would
 //!    ACK and silently not write. `key_changes` go to the confirmation, and a key the write would delete or replace
-//!    refuses unless `--replace-keys` is given; a Bad radio area being replaced is warned about.
+//!    refuses unless `--replace-keys` is given; so does a Bad radio area being replaced (its keys cannot be named),
+//!    which the confirmation also warns about.
 //! 6. **Plan.** *have*'s VFO window 0x7590..0x7600 overlaid on *want* (migrate.js :79/:132), `plan`, *have*'s VFO
 //!    window added as a run whenever sector 0x7000 is written (`X 1` loads the stored bytes, which would revert the
 //!    live VFO), `make_framable`, `cps::preflight`. An empty plan says "the radio already holds this codeplug" and
@@ -127,6 +128,11 @@ const LOCKED_TEXT: &str = "Programming is locked. On the radio, open Settings \u
 pub const NOTHING_TO_WRITE: &str = "the radio already holds this codeplug";
 /// The line before the typed confirmation (Task 6: a VFO tune between the read and the commit of sector 0x7000 is
 /// reverted, and one after the commit fails the verify).
+///
+/// The race the re-read after the confirmation cannot close: every planned sector is read again before the first is
+/// written, so a change to a planned byte between its sector's re-read and that sector's write is overwritten with the
+/// approved bytes, unseen. The window is milliseconds for a one-sector plan, and roughly (N-1) x 0.4-0.85 s for the
+/// last of N sectors.
 pub const DONT_TOUCH: &str = "Don't touch the radio until the write finishes (a VFO change in that window is \
      reverted). Keep it connected and on.";
 /// What a failed write or verify leaves (Task 6: the radio's session end loads what it holds, `C 5` or not).
@@ -138,6 +144,10 @@ pub const NOTHING_COMMITTED: &str = "the radio refused the write at its first X 
 /// Gate 8's re-read found the radio changed after the read (an edit on the keypad, a VFO tune).
 pub const CHANGED_AT_PROMPT: &str =
     "the radio changed while the prompt waited; nothing was sent; run the write again";
+/// Gate 5's refusal of a Bad area being replaced without `--replace-keys`: `key_changes` cannot name keys in an area it
+/// cannot read, so the flag is required on the warning itself.
+pub const BAD_AREA_NEEDS_FLAG: &str = "the radio's settings area is unreadable; replacing it loses any keys in it; pass \
+     --replace-keys";
 /// The Task 4 carry: a Bad radio area that the write replaces.
 pub const BAD_AREA_WARNING: &str = "the radio's settings area is unreadable and will be replaced; any keys in it are \
      lost";
@@ -1071,6 +1081,9 @@ fn gate_merge(
         .filter(|k| k.kind != KeyChangeKind::Added)
         .map(key_line)
         .collect();
+    if bad_area && !replace_keys {
+        return Err(refuse(err, BAD_AREA_NEEDS_FLAG));
+    }
     if !lost.is_empty() && !replace_keys {
         return Err(refuse(
             err,

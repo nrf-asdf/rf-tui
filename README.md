@@ -205,7 +205,8 @@ and the backup path checked free, before the port is opened):
    again, and refuses on a second change);
 5. **the settings area** (0xE000) merged as the web app merges it for a file sent as it is; a conflict refuses, and
    so does an area the radio would acknowledge and silently not write. A write that would delete or replace a
-   traffic key the radio holds is refused unless `--replace-keys` is given (adding a key needs no flag);
+   traffic key the radio holds is refused unless `--replace-keys` is given (adding a key needs no flag), and so is
+   one that replaces an unreadable (Bad) settings area, whose keys cannot be named;
 6. **the plan**: the sectors and runs that differ. The radio's live VFO (0x7590-0x7600) as read is kept, never the
    file's, and goes with any write of sector 0x7000. If nothing differs: `the radio already holds this codeplug`,
    exit 0, nothing sent;
@@ -223,7 +224,10 @@ and the backup path checked free, before the port is opened):
    stdout on the terminal too (that is where the plan is printed); otherwise exit 2. After the answer the chip UID
    is read once more (a radio swapped while the prompt waited refuses) and every planned sector is read again whole:
    if anything in it changed (an edit on the keypad, a VFO tune), `the radio changed while the prompt waited;
-   nothing was sent; run the write again`, exit 3.
+   nothing was sent; run the write again`, exit 3. What the re-read cannot catch: every planned sector is read
+   again before the first is written, so a change to a planned byte between its sector's re-read and that sector's
+   write is overwritten with the approved bytes. That window is milliseconds for a one-sector plan, and roughly
+   (N-1) x 0.4-0.85 s for the last of N sectors; this is what "don't touch the radio" is for.
 
 An empty plan stops at gate 6, before the backup: `the radio already holds this codeplug`, no backup file, exit 0.
 
@@ -236,9 +240,9 @@ refused the first `X 1` (programming locked, say), it says that nothing was comm
 #### Scripted writes: the plan hash
 
 Every dry run and confirmation prints `plan hash: <sha256>`: SHA-256 over the runs (each address, length and bytes,
-in order) and the radio's chip UID. The same radio, holding the same codeplug, written with the same file and flags,
-gives the same hash; anything else gives another. `--expect-plan SHA256` refuses (exit 3, nothing sent) unless the
-freshly built plan's hash is that one.
+in order) and the radio's chip UID. The hash covers exactly what will be sent (and the radio's UID), not what the
+radio held. A radio change inside a planned run is overwritten with the approved bytes. `--expect-plan SHA256`
+refuses (exit 3, nothing sent) unless the freshly built plan's hash is that one.
 
 `--yes` skips the typed confirmation. It exists for scripted tests against the simulated radio; on a real port it is
 refused (exit 2) unless `DM32_ALLOW_SCRIPTED_WRITE=1` is set in the environment **and** `--expect-plan` is given. The
@@ -248,7 +252,10 @@ workflow for a controller driving a write on the operator's behalf:
 2. show the operator the plan and its hash, and get their approval of exactly that plan;
 3. `DM32_ALLOW_SCRIPTED_WRITE=1 rf-tui codeplug write --port PATH --file NEW.bin --yes --expect-plan HASH`.
 
-If the radio or the file changed in between, step 3 builds another plan, its hash differs, and nothing is sent.
+If the file changed in between, or the radio changed outside the planned runs in a way that changes the plan (or is
+another radio), step 3 builds another plan, its hash differs, and nothing is sent. A change on the radio inside a
+planned run gives the same plan and is overwritten with the approved bytes; a change elsewhere in a planned sector
+is caught by the re-read after the answer.
 
 | code | meaning |
 |------|---------|
