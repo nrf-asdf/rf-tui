@@ -3,7 +3,7 @@
 
 #![allow(dead_code)] // each test file that includes this uses some of it
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -113,6 +113,7 @@ impl Shared {
             h: self.h.clone(),
             f,
             rf: Box::new(rf),
+            rx: Rc::new(Cell::new(0)),
         }
     }
 }
@@ -122,6 +123,8 @@ pub struct Port<F: FnMut(&[u8], &SimHandle)> {
     h: SimHandle,
     f: F,
     rf: Box<dyn FnMut(&SimHandle)>,
+    /// Bytes the host has read from the radio through this port.
+    pub rx: Rc<Cell<usize>>,
 }
 
 impl<F: FnMut(&[u8], &SimHandle)> Transport for Port<F> {
@@ -131,7 +134,9 @@ impl<F: FnMut(&[u8], &SimHandle)> Transport for Port<F> {
     }
     fn read(&mut self, buf: &mut [u8], timeout: Duration) -> std::io::Result<usize> {
         (self.rf)(&self.h);
-        self.r.borrow_mut().read(buf, timeout)
+        let n = self.r.borrow_mut().read(buf, timeout)?;
+        self.rx.set(self.rx.get() + n);
+        Ok(n)
     }
 }
 

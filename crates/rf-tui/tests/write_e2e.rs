@@ -18,7 +18,7 @@ use dm32_proto::cps::CpsTiming;
 use dm32_proto::guard::ReadOnlyGuard;
 use dm32_proto::identify::Timing;
 use dm32_proto::transport::Transport;
-use dm32_sim::{Faults, JournalStep, PowerCut, SimConfig, SimHandle, VfoSettings};
+use dm32_sim::{Faults, JournalStep, PowerCut, SimConfig, SimHandle, SimRadio, VfoSettings};
 use rf_tui::gates::{
     AFTER_FAILURE, EXIT_REFUSED, EXIT_WRITE_FAILED, NOTHING_COMMITTED, NOTHING_TO_WRITE, WriteEnv,
     WriteRequest, WriteWhat, run_write_with,
@@ -28,7 +28,7 @@ use rf_tui::write::Pacing;
 
 #[path = "common/sim_ports.rs"]
 mod sim_ports;
-use sim_ports::Shared;
+use sim_ports::{NotSim, Shared};
 
 const CORPUS: &[u8] = include_bytes!("../../../conformance/codeplug/corpus.bin");
 /// Channel 1's frequencies: RX at 0x37A0, TX at 0x37A4, BCD little-endian.
@@ -771,21 +771,6 @@ fn s06_stream_noise_and_late_bytes_during_a_three_sector_write() {
             |f| f.noise_before_x = Some((6, vec![0xFC])),
             None,
         ),
-        (
-            "a late FC after the X 1 reply of sector 1",
-            |f| f.late_byte_after_x = Some((1, 0xFC)),
-            Some("clean"),
-        ),
-        (
-            "a late FC after the X 2 reply of sector 2",
-            |f| f.late_byte_after_x = Some((5, 0xFC)),
-            Some("clean"),
-        ),
-        (
-            "a late FC after the X 3 reply of sector 3",
-            |f| f.late_byte_after_x = Some((9, 0xFC)),
-            Some("clean"),
-        ),
     ];
     let mut jobs: Vec<(String, Box<dyn FnOnce() + Send + '_>)> = Vec::new();
     for (what, setup_fault, how) in cases {
@@ -839,6 +824,54 @@ fn s06_stream_noise_and_late_bytes_during_a_three_sector_write() {
     par(jobs);
 }
 
+/// A late byte right after a reply: the host reads it (one byte more than a run without the fault, which is the proof
+/// the fault fired) and drains it before the next step, so nothing is retried and the write converges.
+#[test]
+fn s06_a_late_byte_after_a_reply_is_read_and_drained_without_a_retry() {
+    let fx = three_fx();
+    let run = |nth: Option<u32>| {
+        let (d, radio) = setup("s06late", &fx.cp, &fx.file);
+        let live = radio.h.live_vfo();
+        radio
+            .h
+            .configure(|c| c.faults.late_byte_after_x = nth.map(|n| (n, 0xFC)));
+        let port = radio.port(quiet);
+        let rx = port.rx.clone();
+        let done = run_on(port, &req(&d.join("want.bin"), &backup(&d)), &mut env());
+        assert_eq!(done.code, 0, "{nth:?}\n{}", done.text());
+        assert!(
+            done.out.contains("written and verified: 3 sectors"),
+            "{}",
+            done.text()
+        );
+        assert!(done.out.contains("0 retries"), "{nth:?}\n{}", done.text());
+        assert_eq!(
+            radio.h.x_requests(),
+            9,
+            "{nth:?}: X 1, X 2, X 3 for each of three sectors"
+        );
+        assert_converged_fast(&radio, &fx.file, &live, "s06late");
+        rx.get()
+    };
+    let (base, a, b, c) = std::thread::scope(|s| {
+        let h0 = s.spawn(|| run(None));
+        let h1 = s.spawn(|| run(Some(1)));
+        let h2 = s.spawn(|| run(Some(5)));
+        let h3 = s.spawn(|| run(Some(9)));
+        (
+            h0.join().unwrap(),
+            h1.join().unwrap(),
+            h2.join().unwrap(),
+            h3.join().unwrap(),
+        )
+    });
+    assert_eq!(
+        [a, b, c],
+        [base + 1; 3],
+        "each late byte was delivered to the host exactly once"
+    );
+}
+
 // --- 7. the session timeout mid-plan ---
 
 /// The radio's own 10 s session ends between two frames (the virtual clock moved by `advance`): the radio drops the
@@ -848,28 +881,26 @@ fn s07_the_radios_session_ending_mid_plan_fails_clearly_and_a_rerun_converges() 
     let fx = three_fx();
     let (d, radio) = setup("s07a", &fx.cp, &fx.file);
     let live = radio.h.live_vfo();
-    let old = radio.h.image();
     // before the X 2 of sector 2 (the fifth X)
     let done = go(
         &radio,
         &req(&d.join("want.bin"), &backup(&d)),
         at_nth_x(5, |h| h.advance(10_001)),
     );
-    eprintln!("OUTCOME s07a: exit {}", done.code);
-    // either the retry (a fresh X 1) rescued it, or it failed clearly: never a silent success
-    if done.code == 0 {
-        assert!(done.out.contains("1 retry"), "{}", done.text());
-        assert_converged_fast(&radio, &fx.file, &live, "s07a");
-    } else {
-        assert_eq!(done.code, EXIT_WRITE_FAILED, "{}", done.text());
-        assert!(
-            done.err.contains("wholly old or wholly new"),
-            "{}",
-            done.text()
-        );
-        assert_old_or_new(&radio.h, &old, &fx.file, "s07a");
-        rerun(&radio, &d, &fx.file, &live, "s07a");
-    }
+    // the radio dropped the pending sector: it refuses the X 2, and the retry (a fresh X 1) writes sector 2 again
+    assert_eq!(done.code, 0, "{}", done.text());
+    assert!(
+        done.out.contains("written and verified: 3 sectors"),
+        "{}",
+        done.text()
+    );
+    assert!(done.out.contains("1 retry"), "{}", done.text());
+    assert_eq!(
+        radio.h.x_requests(),
+        11,
+        "sector 1 (3), sector 2 (X 1, the refused X 2, then its retry's 3), sector 3 (3)"
+    );
+    assert_converged_fast(&radio, &fx.file, &live, "s07a");
 }
 
 /// The host stalls past 10 s between two frames (a real wait of 10.1 s, as the guard's timer is real time; the sim's
@@ -932,19 +963,21 @@ fn s07_a_host_stall_over_ten_seconds_is_session_expired_and_a_rerun_converges() 
 #[test]
 fn s08_lost_replies_on_x1_x2_x3_and_double_losses() {
     let fx = hotspot_fx();
-    // (first lost X, further lost Xs): X 1-3 are the first attempt, 4-6 the retry
-    let cases: [(u32, &[u32]); 8] = [
-        (1, &[]),
-        (2, &[]),
-        (3, &[]),
-        (1, &[4]),
-        (2, &[4]),
-        (3, &[4]),
-        (3, &[6]),
-        (3, &[4, 6]),
+    // (first lost X, further lost Xs, exit code, X requests the radio saw, X 3 commits it executed): X 1-3 are the first attempt,
+    // 4-6 the retry. A lost X 1 or X 2 reply leaves the sector pending, so the retry's X 1 is refused: 2 or 3 X
+    // requests, nothing committed. A lost X 3 reply was committed; its retry rewrites the identical sector (a skip, but still a commit: 2).
+    let cases: [(u32, &[u32], i32, usize, u32); 8] = [
+        (1, &[], 6, 2, 0),
+        (2, &[], 6, 3, 0),
+        (3, &[], 0, 6, 2),
+        (1, &[4], 6, 2, 0),
+        (2, &[4], 6, 3, 0),
+        (3, &[4], 6, 4, 1),
+        (3, &[6], 6, 6, 2),
+        (3, &[4, 6], 6, 4, 1),
     ];
     let mut jobs: Vec<(String, Box<dyn FnOnce() + Send + '_>)> = Vec::new();
-    for (first, more) in cases {
+    for (first, more, code, xs, commits) in cases {
         let fx = &fx;
         jobs.push((
             format!("lost {first}+{more:?}"),
@@ -958,16 +991,36 @@ fn s08_lost_replies_on_x1_x2_x3_and_double_losses() {
                     c.faults.lose_replies_on_x = more.to_vec();
                 });
                 let done = go(&radio, &req(&d.join("want.bin"), &backup(&d)), quiet);
-                eprintln!("OUTCOME s08 {what}: exit {}", done.code);
-                if done.code == 0 {
+                assert_eq!(done.code, code, "{what}\n{}", done.text());
+                assert_eq!(
+                    radio.h.x_requests(),
+                    xs,
+                    "{what}: the fault changed what the radio saw\n{}",
+                    done.text()
+                );
+                assert_eq!(radio.h.commits(), commits, "{what}\n{}", done.text());
+                if code == 0 {
                     assert!(
                         done.out.contains("written and verified"),
                         "{what}\n{}",
                         done.text()
                     );
+                    assert!(done.out.contains("1 retry"), "{what}\n{}", done.text());
+                    assert_eq!(
+                        radio.h.sector_skips(),
+                        1,
+                        "{what}: the retry rewrote the committed sector"
+                    );
                     assert_converged_fast(&radio, &fx.file, &live, &what);
                 } else {
-                    assert_eq!(done.code, EXIT_WRITE_FAILED, "{what}\n{}", done.text());
+                    let words = if first == 1 {
+                        NOTHING_COMMITTED
+                    } else {
+                        AFTER_FAILURE
+                    };
+                    if first == 1 || (first == 2 && more.is_empty()) {
+                        assert!(done.err.contains(words), "{what}\n{}", done.text());
+                    }
                     assert!(
                         done.err.contains(AFTER_FAILURE) || done.err.contains(NOTHING_COMMITTED),
                         "{what}\n{}",
@@ -1060,6 +1113,7 @@ fn s11_touch_0x3000_is_one_skip_and_one_commit_and_leaves_the_image() {
     let live = radio.h.live_vfo();
     let before = radio.h.image();
     let b = backup(&d);
+    let pre_read = fresh(&radio.h);
     let mut r = req(&d.join("want.bin"), &b);
     r.what = WriteWhat::Touch(0x3000);
     let done = go(&radio, &r, quiet);
@@ -1078,10 +1132,9 @@ fn s11_touch_0x3000_is_one_skip_and_one_commit_and_leaves_the_image() {
     z[0x1_9000..0x1_B000].fill(0);
     assert!(a == z, "the image is unchanged");
     assert_eq!(&radio.h.live_vfo(), &live);
-    assert_eq!(
-        std::fs::read(&b).unwrap().len(),
-        CODEPLUG_SPAN,
-        "the backup was saved"
+    assert!(
+        std::fs::read(&b).unwrap() == pre_read,
+        "the backup is the radio as it was read, byte for byte"
     );
     assert_eq!(radio.h.reloads(), 1);
 }
@@ -1149,4 +1202,58 @@ fn s12_the_rung_c_rehearsal_one_six_byte_run_and_nothing_else_changes() {
     assert_eq!(diff(&was, &now), vec![0x37A1, 0x37A2, 0x37A5, 0x37A6]);
     assert_eq!(&now[0x37A1..0x37A7], &HOTSPOT_RUN);
     assert_converged_fast(&radio, &fx.file, &live, "s12");
+}
+
+// --- 11b. rung B through the real command form ---
+
+/// A dry run of `--touch 0x3000` shows the plan hash; the write is bound to it with `--yes --expect-plan` and
+/// `DM32_ALLOW_SCRIPTED_WRITE`, on a port that does not claim to be the sim (so the `--yes` bypass for the sim is not
+/// what lets it through). A wrong hash is refused with nothing sent.
+#[test]
+fn s11_touch_through_the_scripted_form_is_bound_to_the_dry_runs_hash() {
+    let fx = hotspot_fx();
+    let d = scratch("s11b");
+    let new = d.join("want.bin");
+    std::fs::write(&new, &fx.file).unwrap();
+    let cfg = base_cfg().with_codeplug(&fx.cp);
+    let touch = |dry: bool, hash: Option<String>| {
+        let mut r = req(&new, &backup(&d));
+        r.what = WriteWhat::Touch(0x3000);
+        r.dry_run = dry;
+        r.yes = !dry;
+        r.allow_scripted = true;
+        r.expect_plan = hash;
+        let radio = SimRadio::new(cfg.clone());
+        let h = radio.handle();
+        (run_on(NotSim(radio), &r, &mut env()), h)
+    };
+    let (dry, h) = touch(true, None);
+    assert_eq!(dry.code, 0, "{}", dry.text());
+    assert_nothing_sent(&dry, &h);
+    let hash = hash_of(&dry);
+    assert_eq!(hash.len(), 64);
+    // a wrong hash: refused, no X at all
+    let (bad, h) = touch(false, Some("0".repeat(64)));
+    assert_eq!(bad.code, EXIT_REFUSED, "{}", bad.text());
+    assert!(
+        bad.err.contains(&format!("the plan's hash is {hash}")),
+        "{}",
+        bad.text()
+    );
+    assert_nothing_sent(&bad, &h);
+    // the right one: one skip, one commit, the image as it was
+    let (ok, h) = touch(false, Some(hash));
+    assert_eq!(ok.code, 0, "{}", ok.text());
+    assert_eq!(
+        (h.sector_skips(), h.commits(), h.reloads()),
+        (1, 1, 1),
+        "{}",
+        ok.text()
+    );
+    assert!(
+        ok.out
+            .contains("storage.sector_skips 0 -> 1 (+1), cps.commits 0 -> 1 (+1)"),
+        "{}",
+        ok.text()
+    );
 }
