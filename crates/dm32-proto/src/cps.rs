@@ -508,23 +508,22 @@ pub fn preflight(runs: &[(u32, &[u8])]) -> Result<(), PreflightError> {
 }
 
 /// The Rust-only post-pass over the web-app-equal plan (`dm32_codeplug::plan::plan`): every run whose start address
-/// cannot start an `X 2` frame ([`frame_start_ok`]) is extended backward, one byte at a time, with the bytes of `want`
-/// in front of it until its start can. Those bytes are unchanged (the plan stopped at the first changed byte), so they
-/// equal what the radio holds and the flash result is identical; only the wire differs from the web app's.
-///
-/// `want` must be the image the plan was made from: with `keep_identity`, [`effective_want`]
-/// (`dm32_codeplug::plan::effective_want`), not the file's own.
+/// cannot start an `X 2` frame ([`frame_start_ok`]) is extended backward, one byte at a time, with the bytes of `have`
+/// in front of it until its start can. Those bytes are unchanged by construction (the plan stopped at the first
+/// changed byte, and `keep_identity` bytes are `have`'s), so they are exactly what the radio holds and the flash
+/// result is identical; only the wire differs from the web app's. Taking them from `have` is correct whatever
+/// `want` or `keep_identity` was.
 ///
 /// A run never grows into another sector, past the edge of its region, into KEEP_OUT, or into the run before it. When
 /// extending is blocked the run is returned as it is and [`preflight`] refuses it: the pass never guesses. A start
 /// outside every write range is left alone too. The order, the count and every other run are unchanged.
-pub fn make_framable(runs: &[Run], want: &Image) -> Vec<Run> {
-    make_framable_with(runs, want, frame_start_ok)
+pub fn make_framable(runs: &[Run], have: &Image) -> Vec<Run> {
+    make_framable_with(runs, have, frame_start_ok)
 }
 
 /// [`make_framable`] with the start test given: the seam the tests use to reach the sector, region and KEEP_OUT stops,
 /// which no real hazard address meets.
-pub fn make_framable_with(runs: &[Run], want: &Image, start_ok: impl Fn(u32) -> bool) -> Vec<Run> {
+pub fn make_framable_with(runs: &[Run], have: &Image, start_ok: impl Fn(u32) -> bool) -> Vec<Run> {
     let ranges = write_ranges();
     let mut out: Vec<Run> = Vec::with_capacity(runs.len());
     for run in runs {
@@ -540,7 +539,7 @@ pub fn make_framable_with(runs: &[Run], want: &Image, start_ok: impl Fn(u32) -> 
             let floor = floor.max(sector).max(last_end);
             while !start_ok(r.addr) && r.addr > floor {
                 r.addr -= 1;
-                r.bytes.insert(0, want.bytes()[r.addr as usize]);
+                r.bytes.insert(0, have.bytes()[r.addr as usize]);
             }
         }
         out.push(r);

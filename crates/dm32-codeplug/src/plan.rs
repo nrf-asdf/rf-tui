@@ -31,7 +31,9 @@ pub const VFOS: (usize, usize) = (0x7590, 0x7600);
 /// What makes one radio itself: its name and DMR ID, and its boot text (transport.js `IDENTITY`).
 pub const IDENTITY: [(usize, usize); 2] = [(GENERAL, GENERAL + 12), (BOOT_TEXT, BOOT_TEXT + 32)];
 
-/// One run to write: image address and bytes, inside one 4 KB sector.
+/// One run to write: image address and bytes, inside one 4 KB sector. `plan` makes only such runs, but
+/// `dm32_proto::cps::make_framable` can be given foreign ones, so `dm32_proto::cps::preflight` re-checks the
+/// single-sector invariant before anything is sent.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Run {
     pub addr: u32,
@@ -93,8 +95,7 @@ pub fn keep_identity(want: &Image, have: &Image) -> Image {
     out
 }
 
-/// The image the plan compares against `have`: `want`, with the radio's identity kept when asked. It is the one
-/// `make_framable` takes the bytes in front of a run from.
+/// The image the plan compares against `have`: `want`, with the radio's identity kept when asked.
 pub fn effective_want(have: &Image, want: &Image, opts: &PlanOpts) -> Image {
     if opts.keep_identity {
         keep_identity(want, have)

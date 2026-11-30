@@ -3,7 +3,7 @@
 //! start can, so flash ends up identical and `preflight` no longer refuses the start. It never crosses a 4 KB sector,
 //! a region edge or KEEP_OUT, nor reaches the run before it.
 use dm32_codeplug::image::Image;
-use dm32_codeplug::plan::{PlanOpts, Run, effective_want, plan, write_ranges};
+use dm32_codeplug::plan::{PlanOpts, Run, plan, write_ranges};
 use dm32_proto::cps::{
     PreflightError, frame_start_ok, make_framable, make_framable_with, preflight,
 };
@@ -56,7 +56,7 @@ fn a_run_at_a_hazard_address_is_refused_before_and_framable_after() {
             "{start:#x}"
         );
 
-        let fixed = make_framable(&js, &want);
+        let fixed = make_framable(&js, &have);
         assert_eq!(fixed.len(), 1);
         assert_eq!(fixed[0].addr as usize, start - back, "{start:#x}");
         assert_eq!(fixed[0].bytes.len(), js[0].bytes.len() + back);
@@ -72,8 +72,8 @@ fn a_run_at_a_hazard_address_is_refused_before_and_framable_after() {
 fn runs_that_can_start_a_frame_are_returned_unchanged() {
     let (have, want) = flipped(&[0x3790, 0x7700, 0x7720, 0x4000]);
     let js = plan(&have, &want, &PlanOpts::default());
-    assert_eq!(make_framable(&js, &want), js);
-    assert!(make_framable(&[], &want).is_empty());
+    assert_eq!(make_framable(&js, &have), js);
+    assert!(make_framable(&[], &have).is_empty());
 }
 
 #[test]
@@ -89,7 +89,7 @@ fn a_run_with_a_previous_run_ending_at_its_start_is_left_for_preflight() {
         addr: 0x5801,
         bytes: vec![want.bytes()[0x5801]],
     };
-    let out = make_framable(&[first.clone(), second.clone()], &want);
+    let out = make_framable(&[first.clone(), second.clone()], &have);
     assert_eq!(out, vec![first, second]);
     assert!(matches!(check(&out), Err(PreflightError::Hazard(h)) if h.addr == 0x5801));
     let _ = have;
@@ -97,7 +97,7 @@ fn a_run_with_a_previous_run_ending_at_its_start_is_left_for_preflight() {
 
 #[test]
 fn the_pass_stops_at_a_sector_a_region_edge_and_keep_out() {
-    let (_, want) = flipped(&[]);
+    let (want, _) = flipped(&[]);
     let run = |addr: u32| Run {
         addr,
         bytes: vec![0x11, 0x22],
@@ -232,8 +232,7 @@ fn random_plans_stay_the_same_flash_and_every_start_can_frame() {
             keep_identity: round % 3 == 0,
         };
         let js = plan(&have, &want, &opts);
-        let eff = effective_want(&have, &want, &opts);
-        let fixed = make_framable(&js, &eff);
+        let fixed = make_framable(&js, &have);
 
         assert_eq!(fixed.len(), js.len(), "round {round}");
         // the same flash
@@ -285,6 +284,111 @@ fn random_plans_stay_the_same_flash_and_every_start_can_frame() {
     assert!(forced > 20, "only {forced} forced splits");
 }
 
+fn case_images(name: &str) -> (Image, Image, PlanOpts) {
+    let all: Value = serde_json::from_str(CASES).unwrap();
+    let c = all["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == name)
+        .unwrap_or_else(|| panic!("no case {name}"));
+    let base = Image::from_bytes(CORPUS);
+    let patch = |p: &Value| {
+        let mut img = base.clone();
+        for r in p.as_array().unwrap() {
+            let off = r[0].as_u64().unwrap() as usize;
+            let s = r[1].as_str().unwrap();
+            for i in 0..s.len() / 2 {
+                img.bytes_mut()[off + i] = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap();
+            }
+        }
+        img
+    };
+    let opts = PlanOpts {
+        keep_identity: c["opts"]["keep_identity"].as_bool().unwrap(),
+    };
+    (patch(&c["have_patch"]), patch(&c["want_patch"]), opts)
+}
+
+#[test]
+fn the_real_hotspot_edit_plans_six_bytes_and_the_post_pass_is_a_no_op() {
+    // 438.600 -> 432.775 MHz: the first and last frequency bytes are equal, so the plan starts at record+0x11
+    for (name, addr, bytes) in [
+        (
+            "hotspot_real_438600",
+            0x37A1u32,
+            vec![0x75, 0x27, 0x43, 0x00, 0x75, 0x27],
+        ),
+        ("hotspot_real_rx_only", 0x37A1, vec![0x75, 0x27]),
+        ("hotspot_real_tx_only", 0x37A5, vec![0x75, 0x27]),
+    ] {
+        let (have, want, opts) = case_images(name);
+        let runs = plan(&have, &want, &opts);
+        assert_eq!(runs, vec![Run { addr, bytes }], "{name}");
+        assert_eq!(check(&runs), Ok(()), "{name}");
+        let fixed = make_framable(&runs, &have);
+        assert_eq!(
+            fixed, runs,
+            "{name}: the post-pass must not touch a frequency run"
+        );
+        assert_eq!(check(&fixed), Ok(()), "{name}");
+    }
+}
+
+#[test]
+fn a_channel_record_across_a_sector_is_split_and_preflights() {
+    for (name, boundary) in [
+        ("straddle_channel_194", 0x9C000u32),
+        ("straddle_channel_39", 0x4000),
+    ] {
+        let (have, want, opts) = case_images(name);
+        let runs = plan(&have, &want, &opts);
+        assert!(
+            runs.iter().any(|r| r.addr < boundary) && runs.iter().any(|r| r.end() > boundary),
+            "{name}"
+        );
+        assert!(
+            runs.iter().all(|r| r.addr / 4096 == (r.end() - 1) / 4096),
+            "{name}"
+        );
+        let fixed = make_framable(&runs, &have);
+        assert_eq!(apply(&have, &fixed), apply(&have, &runs), "{name}");
+        assert_eq!(check(&fixed), Ok(()), "{name}");
+    }
+}
+
+#[test]
+fn keep_identity_prepends_the_radios_bytes_not_the_files() {
+    // want's identity (0xE0..0xEC) differs from have's; with keep_identity the plan treats those bytes as have's. A
+    // run at 0xED that the (seam) start test refuses extends back over them: it must carry have's bytes
+    let have = Image::from_bytes(CORPUS);
+    let mut want = have.clone();
+    for b in &mut want.bytes_mut()[0xE0..0xEC] {
+        *b ^= 0x77;
+    }
+    want.bytes_mut()[0xED] ^= 0x55;
+    let opts = PlanOpts {
+        keep_identity: true,
+    };
+    let runs = plan(&have, &want, &opts);
+    assert_eq!(
+        runs.iter()
+            .map(|r| (r.addr, r.bytes.len()))
+            .collect::<Vec<_>>(),
+        vec![(0xED, 1)]
+    );
+    let fixed = make_framable_with(&runs, &have, |a| a < 0xE8);
+    assert_eq!(fixed[0].addr, 0xE7);
+    assert_eq!(&fixed[0].bytes[..6], &have.bytes()[0xE7..0xED]);
+    assert_ne!(
+        &fixed[0].bytes[1..6],
+        &want.bytes()[0xE8..0xED],
+        "the file's identity must not reach the radio"
+    );
+    // the same flash as the plan itself
+    assert_eq!(apply(&have, &fixed), apply(&have, &runs));
+}
+
 #[test]
 fn the_hotspot_frequency_edit_passes_preflight_with_nothing_extended() {
     let all: Value = serde_json::from_str(CASES).unwrap();
@@ -315,6 +419,6 @@ fn the_hotspot_frequency_edit_passes_preflight_with_nothing_extended() {
         [0x00, 0x75, 0x27, 0x43, 0x00, 0x75, 0x27, 0x43]
     );
     assert_eq!(check(&runs), Ok(()));
-    assert_eq!(make_framable(&runs, &want), runs);
+    assert_eq!(make_framable(&runs, &have), runs);
     let _ = MODES;
 }

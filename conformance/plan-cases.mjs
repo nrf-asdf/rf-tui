@@ -29,7 +29,7 @@ function runs(a, b) {
 
 export async function writePlanCases(load, outDir, commit) {
 	const { CodeplugImage } = await load("codeplug/image.js");
-	const { decode, encode } = await load("codeplug/model.js");
+	const { decode, encode, newChannel } = await load("codeplug/model.js");
 	const { setKind, newSystem } = await load("codeplug/channelmodes.js");
 	const { importTable } = await load("codeplug/csv.js");
 	const { changes, writeRanges, keepIdentity } = await load("codeplug/transport.js");
@@ -85,6 +85,24 @@ export async function writePlanCases(load, outDir, commit) {
 		C("hotspot_freq_only", "channel 1 (bank 0 at 0x3790, frequencies at 0x37A0) from 145.12345 MHz to 432.775 MHz: one run of the 8 frequency bytes", "corpus",
 			have, viaModel("corpus", setHz(432775000)));
 		C("hotspot_freq_rx_only", "channel 1's RX frequency alone", "corpus", have, viaModel("corpus", (m) => { chan(m, 1).rxHz = 432775000; chan(m, 1).txHz = 145123450; }));
+	}
+
+	// ---- the radio's real hotspot edit: 438.600 -> 432.775 MHz. The first and last frequency bytes (00, 43) are
+	// the same in both, so the web app plans 6 bytes from record+0x11 (0x37A1 for channel 1), not 8 ----
+	{
+		const at = (rx, tx) => (m) => { const c = chan(m, 1); c.rxHz = rx; c.txHz = tx; };
+		const have = viaModel("corpus", at(438600000, 438600000));
+		C("hotspot_real_438600", "channel 1 from 438.600 to 432.775 MHz, RX and TX: one run of 6 bytes at 0x37A1", "corpus", have, viaModel("corpus", at(432775000, 432775000)));
+		C("hotspot_real_rx_only", "the same, RX only: 2 bytes at 0x37A1", "corpus", have, viaModel("corpus", at(432775000, 438600000)));
+		C("hotspot_real_tx_only", "the same, TX only: 2 bytes at 0x37A5", "corpus", have, viaModel("corpus", at(438600000, 432775000)));
+	}
+	// ---- a channel record that straddles a sector: channel 194 at 0x9BFF8 (record 56 bytes, to 0x9C030) and 39 at 0x3FE0
+	// (to 0x4018). Fields on both sides of the boundary change ----
+	for (const [n, sector] of [[194, "0x9C000"], [39, "0x4000"]]) {
+		const add = (m) => m.channels.push(newChannel({ number: n, name: "STRADDLE" + n, rxHz: 438600000, txHz: 438600000, squelch: 3 }));
+		const have = viaModel("corpus", add);
+		C(`straddle_channel_${n}`, `channel ${n}'s record crosses ${sector}: name, frequencies and squelch change, with runs on both sides of it`, "corpus", have,
+			viaModel("corpus", (m) => { add(m); const c = chan(m, n); c.name = "MOVED" + n; c.rxHz = 432775000; c.txHz = 432775000; c.squelch = 9; }));
 	}
 
 	// ---- the merge threshold: runs closer than 16 bytes become one, the bytes between from want ----

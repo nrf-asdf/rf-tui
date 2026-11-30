@@ -130,6 +130,220 @@
    ]
   },
   {
+   "name": "hotspot_real_438600",
+   "desc": "channel 1 from 438.600 to 432.775 MHz, RX and TX: one run of 6 bytes at 0x37A1",
+   "base": "corpus",
+   "have_patch": [
+    [
+     14241,
+     "008643"
+    ],
+    [
+     14245,
+     "008643"
+    ]
+   ],
+   "want_patch": [
+    [
+     14241,
+     "752743"
+    ],
+    [
+     14245,
+     "752743"
+    ]
+   ],
+   "opts": {
+    "keep_identity": false
+   },
+   "runs": [
+    [
+     14241,
+     "752743007527"
+    ]
+   ]
+  },
+  {
+   "name": "hotspot_real_rx_only",
+   "desc": "the same, RX only: 2 bytes at 0x37A1",
+   "base": "corpus",
+   "have_patch": [
+    [
+     14241,
+     "008643"
+    ],
+    [
+     14245,
+     "008643"
+    ]
+   ],
+   "want_patch": [
+    [
+     14241,
+     "752743"
+    ],
+    [
+     14245,
+     "008643"
+    ]
+   ],
+   "opts": {
+    "keep_identity": false
+   },
+   "runs": [
+    [
+     14241,
+     "7527"
+    ]
+   ]
+  },
+  {
+   "name": "hotspot_real_tx_only",
+   "desc": "the same, TX only: 2 bytes at 0x37A5",
+   "base": "corpus",
+   "have_patch": [
+    [
+     14241,
+     "008643"
+    ],
+    [
+     14245,
+     "008643"
+    ]
+   ],
+   "want_patch": [
+    [
+     14241,
+     "008643"
+    ],
+    [
+     14245,
+     "752743"
+    ]
+   ],
+   "opts": {
+    "keep_identity": false
+   },
+   "runs": [
+    [
+     14245,
+     "7527"
+    ]
+   ]
+  },
+  {
+   "name": "straddle_channel_194",
+   "desc": "channel 194's record crosses 0x9C000: name, frequencies and squelch change, with runs on both sides of it",
+   "base": "corpus",
+   "have_patch": [
+    [
+     635320,
+     "82"
+    ],
+    [
+     638968,
+     "5354524144444c45313934"
+    ],
+    [
+     638984,
+     "00008643000086430000000000000000"
+    ],
+    [
+     639004,
+     "0000000016000000010000000000000000000003"
+    ]
+   ],
+   "want_patch": [
+    [
+     635320,
+     "82"
+    ],
+    [
+     638968,
+     "4d4f564544313934"
+    ],
+    [
+     638984,
+     "00752743007527430000000000000000"
+    ],
+    [
+     639004,
+     "0000000016000000010000000000000000000009"
+    ]
+   ],
+   "opts": {
+    "keep_identity": false
+   },
+   "runs": [
+    [
+     638968,
+     "4d4f564544313934"
+    ],
+    [
+     638976,
+     "ffffffffffffffff00752743007527"
+    ],
+    [
+     639023,
+     "09"
+    ]
+   ]
+  },
+  {
+   "name": "straddle_channel_39",
+   "desc": "channel 39's record crosses 0x4000: name, frequencies and squelch change, with runs on both sides of it",
+   "base": "corpus",
+   "have_patch": [
+    [
+     14212,
+     "40"
+    ],
+    [
+     16352,
+     "5354524144444c453339"
+    ],
+    [
+     16368,
+     "00008643000086430000000000000000"
+    ],
+    [
+     16388,
+     "0000000016000000010000000000000000000003"
+    ]
+   ],
+   "want_patch": [
+    [
+     14212,
+     "40"
+    ],
+    [
+     16352,
+     "4d4f5645443339"
+    ],
+    [
+     16368,
+     "00752743007527430000000000000000"
+    ],
+    [
+     16388,
+     "0000000016000000010000000000000000000009"
+    ]
+   ],
+   "opts": {
+    "keep_identity": false
+   },
+   "runs": [
+    [
+     16352,
+     "4d4f5645443339ffffffffffffffffff00752743007527"
+    ],
+    [
+     16407,
+     "09"
+    ]
+   ]
+  },
+  {
    "name": "gap_offset_15",
    "desc": "two flipped bytes 15 apart (14 unchanged between): one run",
    "base": "corpus",
