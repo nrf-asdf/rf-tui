@@ -88,6 +88,7 @@ fn run(name: &str, edit: impl FnOnce(&mut Codeplug)) {
     let img = image_of(name);
     let mut cp = decode(&img);
     edit(&mut cp);
+    common::assert_integrity_silent(&cp, name);
     let out = encode(&cp).unwrap();
     let want = runs_of(&case(name)["expect_patch"]);
     assert!(!want.is_empty(), "case {name} is a no-op in JS");
@@ -431,6 +432,7 @@ fn run_in_place(name: &str, steps: Vec<Step>) {
     let mut out = None;
     for step in &steps {
         step(&mut cp);
+        common::assert_integrity_silent(&cp, name);
         out = Some(cp.encode_in_place().unwrap());
     }
     let c = case(name);

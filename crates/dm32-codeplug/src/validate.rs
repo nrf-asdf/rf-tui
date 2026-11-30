@@ -37,6 +37,7 @@ use serde_json::{Map, Value, json};
 
 use crate::fields::Tone;
 use crate::image::Image;
+use crate::integrity::IntegrityProblem;
 use crate::keyring::KeyAlg;
 use crate::kv::{AreaState, get_value};
 use crate::messages::{FIELDS, PROBLEMS};
@@ -1143,6 +1144,9 @@ fn general_entries(x: &Extras, out: &mut crate::systems::Entries) {
 pub enum EncodeRefused {
     /// The model has error-level problems (only those, in `validate`'s order); the web app's Save and Write stop here.
     Problems(Vec<Problem>),
+    /// Validation passed, but the model is in a state only a direct write to its public fields makes (see
+    /// [`crate::integrity`]); a Rust-only refusal, which no model the web app could produce raises.
+    Integrity(Vec<IntegrityProblem>),
     /// Validation passed, the encoder refused (settings area full, or fields of another kind).
     Encode(EncodeError),
 }
@@ -1151,6 +1155,9 @@ impl std::fmt::Display for EncodeRefused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             EncodeRefused::Problems(p) => write!(f, "{} problems to fix first", p.len()),
+            EncodeRefused::Integrity(p) => {
+                write!(f, "{} integrity problems to fix first", p.len())
+            }
             EncodeRefused::Encode(e) => e.fmt(f),
         }
     }
@@ -1162,12 +1169,19 @@ impl std::error::Error for EncodeRefused {}
 /// (warnings never block), else the mutating encode ([`Codeplug::encode_in_place`]). Apply `without_secrets` to the
 /// returned image only for an export.
 pub fn encode_checked(cp: &mut Codeplug, opts: &ValidateOpts) -> Result<Image, EncodeRefused> {
+    if cp.redacted {
+        return Err(EncodeRefused::Encode(EncodeError::Redacted));
+    }
     let errors: Vec<Problem> = validate(cp, opts)
         .into_iter()
         .filter(|p| p.level == Level::Error)
         .collect();
     if !errors.is_empty() {
         return Err(EncodeRefused::Problems(errors));
+    }
+    let integrity = crate::integrity::check(cp);
+    if !integrity.is_empty() {
+        return Err(EncodeRefused::Integrity(integrity));
     }
     cp.encode_in_place().map_err(EncodeRefused::Encode)
 }

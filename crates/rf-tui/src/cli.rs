@@ -42,9 +42,9 @@ Exit codes:
   2  usage error (bad flags)
   3  failure: port or file could not be opened or read, I/O error, refusal to overwrite, or (validate and
      import-csv) the codeplug has error-level problems, or import-csv matched no table, or --strict met an
-     import problem; import-csv then writes nothing
-  4  import-csv only: the codeplug passed validation but the encoder refused it (settings area full, or fields of
-     another type); nothing is written";
+     import problem, or the base is not a full codeplug image or a CSV is not UTF-8; import-csv then writes nothing
+  4  import-csv only: the codeplug passed validation but a safety check or the encoder refused it (an integrity
+     problem, a redacted model, settings area full, or fields of another type); nothing is written";
 
 #[derive(Args)]
 pub struct DumpArgs {

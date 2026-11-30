@@ -398,6 +398,7 @@ pub fn redacted(cp: &Codeplug) -> Codeplug {
         }
     }
     r.base = without_secrets(&cp.base);
+    r.redacted = true;
     if r.kv.state == AreaState::Valid {
         r.kv.entries.retain(|(k, _)| !is_secret_key(*k));
     }

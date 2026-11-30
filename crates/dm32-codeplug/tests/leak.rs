@@ -324,7 +324,9 @@ fn the_basic_privacy_key_is_never_shown() {
 
 #[test]
 fn the_redacted_image_the_model_encodes_carries_no_secret() {
-    let img = encode(&redacted(&model())).unwrap();
+    // a redacted model is never encoded; an export is the live encode through without_secrets
+    assert!(encode(&redacted(&model())).is_err());
+    let img = without_secrets(&encode(&model()).unwrap());
     assert!(leaks(img.bytes()).is_empty(), "{:?}", leaks(img.bytes()));
     // while the plain model's image, of course, does (this is why the exports are redacted)
     let plain = encode(&model()).unwrap();

@@ -414,6 +414,7 @@ fn edits_match_js_patches() {
         let img = corpus();
         let mut cp = decode(&img);
         apply(&mut cp, &e["op"]);
+        common::assert_integrity_silent(&cp, e["name"].as_str().unwrap());
         let out = encode(&cp).unwrap();
         let want: Vec<(usize, String)> = e["expect_patch"]
             .as_array()

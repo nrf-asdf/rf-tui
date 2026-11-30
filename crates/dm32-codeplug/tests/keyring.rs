@@ -692,17 +692,18 @@ fn the_redacted_model_has_no_secret_and_encodes_to_the_web_apps_bytes() {
         .iter()
         .find_map(|e| e.channel.privacy.filter(|p| p.kind == PrivacyKind::Aes));
     assert_eq!(aes.unwrap().key, 7);
-    // encoding the redacted model is the web app's withoutSecrets of the image
-    let out = encode(&r).unwrap();
+    // a redacted model is never encoded; the web app's withoutSecrets of the live encode is the export
+    assert!(encode(&r).is_err(), "a redacted model must not encode");
+    let out = without_secrets(&encode(&cp).unwrap());
     assert!(
         out == without_secrets(&img),
-        "encode(redacted) differs from withoutSecrets"
+        "withoutSecrets(encode(live)) differs from withoutSecrets(image)"
     );
     // the original model is untouched
     assert!(cp.keyring.keys.iter().all(Key::is_valid));
     assert!(cp.systems.iter().any(|s| s.has_secret()));
     // idempotent
-    assert!(encode(&redacted(&r)).unwrap() == out);
+    assert!(redacted(&r).base() == r.base());
 }
 
 #[test]

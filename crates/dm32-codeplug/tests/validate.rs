@@ -399,7 +399,29 @@ fn build(case: &Value) -> (Codeplug, Extras) {
             o => panic!("op {o}"),
         }
     }
+    mark_dangling(&mut cp);
     (cp, x)
+}
+
+/// What JS's reference by object makes of a number no record holds: it stays a number (`decode`'s `linkRefs`).
+/// The ops above write numbers; this marks the ones that name no record, as a decoded model carries them.
+fn mark_dangling(cp: &mut Codeplug) {
+    let contacts: BTreeSet<u16> = cp.contacts.iter().map(|c| c.number).collect();
+    let lists: BTreeSet<u16> = cp.rx_lists.iter().map(|l| l.number as u16).collect();
+    let aprs: BTreeSet<u16> = cp.aprs.iter().map(|a| a.number as u16).collect();
+    let chans: BTreeSet<u16> = cp.channels.iter().map(|e| e.channel.number).collect();
+    for e in &mut cp.channels {
+        let c = &mut e.channel;
+        c.dangling.contact = c.tx_contact != 0 && !contacts.contains(&c.tx_contact);
+        c.dangling.rx_list = c.rx_list != 0 && !lists.contains(&(c.rx_list as u16));
+        c.dangling.aprs = c.aprs != 0 && !aprs.contains(&(c.aprs as u16));
+    }
+    for z in &mut cp.zones {
+        z.dangling = z.channels.iter().map(|n| !chans.contains(n)).collect();
+    }
+    for l in &mut cp.rx_lists {
+        l.dangling = l.members.iter().map(|n| !contacts.contains(n)).collect();
+    }
 }
 
 fn opts(c: &Value) -> ValidateOpts {
@@ -852,4 +874,16 @@ fn short_stored_general_keys_are_not_overcounted() {
         .take(8)
         .collect();
     assert!(bad.is_empty(), "image differs at offsets {bad:x?}");
+}
+
+/// The integrity pass is silent on every validate case's model (the web app produced each of them), errors and all.
+#[test]
+fn integrity_is_silent_on_every_validate_case() {
+    let mut n = 0;
+    for c in cases() {
+        let (cp, _) = build(&c);
+        common::assert_integrity_silent(&cp, c["name"].as_str().unwrap());
+        n += 1;
+    }
+    assert!(n >= 50, "only {n} cases");
 }

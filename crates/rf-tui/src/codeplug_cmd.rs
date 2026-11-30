@@ -44,7 +44,7 @@ const CSV_NAMES: [&str; 6] = [
 pub enum CodeplugCmd {
     /// Read the codeplug off the radio into an image file; never overwrites.
     Read(ReadArgs),
-    /// List channels, zones, contacts, RX lists or general settings.
+    /// List channels, zones, contacts, RX lists, general settings, systems, the keyring (no key bytes), DTMF contacts or APRS.
     Show(ShowArgs),
     /// Write the six CSV files (contacts, RX lists, DTMF contacts, APRS, channels, zones).
     ExportCsv(ExportArgs),
@@ -898,6 +898,33 @@ pub fn refusal_exit(
             );
             EXIT_FAIL
         }
+        EncodeRefused::Integrity(ps) => {
+            if json {
+                let v = serde_json::json!({
+                    "status": "refused",
+                    "reason": "integrity",
+                    "problems": ps.iter().map(|p| serde_json::json!({
+                        "table": p.table, "number": p.number, "field": p.field, "detail": p.detail,
+                    })).collect::<Vec<_>>(),
+                });
+                let _ = writeln!(
+                    out,
+                    "{}",
+                    serde_json::to_string_pretty(&v).expect("serialize")
+                );
+            } else {
+                for p in ps {
+                    let _ = writeln!(out, "integrity: {p}");
+                }
+            }
+            let _ = writeln!(
+                err,
+                "refusing to write: {} integrity problems (a record refers to one that is not there, or two share a \
+                 number, or a key slot is wrong: edit through renumber/remove/set, not the fields); nothing was written",
+                ps.len()
+            );
+            EXIT_ENCODE_REFUSED
+        }
         EncodeRefused::Encode(e) => {
             if json {
                 let v = serde_json::json!({
@@ -931,7 +958,13 @@ fn collect_csv(paths: &[PathBuf]) -> Result<Vec<(String, String)>, String> {
                 .filter_map(Result::ok)
                 .map(|e| e.path())
                 .filter(|q| {
-                    q.is_file() && q.extension().is_some_and(|x| x.eq_ignore_ascii_case("csv"))
+                    // a dotfile is never an import: macOS leaves AppleDouble `._name.csv` forks (binary) beside copies
+                    let hidden = q
+                        .file_name()
+                        .is_some_and(|n| n.to_string_lossy().starts_with('.'));
+                    !hidden
+                        && q.is_file()
+                        && q.extension().is_some_and(|x| x.eq_ignore_ascii_case("csv"))
                 })
                 .collect();
             found.sort();
@@ -946,8 +979,14 @@ fn collect_csv(paths: &[PathBuf]) -> Result<Vec<(String, String)>, String> {
     files
         .into_iter()
         .map(|f| {
-            let text = std::fs::read_to_string(&f)
-                .map_err(|e| format!("cannot read {}: {e}", f.display()))?;
+            let bytes =
+                std::fs::read(&f).map_err(|e| format!("cannot read {}: {e}", f.display()))?;
+            let text = String::from_utf8(bytes).map_err(|_| {
+                format!(
+                    "{} is not UTF-8 text (an Excel export? save it as CSV UTF-8)",
+                    f.display()
+                )
+            })?;
             let name = f
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -978,6 +1017,29 @@ pub fn run_import_csv_with(
             return EXIT_FAIL;
         }
     }
+    // Only a full codeplug image (what `codeplug read` writes) is a base: a dump or an EEPROM file would come out
+    // as a full-size image with 0xFF where it holds nothing, which the write path must never be handed.
+    match std::fs::metadata(base).map(|m| m.len() as usize) {
+        Ok(n) if n >= TFTP_SIZE && n != FLASH_16MIB => {}
+        Ok(n) => {
+            let kind = match n {
+                FLASH_16MIB => "16 MiB flash dump".to_string(),
+                EEPROM_64KIB => "64 KiB EEPROM dump".to_string(),
+                n => format!("{n}-byte file, not a codeplug image"),
+            };
+            let _ = writeln!(
+                err,
+                "import-csv needs a full codeplug image (from `codeplug read`); {} is a {kind}; nothing was \
+                 written",
+                base.display()
+            );
+            return EXIT_FAIL;
+        }
+        Err(e) => {
+            let _ = writeln!(err, "cannot read {}: {e}", base.display());
+            return EXIT_FAIL;
+        }
+    }
     let files = match collect_csv(csv) {
         Ok(f) => f,
         Err(e) => {
@@ -989,22 +1051,6 @@ pub fn run_import_csv_with(
         Ok(i) => i,
         Err(c) => return c,
     };
-    match std::fs::metadata(base).map(|m| m.len() as usize) {
-        Ok(FLASH_16MIB) => {
-            let _ = writeln!(
-                err,
-                "flash dump: the output is the 0x120000-byte codeplug window, not a dump"
-            );
-        }
-        Ok(EEPROM_64KIB) => {
-            let _ = writeln!(
-                err,
-                "64 KiB EEPROM base: the output is a 0x120000-byte image in which banks 1-7, contacts and RX \
-                 lists are empty, not an EEPROM dump"
-            );
-        }
-        _ => {}
-    }
     let mut cp = decode(&image);
     let all = import_all(&mut cp, &files);
     if all.results.is_empty() {

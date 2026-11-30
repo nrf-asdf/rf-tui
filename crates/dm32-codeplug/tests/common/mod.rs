@@ -40,3 +40,10 @@ pub fn rows(bytes: &[u8]) -> Vec<Vec<String>> {
     assert!(cell.is_empty() && row.is_empty(), "file ends with CRLF");
     out
 }
+
+/// The integrity pass of `encode_checked` is silent on every model the web app could have produced: every golden
+/// model passes through this.
+pub fn assert_integrity_silent(cp: &dm32_codeplug::model::Codeplug, what: &str) {
+    let p = dm32_codeplug::integrity::check(cp);
+    assert!(p.is_empty(), "{what}: integrity problems: {p:?}");
+}

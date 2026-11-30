@@ -34,7 +34,7 @@ identification and read requests, and every port is opened read-only, so these c
 | 0 | ok (`validate`: no errors; warnings do not count) |
 | 2 | the radio gave no answer (also clap usage errors, such as bad flags) |
 | 3 | the port could not be opened, or an I/O, debug-link or dump error occurred; `validate` and `import-csv`: the codeplug has error-level problems; a refusal to overwrite |
-| 4 | `import-csv` only: validation passed but the encoder refused the codeplug (settings area full, or fields of another type) |
+| 4 | `import-csv` only: validation passed but a safety check or the encoder refused the codeplug: an integrity problem (a reference to a record that is not there, two records with one number, a key slot out of range or shared), a redacted model, settings area full, or fields of another type |
 
 `dump` only ever exits 0 or 3; `codeplug` exits 0, 3 or (`import-csv`) 4. The same table is in
 `rf-tui codeplug --help`.
@@ -121,7 +121,10 @@ Codeplug access (exit codes: see the table above).
   (never a redacted copy) and:
   - if no file matches a table (`not_a_table`) it writes nothing and exits 3;
   - with any error-level problem it prints them, writes **nothing** (not even `.partial`) and exits 3;
-  - if the encoder refuses (settings area full, fields of another type) it writes nothing and exits 4;
+  - if the integrity pass finds a state only a direct write to the model's fields can make (a reference
+    to a record that is not there, two records with one number, a key slot of 0x400 or more or shared by two
+    keys), or the encoder refuses (settings area full, fields of another type), it writes nothing and exits 4;
+    a redacted model is never encoded either (it would lack its secrets), and exits 4 too;
   - otherwise it prints warnings (they never block) and writes the **complete** image, keys
     included, with the safe writer (never overwrites, `NEW.bin.partial`, 0600, fsync). Treat
     `NEW.bin` as secret as the radio's own codeplug. `--json` prints one object (files, problems,
@@ -131,8 +134,13 @@ Codeplug access (exit codes: see the table above).
   web app: the row is skipped or the cell left alone, the image is written and the exit code is 0. A
   one-line summary always goes to stderr (`N import problems (K rows skipped), M unknown columns -- see
   above`). With `--strict` any import problem, or any column the editor does not use, refuses instead: exit 3, nothing written.
-  A base `--file` that is a 16 MiB flash dump or a 64 KiB EEPROM dump still yields a 0x120000-byte
-  codeplug image (a note on stderr says so). A leftover `OUT.partial` from `import-csv` or `export-csv`
+  The base `--file` must be a full codeplug image, as `codeplug read` writes: anything else (a 64 KiB
+  EEPROM dump, a 16 MiB flash dump, a file shorter than 0xAEE60 bytes) is refused with exit 3 and
+  `import-csv needs a full codeplug image (from `codeplug read`); FILE is a <kind>; nothing was written`.
+  A 16 MiB dump's codeplug window may well hold everything the model needs, but the write path takes the image
+  `codeplug read` makes, which keeps the rule simple. A directory given to `--csv` skips dotfiles (macOS
+  `._name.csv` forks); a CSV that is not UTF-8 (an Excel export, UTF-16) is refused by name -- `FILE is not UTF-8 text
+  (an Excel export? save it as CSV UTF-8)` -- exit 3, nothing written. A leftover `OUT.partial` from `import-csv` or `export-csv`
   is always incomplete (they never keep a complete one) and the message says to delete it. `read` and
   `dump` can keep a complete `.partial`, so their message says to rename it if the earlier run said it
   kept the complete image there, and otherwise to delete it.

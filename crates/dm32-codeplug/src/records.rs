@@ -159,6 +159,8 @@ pub struct ChannelFlags {
 /// rxList, aprs, dmrPrivacy+Key (`privacy`), dmrId (`dmr_id_override`), lat, lon.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Channel {
+    /// The record's number. /// Write through the safe API (`renumber`, `remove_*`, `set_*`): a direct write is refused at encode
+    /// ([`crate::integrity`]).
     pub number: u16,
     pub name: String,
     pub rx_hz: u32,

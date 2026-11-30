@@ -108,7 +108,11 @@ fn check(c: &Value) -> Vec<String> {
     let base = base_image(&c["base"]);
     let mut cp = decode(&base);
     let mut out = vec![];
+    common::assert_integrity_silent(&cp, name);
     let r = run_import(&mut cp, c);
+    if r.is_ok() {
+        common::assert_integrity_silent(&cp, name);
+    }
     if let Some(e) = c["error"].as_str() {
         if r != Err(e.to_string()) {
             out.push(format!("{name}: want error {e}, got {r:?}"));
@@ -127,7 +131,11 @@ fn check(c: &Value) -> Vec<String> {
     }
     // later imports into the same model
     for (k, step) in c["then"].as_array().into_iter().flatten().enumerate() {
-        match run_import(&mut cp, step) {
+        let r = run_import(&mut cp, step);
+        if r.is_ok() {
+            common::assert_integrity_silent(&cp, name);
+        }
+        match r {
             Ok(v) if canon(v.clone()) == canon(step["result"].clone()) => {}
             r => out.push(format!(
                 "{name}: step {}: ours {r:?}, theirs {}",

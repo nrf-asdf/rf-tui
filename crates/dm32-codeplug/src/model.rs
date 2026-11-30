@@ -236,6 +236,11 @@ impl ChannelEntry {
     }
 }
 
+/// The tables (`channels`, `zones`, `contacts`, `rx_lists`, `dtmf_contacts`, `aprs`, `systems`) and every record's
+/// `number` are public fields, but **write through the safe API** (`renumber`, `remove_*`, `set_*`): the records refer
+/// to each other by number, and a direct write (`Vec::remove`, `number = n`) leaves references the safe API would
+/// have moved or cleared. `encode_checked` refuses such a model ([`crate::integrity`]). Sealing the fields behind
+/// accessors and `add_*` is stage 4's first task.
 #[derive(Clone, Serialize)]
 pub struct Codeplug {
     pub general: General,
@@ -265,6 +270,9 @@ pub struct Codeplug {
     pub kv: KvArea,
     #[serde(skip)]
     pub(crate) base: Image,
+    /// Set only by [`crate::keyring::redacted`]: a model with its secrets taken out. It cannot be encoded.
+    #[serde(skip)]
+    pub(crate) redacted: bool,
 }
 
 impl Codeplug {
@@ -317,6 +325,8 @@ pub enum EncodeError {
     Fields(FieldsMismatch),
     /// A channel holds parameters of another kind.
     Params(ParamsMismatch),
+    /// The model is redacted (its secrets are taken out): its image would lack them, so it is never written.
+    Redacted,
 }
 
 impl std::fmt::Display for EncodeError {
@@ -325,6 +335,9 @@ impl std::fmt::Display for EncodeError {
             EncodeError::AreaFull => AreaFull.fmt(f),
             EncodeError::Fields(e) => e.fmt(f),
             EncodeError::Params(e) => e.fmt(f),
+            EncodeError::Redacted => f.write_str(
+                "this model is redacted (its secrets are taken out); encode the live model",
+            ),
         }
     }
 }
@@ -527,6 +540,7 @@ pub fn decode(img: &Image) -> Codeplug {
         vfo,
         kv,
         base: img.clone(),
+        redacted: false,
     }
 }
 
@@ -765,6 +779,9 @@ impl Codeplug {
     /// `putArea` throws); here the key slots are written back only on success. Numbers, stand-ins
     /// and zone slots are applied before encoding, as in JS, so they stay applied on failure.
     pub fn encode_in_place(&mut self) -> Result<Image, EncodeError> {
+        if self.redacted {
+            return Err(EncodeError::Redacted);
+        }
         self.assign_numbers();
         self.sync_modes();
         for (slot, z) in self.zones.iter_mut().take(MAX_ZONES).enumerate() {
@@ -800,6 +817,9 @@ fn stand_in(c: &mut Channel, t: &TagState, systems: &[System]) {
 /// `encode`, and the keyring's slots after it, one per key in order. A model with a record to number
 /// is numbered first, its references following (JS `encode`'s `numberAll`, on a copy here).
 fn encode_with_slots(cp: &Codeplug) -> Result<(Image, Vec<Option<u16>>), EncodeError> {
+    if cp.redacted {
+        return Err(EncodeError::Redacted);
+    }
     if cp.needs_numbers() {
         let mut owned = cp.clone();
         owned.assign_numbers();
@@ -1086,7 +1106,8 @@ fn mode_entries(
 
 /// channelmodes.js `modeAreaUse`, for validate: the octets the settings area's entries would take with the model
 /// written, and the most it holds. The model is NOT numbered first (validate does not number it): only records
-/// that carry a number are written. `general` applies the general settings' keys the caller holds (JS `m.general`)
+/// that carry a number (JS truthy: not 0, and not the provisional number `unnumber` leaves, which is JS null) are
+/// written. `general` applies the general settings' keys the caller holds (JS `m.general`)
 /// onto the entries before they are counted. `None` when a system, entry or channel holds fields of another type
 /// (the encoder refuses those; JS would throw).
 pub(crate) fn mode_area_use(
@@ -1098,7 +1119,7 @@ pub(crate) fn mode_area_use(
     let numbered: Vec<(&ChannelEntry, u16)> = cp
         .channels
         .iter()
-        .filter(|e| e.channel.number != 0)
+        .filter(|e| cp.is_numbered(Table::Channels, e.channel.number))
         .map(|e| (e, e.channel.number))
         .collect();
     let kept: Vec<System> = cp
@@ -1899,5 +1920,49 @@ impl Codeplug {
             self.set_number(t, i, n);
         }
         self.remap(t, &map);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MODES_CORPUS: &[u8] = include_bytes!("../../../conformance/codeplug/modes-corpus.bin");
+
+    /// channelmodes.js `modeAreaUse` counts the channels `numberAll` gave a number (`c.kind && c.number`): a channel
+    /// with no number yet, which `unnumber` leaves holding a provisional one above the table's maximum, adds no tag.
+    #[test]
+    fn area_use_ignores_a_channel_with_a_provisional_number() {
+        let base = decode(&Image::from_bytes(MODES_CORPUS));
+        let n = base
+            .channels
+            .iter()
+            .find(|e| e.kind_id().is_some())
+            .map(|e| e.channel.number)
+            .expect("a tagged channel");
+        let used = |cp: &Codeplug| mode_area_use(cp, |_| {}).expect("fits").0;
+        let with = used(&base);
+
+        let mut blank = base.clone();
+        blank
+            .channels
+            .iter_mut()
+            .find(|e| e.channel.number == n)
+            .unwrap()
+            .channel
+            .number = 0;
+        let mut prov = base.clone();
+        prov.unnumber(Table::Channels, n).unwrap();
+        let p = prov.channels.iter().find(|e| {
+            e.kind_id().is_some() && !prov.is_numbered(Table::Channels, e.channel.number)
+        });
+        assert!(p.is_some(), "the channel holds a provisional number");
+
+        assert!(used(&blank) < with, "a numberless channel adds no tag");
+        assert_eq!(
+            used(&prov),
+            used(&blank),
+            "a provisional number is no number"
+        );
     }
 }

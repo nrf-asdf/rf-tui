@@ -272,13 +272,12 @@ fn check(bytes: &[u8], js_dir: &Path) {
         "without_secrets(encode(decode(image))) vs the JS redacted-encoded.bin",
         offsets(without_secrets(&out).bytes(), "redacted-encoded.bin"),
     );
-    report(
-        "encode(redacted(decode(image))) vs the JS redacted-encoded.bin",
-        offsets(
-            encode(&redacted(&cp)).expect("encode(redacted)").bytes(),
-            "redacted-encoded.bin",
-        ),
+    // a redacted model is never encoded: it must refuse
+    assert!(
+        encode(&redacted(&cp)).is_err(),
+        "encode(redacted) must refuse"
     );
+    common::assert_integrity_silent(&cp, "the real image");
     check_validate(&cp, bytes, js_dir);
     eprintln!(
         "real codeplug OK: {} channels ({} tagged), {} zones, {} contacts, {} rx lists, {} DTMF, {} APRS",

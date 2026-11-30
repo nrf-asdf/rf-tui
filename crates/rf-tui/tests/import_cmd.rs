@@ -553,7 +553,7 @@ fn import_problems_write_by_default_and_refuse_with_strict() {
 }
 
 #[test]
-fn a_flash_dump_base_says_the_output_is_the_window() {
+fn a_flash_dump_base_is_refused() {
     let d = scratch("flash");
     let mut flash = vec![0xFFu8; 0x100_0000];
     flash[0x70_0000..0x70_0000 + CORPUS.len()].copy_from_slice(CORPUS);
@@ -570,14 +570,170 @@ fn a_flash_dump_base_says_the_output_is_the_window() {
         "--out",
         s(&out),
     ]);
-    assert_eq!(c, 0, "{e}");
+    assert_eq!(c, 3, "{e}");
     assert!(
-        e.contains("flash dump: the output is the 0x120000-byte codeplug window, not a dump"),
+        e.contains("import-csv needs a full codeplug image (from `codeplug read`); ")
+            && e.contains("is a 16 MiB flash dump; nothing was written"),
         "{e}"
     );
-    assert_eq!(std::fs::metadata(&out).unwrap().len(), 0x12_0000);
+    assert!(!out.exists() && !PathBuf::from(format!("{}.partial", out.display())).exists());
 }
 
+#[test]
+fn an_eeprom_base_is_refused() {
+    let d = scratch("eeprom");
+    let img = file(&d, "eeprom.bin", &clean_corpus()[..0x1_0000]);
+    let csv = export(&img);
+    let out = d.join("o.bin");
+    let (c, _, e) = run(&[
+        "codeplug",
+        "import-csv",
+        "--file",
+        s(&img),
+        "--csv",
+        s(&csv),
+        "--out",
+        s(&out),
+    ]);
+    assert_eq!(c, 3, "{e}");
+    assert!(
+        e.contains("import-csv needs a full codeplug image (from `codeplug read`); ")
+            && e.contains("is a 64 KiB EEPROM dump; nothing was written"),
+        "{e}"
+    );
+    assert!(!out.exists() && !PathBuf::from(format!("{}.partial", out.display())).exists());
+}
+
+#[test]
+fn a_short_odd_sized_base_is_refused_too() {
+    let d = scratch("odd");
+    let img = file(&d, "odd.bin", &CORPUS[..0x2000]);
+    let csv = export(&file(&d, "ok.bin", CORPUS));
+    let out = d.join("o.bin");
+    let (c, _, e) = run(&[
+        "codeplug",
+        "import-csv",
+        "--file",
+        s(&img),
+        "--csv",
+        s(&csv),
+        "--out",
+        s(&out),
+    ]);
+    assert_eq!(c, 3, "{e}");
+    assert!(!out.exists());
+}
+
+#[test]
+fn directory_scans_skip_dotfiles_and_appledouble_forks() {
+    let d = scratch("dots");
+    let clean = file(&d, "clean.bin", &clean_corpus());
+    let csv = export(&clean);
+    // macOS leaves `._zones.csv` (binary) beside a copied CSV; a hidden file is not an import
+    std::fs::write(
+        csv.join("._zones.csv"),
+        [0x00u8, 0x05, 0x16, 0x07, 0xFF, 0xFE],
+    )
+    .unwrap();
+    std::fs::write(csv.join(".hidden.csv"), [0xFFu8, 0xFE]).unwrap();
+    let out = d.join("o.bin");
+    let (c, o, e) = run(&[
+        "codeplug",
+        "import-csv",
+        "--file",
+        s(&clean),
+        "--csv",
+        s(&csv),
+        "--out",
+        s(&out),
+    ]);
+    assert_eq!(c, 0, "{o}\n{e}");
+    assert!(out.exists());
+    assert!(!o.contains("._zones") && !o.contains(".hidden"), "{o}");
+}
+
+#[test]
+fn a_file_that_is_not_utf8_is_refused_by_name_and_nothing_is_written() {
+    let d = scratch("utf16");
+    let clean = file(&d, "clean.bin", &clean_corpus());
+    let bad = file(&d, "contacts.csv", &[0xFF, 0xFE, b'N', 0, b'a', 0]);
+    let out = d.join("o.bin");
+    // named explicitly
+    let (c, _, e) = run(&[
+        "codeplug",
+        "import-csv",
+        "--file",
+        s(&clean),
+        "--csv",
+        s(&bad),
+        "--out",
+        s(&out),
+    ]);
+    assert_eq!(c, 3, "{e}");
+    assert!(
+        e.contains(&format!(
+            "{} is not UTF-8 text (an Excel export? save it as CSV UTF-8)",
+            bad.display()
+        )),
+        "{e}"
+    );
+    assert!(!out.exists() && !PathBuf::from(format!("{}.partial", out.display())).exists());
+    // scanned in a directory (not hidden)
+    let dir = d.join("scan");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("contacts.csv"), [0xFFu8, 0xFE, b'N', 0]).unwrap();
+    let (c, _, e) = run(&[
+        "codeplug",
+        "import-csv",
+        "--file",
+        s(&clean),
+        "--csv",
+        s(&dir),
+        "--out",
+        s(&out),
+    ]);
+    assert_eq!(c, 3, "{e}");
+    assert!(e.contains("is not UTF-8 text"), "{e}");
+    assert!(!out.exists());
+}
+
+#[test]
+fn an_integrity_refusal_and_a_redacted_model_exit_4() {
+    use dm32_codeplug::integrity::IntegrityProblem;
+    let p = IntegrityProblem {
+        table: "zones",
+        number: 1,
+        field: "channels",
+        detail: "refers to channel 1, which no record has".into(),
+    };
+    for r in [
+        EncodeRefused::Integrity(vec![p]),
+        EncodeRefused::Encode(dm32_codeplug::model::EncodeError::Redacted),
+    ] {
+        let (mut o, mut e) = (Vec::new(), Vec::new());
+        let c = refusal_exit(&r, false, &mut o, &mut e);
+        assert_eq!(c, EXIT_ENCODE_REFUSED);
+        let e = String::from_utf8(e).unwrap();
+        assert!(e.contains("nothing was written"), "{e}");
+        let (mut o, mut e) = (Vec::new(), Vec::new());
+        assert_eq!(refusal_exit(&r, true, &mut o, &mut e), EXIT_ENCODE_REFUSED);
+        let j: serde_json::Value = serde_json::from_slice(&o).unwrap();
+        assert_eq!(j["status"], "refused");
+    }
+    let (mut o, mut e) = (Vec::new(), Vec::new());
+    let p = IntegrityProblem {
+        table: "zones",
+        number: 1,
+        field: "channels",
+        detail: "x".into(),
+    };
+    refusal_exit(&EncodeRefused::Integrity(vec![p]), false, &mut o, &mut e);
+    let o = String::from_utf8(o).unwrap();
+    assert!(
+        o.contains("zones") && o.contains("1") && o.contains("channels"),
+        "{o}"
+    );
+}
 #[test]
 fn strict_also_refuses_unknown_columns() {
     let d = scratch("unk");
@@ -626,30 +782,6 @@ fn strict_also_refuses_unknown_columns() {
         "{e}"
     );
     assert!(!out2.exists() && !PathBuf::from(format!("{}.partial", out2.display())).exists());
-}
-
-#[test]
-fn an_eeprom_base_says_what_the_output_is() {
-    let d = scratch("eeprom");
-    let img = file(&d, "eeprom.bin", &clean_corpus()[..0x1_0000]);
-    let csv = export(&img);
-    let out = d.join("o.bin");
-    let (c, _, e) = run(&[
-        "codeplug",
-        "import-csv",
-        "--file",
-        s(&img),
-        "--csv",
-        s(&csv),
-        "--out",
-        s(&out),
-    ]);
-    assert_eq!(c, 0, "{e}");
-    assert!(
-        e.contains("64 KiB EEPROM base: the output is a 0x120000-byte image"),
-        "{e}"
-    );
-    assert_eq!(std::fs::metadata(&out).unwrap().len(), 0x12_0000);
 }
 
 #[test]
