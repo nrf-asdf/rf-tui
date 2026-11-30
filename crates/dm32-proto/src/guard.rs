@@ -63,7 +63,9 @@
 //!   unchanged. Verify then fails on our run.
 //! - Sector commits are journalled, so a reboot leaves each sector old or new.
 
-use crate::cps::{self, MERGE_FRAME_MAX, NAK, ProtoError, X_MERGE_MAX};
+#[cfg(feature = "test-util")]
+use crate::cps::X_MERGE_MAX;
+use crate::cps::{self, MERGE_FRAME_MAX, NAK, ProtoError};
 use crate::crc::crc16_ccitt_false;
 use crate::transport::{Transport, drain_bounded};
 use dm32_codeplug::image::{DM32_PHYS_BASE, EDITOR_REGIONS, KEEP_OUT};
@@ -322,8 +324,8 @@ pub enum GuardError {
     NoPendingSector,
     #[error("an X 2 of no bytes at 0x{addr:05X}")]
     MergeEmpty { addr: u32 },
-    #[error("an X 2 of {len} bytes at 0x{addr:05X}: at most {X_MERGE_MAX}")]
-    MergeTooLong { addr: u32, len: usize },
+    #[error("an X 2 of {len} bytes at 0x{addr:05X}: at most {cap}")]
+    MergeTooLong { addr: u32, len: usize, cap: usize },
     #[error("X 2 0x{addr:05X}+{len} is not inside one approved range")]
     MergeOutsideRanges { addr: u32, len: usize },
     #[error("X 2 0x{addr:05X}+{len} is not inside the pending sector 0x{sector:05X}")]
@@ -499,16 +501,29 @@ impl<T: Transport> WriteGuard<T> {
         Ok(())
     }
 
-    /// `X 2` of `data` at image address `addr`.
+    /// `X 2` of `data` at image address `addr`: at most [`MERGE_FRAME_MAX`] (255) data bytes, the cap that keeps a
+    /// stall-cut header from merging zeros (see [`MERGE_FRAME_MAX`]); more is [`GuardError::MergeTooLong`], with
+    /// nothing sent.
     pub fn merge(&mut self, addr: u32, data: &[u8]) -> Result<(), GuardError> {
+        self.merge_capped(addr, data, MERGE_FRAME_MAX)
+    }
+
+    /// Tests only: [`merge`](Self::merge) with the web app's cap of [`X_MERGE_MAX`] (1024) data bytes, to prove the
+    /// firmware's length underflow.
+    #[cfg(feature = "test-util")]
+    pub fn merge_raw(&mut self, addr: u32, data: &[u8]) -> Result<(), GuardError> {
+        self.merge_capped(addr, data, X_MERGE_MAX)
+    }
+
+    fn merge_capped(&mut self, addr: u32, data: &[u8], cap: usize) -> Result<(), GuardError> {
         self.expire();
         let sector = self.pending.ok_or(GuardError::NoPendingSector)?;
         let len = data.len();
         if len == 0 {
             return Err(GuardError::MergeEmpty { addr });
         }
-        if len > X_MERGE_MAX {
-            return Err(GuardError::MergeTooLong { addr, len });
+        if len > cap {
+            return Err(GuardError::MergeTooLong { addr, len, cap });
         }
         let end = u64::from(addr) + len as u64;
         if !self
@@ -538,8 +553,8 @@ impl<T: Transport> WriteGuard<T> {
     }
 
     /// `X 2` of one frame from [`cps::merge_frames`], with every check of [`merge`](Self::merge), and at most
-    /// [`MERGE_FRAME_MAX`] (255) data bytes: the cap that keeps a stall-cut header from merging zeros. (Raw
-    /// [`merge`](Self::merge) still takes up to 1024, for tests of the firmware's underflow.)
+    /// [`MERGE_FRAME_MAX`] (255) data bytes: the cap that keeps a stall-cut header from merging zeros (the same cap
+    /// [`merge`](Self::merge) enforces).
     pub fn merge_frame(&mut self, frame: &[u8]) -> Result<(), GuardError> {
         let (phys, data) = cps::parse_merge(frame).ok_or(GuardError::NotAMergeFrame)?;
         let addr = phys

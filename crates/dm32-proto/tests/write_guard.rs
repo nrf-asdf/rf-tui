@@ -176,6 +176,41 @@ fn exact_echo_table() {
     }
 }
 
+/// A refused or unechoed request names its command and length, never its data (an X 2 into the settings area carries
+/// traffic keys, and the error is printed).
+#[test]
+fn echo_errors_never_carry_request_data() {
+    let data = [0xABu8, 0xCD, 0xEF, 0x12, 0x34, 0x56, 0x78, 0x9A];
+    let x2 = x_merge(0x0070_E000, &data).unwrap();
+    let e = expect_echo(&x2, &[0x2D]).unwrap_err();
+    assert_eq!(
+        e,
+        ProtoError::Refused {
+            head: vec![0x58, 0x02],
+            len: x2.len()
+        }
+    );
+    let mut odd = vec![0x58, 0x04];
+    odd.extend_from_slice(&data);
+    let n = expect_echo(&odd, &[0x2D]).unwrap_err();
+    assert_eq!(
+        n,
+        ProtoError::NotEchoed {
+            head: vec![0x58, 0x04],
+            len: odd.len()
+        }
+    );
+    for text in [e.to_string(), n.to_string(), format!("{e:?}{n:?}")] {
+        // two-byte spellings only: a single byte's hex is also part of ordinary words ("refused")
+        for needle in [
+            "AB, CD", "AB CD", "ABCD", "ab, cd", "abcd", "0xAB", "0xab", "171, 205", "EF, 12",
+            "ef, 12",
+        ] {
+            assert!(!text.contains(needle), "{needle} in {text}");
+        }
+    }
+}
+
 // --- Construction: the approved ranges ---
 
 #[test]
@@ -299,6 +334,7 @@ fn merge_is_checked_against_ranges_sector_and_size() {
     g.prepare(0x8000).unwrap();
     let before = t.written().len();
     let cases: &[(&str, u32, usize)] = &[
+        ("over 255 bytes", 0x8000, 256),
         ("over 1024 bytes", 0x8000, 1025),
         ("empty", 0x8000, 0),
         ("another approved sector", 0x9000, 0x10),
@@ -308,9 +344,23 @@ fn merge_is_checked_against_ranges_sector_and_size() {
     for (name, a, n) in cases {
         assert!(g.merge(*a, &vec![0x11; *n]).is_err(), "{name}");
     }
+    // `merge` takes at most 255 data bytes, as `merge_frame` does: 255 passes the length check, 256 does not
+    assert!(matches!(
+        g.merge(0x8000, &[0x11; 256]),
+        Err(GuardError::MergeTooLong {
+            len: 256,
+            cap: 255,
+            ..
+        })
+    ));
     assert!(matches!(
         g.merge(0x8000, &[0x11; 1025]),
-        Err(GuardError::MergeTooLong { .. })
+        Err(GuardError::MergeTooLong { cap: 255, .. })
+    ));
+    // the test-only raw merge keeps the web app's 1024 cap
+    assert!(matches!(
+        g.merge_raw(0x8000, &[0x11; 1025]),
+        Err(GuardError::MergeTooLong { cap: 1024, .. })
     ));
     assert!(matches!(
         g.merge(0x9000, &[0x11; 0x10]),
@@ -707,7 +757,8 @@ fn merge_frame_takes_a_chunker_frame_with_every_merge_check() {
     assert_eq!(t.written().len(), 2);
 }
 
-/// merge_frame takes at most 255 data bytes (the chunker's cap); raw merge still takes 1024.
+/// merge_frame takes at most 255 data bytes (the chunker's cap), and so does merge; only the test-only raw merge
+/// takes 1024.
 #[test]
 fn merge_frame_refuses_a_frame_over_255_bytes() {
     let t = Shared::new();

@@ -377,6 +377,16 @@ fn corpus_with(alg: dm32_codeplug::keyring::KeyAlg, id: u16, hex: &str) -> Vec<u
 
 /// `codeplug write` of `file` to a sim holding `radio`, through the library entry; (exit, stdout, stderr).
 fn write_on_sim(radio: &[u8], file: &[u8], dry_run: bool) -> (i32, Vec<u8>, Vec<u8>) {
+    write_on_sim_with(radio, file, dry_run, dm32_sim::Faults::default())
+}
+
+/// As [`write_on_sim`], with the sim's `faults`.
+fn write_on_sim_with(
+    radio: &[u8],
+    file: &[u8],
+    dry_run: bool,
+    faults: dm32_sim::Faults,
+) -> (i32, Vec<u8>, Vec<u8>) {
     use rf_tui::gates::{WriteEnv, WriteRequest, WriteWhat, run_write_with};
     let d = scratch("write");
     let f = d.join("new.bin");
@@ -392,7 +402,9 @@ fn write_on_sim(radio: &[u8], file: &[u8], dry_run: bool) -> (i32, Vec<u8>, Vec<
         // the key changes are the point here: let deletions and replacements through to the confirmation
         replace_keys: true,
     };
-    let sim = dm32_sim::SimRadio::new(dm32_sim::SimConfig::firmware_dm32().with_codeplug(radio));
+    let mut cfg = dm32_sim::SimConfig::firmware_dm32().with_codeplug(radio);
+    cfg.faults = faults;
+    let sim = dm32_sim::SimRadio::new(cfg);
     let mut env = WriteEnv {
         backup_dir: None,
         pacing: rf_tui::write::Pacing {
@@ -478,4 +490,64 @@ fn a_refused_write_prints_no_key() {
     assert_eq!(code, 3, "{}", String::from_utf8_lossy(&err));
     assert!(String::from_utf8_lossy(&out).contains("key_duplicate"));
     assert_clean("refused write", &out, &err);
+}
+
+/// Every spelling of the first bytes of `b` that an error message could print: contiguous hex, the `{:02X?}` list
+/// form with and without `0x`, upper and lower case, and decimal.
+fn list_needles(b: &[u8]) -> Vec<String> {
+    let b = &b[..b.len().min(4)];
+    let join =
+        |f: &dyn Fn(u8) -> String, sep: &str| b.iter().map(|&x| f(x)).collect::<Vec<_>>().join(sep);
+    let mut v = Vec::new();
+    for sep in ["", " ", ", ", ",", ":"] {
+        v.push(join(&|x| format!("{x:02X}"), sep));
+        v.push(join(&|x| format!("{x:02x}"), sep));
+        v.push(join(&|x| format!("{x:#04X}"), sep));
+        v.push(join(&|x| format!("{x:#04x}"), sep));
+        v.push(join(&|x| x.to_string(), sep));
+    }
+    v
+}
+
+#[test]
+fn a_refused_x2_into_the_settings_area_prints_no_key_in_any_format() {
+    use dm32_codeplug::keyring::KeyAlg;
+    let [_, (_, file_key)] = write_keys();
+    let file = corpus_with(KeyAlg::P25, 0x4242, &file_key);
+    // the radio holds the corpus; the file adds one key, so the plan is the settings area (0xE000) and nothing else:
+    // X 1 is the 1st X, its frames the 2nd on. Refuse the nth X and, as the retry (X 1, then the same frames) sends that
+    // frame as the 2nth, refuse that too: the write fails on that X 2, for each frame of the sector in turn
+    let key: Vec<u8> = (0..file_key.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&file_key[i..i + 2], 16).unwrap())
+        .collect();
+    let mut refused = 0;
+    for n in 2..=5u32 {
+        let faults = dm32_sim::Faults {
+            refuse_xs: vec![n, 2 * n],
+            ..Default::default()
+        };
+        let (code, out, err) = write_on_sim_with(CORPUS, &file, false, faults);
+        let text = String::from_utf8_lossy(&err);
+        if code == 0 {
+            continue; // fewer frames than n
+        }
+        assert_eq!(code, 6, "X {n}: {text}");
+        assert!(text.contains("the radio refused"), "X {n}: {text}");
+        refused += 1;
+        for (what, hay) in [("stderr", &err), ("stdout", &out)] {
+            let hay = String::from_utf8_lossy(hay);
+            for needle in list_needles(&key) {
+                assert!(
+                    !hay.contains(&needle),
+                    "X {n}: {what} carries {needle:?}:\n{hay}"
+                );
+            }
+            assert!(
+                write_leaks(hay.as_bytes()).is_empty(),
+                "X {n}: {what}: {hay}"
+            );
+        }
+    }
+    assert!(refused >= 2, "only {refused} refused frames were driven");
 }

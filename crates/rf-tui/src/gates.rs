@@ -43,8 +43,24 @@
 //! The one `GatesPassed` is `Passed`, private to this file, and the one place it is built is `permit`, which takes
 //! one token per gate (the gates' result types, also private here). Outside this file nothing can build a token, a
 //! `Passed` or a permit. Inside it, nothing enforces that a token is built only by its gate: that is this file's own
-//! discipline (each token type is constructed in exactly one place, its gate's function), held by review and by
-//! `dm32-proto/tests/permit_callers.rs` (no other file mints a permit or implements `GatesPassed`).
+//! discipline, held by review and by `dm32-proto/tests/permit_callers.rs` (no other file mints a permit or
+//! implements `GatesPassed`). Where each token is built:
+//!
+//! - `Identified`, `StorageOk`, `Fresh`, `BackedUp`, `Confirmed`: only in their own gate's function, for a file write
+//!   and for `--touch` alike.
+//! - `Checked` (gate 1): in `run_write_with`, in both branches: for a file, from `gate_encode`'s result on the
+//!   file's model; for `--touch`, after gate 4, from `gate_encode`'s result on the model of the fresh read (the
+//!   radio's own codeplug must pass what a write would). Either way it is built only on `Ok` from `gate_encode`.
+//! - `Merged` (gate 5) and `Planned` (gate 6): for a file, in `gate_merge` and `gate_plan`. For `--touch`,
+//!   `run_write_with` builds them itself, because gate 5 is skipped (a touch never sends 0xE000, and `touch_refusal`
+//!   refuses that sector before the port opens) and gate 6 has no runs: `Merged` holds the fresh read as *want* with
+//!   no key changes, `Planned` holds no runs and the one sector. That is safe because a touch sends no `X 2`: its
+//!   permit's ranges are the one sector (`planned.touch`), and `run_touch` sends only `X 1`, `X 3`, the read-back
+//!   and `C 5`, so there are no merged bytes for gate 5 or 6 to have vetted.
+//!
+//! `--touch` cannot prove which sector its `X 1` prepared: a stall that cuts the `X 1` after 4 bytes makes the firmware
+//! prepare sector 0. The commit then rewrites sector 0 with the bytes it already holds (identical, so harmless), and
+//! the read-back of the touched sector still passes.
 //!
 //! # Exit codes
 //!
@@ -139,8 +155,9 @@ pub const DONT_TOUCH: &str = "Don't touch the radio until the write finishes (a 
 pub const AFTER_FAILURE: &str =
     "the radio will load what it now holds when its session ends; write it again";
 /// A write that stopped at its first `X 1` (programming locked, the storage busy, ...): no sector of it was committed.
-pub const NOTHING_COMMITTED: &str = "the radio refused the write at its first X 1 (is programming locked?): nothing was \
-     committed";
+pub const NOTHING_COMMITTED: &str = "the radio refused the write at its first X 1 (programming locked, or a lost reply \
+     to that X 1 followed by a refused retry): nothing was committed; if programming is not locked, run the write again, \
+     which converges";
 /// Gate 8's re-read found the radio changed after the read (an edit on the keypad, a VFO tune).
 pub const CHANGED_AT_PROMPT: &str =
     "the radio changed while the prompt waited; nothing was sent; run the write again";
@@ -304,8 +321,10 @@ struct Passed {
 }
 
 // SAFETY (the trait's contract): a `Passed` is made only in `permit`, which takes one token per gate. Nothing outside
-// this file can make a token; inside it, each token type is constructed in one place, its gate's function, after
-// that gate passed (this file's discipline, not something the compiler checks).
+// this file can make a token. Inside it, the tokens are built by their gate's function after that gate passed, except
+// in `run_write_with`: `Checked` (both branches, on `Ok` from `gate_encode`) and, for `--touch` only, `Merged` and
+// `Planned` (gate 5 is skipped and gate 6 has no runs; a touch sends no `X 2`, so there is nothing for them to vet).
+// This is this file's discipline, not something the compiler checks (see the module docs).
 #[allow(unsafe_code)]
 unsafe impl GatesPassed for Passed {}
 
@@ -784,7 +803,8 @@ fn report(
 }
 
 /// `--touch`: `X 1`, `X 3` (no `X 2`: the sector is rewritten as it is), a whole-sector read-back that must equal
-/// *have*, `C 5`; GET_VIEW `storage.sector_skips` and `cps.commits` before and after.
+/// *have*, `C 5`. It cannot prove which sector `X 1` prepared (a stall cutting the `X 1` after 4 bytes makes the
+/// firmware prepare sector 0; that rewrite is identical and harmless, and the read-back still passes); GET_VIEW `storage.sector_skips` and `cps.commits` before and after.
 fn run_touch<T: Transport>(
     guard: &mut WriteGuard<T>,
     have: &Image,

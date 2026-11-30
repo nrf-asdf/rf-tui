@@ -907,7 +907,7 @@ fn stall_after_seven_bytes_commits_zeros() {
     let h = r.handle();
     let mut g = guard(r, &[(0x9_B000, 1024)]);
     g.prepare(0x9_B000).unwrap();
-    g.merge(0x9_B000, &[0x11; 1024]).unwrap();
+    g.merge_raw(0x9_B000, &[0x11; 1024]).unwrap();
     g.commit().unwrap();
     assert_eq!(&h.image()[0x9_B000..0x9_B400], &[0u8; 1024][..]);
     assert_eq!(h.cps_stats().junk, 1 + 1024);

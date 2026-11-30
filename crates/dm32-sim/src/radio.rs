@@ -75,6 +75,9 @@ pub struct Faults {
     pub lose_replies_on_x: Vec<u32>,
     /// The nth X is refused (`2D`) and its pending sector dropped, as the firmware's failure paths do.
     pub refuse_x: Option<u32>,
+    /// Every listed nth X is refused (`2D`) and its pending sector dropped (with `refuse_x`: a retry can be refused
+    /// too).
+    pub refuse_xs: Vec<u32>,
     /// Bytes queued before the nth X's reply (`2D` noise, say).
     pub noise_before_x: Option<(u32, Vec<u8>)>,
     /// A late byte queued right after the nth X's reply.
@@ -407,7 +410,7 @@ impl Sim {
         let f = self.cfg.faults.clone();
         let hit = |o: Option<u32>| nth.is_some() && o == nth;
         let on_nth = |n: u32| Some(n) == nth;
-        self.refuse_armed = hit(f.refuse_x);
+        self.refuse_armed = hit(f.refuse_x) || nth.is_some_and(|n| f.refuse_xs.contains(&n));
         self.reply.clear();
         match f.stall_in_x.filter(|&(n, k)| on_nth(n) && k < bytes.len()) {
             Some((_, k)) => {

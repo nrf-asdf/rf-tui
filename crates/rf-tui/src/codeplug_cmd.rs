@@ -118,7 +118,9 @@ pub struct WriteArgs {
     /// Allow the write to delete or replace traffic keys the radio holds.
     #[arg(long)]
     pub replace_keys: bool,
-    /// Developer: rewrite one sector as it is (X 1, X 3, read-back, C 5), through the same gates and backup.
+    /// Developer: rewrite one sector as it is (X 1, X 3, read-back, C 5), through the same gates and backup. It cannot
+    /// prove which sector X 1 prepared (a stall cutting X 1 short makes the firmware prepare sector 0; that rewrite is
+    /// identical and harmless, and the read-back of the touched sector still passes).
     #[arg(long, hide = true, value_name = "SECTOR", value_parser = parse_sector)]
     pub touch: Option<u32>,
 }

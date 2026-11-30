@@ -247,10 +247,13 @@ pub const MERGE_FRAME_MAX: usize = 255;
 pub enum ProtoError {
     #[error("X 2 would carry {len} bytes; at most {X_MERGE_MAX}")]
     MergeTooLong { len: usize },
-    #[error("{request:02X?} is not a request with an echo reply (X 1, X 2, X 3 or C 5)")]
-    NotEchoed { request: Vec<u8> },
-    #[error("the radio refused {request:02X?}")]
-    Refused { request: Vec<u8> },
+    /// `head` is the request's first (at most) two bytes and `len` its whole length: never its data, which an `X 2`
+    /// fills with traffic keys when it writes the settings area, and which an error message must not print.
+    #[error("{head:02X?} ({len} bytes) is not a request with an echo reply (X 1, X 2, X 3 or C 5)")]
+    NotEchoed { head: Vec<u8>, len: usize },
+    /// `head` and `len` as for [`ProtoError::NotEchoed`]: the command, never the data.
+    #[error("the radio refused the {len}-byte request {head:02X?}")]
+    Refused { head: Vec<u8>, len: usize },
     #[error("the reply {got:02X?} is not the exact echo {expected:02X?}")]
     EchoMismatch { expected: Vec<u8>, got: Vec<u8> },
 }
@@ -301,7 +304,8 @@ pub fn expected_echo(request: &[u8]) -> Result<&'static [u8], ProtoError> {
         [0x58, 0x03] => Ok(&[0x58, 0x03]),
         [0x43, 0x05] => Ok(&[NAK]),
         _ => Err(ProtoError::NotEchoed {
-            request: request.to_vec(),
+            head: request.iter().take(2).copied().collect(),
+            len: request.len(),
         }),
     }
 }
@@ -314,7 +318,8 @@ pub fn expect_echo(request: &[u8], reply: &[u8]) -> Result<(), ProtoError> {
         Ok(())
     } else if reply == [NAK] {
         Err(ProtoError::Refused {
-            request: request.to_vec(),
+            head: request.iter().take(2).copied().collect(),
+            len: request.len(),
         })
     } else {
         Err(ProtoError::EchoMismatch {
