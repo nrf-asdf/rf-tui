@@ -113,3 +113,17 @@ fn open_error_exit3() {
     assert_eq!(code, 3);
     assert!(String::from_utf8(err).unwrap().contains("no such port"));
 }
+
+#[test]
+fn shim_json_is_read_only_lock_unknown() {
+    let mut t = ScriptedTransport::new();
+    t.on(&R9_REQUEST, &hex(R9_HEX));
+    let (code, out, _) = run(t, true);
+    assert_eq!(code, 0);
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["access"], "read-only");
+    assert_eq!(
+        v["reason"],
+        "read-only: the radio answered only through the CPS shim, so this build cannot tell whether programming is locked"
+    );
+}

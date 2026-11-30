@@ -1,13 +1,13 @@
 //! TUI state and its synchronous `update`. Connecting is injected so tests
 //! need no serial port; the real app runs it on a worker thread (main.rs).
 
-use dm32_proto::guard::ReadOnlyGuard;
 use dm32_proto::identify::{Firmware, Timing, identify};
 use dm32_proto::ports::{PortInfo, list_ports};
-use dm32_proto::serial::SerialTransport;
+use dm32_proto::serial::open_readonly;
 
 use crate::compat::{Access, access_for};
 use crate::sim;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Screen {
@@ -36,6 +36,25 @@ pub enum Action {
     Refresh,
     Back,
     Quit,
+}
+
+/// Maps a terminal key event to an action; `None` for keys we ignore.
+pub fn action_for(key: KeyEvent) -> Option<Action> {
+    if key.kind != KeyEventKind::Press {
+        return None;
+    }
+    if key.modifiers.contains(KeyModifiers::CONTROL) {
+        return (key.code == KeyCode::Char('c')).then_some(Action::Quit);
+    }
+    match key.code {
+        KeyCode::Up | KeyCode::Char('k') => Some(Action::Up),
+        KeyCode::Down | KeyCode::Char('j') => Some(Action::Down),
+        KeyCode::Enter => Some(Action::Select),
+        KeyCode::Char('r') => Some(Action::Refresh),
+        KeyCode::Esc => Some(Action::Back),
+        KeyCode::Char('q') => Some(Action::Quit),
+        _ => None,
+    }
 }
 
 fn sim_port() -> PortInfo {
@@ -129,7 +148,6 @@ pub fn connect_port(path: &str) -> Result<Firmware, String> {
     if path.starts_with("sim:") {
         return sim::connect(path);
     }
-    let t = SerialTransport::open(path).map_err(|e| e.to_string())?;
-    let mut t = ReadOnlyGuard::new(t);
+    let mut t = open_readonly(path).map_err(|e| e.to_string())?;
     identify(&mut t, &Timing::default()).map_err(|e| e.to_string())
 }

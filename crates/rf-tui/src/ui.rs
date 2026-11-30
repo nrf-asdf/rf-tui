@@ -18,7 +18,7 @@ pub fn render(app: &App, frame: &mut Frame) {
         Screen::Identifying => {
             let port = app.port.as_deref().unwrap_or("");
             frame.render_widget(
-                Paragraph::new(format!("Identifying…\n\n{port}"))
+                Paragraph::new(format!("Identifying…\n\n{port}\n\nq: quit"))
                     .block(Block::bordered().title("rf-tui")),
                 body,
             );

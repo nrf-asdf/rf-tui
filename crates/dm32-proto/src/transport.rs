@@ -9,21 +9,9 @@ pub trait Transport {
     fn read(&mut self, buf: &mut [u8], timeout: Duration) -> io::Result<usize>;
 }
 
-/// Reads and discards until `quiet` passes with no byte; returns the count discarded.
-pub fn drain(t: &mut dyn Transport, quiet: Duration) -> io::Result<usize> {
-    let mut total = 0;
-    let mut buf = [0u8; 256];
-    loop {
-        let n = t.read(&mut buf, quiet)?;
-        if n == 0 {
-            return Ok(total);
-        }
-        total += n;
-    }
-}
-
-/// Like [`drain`], but also gives up once `max_total` has elapsed, so a line
-/// that never goes quiet cannot hold the caller forever.
+/// Reads and discards until `quiet` passes with no byte, giving up anyway once
+/// `max_total` has elapsed, so a line that never goes quiet cannot hold the
+/// caller forever. Returns the count discarded.
 pub fn drain_bounded(
     t: &mut dyn Transport,
     quiet: Duration,

@@ -57,3 +57,33 @@ fn locked_is_ro() {
         "read-only: programming is locked on the radio (Settings › My radio › Unlock or relock programming)"
     );
 }
+
+#[test]
+fn shim_is_ro_lock_unknown() {
+    let fw = Firmware::OpenFw {
+        version: VersionInfo {
+            git: "144fc773".to_string(),
+            ..VersionInfo::default()
+        },
+        info: None::<RadioInfo>,
+        via: Link::CpsShim,
+    };
+    let a = access_for(&fw);
+    assert_eq!(a, Access::ReadOnly(ReadOnlyReason::LockStateUnknown));
+    assert_eq!(
+        describe(&a),
+        "read-only: the radio answered only through the CPS shim, so this build cannot tell whether programming is locked"
+    );
+}
+
+#[test]
+fn every_locked_git_is_known() {
+    let lock = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../UPSTREAM.lock"))
+        .expect("read UPSTREAM.lock");
+    let doc: toml::Table = lock.parse().expect("UPSTREAM.lock is TOML");
+    let git = doc["firmware"]["git"].as_str().expect("[firmware].git");
+    assert!(
+        rf_tui::compat::known_gits().iter().any(|k| k == git),
+        "UPSTREAM.lock firmware git {git} is missing from compat.toml"
+    );
+}

@@ -3,10 +3,9 @@
 use std::io::Write;
 
 use clap::{Args, Subcommand};
-use dm32_proto::guard::ReadOnlyGuard;
 use dm32_proto::identify::{Firmware, IdentifyError, Timing, identify};
 use dm32_proto::ports::{PortInfo, list_ports};
-use dm32_proto::serial::{OpenError, SerialTransport};
+use dm32_proto::serial::{OpenError, open_readonly};
 use dm32_proto::transport::Transport;
 use serde::Serialize;
 
@@ -40,10 +39,7 @@ pub fn run(cmd: Command) -> i32 {
     match cmd {
         Command::Ports { json } => run_ports(&list_ports(), json, &mut out),
         Command::Identify(a) => run_identify_with(
-            |p| {
-                let t = SerialTransport::open(p)?;
-                Ok(Box::new(ReadOnlyGuard::new(t)) as Box<dyn Transport>)
-            },
+            |p| Ok(Box::new(open_readonly(p)?) as Box<dyn Transport>),
             &a.port,
             a.json,
             &Timing::default(),

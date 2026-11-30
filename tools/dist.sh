@@ -104,7 +104,7 @@ for t in "${targets[@]}"; do
   built+=("rf-tui-$version-$t$ext")
 done
 
-# --- Checksums over everything for this version present in dist/ ---
+# --- Checksums over only the artifacts built in this run (not stale files in dist/) ---
 (
   cd dist
   files=("${built[@]}")

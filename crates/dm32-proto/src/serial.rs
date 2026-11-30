@@ -1,6 +1,7 @@
 //! Real serial transport (115200 8N1) and open-error classification.
 
-use crate::transport::{Transport, drain};
+use crate::guard::ReadOnlyGuard;
+use crate::transport::{Transport, drain_bounded};
 use std::io::{self, Read, Write};
 use std::time::Duration;
 
@@ -71,9 +72,20 @@ impl SerialTransport {
         port.write_data_terminal_ready(false).map_err(other)?;
         port.write_request_to_send(false).map_err(other)?;
         let mut t = SerialTransport { port };
-        drain(&mut t, Duration::from_millis(200)).map_err(|e| OpenError::Other(e.to_string()))?;
+        drain_after_open(&mut t).map_err(|e| OpenError::Other(e.to_string()))?;
         Ok(t)
     }
+}
+
+/// Discards whatever the line is already sending when the port is opened.
+/// Bounded: a port that never goes quiet (wrong device, a logger) cannot hang `open`.
+pub fn drain_after_open(t: &mut dyn Transport) -> io::Result<usize> {
+    drain_bounded(t, Duration::from_millis(200), Duration::from_millis(500))
+}
+
+/// Opens `path` behind the read-only guard. The one place the guard is applied.
+pub fn open_readonly(path: &str) -> Result<ReadOnlyGuard<SerialTransport>, OpenError> {
+    SerialTransport::open(path).map(ReadOnlyGuard::new)
 }
 
 /// Pure decision from a `serialport` open error. `serialport` reports an

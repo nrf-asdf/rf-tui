@@ -2,13 +2,14 @@ use std::io;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Duration;
 
-use clap::Parser;
+use clap::error::ErrorKind;
+use clap::{CommandFactory, Parser};
 use dm32_proto::identify::Firmware;
-use rf_tui::app::{Action, App, Screen, connect_port, update};
+use rf_tui::app::{Action, App, Screen, action_for, connect_port, update};
 use rf_tui::cli::{self, Command};
 use rf_tui::ui;
 use ratatui::DefaultTerminal;
-use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind};
+use ratatui::crossterm::event::{self, Event};
 
 /// Terminal programmer and flasher for the Baofeng DM-32UV.
 #[derive(Parser)]
@@ -30,6 +31,14 @@ struct Cli {
 
 fn main() {
     let cli = Cli::parse();
+    if cli.sim && cli.command.is_some() {
+        Cli::command()
+            .error(
+                ErrorKind::ArgumentConflict,
+                "--sim only applies to the TUI and cannot be combined with a subcommand",
+            )
+            .exit();
+    }
     match cli.command {
         Some(cmd) => std::process::exit(cli::run(cmd)),
         None => {
@@ -38,21 +47,6 @@ fn main() {
                 std::process::exit(1);
             }
         }
-    }
-}
-
-fn action_for(key: KeyEvent) -> Option<Action> {
-    if key.kind != KeyEventKind::Press {
-        return None;
-    }
-    match key.code {
-        KeyCode::Up | KeyCode::Char('k') => Some(Action::Up),
-        KeyCode::Down | KeyCode::Char('j') => Some(Action::Down),
-        KeyCode::Enter => Some(Action::Select),
-        KeyCode::Char('r') => Some(Action::Refresh),
-        KeyCode::Esc => Some(Action::Back),
-        KeyCode::Char('q') => Some(Action::Quit),
-        _ => None,
     }
 }
 

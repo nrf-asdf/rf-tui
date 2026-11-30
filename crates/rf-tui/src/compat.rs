@@ -1,6 +1,6 @@
 //! The firmware this build may write to. Unknown firmware means read-only.
 
-use dm32_proto::identify::Firmware;
+use dm32_proto::identify::{Firmware, Link};
 
 const COMPAT_TOML: &str = include_str!("../compat.toml");
 
@@ -18,6 +18,7 @@ pub enum ReadOnlyReason {
     },
     StockFirmware,
     ProgrammingLocked,
+    LockStateUnknown,
 }
 
 /// Git hashes this build was ported and tested against.
@@ -36,6 +37,11 @@ pub fn known_gits() -> Vec<String> {
 pub fn access_for(fw: &Firmware) -> Access {
     match fw {
         Firmware::Stock { .. } => Access::ReadOnly(ReadOnlyReason::StockFirmware),
+        // The shim path never reads the lock flag (VersionInfo is defaulted), so
+        // "not locked" there means "unknown", not "unlocked".
+        Firmware::OpenFw {
+            via: Link::CpsShim, ..
+        } => Access::ReadOnly(ReadOnlyReason::LockStateUnknown),
         Firmware::OpenFw { version, .. } => {
             if version.programming_locked {
                 return Access::ReadOnly(ReadOnlyReason::ProgrammingLocked);
@@ -62,6 +68,9 @@ pub fn describe(a: &Access) -> String {
         ),
         Access::ReadOnly(ReadOnlyReason::StockFirmware) => {
             "read-only: stock Baofeng firmware; install the open firmware with the Flasher to edit the codeplug".to_string()
+        }
+        Access::ReadOnly(ReadOnlyReason::LockStateUnknown) => {
+            "read-only: the radio answered only through the CPS shim, so this build cannot tell whether programming is locked".to_string()
         }
         Access::ReadOnly(ReadOnlyReason::ProgrammingLocked) => {
             "read-only: programming is locked on the radio (Settings › My radio › Unlock or relock programming)".to_string()

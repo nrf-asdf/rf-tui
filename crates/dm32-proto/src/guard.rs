@@ -9,17 +9,17 @@ use std::time::Duration;
 const PROBE: [u8; 8] = [0x52, 0x09, 0x00, 0x00, 0x00, 0x00, 0x00, 0x20];
 const PSEARCH: &[u8] = b"PSEARCH";
 
-/// True for one complete, well-formed debug link frame with cmd `0x02`.
+/// True only for the payload-less VERSION request: `A5 5A 02 seq 00 00 crc_lo crc_hi`.
 fn is_version_frame(b: &[u8]) -> bool {
     if b.len() < 8 || b[0] != 0xA5 || b[1] != 0x5A || b[2] != CMD_VERSION {
         return false;
     }
-    let len = u16::from_le_bytes([b[4], b[5]]) as usize;
-    if b.len() != 8 + len {
+    // A VERSION request carries no payload: exactly 8 bytes.
+    if b.len() != 8 || b[4] != 0 || b[5] != 0 {
         return false;
     }
-    let crc = u16::from_le_bytes([b[6 + len], b[7 + len]]);
-    crc == crc16_ccitt_false(&b[2..6 + len])
+    let crc = u16::from_le_bytes([b[6], b[7]]);
+    crc == crc16_ccitt_false(&b[2..6])
 }
 
 pub struct ReadOnlyGuard<T: Transport>(T);

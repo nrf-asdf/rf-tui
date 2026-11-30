@@ -27,3 +27,14 @@ fn identify_bad_port_exit3() {
     let stderr = String::from_utf8(out.stderr).unwrap();
     assert!(stderr.contains("no such port"), "stderr: {stderr}");
 }
+
+#[test]
+fn sim_conflicts_with_subcommands() {
+    let out = Command::new(env!("CARGO_BIN_EXE_rf-tui"))
+        .args(["--sim", "identify", "--port", "x"])
+        .output()
+        .expect("run rf-tui");
+    assert!(!out.status.success());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("--sim"), "stderr: {stderr}");
+}

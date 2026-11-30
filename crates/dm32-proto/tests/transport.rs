@@ -4,7 +4,7 @@ use dm32_proto::debuglink::encode;
 use dm32_proto::guard::ReadOnlyGuard;
 use dm32_proto::serial::{OpenErrorKind as K, Os, classify_open_error_for};
 use dm32_proto::testutil::ScriptedTransport;
-use dm32_proto::transport::{Transport, drain};
+use dm32_proto::transport::{Transport, drain_bounded};
 use std::io::ErrorKind;
 use std::time::{Duration, Instant};
 
@@ -45,6 +45,7 @@ fn guard_allows_only_identify() {
         b"PROGRAM".to_vec(),
         encode(0x0C, 1, &[]).unwrap(),
         bad_crc,
+        version_with_payload(),
         vec![0x00, 0x00, 0x02, 0, 0, 0, 0, 0],
     ] {
         let e = g.write_all(&bad).unwrap_err();
@@ -58,7 +59,15 @@ fn drain_counts_and_stops() {
     let mut t = ScriptedTransport::new();
     t.noise(&[1, 2, 3]);
     let start = Instant::now();
-    assert_eq!(drain(&mut t, Duration::from_millis(50)).unwrap(), 3);
+    assert_eq!(
+        drain_bounded(
+            &mut t,
+            Duration::from_millis(50),
+            Duration::from_millis(500)
+        )
+        .unwrap(),
+        3
+    );
     assert!(start.elapsed() < Duration::from_millis(200));
 }
 
@@ -133,4 +142,23 @@ mod open_mapping {
             "got NotFound for an existing path"
         );
     }
+}
+
+/// A well-formed, correctly checksummed VERSION frame that carries a payload.
+fn version_with_payload() -> Vec<u8> {
+    encode(0x02, 1, &[0x00]).unwrap()
+}
+
+#[test]
+fn open_drain_is_bounded_on_a_chatty_port() {
+    use dm32_proto::serial::drain_after_open;
+    use dm32_proto::testutil::NoisyTransport;
+    let mut t = NoisyTransport::new(Duration::from_millis(5), b'x');
+    let start = Instant::now();
+    drain_after_open(&mut t).unwrap();
+    assert!(
+        start.elapsed() < Duration::from_millis(700),
+        "took {:?}",
+        start.elapsed()
+    );
 }

@@ -2,10 +2,11 @@ use dm32_proto::cps::RadioInfo;
 use dm32_proto::identify::{Firmware, Link};
 use dm32_proto::ports::PortInfo;
 use dm32_proto::version::VersionInfo;
-use rf_tui::app::{Action, App, Screen, update};
+use rf_tui::app::{Action, App, Screen, action_for, update};
 use rf_tui::{sim, ui};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 fn text(app: &App) -> Vec<String> {
     let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
@@ -127,6 +128,7 @@ fn identifying_screen_and_no_port_status() {
     app.screen = Screen::Identifying;
     let lines = text(&app);
     assert!(lines.join("\n").contains("Identifying…"));
+    assert!(lines.join("\n").contains("q: quit"));
     assert!(lines[29].contains("no port"));
 }
 
@@ -167,4 +169,34 @@ fn sim_end_to_end_through_update() {
         lines[29]
     );
     assert!(lines[29].contains("sim:dm32-144fc773"));
+}
+
+#[test]
+fn shim_status_bar_is_ro() {
+    let mut app = app_with(vec![port("/dev/cu.cable", true)]);
+    let shim = match fw("144fc773") {
+        Firmware::OpenFw { version, info, .. } => Firmware::OpenFw {
+            version,
+            info,
+            via: Link::CpsShim,
+        },
+        other => other,
+    };
+    update(&mut app, Action::Select, &mut |_| Ok(shim.clone()));
+    let lines = text(&app);
+    assert!(lines[29].contains("RO"), "{}", lines[29]);
+    assert!(lines[29].contains("CPS shim"), "{}", lines[29]);
+}
+
+#[test]
+fn ctrl_c_quits_like_q() {
+    let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+    assert_eq!(action_for(ctrl_c), Some(Action::Quit));
+    let q = KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE);
+    assert_eq!(action_for(q), Some(Action::Quit));
+    let plain_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE);
+    assert_eq!(action_for(plain_c), None);
+    let mut release = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+    release.kind = KeyEventKind::Release;
+    assert_eq!(action_for(release), None);
 }
