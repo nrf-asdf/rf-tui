@@ -11,15 +11,33 @@ ALL_TARGETS=(
   x86_64-pc-windows-gnu
 )
 
-targets=("${ALL_TARGETS[@]}")
+# Host OS (DIST_HOST_OS is a test-only override to simulate another host).
+host_os="${DIST_HOST_OS:-$(uname -s)}"
+if [ "$host_os" = Darwin ]; then
+  default_targets=("${ALL_TARGETS[@]}")
+else
+  default_targets=(x86_64-unknown-linux-musl aarch64-unknown-linux-musl x86_64-pc-windows-gnu)
+fi
+targets=("${default_targets[@]}")
+targets_arg=""
+targets_given=0
 while [ $# -gt 0 ]; do
   case "$1" in
-    --targets) [ $# -ge 2 ] || { echo "dist: --targets needs a value" >&2; exit 2; }
-               IFS=',' read -r -a targets <<<"$2"; shift 2 ;;
-    --targets=*) IFS=',' read -r -a targets <<<"${1#--targets=}"; shift ;;
+    --targets) targets_given=1; [ $# -ge 2 ] || { echo "dist: --targets needs a value" >&2; exit 2; }
+               targets_arg="$2"; shift 2 ;;
+    --targets=*) targets_given=1; targets_arg="${1#--targets=}"; shift ;;
     -h|--help) sed -n '2,3p' "$0"; exit 0 ;;
     *) echo "dist: unknown argument: $1" >&2; exit 2 ;;
   esac
+done
+
+if [ "$targets_given" = 1 ]; then
+  [ -n "$targets_arg" ] || { echo "dist: --targets value is empty" >&2; exit 2; }
+  IFS=',' read -r -a targets <<<"$targets_arg"
+fi
+
+for tool in cargo rustc; do
+  command -v "$tool" >/dev/null 2>&1 || { echo "dist: $tool not found on PATH; install a Rust toolchain (https://rustup.rs)" >&2; exit 1; }
 done
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -44,7 +62,11 @@ for t in "${targets[@]}"; do
   for a in "${ALL_TARGETS[@]}"; do [ "$a" = "$t" ] && known=1; done
   [ "$known" = 1 ] || { echo "dist: unknown target: $t (known: ${ALL_TARGETS[*]})" >&2; exit 2; }
   case "$t" in
-    *apple-darwin) ;;
+    *apple-darwin)
+      if [ "$host_os" != Darwin ]; then
+        echo "dist: cannot build $t on a $host_os host: build macOS targets on a Mac" >&2
+        exit 1
+      fi ;;
     *) need_zigbuild=1 ;;
   esac
   if [ "$t" != "$host" ]; then
@@ -56,7 +78,7 @@ for t in "${targets[@]}"; do
   fi
 done
 if [ "$need_zigbuild" = 1 ]; then
-  command -v zig >/dev/null 2>&1 || missing+=("zig  ->  brew install zig")
+  command -v zig >/dev/null 2>&1 || missing+=("zig  ->  brew install zig (macOS) or your package manager / https://ziglang.org/download (Linux)")
   cargo zigbuild --help >/dev/null 2>&1 || missing+=("cargo-zigbuild  ->  cargo install cargo-zigbuild")
 fi
 if [ "${#missing[@]}" -gt 0 ]; then
@@ -67,6 +89,9 @@ fi
 
 # --- Build ---
 mkdir -p dist
+# Start clean so nothing stale (other versions, earlier runs) can be checksummed.
+rm -f dist/rf-tui-* dist/SHA256SUMS
+built=()
 for t in "${targets[@]}"; do
   ext=""
   case "$t" in *windows*) ext=".exe" ;; esac
@@ -76,13 +101,14 @@ for t in "${targets[@]}"; do
     *)             cargo zigbuild --release --locked -p rf-tui --target "$t" ;;
   esac
   cp "target/$t/release/rf-tui$ext" "dist/rf-tui-$version-$t$ext"
+  built+=("rf-tui-$version-$t$ext")
 done
 
 # --- Checksums over everything for this version present in dist/ ---
 (
   cd dist
-  files=(rf-tui-"$version"-*)
+  files=("${built[@]}")
   if command -v sha256sum >/dev/null 2>&1; then sha256sum "${files[@]}" > SHA256SUMS
   else shasum -a 256 "${files[@]}" > SHA256SUMS; fi
 )
-echo "dist: wrote $(ls dist | grep -c "^rf-tui-$version-") artifact(s) and dist/SHA256SUMS"
+echo "dist: wrote ${#built[@]} artifact(s) and dist/SHA256SUMS"
