@@ -1,6 +1,10 @@
 //! Ports over the simulated radio for the write command's tests: the one place a test may implement `Simulated`
 //! (dm32-proto/tests/permit_callers.rs allows it here and in the crate's own sim and gate files only).
 
+#![allow(dead_code)] // each test file that includes this uses some of it
+
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::time::Duration;
 
 use dm32_proto::transport::Transport;
@@ -73,4 +77,64 @@ impl Transport for NotSim {
 
 impl Simulated for NotSim {
     const SIMULATED: bool = false;
+}
+
+/// One simulated radio that several commands run against in turn, as one cable would: each [`Shared::port`] is a fresh
+/// transport over the same radio (a re-run after a power cut or a failure), with its own hook.
+pub struct Shared {
+    r: Rc<RefCell<SimRadio>>,
+    pub h: SimHandle,
+}
+
+impl Shared {
+    pub fn new(cfg: SimConfig) -> Self {
+        let r = SimRadio::new(cfg);
+        let h = r.handle();
+        Self {
+            r: Rc::new(RefCell::new(r)),
+            h,
+        }
+    }
+
+    /// A port over the radio; `f(bytes, handle)` runs before the radio sees each request.
+    pub fn port<F: FnMut(&[u8], &SimHandle)>(&self, f: F) -> Port<F> {
+        self.port_with_read(f, |_| {})
+    }
+
+    /// A port that also calls `rf(handle)` before every read (where a host stall between a reply and the next frame
+    /// happens).
+    pub fn port_with_read<F: FnMut(&[u8], &SimHandle)>(
+        &self,
+        f: F,
+        rf: impl FnMut(&SimHandle) + 'static,
+    ) -> Port<F> {
+        Port {
+            r: Rc::clone(&self.r),
+            h: self.h.clone(),
+            f,
+            rf: Box::new(rf),
+        }
+    }
+}
+
+pub struct Port<F: FnMut(&[u8], &SimHandle)> {
+    r: Rc<RefCell<SimRadio>>,
+    h: SimHandle,
+    f: F,
+    rf: Box<dyn FnMut(&SimHandle)>,
+}
+
+impl<F: FnMut(&[u8], &SimHandle)> Transport for Port<F> {
+    fn write_all(&mut self, b: &[u8]) -> std::io::Result<()> {
+        (self.f)(b, &self.h);
+        self.r.borrow_mut().write_all(b)
+    }
+    fn read(&mut self, buf: &mut [u8], timeout: Duration) -> std::io::Result<usize> {
+        (self.rf)(&self.h);
+        self.r.borrow_mut().read(buf, timeout)
+    }
+}
+
+impl<F: FnMut(&[u8], &SimHandle)> Simulated for Port<F> {
+    const SIMULATED: bool = true;
 }
