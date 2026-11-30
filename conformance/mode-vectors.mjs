@@ -60,18 +60,32 @@ export async function writeModeVectors(load, outDir, commit) {
 	const dstar = (await load("codeplug/mode_dstar.js")).dstarKind;
 	const ysf = (await load("codeplug/mode_ysf.js")).ysfKind;
 	const { nxdnKind, nxdnScramblerKind } = await load("codeplug/mode_nxdn.js");
-	const { KINDS } = await load("codeplug/modes.js");
+	const { p25Kind, p25TrunkKind, p25System } = await load("codeplug/mode_p25.js");
+	const { KINDS, SYSTEM_TYPES } = await load("codeplug/modes.js");
 	// the registry rows the Rust KindCodec must agree with
 	const registry = Object.fromEntries(
-		[["am", am], ["m17", m17], ["dstar", dstar], ["ysf", ysf], ["nxdn", nxdnKind], ["nxdn_s", nxdnScramblerKind]].map(([name, m]) => {
+		[["am", am], ["m17", m17], ["dstar", dstar], ["ysf", ysf], ["nxdn", nxdnKind], ["nxdn_s", nxdnScramblerKind], ["p25", p25Kind], ["p25t", p25TrunkKind]].map(([name, m]) => {
 			const row = KINDS.find((k) => k.module === m);
 			return [name, {
-				id: row.id, own_freqs: m.ownFreqs, default_tx: m.defaultTx,
-				new_params: mapKeys(m.newParams(), snake),
+				id: row.id, own_freqs: m.ownFreqs, default_tx: m.defaultTx, rx_key_only: !!m.rxKeyOnly,
+				// kind 2's JS newParams omits des (absent = false); the Rust variant always has it
+				new_params: mapKeys({ ...(name === "p25" ? { des: false } : {}), ...m.newParams() }, snake),
 				new_params_encoded_hex: hex(m.encode(m.newParams())),
 			}];
 		}),
 	);
+
+	// the system type row the Rust SystemType must agree with, and its entry classes
+	const sysRow = SYSTEM_TYPES.find((t) => t.module === p25System);
+	const system_registry = {
+		p25: {
+			id: sysRow.id, id_len: p25System.idLen, default_tx: p25System.defaultTx,
+			new_fields: mapKeys(p25System.newFields(), snake),
+			new_fields_encoded_hex: hex(p25System.encode(p25System.newFields())),
+			secret: p25System.secret != null, owned_keys: p25System.ownedKeys(1),
+			classes: p25System.classes.map((c) => ({ cls: c.cls, name: c.name, group: !!c.group, control: !!c.control })),
+		},
+	};
 
 	const vectors = [];
 	const mod = (name, m, encodeOf, decodeOf, blockSet, handParams, handPrevLens) => {
@@ -163,7 +177,89 @@ export async function writeModeVectors(load, outDir, commit) {
 		blocks([29, 30, 31, 40], [Uint8Array.from([...ascii("W1AW      "), ...ascii("DOWN      "), ...ascii("UP        ")]), Uint8Array.from({ length: 30 }, (_, i) => (i % 7 === 0 ? 0x01 : 0x41 + (i % 20)))]),
 		ysfS3.map(([src, down, up]) => ({ src, down, up })), [0, 30]);
 
-	const doc = { webapp_commit: commit, seed: SEED, registry, count: vectors.length };
+
+	// --- P25 conventional (kind 2): the NAC rules, DES/AES bits. des is only present in the JS decode when set; the vectors always carry it ---
+	const withDes = (d) => ({ ...d, des: !!d.des });
+	const p25dec = (b) => withDes(p25Kind.decode(b));
+	const nacs = [0x293, 0, 1, 0x7FF, 0xF7E, 0xF7F, 0xFFF, 0x1293];
+	const p25P = [];
+	for (const rx of nacs) for (const tx of nacs) p25P.push({ squelch: 0, rx_nac: rx, tx_nac: tx, aes: false, key_id: 0, des: false });
+	for (const sq of [0, 1, 2, 255]) p25P.push({ squelch: sq, rx_nac: 0x293, tx_nac: 0x293, aes: false, key_id: 0, des: false });
+	for (const [aes, des] of [[true, false], [false, true], [true, true]]) for (const k of [0, 1, 0x1234, 0xFFFF]) p25P.push({ squelch: 1, rx_nac: 0x123, tx_nac: 0x456, aes, key_id: k, des });
+	p25P.push({ squelch: 0, rx_nac: 0x293, tx_nac: 0x293, aes: false, key_id: 0x55, des: false });
+	const conv = (sq, rx, tx, flags, key) => Uint8Array.from([sq, rx & 255, rx >> 8, tx & 255, tx >> 8, flags, key & 255, key >> 8]);
+	const convBlocks = [];
+	for (const f of [0x8293, 0x9293, 0x8000, 0xFFFF, 0xA000, 0xC000, 0x8F7E, 0x8F7F, 0x0293, 0x8001, 0x8FFF, 0xE293])
+		convBlocks.push(conv(0, f, 0x8456, 0, 0), conv(1, 0x8123, f, 0, 0));
+	for (const fl of [0, 1, 2, 3, 4, 5, 6, 7, 0xFC, 0xFF]) convBlocks.push(conv(0x81, 0x8123, 0x8456, fl, 0xBEEF));
+	convBlocks.push(conv(2, 0x8F7E, 0, 0, 0), conv(3, 0x8F7F, 0, 1, 7), Uint8Array.from([0x01, 0x23, 0x81, 0x56, 0x84, 0x03]));
+	mod("p25", p25Kind, (p, prev) => p25Kind.encode(p, prev), p25dec, blocks([8, 9, 12], convBlocks), p25P, [0, 8]);
+
+	// --- P25 trunked kind (3): block is 3 bytes when keyed, 1 otherwise ---
+	const ptP = [];
+	for (const follow of [false, true]) for (const [aes, des] of [[false, false], [true, false], [false, true], [true, true]]) for (const k of [0, 0x1234, 0xFFFF])
+		ptP.push({ follow_all: follow, aes, des, key_id: k });
+	const ptBlocks = [];
+	for (const fl of [0, 1, 2, 3, 4, 5, 6, 7, 0xF8, 0xFF, 0x12]) ptBlocks.push(Uint8Array.from([fl]), Uint8Array.from([fl, 0x34, 0x12]), Uint8Array.from([fl, 0x34, 0x12, 0x99]), Uint8Array.from([fl, 0x34]));
+	mod("p25t", p25TrunkKind, (p, prev) => p25TrunkKind.encode(p, prev), (b) => p25TrunkKind.decode(b), blocks([3, 4, 5], ptBlocks), ptP, [0, 1, 3]);
+
+	// the stale-key clear: a prev whose first byte has the key bit (2) set, long enough to hold the key
+	for (const p of ptP) for (const prev of [[0x02, 0x34, 0x12], [0x06, 0xAA, 0xBB, 0xCC], [0x03, 0x34], [0x04, 0x34, 0x12], [0x02], [0xFF, 0xFF, 0xFF, 0xFF, 0xFF]]) {
+		const u = Uint8Array.from(prev);
+		vectors.push({ kind: "p25t", op: "encode", input_hex: null, prev_hex: hex(u), decoded: p, encoded_hex: hex(p25TrunkKind.encode(mapKeys(p, camel), u)) });
+	}
+
+	// --- P25 radio-wide unit record (key 0x0A02) ---
+	const p25S = p25Kind.settings;
+	mod("p25_settings", p25S, (s, prev) => p25S.encode(s, prev), (b) => p25S.decode(b),
+		blocks([30], [Uint8Array.from([0xFE, 0xFF, 0xFF, 0x00]), Uint8Array.from([0xFF, 0xFF, 0xFF, 0x00]), Uint8Array.from([0x01, 0, 0, 0]), Uint8Array.from([0xFE, 0xFF, 0xFF, 0x00, 0x77]), Uint8Array.from([0xFF, 0xFF, 0xFF, 0xFF])]),
+		[0, 1, 9999999, 10000000, 0xFFFFFE, 0xFFFFFF, 0x12345678].map((unit_id) => ({ unit_id })), [0, 4]);
+
+	// --- P25 trunked system (type 3): WACN/SYSID wildcards, CC NAC, flags, s8 roam ---
+	const tsP = [];
+	for (const wacn of [null, 0, 0xBEE00, 0xFFFFF, 0x123456]) for (const sysid of [null, 0, 0x123, 0xFFF, 0x1234]) tsP.push({ wacn, sysid, cc_nac: null, skip_enc: false, plan_only: false, no_reg: false, hold_s: 0, roam_dbm: 0 });
+	for (const cc of [null, 0, 0x293, 0xF7E, 0xFFF, 0x1234]) tsP.push({ wacn: 1, sysid: 2, cc_nac: cc, skip_enc: true, plan_only: false, no_reg: false, hold_s: 5, roam_dbm: -90 });
+	for (let m = 0; m < 8; m++) tsP.push({ wacn: 0xABCDE, sysid: 0x456, cc_nac: 0x293, skip_enc: !!(m & 1), plan_only: !!(m & 2), no_reg: !!(m & 4), hold_s: 255, roam_dbm: 127 });
+	for (const r of [-128, -1, 0, 1, 127]) tsP.push({ wacn: 1, sysid: 1, cc_nac: null, skip_enc: false, plan_only: false, no_reg: false, hold_s: 0, roam_dbm: r });
+	const tsB = [];
+	const ts = (w, s, n, fl, h, r) => Uint8Array.from([w & 255, (w >> 8) & 255, w >> 16, s & 255, s >> 8, n & 255, n >> 8, fl, h, r]);
+	for (const w of [0xFFFFFF, 0xFFFFF, 0x0FFFFF, 0xF00000, 0xABCDEF, 0]) tsB.push(ts(w, 0x0123, 0x8456, 0x05, 3, 0xA6));
+	for (const s of [0xFFFF, 0x0FFF, 0xF000, 0x1234, 0]) tsB.push(ts(0x12345, s, 0x8456, 0x02, 0, 0x7F));
+	for (const n of [0x8F7E, 0x8F7F, 0x8000, 0x0293, 0x9293, 0xFFFF, 0xA7E0, 0]) tsB.push(ts(0x12345, 0x123, n, 0xF8, 255, 0x80));
+	for (const fl of [0, 1, 2, 4, 7, 8, 0xFF]) tsB.push(ts(0x1, 0x2, 0x8001, fl, 1, 1));
+	mod("p25_system", p25System, (p, prev) => p25System.encode(p, prev), (b) => p25System.decode(b), blocks([9, 10, 11], tsB), tsP, [0, 10]);
+
+	// --- P25 system entries: class 1 site, 0 control, 2 plan ---
+	const cls = (c) => p25System.classes.find((x) => x.cls === c);
+	const siteP = [];
+	for (const rfss of [null, 0, 1, 254, 255]) for (const site of [null, 0, 7, 254, 255]) siteP.push({ rfss, site });
+	mod("p25_site", cls(1), (e, body) => cls(1).encode(e, body), (b) => cls(1).decode(b),
+		blocks([2, 3], [Uint8Array.from([0xFF, 0xFF]), Uint8Array.from([0xFF, 0x01]), Uint8Array.from([0x01, 0xFF]), Uint8Array.from([0xFE, 0xFE, 0x55]), Uint8Array.from([0xFF])]), siteP, [0, 2, 5]);
+	const ctlP = [];
+	for (const iden of [0, 1, 7, 15, 16, 255]) for (const chan_no of [0, 1, 0x123, 0xFFF, 0x1000, 0xFFFF]) ctlP.push({ iden, chan_no });
+	mod("p25_control", cls(0), (e, body) => cls(0).encode(e, body), (b) => cls(0).decode(b),
+		blocks([9, 10, 11, 12], [Uint8Array.from([0xFF, 0xFF]), Uint8Array.from([0x00, 0xF0]), Uint8Array.from([0xFF, 0x0F]), Uint8Array.from([0x34, 0x12, 1, 2, 3, 4, 5, 6, 7, 8, 9])]), ctlP, [0, 5, 10, 12]);
+	const planP = [];
+	for (const off of [0, 5000000, -5000000, 2147483647, -2147483648, -1]) planP.push({ base_hz: 851012500, spacing_hz: 12500, tx_offset_hz: off, bw_hz: 12500, tdma: false, slots: 2 });
+	for (const slots of [0, 1, 2, 4, 8, 255]) planP.push({ base_hz: 762006250, spacing_hz: 6250, tx_offset_hz: -30000000, bw_hz: 6250, tdma: true, slots });
+	for (const slots of [0, 4, 255]) planP.push({ base_hz: 1, spacing_hz: 2, tx_offset_hz: 3, bw_hz: 4, tdma: false, slots });
+	planP.push({ base_hz: 4294967295, spacing_hz: 4294967295, tx_offset_hz: 0, bw_hz: 4294967295, tdma: true, slots: 3 });
+	const plan = (b16, b17, off) => {
+		const v = new Uint8Array(20);
+		new DataView(v.buffer).setUint32(0, 851012500, true);
+		new DataView(v.buffer).setUint32(4, 12500, true);
+		new DataView(v.buffer).setInt32(8, off, true);
+		new DataView(v.buffer).setUint32(12, 12500, true);
+		v[16] = b16; v[17] = b17; v[18] = 0x5A; v[19] = 0xA5;
+		return v;
+	};
+	const planBlocks = [];
+	for (const b16 of [0, 1, 2, 3, 0xFF]) for (const b17 of [0, 1, 2, 4, 255]) planBlocks.push(plan(b16, b17, -5000000));
+	for (const off of [0x7FFFFFFF, -0x80000000, -1, 0]) planBlocks.push(plan(1, 2, off));
+	planBlocks.push(plan(1, 2, 5).subarray(0, 17), plan(1, 2, 5).subarray(0, 16), plan(1, 2, 5).subarray(0, 18));
+	mod("p25_plan", cls(2), (e, body) => cls(2).encode(e, body), (b) => cls(2).decode(b), blocks([17, 18, 19, 20], planBlocks), planP, [0, 10, 18, 20]);
+
+	const doc = { webapp_commit: commit, seed: SEED, registry, system_registry, count: vectors.length };
 	mkdirSync(outDir, { recursive: true });
 	const head = JSON.stringify(doc).slice(0, -1);
 	const body = vectors.map((v) => JSON.stringify(v)).join(",\n");
