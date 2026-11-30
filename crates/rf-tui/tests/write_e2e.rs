@@ -1184,10 +1184,13 @@ fn s12_the_rung_c_rehearsal_one_six_byte_run_and_nothing_else_changes() {
         .filter(|q| q.starts_with(&[b'X', 2]))
         .collect();
     assert_eq!(x2.len(), 1, "one X 2");
-    assert!(
-        x2[0].ends_with(&HOTSPOT_RUN),
-        "the run's bytes close the frame: {:02X?}",
-        x2[0]
+    // 58 02, the physical address 0x007037A1 (big-endian), the length 6 (big-endian), the six bytes: 14 bytes
+    assert_eq!(
+        x2[0],
+        [
+            0x58, 0x02, 0x00, 0x70, 0x37, 0xA1, 0x00, 0x06, 0x75, 0x27, 0x43, 0x00, 0x75, 0x27
+        ],
+        "the exact X 2 frame"
     );
     assert_eq!(radio.h.reloads(), 1);
     // a read afterwards differs from the backup at those bytes only
