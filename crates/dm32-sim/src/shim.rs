@@ -288,21 +288,12 @@ impl Sim {
             .map(|m| m.openfw_eeprom + EE_VFO_A)
     }
 
-    /// The live VFO overlaid on `data` read from physical `addr` (`read_flash` :250-267, `overlay_vfo` :144-152).
     /// `vfo_record` (:132-141): the VFO A record as the radio shows it, the settings' VFO (`vfo_from_settings`
-    /// :110-129) encoded over the stored bytes (`codeplug_openfw_encode`, so vendor bytes stay). `None` without a
-    /// VFO. A config's fixed `vfo_overlay` record stands in for it until a side effect sets the settings.
+    /// :110-129) encoded over the stored bytes (`codeplug_openfw_encode`, so vendor bytes stay). `None` when the
+    /// settings hold no VFO (`vfo_rx_hz` 0): then nothing is overlaid and R shows the stored bytes.
     pub(crate) fn vfo_record(&self) -> Option<Vec<u8>> {
         let v = self.vfo_addr()?;
-        match &self.vfo {
-            Some(s) => {
-                let ch = s.channel()?;
-                let mut rec = self.flash.read(v, CHANNEL_SIZE as usize)?.to_vec();
-                vfo::encode(&ch, &mut rec);
-                Some(rec)
-            }
-            None => self.vfo_fixed.clone(),
-        }
+        vfo::record(&self.vfo, self.flash.read(v, CHANNEL_SIZE as usize)?)
     }
 
     /// The live VFO overlaid on `data` read from physical `addr` (`read_flash` :250-267, `overlay_vfo` :144-152).
@@ -338,8 +329,7 @@ impl Sim {
         let Some(ch) = vfo::decode(rec) else {
             return; // not a valid record
         };
-        self.vfo = Some(VfoSettings::from_channel(&ch));
-        self.vfo_fixed = None;
+        self.vfo = VfoSettings::from_channel(&ch);
         self.vfo_settings_writes += 1;
     }
 
@@ -664,7 +654,7 @@ impl Sim {
         if !self.powered {
             return;
         }
-        let now = self.now_ms;
+        let now = self.now_ms();
         let quiet = now.wrapping_sub(self.eng.last_rx_ms);
         let gap = quiet >= CPS_GAP_MS;
         let stall = quiet >= CPS_STALL_MS;

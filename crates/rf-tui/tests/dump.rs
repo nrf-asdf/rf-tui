@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use dm32_proto::cps::CpsTiming;
 use dm32_proto::transport::Transport;
-use dm32_sim::{SimConfig, SimRadio};
+use dm32_sim::{SimConfig, SimRadio, VfoSettings};
 use rf_tui::dump::{DumpRange, run_dump_ops, run_dump_with};
 use rf_tui::safe_write::{CommitOps, commit_no_replace, commit_with, failure_message};
 use sha2::{Digest, Sha256};
@@ -45,9 +45,10 @@ fn partial(p: &Path) -> PathBuf {
 fn dump_eeprom_matches_sim() {
     let d = scratch("ok");
     let f = d.join("out.bin");
-    let cfg = SimConfig::firmware_dm32();
+    // a radio with its VFO set: the dump carries the live "VFO A" record at 0x7590
+    let cfg = SimConfig::firmware_dm32().with_vfo(VfoSettings::example());
     let mut want = cfg.spi[0x700000..0x710000].to_vec();
-    let ov = cfg.vfo_overlay.clone().unwrap();
+    let ov = cfg.vfo_record().unwrap();
     want[0x7590..0x7590 + ov.len()].copy_from_slice(&ov);
     let (code, out, err) = run(cfg, &f, DumpRange::parse("eeprom").unwrap());
     assert_eq!(code, 0, "{err}");

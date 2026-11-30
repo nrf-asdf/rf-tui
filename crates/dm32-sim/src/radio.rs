@@ -12,7 +12,10 @@
 use std::collections::VecDeque;
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// The longest real wait of one empty `read`.
+const READ_WAIT_MAX: Duration = Duration::from_millis(5);
 
 use dm32_proto::crc::crc16_ccitt_false;
 use dm32_proto::transport::Transport;
@@ -106,12 +109,10 @@ pub struct SimConfig {
     pub area2: bool,
     /// Answer READ_MEM and STORAGE READ.
     pub read_mem: bool,
-    /// A fixed live VFO record (56 bytes), overlaid on reads of EEPROM `0x7590` as the firmware's `vfo_record()`
-    /// would give it. It stands until a commit's VFO side effect stores settings; from then the record is
-    /// re-encoded from those settings (vfo.rs). `None` with no `vfo_settings`: no live VFO.
-    pub vfo_overlay: Option<Vec<u8>>,
-    /// The settings' VFO, from which the live record is encoded (takes precedence over `vfo_overlay`).
-    pub vfo_settings: Option<VfoSettings>,
+    /// The settings' VFO (settings_t `vfo_*`). The live VFO A record, overlaid on reads of EEPROM `0x7590`, is
+    /// encoded from it over the stored bytes, as the firmware's `vfo_record()` does; the default (no VFO frequency)
+    /// overlays nothing. A commit's VFO side effect changes it.
+    pub vfo_settings: VfoSettings,
     pub faults: Faults,
     /// Run the firmware's CPS shim (`shim.rs`) instead of the JS fake's one-reply-per-write answers.
     pub firmware_cps: bool,
@@ -121,9 +122,11 @@ pub struct SimConfig {
     pub programming_locked: bool,
     /// `codeplug_foreign()`: `area_addr` fails, so the settings-area keep rule never applies (codeplug_kv.c :22-24).
     pub codeplug_foreign: bool,
-    /// With `true`, each `write_all` is one request followed by the host waiting for its reply. The virtual clock
-    /// advances by `CPS_STALL_MS` after the write, and the shim ticks, so a short request is taken at the stall as the
-    /// firmware takes it. With `false`, the clock moves only through [`SimHandle::advance`].
+    /// The virtual clock (`hal_millis`). With `true`, each `write_all` is one request followed by the host waiting
+    /// for its reply: the clock advances by `CPS_STALL_MS` after the write and the shim ticks, so a short request is
+    /// taken at the stall as the firmware takes it. With `false`, writes do not move it. Either way it moves
+    /// through [`SimHandle::advance`], and through an empty `read`, which really sleeps `min(timeout, 5 ms)` and
+    /// advances the clock by exactly the time slept: quiet counts as on the radio, never faster than real time.
     pub auto_clock: bool,
     /// The storage's shared sector buffer is held by someone else (an on-radio codeplug edit, the fast CPS):
     /// `storage_buffer_acquire()` gives NULL, so `X 1` is refused (cps_openfw.c :418-423).
@@ -157,8 +160,7 @@ impl SimConfig {
             cps_clip: 0,
             area2: false,
             read_mem: false,
-            vfo_overlay: None,
-            vfo_settings: None,
+            vfo_settings: VfoSettings::default(),
             faults: Faults::default(),
             firmware_cps: false,
             flash_map: None,
@@ -194,10 +196,22 @@ impl SimConfig {
         c.cps_clip = 32768;
         c.area2 = true;
         c.read_mem = true;
-        c.vfo_overlay = Some(synthetic_image(56, 0x00C0_FFEE));
         c.firmware_cps = true;
         c.flash_map = Some(FlashMap::dm32());
         c
+    }
+
+    /// The VFO set in the settings.
+    pub fn with_vfo(mut self, v: VfoSettings) -> Self {
+        self.vfo_settings = v;
+        self
+    }
+
+    /// The VFO A record R shows on this config's flash before any write (`vfo_record()`), `None` with no VFO.
+    pub fn vfo_record(&self) -> Option<Vec<u8>> {
+        let a = (CODEPLUG_BASE + VFO_ADDR) as usize;
+        self.flash_map.as_ref()?;
+        crate::vfo::record(&self.vfo_settings, &self.spi[a..a + 56])
     }
 
     /// No flash map: STORAGE answers status 4, area 2 is refused, nothing is writable.
@@ -231,12 +245,12 @@ pub(crate) struct Sim {
     out: VecDeque<u8>,
     answered_reads: u32,
     // the firmware model
-    pub(crate) now_ms: u32,
+    /// The virtual clock in microseconds (u64: never wraps; the firmware sees its low 32 bits of milliseconds).
+    pub(crate) clock_us: u64,
     pub(crate) powered: bool,
     pub(crate) eng: Engine,
     pub(crate) storage: StorageStats,
-    pub(crate) vfo_fixed: Option<Vec<u8>>,
-    pub(crate) vfo: Option<VfoSettings>,
+    pub(crate) vfo: VfoSettings,
     pub(crate) journaled: u32,
     pub(crate) reboots: Vec<bool>,
     pub(crate) reloads: u32,
@@ -327,7 +341,6 @@ impl Sim {
             data: std::mem::take(&mut cfg.spi),
             write_floor,
         };
-        let vfo_fixed = cfg.vfo_overlay.clone();
         let vfo = cfg.vfo_settings;
         Self {
             cfg,
@@ -335,11 +348,10 @@ impl Sim {
             written: Vec::new(),
             out: VecDeque::new(),
             answered_reads: 0,
-            now_ms: 0,
+            clock_us: 0,
             powered: true,
             eng: Engine::new(),
             storage: StorageStats::default(),
-            vfo_fixed,
             vfo,
             journaled: 0,
             reboots: Vec::new(),
@@ -397,14 +409,14 @@ impl Sim {
         match f.stall_in_x.filter(|&(n, k)| on_nth(n) && k < bytes.len()) {
             Some((_, k)) => {
                 self.cps_feed(&bytes[..k]);
-                self.now_ms = self.now_ms.wrapping_add(CPS_STALL_MS);
+                self.clock_us += u64::from(CPS_STALL_MS) * 1000;
                 self.cps_feed(&[]);
                 self.cps_feed(&bytes[k..]);
             }
             None => self.cps_feed(bytes),
         }
         if self.cfg.auto_clock {
-            self.now_ms = self.now_ms.wrapping_add(CPS_STALL_MS);
+            self.clock_us += u64::from(CPS_STALL_MS) * 1000;
             self.cps_feed(&[]);
         }
         self.refuse_armed = false;
@@ -553,13 +565,6 @@ impl Sim {
         if self.cfg.firmware_cps {
             // cps_openfw.c `read_flash` (:246-272): the live VFO over the VFO A record, area 1 and 2 alike
             self.overlay_vfo(phys, &mut data);
-        } else if let Some(ov) = &self.cfg.vfo_overlay {
-            let ov_start = u64::from(CODEPLUG_BASE + VFO_ADDR);
-            let ov_end = ov_start + ov.len() as u64;
-            let (lo, hi) = (phys.max(ov_start), (phys + len as u64).min(ov_end));
-            for a in lo..hi {
-                data[(a - phys) as usize] = ov[(a - ov_start) as usize];
-            }
         }
         self.answered_reads += 1;
         let mut r = vec![0x52, (len >> 8) as u8, len as u8];
@@ -656,17 +661,26 @@ impl Sim {
         Ok(())
     }
 
-    fn read(&mut self, buf: &mut [u8], timeout: Duration) -> io::Result<usize> {
-        if self.out.is_empty() && self.cfg.firmware_cps && self.powered {
-            // The host waits out `timeout` in quiet: on the radio that time passes too (toward the 3 ms gap, the
-            // 50 ms stall and the 10 s session). Each empty read counts as its whole timeout, as a blocking port's.
-            let ms = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX);
-            self.now_ms = self.now_ms.wrapping_add(ms);
-            self.reply.clear();
-            self.cps_feed(&[]);
-            let reply = std::mem::take(&mut self.reply);
-            self.out.extend(reply);
-        }
+    /// The firmware's `hal_millis`.
+    pub(crate) fn now_ms(&self) -> u32 {
+        (self.clock_us / 1000) as u32
+    }
+
+    /// Let `us` of virtual time pass and tick the shim; what the tick answers goes out.
+    fn pass(&mut self, us: u64) {
+        self.clock_us = self.clock_us.saturating_add(us);
+        self.reply.clear();
+        self.cps_feed(&[]);
+        let reply = std::mem::take(&mut self.reply);
+        self.out.extend(reply);
+    }
+
+    /// Whether an empty read waits (and so lets time pass on the radio).
+    fn read_waits(&self) -> bool {
+        self.out.is_empty() && self.cfg.firmware_cps && self.powered
+    }
+
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if self.out.is_empty() && self.io_dead() {
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
@@ -766,7 +780,7 @@ impl Sim {
             _ => {} // sections the sim does not model: the name line only
         }
         let mut b = vec![0];
-        b.extend_from_slice(&self.now_ms.to_le_bytes());
+        b.extend_from_slice(&self.now_ms().to_le_bytes());
         b.push(if section + 1 < COUNT {
             section + 1
         } else {
@@ -783,7 +797,16 @@ impl Transport for SimRadio {
     }
 
     fn read(&mut self, buf: &mut [u8], timeout: Duration) -> io::Result<usize> {
-        lock(&self.sim).read(buf, timeout)
+        // Nothing to read: the host waits, and that quiet passes on the radio too (toward the 3 ms gap, the 50 ms
+        // stall and the 10 s session). Really slept, at most 5 ms a call, and counted as exactly the time slept, so
+        // a caller looping against a real deadline never runs the radio's clock ahead of real time.
+        if !timeout.is_zero() && lock(&self.sim).read_waits() {
+            let t0 = Instant::now();
+            std::thread::sleep(timeout.min(READ_WAIT_MAX));
+            let us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+            lock(&self.sim).pass(us);
+        }
+        lock(&self.sim).read(buf)
     }
 }
 
@@ -882,18 +905,13 @@ impl SimHandle {
 
     /// The virtual clock (`hal_millis`).
     pub fn now_ms(&self) -> u32 {
-        self.sim().now_ms
+        self.sim().now_ms()
     }
 
     /// Let `ms` of virtual time pass, then tick the shim (`cps_feed(NULL, 0, now)`).
     pub fn advance(&self, ms: u32) {
-        let mut s = self.sim();
-        s.now_ms = s.now_ms.wrapping_add(ms);
-        s.reply.clear();
-        s.cps_feed(&[]);
         // what a tick answers (a request taken at the gap or the stall, an overflow's '-') goes out as it is
-        let reply = std::mem::take(&mut s.reply);
-        s.out.extend(reply);
+        self.sim().pass(u64::from(ms) * 1000);
     }
 
     /// Bytes arriving from the line, as a `write_all` would deliver them.

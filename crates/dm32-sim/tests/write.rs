@@ -121,9 +121,8 @@ fn hotspot_run_written_through_the_guard() {
     for (a, len) in [(0u32, 0x8000u16), (0x8000, 0x8000)] {
         let got = ask(&mut g, &read_request(2, a, len));
         let mut w = want[a as usize..a as usize + len as usize].to_vec();
-        // the live VFO is overlaid on reads (cps_openfw.c read_flash), so the expected bytes carry it too
-        let live = h.live_vfo().unwrap();
-        if a == 0 {
+        // a live VFO is overlaid on reads (cps_openfw.c read_flash); the default settings hold none
+        if let (0, Some(live)) = (a, h.live_vfo()) {
             w[0x7590..0x7590 + 56].copy_from_slice(&live);
         }
         assert_eq!(&got[3..], &w[..], "R 2 0x{a:X}");
@@ -627,23 +626,48 @@ fn rich_vfo_reencoded() -> Vec<u8> {
     r
 }
 
+/// The realistic case Task 7's overlay rule exists for: the radio's VFO is set (on the keypad) and differs from the
+/// stored record. A write-back of sector 0x7000 carrying the stored bytes (a plan touching any other byte of the
+/// sector, with *have* read without the overlay) fires the side effect: the VFO becomes the stored record.
 #[test]
 fn committing_sector_7000_gives_the_vfo_the_stored_record() {
-    let (mut r, h) = fw();
+    let mut r = SimRadio::new(SimConfig::firmware_dm32().with_vfo(VfoSettings::example()));
+    let h = r.handle();
     let stored = vfo_record(0x1452_0000);
     h.poke(0x70_7590, &stored);
     let live = h.live_vfo().unwrap();
-    assert_ne!(live, stored);
+    assert_eq!(&live[..5], b"VFO A");
+    assert_eq!(
+        &live[0x10..0x14],
+        &0x1455_0000u32.to_le_bytes(),
+        "145.500 MHz"
+    );
     // R shows the live VFO, not the stored bytes
     assert_eq!(&ask(&mut r, &read_request(2, 0x7590, 56))[3..], &live[..]);
-    // X 1 / X 3 of the sector, untouched: the stored record differs from the live one and decodes
+    // X 1 / X 3 of the sector, the stored bytes written back: they differ from the live record and decode
     assert_eq!(write_sector(&mut r, 0x7000, &[]), [0x58, 0x03]);
     assert_eq!(h.vfo_settings_writes(), 1);
     let after = h.live_vfo().unwrap();
     assert_ne!(after, live);
     assert_eq!(&after[..5], b"VFO A", "re-encoded from the settings");
-    assert_eq!(&after[0x10..0x18], &stored[0x10..0x18]);
+    assert_eq!(
+        &after[0x10..0x18],
+        &stored[0x10..0x18],
+        "the VFO took the stored 145.200 MHz"
+    );
     assert_eq!(&ask(&mut r, &read_request(2, 0x7590, 56))[3..], &after[..]);
+}
+
+/// The same sector written back with the overlaid bytes R gave (Task 7's rule): unchanged, the VFO stays.
+#[test]
+fn writing_back_the_overlaid_vfo_leaves_it() {
+    let mut r = SimRadio::new(SimConfig::firmware_dm32().with_vfo(VfoSettings::example()));
+    let h = r.handle();
+    h.poke(0x70_7590, &vfo_record(0x1452_0000));
+    let shown = ask(&mut r, &read_request(2, 0x7590, 56))[3..].to_vec();
+    assert_eq!(write_sector(&mut r, 0x7590, &shown), [0x58, 0x03]);
+    assert_eq!(h.vfo_settings_writes(), 0);
+    assert_eq!(h.live_vfo().unwrap(), shown);
 }
 
 #[test]
@@ -669,8 +693,7 @@ fn vfo_read_back_is_the_reencoded_record() {
 #[test]
 fn vfo_from_settings_config() {
     let mut c = SimConfig::firmware_dm32();
-    c.vfo_overlay = None;
-    c.vfo_settings = Some(VfoSettings {
+    c.vfo_settings = VfoSettings {
         rx_hz: 446_006_250,
         tx_hz: 0,
         mode: 0,
@@ -680,7 +703,7 @@ fn vfo_from_settings_config() {
         power: 0xFF,
         color_code: 1,
         timeslot: 1,
-    });
+    };
     let mut r = SimRadio::new(c);
     let back = ask(&mut r, &read_request(2, 0x7590, 56));
     let rec = &back[3..];
@@ -914,23 +937,75 @@ fn compare_failure_refuses_then_replay_makes_it_new() {
     assert_eq!(h.flash()[0x71_9000 + 16], 0);
 }
 
-/// An empty read lets its timeout pass on the radio too: a retry path quiet for more than 10 s has lost the sector.
+/// Quiet counts toward the session: here through `advance` (11 s would be 11 s of real reads).
 #[test]
-fn quiet_reads_count_toward_the_session() {
+fn quiet_counts_toward_the_session() {
+    let (mut r, h) = fw();
+    assert_eq!(ask(&mut r, &x1(0x3000)), [0x58, 0x01]);
+    h.advance(9_000);
+    assert_eq!(h.pending(), Some(0x70_3000));
+    h.advance(2_000);
+    assert_eq!(h.pending(), None, "11 s of quiet ended the session");
+    assert_eq!(ask(&mut r, &x_commit()), [0x2D]);
+}
+
+/// An empty read really waits (at most 5 ms a call) and the radio's clock moves by exactly that: never a jump.
+#[test]
+fn reads_advance_the_clock_by_real_time_only() {
     let (mut r, h) = fw();
     let mut buf = [0u8; 8];
     assert_eq!(ask(&mut r, &x1(0x3000)), [0x58, 0x01]);
-    assert_eq!(r.read(&mut buf, Duration::from_secs(9)).unwrap(), 0);
+    let t0 = (h.now_ms(), std::time::Instant::now());
+    assert_eq!(r.read(&mut buf, Duration::from_secs(10)).unwrap(), 0);
+    let virt = h.now_ms() - t0.0;
+    assert!(
+        virt <= t0.1.elapsed().as_millis() as u32 + 1,
+        "virtual {virt} ms ran ahead of real time"
+    );
+    assert!(virt < 100);
     assert_eq!(h.pending(), Some(0x70_3000));
-    assert_eq!(r.read(&mut buf, Duration::from_secs(2)).unwrap(), 0);
-    assert_eq!(h.pending(), None, "11 s of quiet ended the session");
-    assert_eq!(ask(&mut r, &x_commit()), [0x2D]);
-    // and a short request is taken at the stall while the host waits in read
-    let (mut r, _) = fw_manual();
+    // a short request is taken at the 50 ms stall while the host waits in read, after >= 50 ms of real waiting
+    let (mut r, h) = fw_manual();
     r.write_all(&[0x52, 0x01]).unwrap();
-    assert_eq!(r.read(&mut buf, Duration::from_millis(49)).unwrap(), 0);
-    assert_eq!(r.read(&mut buf, Duration::from_millis(1)).unwrap(), 1);
+    let t0 = (h.now_ms(), std::time::Instant::now());
+    let mut n = 0;
+    while n == 0 {
+        n = r.read(&mut buf, Duration::from_millis(100)).unwrap();
+    }
     assert_eq!(buf[0], 0x2D);
+    assert!(t0.1.elapsed() >= Duration::from_millis(50));
+    let virt = h.now_ms() - t0.0;
+    assert!((50..500).contains(&virt), "{virt}");
+}
+
+/// The reviewer's P5/P6: a lost X 2 reply through the real guard with its default timeouts (3 s). On the radio
+/// 3 s is inside the 10 s session, so the sector is still pending, and the guard's re-prepare is refused
+/// (cps_openfw.c :413-417), which also drops it.
+#[test]
+fn lost_merge_reply_keeps_the_sector_pending_and_reprepare_is_refused() {
+    let mut c = SimConfig::firmware_dm32();
+    c.faults.lose_reply_on_x = Some(2);
+    let r = SimRadio::new(c);
+    let h = r.handle();
+    let mut g = guard(r, &[(0x37A1, 6)]);
+    g.prepare(0x3000).unwrap();
+    let e = g.merge(0x37A1, &HOTSPOT).unwrap_err();
+    assert!(matches!(e, GuardError::NoAnswer { .. }), "{e}");
+    assert!(h.now_ms() < 10_000, "virtual time {} ms", h.now_ms());
+    assert_eq!(h.pending(), Some(0x70_3000), "still pending on the radio");
+    let e = g.prepare(0x3000).unwrap_err();
+    assert!(
+        matches!(
+            e,
+            GuardError::Proto {
+                source: ProtoError::Refused { .. },
+                ..
+            }
+        ),
+        "{e}"
+    );
+    assert_eq!(h.pending(), None);
+    assert_eq!(h.commits(), 0);
 }
 
 #[test]

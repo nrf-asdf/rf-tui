@@ -311,7 +311,40 @@ pub fn encode(ch: &Channel, r: &mut [u8]) {
     r[CH_DMR_ID..CH_DMR_ID + 3].copy_from_slice(&[0x00, 0x16, 0x00]);
 }
 
+/// `vfo_record` over `stored` (the 56 bytes at the VFO A address): `None` without a VFO.
+pub fn record(settings: &VfoSettings, stored: &[u8]) -> Option<Vec<u8>> {
+    let ch = settings.channel()?;
+    let mut rec = stored[..CHANNEL_SIZE].to_vec();
+    encode(&ch, &mut rec);
+    Some(rec)
+}
+
+impl Default for VfoSettings {
+    /// A fresh radio's settings: no VFO frequency, so `vfo_from_settings` fails and nothing is overlaid.
+    fn default() -> Self {
+        Self {
+            rx_hz: 0,
+            tx_hz: 0,
+            mode: MODE_FM,
+            bw_25k: false,
+            rx_tone: Tone::default(),
+            tx_tone: Tone::default(),
+            power: UNSET8,
+            color_code: 0,
+            timeslot: 1,
+        }
+    }
+}
+
 impl VfoSettings {
+    /// A set VFO for tests: 145.500 MHz FM, 12.5 kHz, no tones, default power.
+    pub fn example() -> Self {
+        Self {
+            rx_hz: 145_500_000,
+            ..Self::default()
+        }
+    }
+
     /// `vfo_from_settings` (cps_openfw.c :110-129). `None` when the VFO frequency is 0.
     pub fn channel(&self) -> Option<Channel> {
         if self.rx_hz == 0 {

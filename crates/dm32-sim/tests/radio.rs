@@ -3,7 +3,7 @@ use std::time::Duration;
 use dm32_proto::cps::{R9_REQUEST, read_request};
 use dm32_proto::debuglink::{CMD_VERSION, Decoder, encode};
 use dm32_proto::transport::Transport;
-use dm32_sim::{SimConfig, SimRadio, synthetic_image};
+use dm32_sim::{SimConfig, SimRadio, VfoSettings, synthetic_image};
 
 const T: Duration = Duration::from_millis(10);
 
@@ -78,12 +78,24 @@ fn r2_adds_offset() {
 
 #[test]
 fn vfo_overlay() {
-    let c = SimConfig::firmware_dm32();
-    let ov = c.vfo_overlay.clone().unwrap();
+    // a VFO set in the settings: R shows its "VFO A" record over the stored bytes (was: a fixed random record)
+    let c = SimConfig::firmware_dm32().with_vfo(VfoSettings::example());
+    let ov = c.vfo_record().unwrap();
     assert_eq!(ov.len(), 56);
+    assert_eq!(&ov[..5], b"VFO A");
     let r = ask(&mut SimRadio::new(c), &read_request(2, 0x7590 - 4, 64));
     assert_eq!(&r[3 + 4..3 + 4 + 56], &ov[..]);
     assert_ne!(&r[3..3 + 4], &ov[..4]);
+}
+
+#[test]
+fn no_vfo_no_overlay() {
+    // a fresh radio's settings hold no VFO: vfo_record() fails, R shows the stored bytes (cps_openfw.c :110-115)
+    let c = SimConfig::firmware_dm32();
+    assert_eq!(c.vfo_record(), None);
+    let stored = c.spi[0x707590..0x7075C8].to_vec();
+    let r = ask(&mut SimRadio::new(c), &read_request(2, 0x7590, 56));
+    assert_eq!(&r[3..], &stored[..]);
 }
 
 #[test]

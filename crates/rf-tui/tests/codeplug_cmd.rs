@@ -9,7 +9,7 @@ use dm32_codeplug::kv::AreaState;
 use dm32_codeplug::model::decode;
 use dm32_proto::cps::CpsTiming;
 use dm32_proto::transport::Transport;
-use dm32_sim::{SimConfig, SimRadio};
+use dm32_sim::{SimConfig, SimRadio, VfoSettings};
 use rf_tui::codeplug_cmd::{
     Source, What, abandon_message, classify_file, run_export_csv_with, run_read_with,
     run_show_with, run_validate_with,
@@ -87,8 +87,11 @@ fn show(src: Source, what: What, json: bool) -> (i32, String, String) {
 #[test]
 fn read_from_sim_equals_corpus() {
     let f = scratch("read").join("cp.bin");
-    let cfg = SimConfig::firmware_dm32().with_codeplug(CORPUS);
-    let ov = cfg.vfo_overlay.clone().unwrap();
+    // a radio with its VFO set: the read carries the live "VFO A" record at 0x7590, not the stored bytes
+    let cfg = SimConfig::firmware_dm32()
+        .with_codeplug(CORPUS)
+        .with_vfo(VfoSettings::example());
+    let ov = cfg.vfo_record().unwrap();
     let mut want = vec![0xFF; CODEPLUG_SPAN];
     for (a, b) in EDITOR_REGIONS {
         want[a..b].copy_from_slice(&CORPUS[a..b]);
