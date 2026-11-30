@@ -2,7 +2,7 @@
 
 A Rust terminal UI for programming and flashing the Baofeng DM-32UV radio.
 
-Status: stage 1 in progress. Upstream revisions are pinned in `UPSTREAM.lock`.
+Upstream revisions are pinned in `UPSTREAM.lock`.
 
     cargo run -p rf-tui -- --version
 
@@ -21,24 +21,24 @@ TUI, `q` or Ctrl-C quits, `Esc` goes back, `r` refreshes the port list.
 All commands are read-only: the guard in `dm32-proto` refuses to send anything but
 identification and read requests, so these commands cannot change the radio.
 
-### Exit codes (`identify`)
+### Exit codes (`identify`, `info`, `dump`)
 
 | code | meaning |
 |------|---------|
-| 0 | identified |
-| 2 | the radio gave no answer |
-| 3 | the port could not be opened, or an I/O error occurred |
+| 0 | ok |
+| 2 | the radio gave no answer (also clap usage errors, such as bad flags) |
+| 3 | the port could not be opened, or an I/O, debug-link or dump error occurred |
 
-clap usage errors (bad flags) also exit 2; 2 was kept for "no answer" per the plan.
+`dump` only ever exits 0 or 3.
 
 ### `info`
 
-Identifies the radio first. Stock firmware is reported and exits 0. Open firmware prints
+Identifies the radio first. Stock firmware is reported and exits 0 (`--json` prints
+`{"firmware":"stock","model":"DP570UV"}`). Open firmware prints
 the board and git hash, `uid: XXXXXXXX-XXXXXXXX-XXXXXXXX`, `storage: ours|foreign|none`
 with the settings, journal and calibration spans (for example `settings 0x711000+0x8000`),
 and `flash id: 0x4018`. `--json` gives the same fields as one object with `0x...` hex
-strings. Exit codes: 0 ok, 2 no answer, 3 the port could not be opened or the debug link
-failed (the error is printed).
+strings. A radio that answered only through the CPS shim has no debug link: exit 3.
 
 ### `dump`
 
@@ -46,12 +46,25 @@ Reads a range of the 16 MiB SPI flash to a file, 4096 bytes per request, with pr
 stderr. `--range` is `eeprom` (default, `0x700000:0x10000`), `openfw` (`0x700000:0x800000`),
 `all` (`0:0x1000000`) or `ADDR:LEN` in area-1 physical addresses (decimal or `0x` hex).
 
-`dump` never overwrites. It refuses if `FILE` or `FILE.partial` exists. Data is written to
-`FILE.partial` (created exclusively); only after the last byte is it fsynced and renamed to
-`FILE`, and `wrote FILE (N bytes) sha256 <hex>` is printed. On any failure (the radio
-refuses a read, no reply, the cable is unplugged) the error names the address, the
-`.partial` file is kept with the bytes read so far, `FILE` is not created, and the exit
-code is 3. Delete the `.partial` before retrying. Exit codes: 0 success, 3 failure.
+- **Never overwrites.** It refuses at the start if `FILE` or `FILE.partial` exists. Data goes
+  to `FILE.partial` (created exclusively, mode 0600 on Unix, so a dump is not world-readable),
+  and `wrote FILE (N bytes) sha256 <hex>` is printed once it is committed to `FILE`.
+- **Errors name the address.** Any failure (a refusal, no reply, an I/O error on the cable or
+  on the file) prints `dump failed at 0xADDR: ...; N bytes kept in FILE.partial`. The
+  `.partial` file is kept, `FILE` is not created, exit code 3. Delete the `.partial` before
+  retrying.
+- **No-replace commit.** After the last byte the data is fsynced and moved to `FILE` without
+  replacing anything that appeared there during the dump. In order: `link()` plus removing
+  the `.partial` (atomic), then an atomic no-replace rename (`renamex_np` with `RENAME_EXCL`
+  on macOS, `renameat2` with `RENAME_NOREPLACE` on Linux, `MoveFileExW` without the replace
+  flag on Windows), and finally, where the filesystem supports neither, a check that `FILE`
+  does not exist (a dangling symlink counts) immediately followed by a plain `rename`.
+  That last step is not atomic: the race window is microseconds instead of the whole dump.
+  SMB shares such as the UniFi UNAS return ENOTSUP for both `link()` and `RENAME_EXCL`, so
+  dumps written straight to a NAS use the last step.
+- If `FILE` exists at commit time, it is left untouched, `.partial` is kept with the full
+  dump, and the exit code is 3. If the move fails for any other reason you get
+  `dump complete but could not commit atomically; rename FILE.partial to FILE yourself`, exit 3.
 
 ### Read-only vs read & write
 
