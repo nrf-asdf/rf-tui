@@ -3,6 +3,9 @@ use dm32_codeplug::csv::{PARAM_COLUMNS, export_all};
 use dm32_codeplug::image::Image;
 use dm32_codeplug::model::{Codeplug, decode};
 
+mod common;
+use common::{rows, tagged_row_diffs};
+
 const CORPUS: &[u8] = include_bytes!("../../../conformance/codeplug/corpus.bin");
 const CONTACTS: &[u8] = include_bytes!("../../../conformance/codeplug/csv/contacts.csv");
 const RX_LISTS: &[u8] = include_bytes!("../../../conformance/codeplug/csv/rx-group-lists.csv");
@@ -19,32 +22,6 @@ fn get(cp: &Codeplug, name: &str) -> Vec<u8> {
         .find(|f| f.name == name)
         .unwrap()
         .bytes
-}
-
-/// Rows of a golden: CRLF-separated, every row's cells split on `,` outside quotes.
-fn rows(bytes: &[u8]) -> Vec<Vec<String>> {
-    let text = std::str::from_utf8(bytes).unwrap();
-    let text = text.strip_prefix('\u{FEFF}').unwrap();
-    let (mut out, mut row, mut cell, mut q) = (vec![], vec![], String::new(), false);
-    let mut it = text.chars().peekable();
-    while let Some(c) = it.next() {
-        match (c, q) {
-            ('"', true) if it.peek() == Some(&'"') => {
-                cell.push('"');
-                it.next();
-            }
-            ('"', _) => q = !q,
-            (',', false) => row.push(std::mem::take(&mut cell)),
-            ('\r', false) => {
-                assert_eq!(it.next(), Some('\n'));
-                row.push(std::mem::take(&mut cell));
-                out.push(std::mem::take(&mut row));
-            }
-            (c, _) => cell.push(c),
-        }
-    }
-    assert!(cell.is_empty() && row.is_empty(), "file ends with CRLF");
-    out
 }
 
 #[test]
@@ -103,10 +80,15 @@ fn csv_channels_tagged_rows_owned_columns() {
         for (i, h) in head.iter().enumerate() {
             if PARAM_COLUMNS.contains(&h.as_str()) {
                 assert_eq!(g[i], "", "{h} blank on tagged channel {}", e.channel.number);
-            } else {
-                assert_eq!(g[i], w[i], "{h} on channel {}", e.channel.number);
             }
         }
+        let bad = tagged_row_diffs(head, g, w);
+        assert!(
+            bad.is_empty(),
+            "{:?} on channel {}",
+            bad.iter().map(|&i| &head[i]).collect::<Vec<_>>(),
+            e.channel.number
+        );
     }
     assert!(tagged > 0, "corpus has tagged channels");
     for h in PARAM_COLUMNS {

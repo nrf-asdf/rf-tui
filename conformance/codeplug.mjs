@@ -33,6 +33,51 @@ function tone(t) {
 	return { ctcss: Math.round(parseFloat(t) * 10) };
 }
 
+// The `normalize` writeCorpus uses, built from the web app's own modules; decode-local.mjs applies the same one.
+export async function loadNormalize(load) {
+	const { refNumber } = await load("codeplug/model.js");
+	const { CONTACTS, CONTACT_SIZE } = await load("codeplug/records.js");
+	// The model as the Rust crate's serde output spells it. kv, base and the raw tag are not part of it.
+	return function normalize(mm, bytes) {
+		const num = (x) => refNumber(x);
+		const channel = (c) => {
+			const dmr = c.mode === "dmr";
+			const pr = dmr ? c.dmrPrivacy ?? (c.dmrAesKid ? 1 : 0) : 0;
+			return {
+				number: c.number, name: c.name, rx_hz: c.rxHz, tx_hz: c.txHz, dmr, power: c.power, tot_15s: c.tot / 15,
+				rx_tone: tone(c.rxTone), tx_tone: tone(c.txTone), color_code: c.colorCode, ts2: c.timeslot === 2,
+				rx_list: num(c.rxList), tx_contact: num(c.contact), aprs: num(c.aprs), squelch: c.squelch,
+				flags: {
+					no_beep: c.noBeep, no_eco: c.noEco, use_location: c.useLocation, dmo: c.dmo, sfr: c.sfr, roam: c.roam,
+					vox: c.vox, zone_skip: c.zoneSkip, all_skip: c.allSkip, rx_only: c.rxOnly, wide_25k: c.bw === 25,
+					tone_burst: c.toneBurst, accept_bad_crc: c.acceptBadCrc, talker_alias_ts1: c.aliasTs1,
+					talker_alias_ts2: c.aliasTs2, sfr_a: c.sfrA, sfr_b: c.sfrB,
+				},
+				lat: c.lat, lon: c.lon, dmr_id_override: c.dmrId || null,
+				privacy: pr ? { kind: PRIV_NAMES[pr], key: c.dmrPrivacyKey ?? c.dmrAesKid ?? 0 } : null,
+				kind: c.kind ? KIND_NAMES[c.kind] ?? { unknown: c.kind } : null,
+			};
+		};
+		const g = mm.general;
+		return {
+			general: {
+				callsign: g.radioName, dmr_id: g.dmrId || null, group_hang: g.groupHang, private_hang: g.privateHang,
+				boot_line1: g.bootLine1, boot_line2: g.bootLine2,
+			},
+			channels: mm.channels.map(channel),
+			zones: mm.zones.map((z) => ({ slot: z.slot, name: z.name, channels: z.channels.map(num) })),
+			contacts: mm.contacts.map((c) => {
+				const o = CONTACTS + (c.number - 1) * CONTACT_SIZE;
+				return {
+					number: c.number, name: c.name, id: c.id, call: c.type, ts: c.timeslot || null,
+					raw_ring: [bytes[o + 0x15], bytes[o + 0x16]],
+				};
+			}),
+			rx_lists: mm.rxLists.map((l) => ({ number: l.number, name: l.name, members: l.contacts.map(num) })),
+		};
+	};
+}
+
 export async function writeCorpus(load, outDir, commit) {
 	const { CodeplugImage, CODEPLUG_SPAN } = await load("codeplug/image.js");
 	const { decode, encode, newChannel, newContact, remove, refNumber } = await load("codeplug/model.js");
@@ -40,6 +85,7 @@ export async function writeCorpus(load, outDir, commit) {
 	const { exportAll } = await load("codeplug/csv.js");
 	const { putName } = await load("codeplug/fields.js");
 	const { channelAddr, CONTACTS, CONTACT_SIZE } = await load("codeplug/records.js");
+	const normalize = await loadNormalize(load);
 	const { decodeArea, dedupe, putArea } = await load("codeplug/kv.js");
 
 	// ---- build the model ----
@@ -188,44 +234,5 @@ export async function writeCorpus(load, outDir, commit) {
 	writeFileSync(join(outDir, "edits.json"), JSON.stringify(edits, null, 1) + "\n");
 	for (const f of csv) writeFileSync(join(outDir, "csv", f.name), f.data);
 
-	// The model as the Rust crate's serde output spells it. kv, base and the raw tag are not part of it.
-	function normalize(mm, bytes) {
-		const num = (x) => refNumber(x);
-		const channel = (c) => {
-			const dmr = c.mode === "dmr";
-			const pr = dmr ? c.dmrPrivacy ?? (c.dmrAesKid ? 1 : 0) : 0;
-			return {
-				number: c.number, name: c.name, rx_hz: c.rxHz, tx_hz: c.txHz, dmr, power: c.power, tot_15s: c.tot / 15,
-				rx_tone: tone(c.rxTone), tx_tone: tone(c.txTone), color_code: c.colorCode, ts2: c.timeslot === 2,
-				rx_list: num(c.rxList), tx_contact: num(c.contact), aprs: num(c.aprs), squelch: c.squelch,
-				flags: {
-					no_beep: c.noBeep, no_eco: c.noEco, use_location: c.useLocation, dmo: c.dmo, sfr: c.sfr, roam: c.roam,
-					vox: c.vox, zone_skip: c.zoneSkip, all_skip: c.allSkip, rx_only: c.rxOnly, wide_25k: c.bw === 25,
-					tone_burst: c.toneBurst, accept_bad_crc: c.acceptBadCrc, talker_alias_ts1: c.aliasTs1,
-					talker_alias_ts2: c.aliasTs2, sfr_a: c.sfrA, sfr_b: c.sfrB,
-				},
-				lat: c.lat, lon: c.lon, dmr_id_override: c.dmrId || null,
-				privacy: pr ? { kind: PRIV_NAMES[pr], key: c.dmrPrivacyKey ?? c.dmrAesKid ?? 0 } : null,
-				kind: c.kind ? KIND_NAMES[c.kind] ?? { unknown: c.kind } : null,
-			};
-		};
-		const g = mm.general;
-		return {
-			general: {
-				callsign: g.radioName, dmr_id: g.dmrId || null, group_hang: g.groupHang, private_hang: g.privateHang,
-				boot_line1: g.bootLine1, boot_line2: g.bootLine2,
-			},
-			channels: mm.channels.map(channel),
-			zones: mm.zones.map((z) => ({ slot: z.slot, name: z.name, channels: z.channels.map(num) })),
-			contacts: mm.contacts.map((c) => {
-				const o = CONTACTS + (c.number - 1) * CONTACT_SIZE;
-				return {
-					number: c.number, name: c.name, id: c.id, call: c.type, ts: c.timeslot || null,
-					raw_ring: [bytes[o + 0x15], bytes[o + 0x16]],
-				};
-			}),
-			rx_lists: mm.rxLists.map((l) => ({ number: l.number, name: l.name, members: l.contacts.map(num) })),
-		};
-	}
 	return { corpus, json, edits };
 }

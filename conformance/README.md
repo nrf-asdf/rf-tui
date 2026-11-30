@@ -22,3 +22,10 @@ which must be at the commit in `UPSTREAM.lock`.
 serde shape, plus the image's sha256), `edits.json` (scripted edits with the byte patch the web app's `encode`
 gives) and `csv/` (`exportAll`, BOM and CRLF, for stage 3a's CSV tests). `crates/dm32-codeplug/tests/conformance.rs`
 holds the crate to all of it. `regen.sh --check` covers the trace and the corpus.
+
+## Local decode (real radio)
+
+`codeplug/decode-local.sh IMAGE OUTDIR` runs the web app's `decode` and `exportAll` on any local image (same pinned
+checkout and `?v=` stripping as `regen.sh`, shared in `lib.sh`) and writes `decoded.json` and the four CSVs to an
+empty `OUTDIR` outside the repo. `crates/dm32-codeplug/tests/real_codeplug.rs` then holds the Rust crate to them
+when `DM32_CODEPLUG_FILE` and `DM32_CODEPLUG_JS_DIR` are set. Failures name paths and offsets, never values.

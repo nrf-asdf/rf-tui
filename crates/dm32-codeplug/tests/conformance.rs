@@ -8,6 +8,9 @@ use dm32_codeplug::model::ChannelEntry;
 use dm32_codeplug::model::{Codeplug, decode, encode};
 use dm32_codeplug::records::{CallType, Channel, ChannelFlags};
 use serde_json::Value;
+
+mod common;
+use common::canon;
 use sha2::{Digest, Sha256};
 
 const CORPUS: &[u8] = include_bytes!("../../../conformance/codeplug/corpus.bin");
@@ -21,19 +24,6 @@ fn hex(b: &[u8]) -> String {
 fn corpus() -> Image {
     assert_eq!(CORPUS.len(), 0x120000);
     Image::from_bytes(CORPUS)
-}
-
-/// serde_json tells 0 from 0.0; JS does not. Integral floats become integers on both sides.
-fn canon(v: Value) -> Value {
-    match v {
-        Value::Number(n) => match n.as_f64() {
-            Some(f) if n.is_f64() && f.fract() == 0.0 && f.abs() < 1e15 => Value::from(f as i64),
-            _ => Value::Number(n),
-        },
-        Value::Array(a) => Value::Array(a.into_iter().map(canon).collect()),
-        Value::Object(o) => Value::Object(o.into_iter().map(|(k, v)| (k, canon(v))).collect()),
-        v => v,
-    }
 }
 
 #[test]
