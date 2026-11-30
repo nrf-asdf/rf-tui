@@ -1,10 +1,12 @@
 //! The integrity pass of [`crate::validate::encode_checked`]: Rust-only safety refusals.
 //!
-//! The model's number and table fields are public, so a direct write (`channel.number = 1000`, `Vec::remove` of a
-//! record something refers to) can leave a state the safe API (`renumber`, `remove_*`, `set_*`) never makes: a
-//! reference that names no record, or two records with one number. The web app cannot produce such a state, so
-//! `validate()` (which keeps exact parity with it) has no code for it, and the stage 4 write path must not write it.
-//! This pass refuses it. It is silent on every model the web app could have produced: references that are numbers as
+//! A **backstop**. Since stage 4 the model's tables, numbers and references are sealed (see
+//! [`crate::model::Codeplug`]): only a direct write (`channel.number = 1000`, `Vec::remove` of a record something
+//! refers to) could leave a state the safe API never makes, a reference that names no record, two records with one
+//! number, a key slot past the family or shared, and outside this crate such a write no longer compiles (the
+//! tests-only `raw` module, feature `test-util`, is the one way to make one). The web app cannot produce such a
+//! state either, so `validate()` (which keeps exact parity with it) has no code for it, and the write path must not
+//! write it. This pass refuses it, in case an in-crate path ever does. It is silent on every model the web app could have produced: references that are numbers as
 //! read (marked dangling) are left alone, and a record with no number yet (0, or a provisional number from
 //! `unnumber`) is numbered by the encode that follows.
 use std::collections::HashSet;

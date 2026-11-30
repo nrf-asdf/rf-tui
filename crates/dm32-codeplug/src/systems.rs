@@ -94,16 +94,18 @@ impl Entry {
 /// `raw_block` when nothing is stored at its key).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct System {
-    /// 1..=255 (key 0x0100 + number - 1); 0 takes the lowest free number on encode.
-    /// Write through the safe API (`renumber`, `remove_*`, `set_*`): a direct write is refused by `encode_checked`'s
-    /// integrity pass ([`crate::integrity`]); only `encode_checked` runs it, `encode` and `encode_in_place` do not.
-    pub number: u8,
+    /// 1..=255 (key 0x0100 + number - 1); 0 takes the lowest free number on encode. Sealed: read it with
+    /// [`System::number`]; it changes only through the model's safe API (`add_system`, `renumber`,
+    /// `assign_numbers`, `remove_system`).
+    pub(crate) number: u8,
     pub type_id: u8,
     /// The header's flag byte as read: bit 0 needs-key, bit 1 transmit, the rest kept.
     pub flags: u8,
     pub sharing: u8,
     pub own_id: u32,
-    pub fallback: Option<FallbackRef>,
+    /// Sealed (a reference to a channel): read it with [`System::fallback`], set it with
+    /// `Codeplug::set_system_fallback`, which checks the channel is there.
+    pub(crate) fallback: Option<FallbackRef>,
     pub name: String,
     pub fields: Option<SysFields>,
     pub entries: Vec<Entry>,
@@ -135,6 +137,16 @@ impl System {
             raw_block: Vec::new(),
             secret: SecretSlot::None,
         })
+    }
+
+    /// The system's number (0: none yet).
+    pub fn number(&self) -> u8 {
+        self.number
+    }
+
+    /// JS `s.fallback`.
+    pub fn fallback(&self) -> Option<FallbackRef> {
+        self.fallback
     }
 
     /// Whether the system has a secret (a decoded key, or a secret record kept raw).

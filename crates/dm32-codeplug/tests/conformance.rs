@@ -1,12 +1,10 @@
 //! The codeplug corpus the web app's own model built (conformance/codeplug, see conformance/regen.sh):
 //! `dm32-codeplug` must decode it to the same JSON, encode it back to the same bytes, and turn each
 //! scripted edit into the same byte patch. Never edit a golden; if Rust disagrees, fix Rust.
-use dm32_codeplug::fields::Tone;
 use dm32_codeplug::image::Image;
 use dm32_codeplug::kv::get_value;
-use dm32_codeplug::model::ChannelEntry;
-use dm32_codeplug::model::{Codeplug, decode, encode};
-use dm32_codeplug::records::{CallType, Channel, ChannelFlags};
+use dm32_codeplug::model::{Codeplug, Table, decode, encode};
+use dm32_codeplug::records::{CallType, Channel};
 use serde_json::Value;
 
 mod common;
@@ -55,87 +53,37 @@ fn roundtrip_byte_identical() {
     assert!(out == img, "encode(decode(corpus)) differs from corpus");
 }
 
-fn chan(cp: &mut Codeplug, n: u16) -> &mut ChannelEntry {
-    cp.channels
-        .iter_mut()
-        .find(|e| e.channel.number == n)
-        .unwrap()
-}
-
-/// model.js `newChannel` defaults.
-fn new_channel(number: u16, name: &str, rx_hz: u32, tx_hz: u32) -> ChannelEntry {
-    ChannelEntry::plain(Channel {
-        number,
-        name: name.to_string(),
-        rx_hz,
-        tx_hz,
-        dmr: false,
-        power: 0,
-        tot_15s: 0,
-        tot_s: None,
-        dangling: Default::default(),
-        rx_tone: Tone::None,
-        tx_tone: Tone::None,
-        color_code: 1,
-        ts2: false,
-        rx_list: 0,
-        tx_contact: 0,
-        aprs: 0,
-        squelch: 0,
-        flags: ChannelFlags {
-            no_beep: false,
-            no_eco: false,
-            use_location: false,
-            dmo: false,
-            sfr: false,
-            roam: false,
-            vox: false,
-            zone_skip: false,
-            all_skip: false,
-            rx_only: false,
-            wide_25k: false,
-            tone_burst: false,
-            accept_bad_crc: false,
-            talker_alias_ts1: 0,
-            talker_alias_ts2: 0,
-            sfr_a: 0,
-            sfr_b: 0,
-        },
-        lat: 0.0,
-        lon: 0.0,
-        dmr_id_override: None,
-        privacy: None,
-    })
+/// model.js `newChannel` defaults, with a name and frequencies.
+fn new_channel(name: &str, rx_hz: u32, tx_hz: u32) -> Channel {
+    let mut c = Channel::new_js();
+    c.name = name.to_string();
+    c.rx_hz = rx_hz;
+    c.tx_hz = tx_hz;
+    c
 }
 
 fn apply(cp: &mut Codeplug, op: &Value) {
     let n = || op["number"].as_u64().unwrap() as u16;
     match op["type"].as_str().unwrap() {
-        "rename_channel" => chan(cp, n()).channel.name = op["name"].as_str().unwrap().to_string(),
-        "set_rx_hz" => chan(cp, n()).channel.rx_hz = op["hz"].as_u64().unwrap() as u32,
-        "toggle_ts" => {
-            let c = &mut chan(cp, n()).channel;
-            c.ts2 = !c.ts2;
+        "rename_channel" => cp
+            .edit_channel(n(), |c| c.name = op["name"].as_str().unwrap().to_string())
+            .unwrap(),
+        "set_rx_hz" => cp
+            .edit_channel(n(), |c| c.rx_hz = op["hz"].as_u64().unwrap() as u32)
+            .unwrap(),
+        "toggle_ts" => cp.edit_channel(n(), |c| c.ts2 = !c.ts2).unwrap(),
+        // model.js remove(m, "contacts", ..): references to it are dropped too
+        "delete_contact" => cp.remove_contact(n()).unwrap(),
+        "add_channel" => {
+            let at = cp
+                .add_channel(new_channel(
+                    op["name"].as_str().unwrap(),
+                    op["rx_hz"].as_u64().unwrap() as u32,
+                    op["tx_hz"].as_u64().unwrap() as u32,
+                ))
+                .unwrap();
+            cp.renumber(Table::Channels, at, n()).unwrap();
         }
-        "delete_contact" => {
-            // model.js remove(m, "contacts", ..): references to it are dropped too
-            let gone = n();
-            cp.contacts.retain(|c| c.number != gone);
-            for e in &mut cp.channels {
-                if e.channel.tx_contact == gone {
-                    e.channel.tx_contact = 0;
-                }
-            }
-            for l in &mut cp.rx_lists {
-                l.members.retain(|&m| m != gone);
-            }
-        }
-        "add_channel" => cp.channels.push(new_channel(
-            n(),
-            op["name"].as_str().unwrap(),
-            op["rx_hz"].as_u64().unwrap() as u32,
-            op["tx_hz"].as_u64().unwrap() as u32,
-        )),
         other => panic!("unknown edit op {other}"),
     }
 }
@@ -177,7 +125,7 @@ fn edits_match_js_patches() {
 #[test]
 fn corpus_covers_the_brief() {
     let cp = decode(&corpus());
-    let kinds: Vec<_> = cp.channels.iter().filter_map(|c| c.kind()).collect();
+    let kinds: Vec<_> = cp.channels().iter().filter_map(|c| c.kind()).collect();
     use dm32_codeplug::tags::Kind;
     assert_eq!(
         kinds,
@@ -191,7 +139,7 @@ fn corpus_covers_the_brief() {
         ],
         "NXDN, AM, two scramblers and two YSF live; the stale YSF shows as base"
     );
-    assert!(cp.channels.iter().any(|c| c.channel.number == 200));
-    assert!(cp.contacts.iter().any(|c| c.call == CallType::All));
-    assert!(cp.zones.iter().any(|z| z.channels.len() == 20));
+    assert!(cp.channels().iter().any(|c| c.channel.number() == 200));
+    assert!(cp.contacts().iter().any(|c| c.call == CallType::All));
+    assert!(cp.zones().iter().any(|z| z.channels().len() == 20));
 }

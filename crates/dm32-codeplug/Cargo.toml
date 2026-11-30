@@ -10,3 +10,9 @@ serde_json = "1"
 
 [dev-dependencies]
 sha2 = "0.10"
+# the crate's own tests (and only they) get `raw`, the unchecked access the conformance and integrity tests need
+dm32-codeplug = { path = ".", features = ["test-util"] }
+
+[features]
+# `dm32_codeplug::raw`: direct access to the sealed tables, for tests. Never enabled by a normal build.
+test-util = []

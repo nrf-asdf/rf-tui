@@ -104,9 +104,8 @@ fn leaks(hay: &[u8]) -> Vec<&'static str> {
 fn model() -> Codeplug {
     let mut cp = decode(&Image::from_bytes(CORPUS));
     // a key with no slot (it has not met the radio): its bytes are in the model too
-    cp.keyring
-        .keys
-        .push(Key::new(KeyAlg::Dmr, 20, 0, &"3CC3".repeat(16)));
+    cp.add_key(Key::new(KeyAlg::Dmr, 20, 0, &"3CC3".repeat(16)))
+        .unwrap();
     cp
 }
 
@@ -122,8 +121,8 @@ fn the_scan_finds_a_pattern_where_it_is() {
         }
     }
     let exposed: String = cp
-        .keyring
-        .keys
+        .keyring()
+        .keys()
         .iter()
         .map(|k| k.expose_hex().to_string())
         .collect();
@@ -144,18 +143,18 @@ fn the_scan_finds_a_pattern_where_it_is() {
     }
     // the Basic Privacy key is a byte: the model holds it
     let basic = cp
-        .channels
+        .channels()
         .iter()
         .find_map(|e| e.channel.privacy.filter(|p| p.kind == PrivacyKind::Basic))
         .expect("a Basic Privacy channel");
     assert!(basic.key == 0xA7);
     assert!(
-        cp.systems
+        cp.systems()
             .iter()
             .any(|s| matches!(s.secret(), SecretSlot::Decoded(_)))
     );
     assert!(
-        cp.systems
+        cp.systems()
             .iter()
             .any(|s| matches!(s.secret(), SecretSlot::Raw(_)))
     );
@@ -185,15 +184,15 @@ fn outputs(cp: &Codeplug) -> Vec<(String, Vec<u8>)> {
         ),
         (
             "json keyring".into(),
-            serde_json::to_string(&cp.keyring).unwrap().into_bytes(),
+            serde_json::to_string(&cp.keyring()).unwrap().into_bytes(),
         ),
         (
             "json systems".into(),
-            serde_json::to_string(&cp.systems).unwrap().into_bytes(),
+            serde_json::to_string(&cp.systems()).unwrap().into_bytes(),
         ),
         (
             "json channels".into(),
-            serde_json::to_string(&cp.channels).unwrap().into_bytes(),
+            serde_json::to_string(&cp.channels()).unwrap().into_bytes(),
         ),
         ("debug".into(), format!("{cp:?}").into_bytes()),
         ("debug pretty".into(), format!("{cp:#?}").into_bytes()),
@@ -212,19 +211,19 @@ fn outputs(cp: &Codeplug) -> Vec<(String, Vec<u8>)> {
         ),
         (
             "debug keyring".into(),
-            format!("{:?}", cp.keyring).into_bytes(),
+            format!("{:?}", cp.keyring()).into_bytes(),
         ),
         (
             "debug keyring pretty".into(),
-            format!("{:#?}", cp.keyring).into_bytes(),
+            format!("{:#?}", cp.keyring()).into_bytes(),
         ),
         (
             "debug systems".into(),
-            format!("{:#?}", cp.systems).into_bytes(),
+            format!("{:#?}", cp.systems()).into_bytes(),
         ),
         (
             "debug channels".into(),
-            format!("{:#?}", cp.channels).into_bytes(),
+            format!("{:#?}", cp.channels()).into_bytes(),
         ),
         (
             "debug kind settings".into(),
@@ -235,7 +234,7 @@ fn outputs(cp: &Codeplug) -> Vec<(String, Vec<u8>)> {
             format!("{:?}", encode(cp)).into_bytes(),
         ),
     ];
-    for (i, k) in cp.keyring.keys.iter().enumerate() {
+    for (i, k) in cp.keyring().keys().iter().enumerate() {
         v.push((
             format!("debug key {i}"),
             format!("{k:?}{k:#?}").into_bytes(),
@@ -245,15 +244,15 @@ fn outputs(cp: &Codeplug) -> Vec<(String, Vec<u8>)> {
             serde_json::to_string(k).unwrap().into_bytes(),
         ));
     }
-    for s in &cp.systems {
+    for s in cp.systems() {
         v.push((
-            format!("debug system {}", s.number),
+            format!("debug system {}", s.number()),
             format!("{s:?}{:?}", s.secret()).into_bytes(),
         ));
     }
-    for e in &cp.channels {
+    for e in cp.channels() {
         v.push((
-            format!("debug channel {}", e.channel.number),
+            format!("debug channel {}", e.channel.number()),
             format!("{e:?}").into_bytes(),
         ));
     }
@@ -285,7 +284,7 @@ fn nothing_the_model_prints_carries_a_secret_even_unredacted() {
 fn the_basic_privacy_key_is_never_shown() {
     let cp = model();
     let n = cp
-        .channels
+        .channels()
         .iter()
         .find(|e| {
             e.channel
@@ -294,7 +293,7 @@ fn the_basic_privacy_key_is_never_shown() {
         })
         .unwrap()
         .channel
-        .number;
+        .number();
     for m in [cp.clone(), redacted(&cp)] {
         let j = serde_json::to_value(&m).unwrap();
         let ch = j["channels"]
@@ -304,7 +303,11 @@ fn the_basic_privacy_key_is_never_shown() {
             .find(|c| c["number"] == n)
             .unwrap();
         assert!(ch["privacy"]["kind"] == "basic" && ch["privacy"]["key"] == 0);
-        let e = m.channels.iter().find(|e| e.channel.number == n).unwrap();
+        let e = m
+            .channels()
+            .iter()
+            .find(|e| e.channel.number() == n)
+            .unwrap();
         let d = format!("{e:?}{:?}", e.channel.privacy);
         assert!(d.contains("key: <redacted>"));
         assert!(!d.contains("key: 167") && !d.contains("167"));

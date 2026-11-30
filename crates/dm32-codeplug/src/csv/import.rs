@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use super::{js_number, js_space, tx_ran_default};
 use crate::fields::Tone;
 use crate::model::{ChannelEntry, Codeplug, Table};
-use crate::modes::Params;
+use crate::modes::{Params, kind_codec};
 use crate::modes::{dstar, m17};
 use crate::records::{
     AprsConfig, CallType, Channel, Contact, DtmfContact, MAX_APRS, MAX_CHANNELS, MAX_CONTACTS,
@@ -429,6 +429,11 @@ pub struct ImportResult {
     pub problems: Vec<ImportProblem>,
     /// Headers no column took (trimmed), in file order.
     pub unknown: Vec<String>,
+    /// The channels (by the number they end with) that had a mode the editor does not know and are now plain: the
+    /// CSV has no word for such a mode, so the row's Mode cell made the channel plain and its mode tag is dropped,
+    /// as in the web app. Not in csv.js's result (which says nothing of it), so not serialised.
+    #[serde(skip)]
+    pub unknown_mode_plain: Vec<u16>,
 }
 
 /// One file's result in [`ImportAll`] (JS `{name, ...importTable()}`).
@@ -1711,6 +1716,7 @@ pub fn import_table(
         found.sort_by_key(|(c, _)| rank(c.key));
     }
     let limit = t.limit();
+    let mut unknown_mode_plain = Vec::new();
     let (added, updated, removed_n, mut problems, count) = match t {
         CsvTable::Contacts => {
             let o = {
@@ -1874,6 +1880,18 @@ pub fn import_table(
             };
             let old_raw: Vec<u16> = cp.channels.iter().map(|e| e.channel.number).collect();
             let (finals, map, gone) = renumber(&o, &old_raw, MAX_CHANNELS);
+            // an unknown kind (a live tag with no codec) that the row made plain
+            let unknown_kind =
+                |e: &ChannelEntry| e.kind_id().is_some_and(|k| kind_codec(k).is_none());
+            unknown_mode_plain = o
+                .out
+                .iter()
+                .zip(&finals)
+                .filter(|((k, _, e), _)| {
+                    k.is_some_and(|k| unknown_kind(&cp.channels[k])) && e.kind_id().is_none()
+                })
+                .map(|(_, &f)| f)
+                .collect();
             cp.channels = o
                 .out
                 .iter()
@@ -1940,6 +1958,7 @@ pub fn import_table(
         removed: removed_n,
         problems,
         unknown,
+        unknown_mode_plain,
     })
 }
 

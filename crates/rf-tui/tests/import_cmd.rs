@@ -54,16 +54,20 @@ fn export(img: &Path) -> PathBuf {
 /// know (its Mode cell has no name). Without them the base round-trips.
 fn clean_corpus() -> Vec<u8> {
     let mut cp = decode(&Image::from_bytes(CORPUS));
-    for c in cp.channels.iter_mut() {
-        if c.channel.aprs == 2 {
-            c.channel.aprs = 0;
-        }
+    let aprs2: Vec<u16> = cp
+        .channels()
+        .iter()
+        .filter(|c| c.channel.aprs() == 2)
+        .map(|c| c.channel.number())
+        .collect();
+    for n in aprs2 {
+        cp.set_aprs(n, None).unwrap();
     }
     let unknown: Vec<u16> = cp
-        .channels
+        .channels()
         .iter()
         .filter(|c| c.kind_id().is_some() && c.kind().is_none())
-        .map(|c| c.channel.number)
+        .map(|c| c.channel.number())
         .collect();
     assert!(
         !unknown.is_empty(),
@@ -78,9 +82,10 @@ fn clean_corpus() -> Vec<u8> {
 /// An image whose model has an error-level problem (`key_duplicate`: two keys with one ID).
 fn bad_image(dir: &Path) -> PathBuf {
     let mut cp = decode(&Image::from_bytes(MODES));
-    let mut k = cp.keyring.keys[0].clone();
-    k.slot = None;
-    cp.keyring.keys.push(k);
+    // the same algorithm, ID, flags and (fake) key, with no slot yet
+    let k = &cp.keyring().keys()[0];
+    let k = dm32_codeplug::keyring::Key::new(k.alg, k.id(), k.flags, k.expose_hex());
+    cp.add_key(k).unwrap();
     let img = cp.encode_in_place().expect("encodes");
     file(dir, "bad.bin", img.bytes())
 }
@@ -482,14 +487,42 @@ fn the_raw_corpus_round_trip_reports_exactly_what_the_csv_cannot_carry() {
     // nothing removed, no channel lost; the unknown-mode channel comes back plain
     let before = decode(&Image::from_bytes(CORPUS));
     let after = decode(&Image::from_bytes(&std::fs::read(&out).unwrap()));
-    assert_eq!(before.channels.len(), after.channels.len());
+    assert_eq!(before.channels().len(), after.channels().len());
     let unknown = |cp: &dm32_codeplug::model::Codeplug| {
-        cp.channels
+        cp.channels()
             .iter()
             .filter(|c| c.kind_id().is_some() && c.kind().is_none())
             .count()
     };
     assert_eq!((unknown(&before), unknown(&after)), (1, 0));
+    // and the import says so, by number only (channel 30 of the corpus; never its name)
+    let note: Vec<&str> = e
+        .lines()
+        .filter(|l| l.contains("mode the editor does not know"))
+        .collect();
+    assert_eq!(note.len(), 1, "{e}");
+    assert!(note[0].ends_with(": 30"), "{e}");
+    assert!(!note[0].contains("Unknown Kind"), "{e}");
+}
+
+#[test]
+fn a_clean_import_prints_no_unknown_mode_note() {
+    let d = scratch("nonote");
+    let img = file(&d, "in.bin", MODES);
+    let csv = export(&img);
+    let out = d.join("o.bin");
+    let (c, o, e) = run(&[
+        "codeplug",
+        "import-csv",
+        "--file",
+        s(&img),
+        "--csv",
+        s(&csv),
+        "--out",
+        s(&out),
+    ]);
+    assert_eq!(c, 0, "{o}\n{e}");
+    assert!(!e.contains("mode the editor does not know"), "{e}");
 }
 
 #[test]

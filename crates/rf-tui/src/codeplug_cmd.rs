@@ -17,6 +17,7 @@ use dm32_codeplug::validate::{
     EncodeRefused, Level, Problem, ValidateOpts, encode_checked, table_label, validate,
 };
 use dm32_proto::cps::{CpsReader, CpsTiming};
+use dm32_proto::identify::{Firmware, Timing as IdentifyTiming, identify};
 use dm32_proto::serial::OpenError;
 use dm32_proto::transport::Transport;
 use sha2::{Digest, Sha256};
@@ -212,10 +213,10 @@ const NO_RECORDS_READ: &str = "the image read from the radio holds no codeplug r
 /// `openfwEvidence`: any decoded channel, zone, contact or list, or a callsign with a DMR ID).
 pub fn has_codeplug_evidence(img: &Image) -> bool {
     let cp = decode(img);
-    !(cp.channels.is_empty()
-        && cp.zones.is_empty()
-        && cp.contacts.is_empty()
-        && cp.rx_lists.is_empty())
+    !(cp.channels().is_empty()
+        && cp.zones().is_empty()
+        && cp.contacts().is_empty()
+        && cp.rx_lists().is_empty())
         || (!cp.general.callsign.is_empty() && cp.general.dmr_id.is_some())
 }
 
@@ -367,13 +368,44 @@ fn load(src: Source, err: &mut dyn Write) -> Result<Codeplug, i32> {
 /// so the flag cannot be read off the shown model. Only the boolean leaves the raw model.
 fn load_shown(src: Source, err: &mut dyn Write) -> Result<(Codeplug, Vec<bool>), i32> {
     let raw = decode(&load_raw(src, err)?);
-    let flags = raw.systems.iter().map(|s| s.has_secret()).collect();
+    let flags = raw.systems().iter().map(|s| s.has_secret()).collect();
     Ok((redacted(&raw), flags))
 }
 
 /// The image behind `src`, as stored (keys included): for `validate` and `import-csv`, which must see the live model.
 /// Never print what comes out of this without `redacted`.
 fn load_raw(src: Source, err: &mut dyn Write) -> Result<Image, i32> {
+    Ok(load_raw_probed(src, false, err)?.0)
+}
+
+/// The radio's firmware features, as the web app's `features()` (app.js:127-129) gives them to `validate`: the
+/// VERSION probe's `features` (a comma list), `""` when the radio answered without one (the CPS shim, or no
+/// `features` key). Read-only: identify sends only VERSION, `R 9` and, on no answer, stock `PSEARCH`.
+fn probe_features(t: &mut dyn Transport, err: &mut dyn Write) -> Result<String, i32> {
+    match identify(t, &IdentifyTiming::default()) {
+        Ok(Firmware::OpenFw { version, .. }) => Ok(version.features.join(",")),
+        Ok(Firmware::Stock { .. }) => {
+            let _ = writeln!(
+                err,
+                "the radio runs the stock firmware: the codeplug cannot be read here"
+            );
+            Err(EXIT_FAIL)
+        }
+        Err(e) => {
+            let _ = writeln!(err, "{e}");
+            Err(EXIT_FAIL)
+        }
+    }
+}
+
+/// [`load_raw`], and with `probe` set and a port, the radio's features ([`probe_features`], before the read);
+/// `None` for a file (no radio connected).
+fn load_raw_probed(
+    src: Source,
+    probe: bool,
+    err: &mut dyn Write,
+) -> Result<(Image, Option<String>), i32> {
+    let mut features = None;
     let image = match src {
         Source::File(p) => {
             let bytes = std::fs::read(&p).map_err(|e| {
@@ -394,6 +426,9 @@ fn load_raw(src: Source, err: &mut dyn Write) -> Result<Image, i32> {
                 let _ = writeln!(err, "{e}");
                 EXIT_FAIL
             })?;
+            if probe {
+                features = Some(probe_features(&mut *t, err)?);
+            }
             match read_regions(&mut *t, timing, err) {
                 Ok(b) => {
                     let img = Image::from_bytes(&b);
@@ -413,7 +448,7 @@ fn load_raw(src: Source, err: &mut dyn Write) -> Result<Image, i32> {
             }
         }
     };
-    Ok(image)
+    Ok((image, features))
 }
 
 fn kv_condition(s: AreaState) -> &'static str {
@@ -458,15 +493,15 @@ fn contact_name(cp: &Codeplug, n: u16) -> String {
     if n == 0 {
         return String::new();
     }
-    cp.contacts
+    cp.contacts()
         .iter()
-        .find(|c| c.number == n)
+        .find(|c| c.number() == n)
         .map(|c| c.name.clone())
         .unwrap_or_else(|| format!("#{n}"))
 }
 
 fn channel_rows(cp: &Codeplug) -> Vec<Vec<String>> {
-    cp.channels
+    cp.channels()
         .iter()
         .map(|e| {
             let c = &e.channel;
@@ -490,14 +525,14 @@ fn channel_rows(cp: &Codeplug) -> Vec<Vec<String>> {
                 "-".to_string()
             };
             vec![
-                c.number.to_string(),
+                c.number().to_string(),
                 c.name.clone(),
                 mode,
                 mhz(c.rx_hz),
                 mhz(c.tx_hz),
                 tones,
                 ts,
-                contact_name(cp, c.tx_contact),
+                contact_name(cp, c.tx_contact()),
             ]
         })
         .collect()
@@ -514,14 +549,14 @@ fn show_text(cp: &Codeplug, secrets: &[bool], what: What, out: &mut dyn Write) {
         ),
         What::Zones => {
             let rows: Vec<Vec<String>> = cp
-                .zones
+                .zones()
                 .iter()
                 .map(|z| {
                     vec![
-                        z.slot.map(|s| s.to_string()).unwrap_or_default(),
+                        z.slot().map(|s| s.to_string()).unwrap_or_default(),
                         z.name.clone(),
-                        z.channels.len().to_string(),
-                        z.channels
+                        z.channels().len().to_string(),
+                        z.channels()
                             .iter()
                             .map(|n| n.to_string())
                             .collect::<Vec<_>>()
@@ -533,11 +568,11 @@ fn show_text(cp: &Codeplug, secrets: &[bool], what: What, out: &mut dyn Write) {
         }
         What::Contacts => {
             let rows: Vec<Vec<String>> = cp
-                .contacts
+                .contacts()
                 .iter()
                 .map(|c| {
                     vec![
-                        c.number.to_string(),
+                        c.number().to_string(),
                         c.name.clone(),
                         c.id.to_string(),
                         match c.call {
@@ -556,13 +591,13 @@ fn show_text(cp: &Codeplug, secrets: &[bool], what: What, out: &mut dyn Write) {
         }
         What::RxLists => {
             let rows: Vec<Vec<String>> = cp
-                .rx_lists
+                .rx_lists()
                 .iter()
                 .map(|l| {
                     vec![
-                        l.number.to_string(),
+                        l.number().to_string(),
                         l.name.clone(),
-                        l.members
+                        l.members()
                             .iter()
                             .map(|&m| contact_name(cp, m))
                             .collect::<Vec<_>>()
@@ -574,12 +609,12 @@ fn show_text(cp: &Codeplug, secrets: &[bool], what: What, out: &mut dyn Write) {
         }
         What::Systems => {
             let rows: Vec<Vec<String>> = cp
-                .systems
+                .systems()
                 .iter()
                 .zip(secrets)
                 .map(|(s, &secret)| {
                     vec![
-                        s.number.to_string(),
+                        s.number().to_string(),
                         system_type_name(s.type_id),
                         s.name.clone(),
                         s.own_id.to_string(),
@@ -596,14 +631,14 @@ fn show_text(cp: &Codeplug, secrets: &[bool], what: What, out: &mut dyn Write) {
         }
         What::Keyring => {
             let rows: Vec<Vec<String>> = cp
-                .keyring
-                .keys
+                .keyring()
+                .keys()
                 .iter()
                 .map(|k| {
                     vec![
-                        k.slot.map(|s| s.to_string()).unwrap_or_default(),
+                        k.slot().map(|s| s.to_string()).unwrap_or_default(),
                         k.alg.token().to_string(),
-                        k.id.to_string(),
+                        k.id().to_string(),
                     ]
                 })
                 .collect();
@@ -611,19 +646,19 @@ fn show_text(cp: &Codeplug, secrets: &[bool], what: What, out: &mut dyn Write) {
         }
         What::Dtmf => {
             let rows: Vec<Vec<String>> = cp
-                .dtmf_contacts
+                .dtmf_contacts()
                 .iter()
-                .map(|d| vec![d.number.to_string(), d.name.clone(), d.code.clone()])
+                .map(|d| vec![d.number().to_string(), d.name.clone(), d.code.clone()])
                 .collect();
             table(out, &["Number", "Name", "Code"], &rows);
         }
         What::Aprs => {
             let rows: Vec<Vec<String>> = cp
-                .aprs
+                .aprs()
                 .iter()
                 .map(|a| {
                     vec![
-                        a.number.to_string(),
+                        a.number().to_string(),
                         a.name.clone(),
                         a.ssid.to_string(),
                         if a.tx_hz == 0 {
@@ -649,10 +684,10 @@ fn show_text(cp: &Codeplug, secrets: &[bool], what: What, out: &mut dyn Write) {
             let _ = writeln!(out, "private hang: {}", g.private_hang);
             let _ = writeln!(out, "boot line 1: {}", g.boot_line1);
             let _ = writeln!(out, "boot line 2: {}", g.boot_line2);
-            let _ = writeln!(out, "channels: {}", cp.channels.len());
-            let _ = writeln!(out, "zones: {}", cp.zones.len());
-            let _ = writeln!(out, "contacts: {}", cp.contacts.len());
-            let _ = writeln!(out, "rx lists: {}", cp.rx_lists.len());
+            let _ = writeln!(out, "channels: {}", cp.channels().len());
+            let _ = writeln!(out, "zones: {}", cp.zones().len());
+            let _ = writeln!(out, "contacts: {}", cp.contacts().len());
+            let _ = writeln!(out, "rx lists: {}", cp.rx_lists().len());
         }
     }
 }
@@ -837,13 +872,21 @@ fn count(ps: &[Problem], l: Level) -> usize {
 
 /// `codeplug validate`: the **live, unredacted** model is validated (a redacted one raises `key_bad` by
 /// construction); only codes, locations and messages are printed, none of which carries key bytes.
+///
+/// As the web app's editor: a file is validated with no radio connected ([`ValidateOpts::dm32_default`]); a port is
+/// a connected radio, so its VERSION features come first and say which channel modes it runs
+/// ([`ValidateOpts::connected`], `mode_not_in_radio`).
 pub fn run_validate_with(src: Source, json: bool, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
-    let image = match load_raw(src, err) {
+    let (image, features) = match load_raw_probed(src, true, err) {
         Ok(i) => i,
         Err(c) => return c,
     };
     let cp = decode(&image);
-    let ps = validate(&cp, &ValidateOpts::dm32_default());
+    let opts = match &features {
+        Some(f) => ValidateOpts::connected(f),
+        None => ValidateOpts::dm32_default(),
+    };
+    let ps = validate(&cp, &opts);
     let (errors, warnings) = (count(&ps, Level::Error), count(&ps, Level::Warning));
     if json {
         let v = serde_json::json!({
@@ -1154,6 +1197,22 @@ pub fn run_import_csv_with(
         plural(n_skipped, "row skipped", "rows skipped"),
         plural(n_unknown, "unknown column", "unknown columns"),
     );
+    // A channel of a mode the editor does not know has no word in the CSV: its row made it plain, as in the web app
+    // (which says nothing). One line, by number only (a channel's name is the user's, and stays out of the notes).
+    let dropped: Vec<String> = all
+        .results
+        .iter()
+        .flat_map(|r| &r.result.unknown_mode_plain)
+        .map(u16::to_string)
+        .collect();
+    if !dropped.is_empty() {
+        let _ = writeln!(
+            err,
+            "note: {} of a mode the editor does not know became plain (the mode tag is dropped): {}",
+            plural(dropped.len(), "channel", "channels"),
+            dropped.join(", ")
+        );
+    }
     if strict && (n_problems > 0 || n_unknown > 0) {
         if json {
             report["status"] = "refused".into();
@@ -1291,11 +1350,11 @@ mod tests {
         std::fs::write(&p, MODES).unwrap();
         let mut err = Vec::new();
         let cp = load(Source::File(p), &mut err).unwrap_or_else(|c| panic!("load failed ({c})"));
-        assert!(!cp.keyring.keys.is_empty());
-        assert!(cp.keyring.keys.iter().all(|k| !k.is_valid()));
-        assert!(cp.systems.iter().all(|s| !s.has_secret()));
+        assert!(!cp.keyring().keys().is_empty());
+        assert!(cp.keyring().keys().iter().all(|k| !k.is_valid()));
+        assert!(cp.systems().iter().all(|s| !s.has_secret()));
         assert!(
-            cp.channels
+            cp.channels()
                 .iter()
                 .filter_map(|e| e.channel.privacy)
                 .filter(|p| p.kind == dm32_codeplug::records::PrivacyKind::Basic)

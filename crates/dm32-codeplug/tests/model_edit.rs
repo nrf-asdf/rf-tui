@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use dm32_codeplug::image::Image;
 use dm32_codeplug::model::*;
 use dm32_codeplug::modes::Params;
+use dm32_codeplug::raw;
 use dm32_codeplug::records::{MAX_CHANNELS, member_dangling};
 use dm32_codeplug::systems::FallbackRef;
 use dm32_codeplug::tags::{Kind, parse_tag};
@@ -96,7 +97,10 @@ fn run(name: &str, edit: impl FnOnce(&mut Codeplug)) {
 }
 
 fn ch(cp: &Codeplug, n: u16) -> &ChannelEntry {
-    cp.channels.iter().find(|e| e.channel.number == n).unwrap()
+    cp.channels()
+        .iter()
+        .find(|e| e.channel.number() == n)
+        .unwrap()
 }
 
 // --- setKind ---
@@ -265,8 +269,8 @@ fn removals_match_js() {
 fn removal_clears_every_reference() {
     let mut cp = decode(&image_of("remove_contact_used"));
     cp.remove_contact(1).unwrap();
-    assert_eq!(ch(&cp, 2).channel.tx_contact, 0);
-    assert!(cp.rx_lists.iter().all(|l| !l.members.contains(&1)));
+    assert_eq!(ch(&cp, 2).channel.tx_contact(), 0);
+    assert!(cp.rx_lists().iter().all(|l| !l.members().contains(&1)));
 
     let mut cp = decode(&image_of("remove_system"));
     cp.remove_system(1).unwrap();
@@ -281,7 +285,7 @@ fn removal_clears_every_reference() {
     assert_eq!(ch(&cp, 4).fallback(), Some(FallbackRef::Channel(1)));
     cp.remove_channel(1).unwrap();
     assert_eq!(ch(&cp, 4).fallback(), None);
-    assert!(cp.zones.iter().all(|z| !z.channels.contains(&1)));
+    assert!(cp.zones().iter().all(|z| !z.channels().contains(&1)));
 
     assert_eq!(
         cp.remove_contact(77),
@@ -386,7 +390,7 @@ fn renumbering_onto_a_taken_or_dangling_number_is_refused() {
     assert_eq!(ch(&sys, 2).system(), Some(9));
     let mut cp2 = decode(&image_of("renumber_fallback_target"));
     assert_eq!(ch(&cp2, 4).system(), Some(2));
-    assert_eq!(cp2.systems.len(), 0);
+    assert_eq!(cp2.systems().len(), 0);
     // no system at all to renumber: refused as missing
     assert!(cp2.renumber(Table::Systems, 1, 2).is_err());
     assert_eq!(
@@ -454,13 +458,11 @@ fn encode_in_place_syncs_the_stand_in_into_the_model() {
         "encode_syncs_standin",
         vec![
             Box::new(|cp| {
-                let c = cp
-                    .channels
-                    .iter_mut()
-                    .find(|e| e.channel.number == 1)
-                    .unwrap();
-                c.channel.rx_hz = 145_500_000;
-                c.channel.tx_hz = 145_500_000;
+                cp.edit_channel(1, |c| {
+                    c.rx_hz = 145_500_000;
+                    c.tx_hz = 145_500_000;
+                })
+                .unwrap();
             }),
             Box::new(|cp| cp.set_kind(1, None).unwrap()),
         ],
@@ -468,12 +470,7 @@ fn encode_in_place_syncs_the_stand_in_into_the_model() {
     // the pure encode leaves the model as it was: the same two steps then write the perturbed frequency
     let img = image_of("encode_syncs_standin");
     let mut cp = decode(&img);
-    let c = cp
-        .channels
-        .iter_mut()
-        .find(|e| e.channel.number == 1)
-        .unwrap();
-    c.channel.rx_hz = 145_500_000;
+    cp.edit_channel(1, |c| c.rx_hz = 145_500_000).unwrap();
     encode(&cp).unwrap();
     assert_eq!(ch(&cp, 1).channel.rx_hz, 145_500_000);
     cp.sync_modes();
@@ -487,12 +484,7 @@ fn encode_in_place_numbers_the_model() {
         vec![
             Box::new(|cp| cp.unnumber(Table::Channels, 130).unwrap()),
             Box::new(|cp| {
-                let c = cp
-                    .channels
-                    .iter_mut()
-                    .find(|e| e.channel.number == 8)
-                    .unwrap();
-                c.channel.name = "EIGHT".into();
+                cp.edit_channel(8, |c| c.name = "EIGHT".into()).unwrap();
             }),
         ],
     );
@@ -506,31 +498,33 @@ fn encode_in_place_writes_the_zone_and_key_slots_back() {
         vec![
             Box::new(|cp| {
                 let alg = dm32_codeplug::keyring::KeyAlg::from_token("dmr").unwrap();
-                cp.keyring.keys.push(dm32_codeplug::keyring::Key::new(
+                cp.add_key(dm32_codeplug::keyring::Key::new(
                     alg,
                     20,
                     0,
                     &"3CC3".repeat(16),
-                ));
+                ))
+                .unwrap();
             }),
-            Box::new(|cp| cp.zones[1].name = "ZB2".into()),
+            Box::new(|cp| cp.edit_zone(1, |z| z.name = "ZB2".into()).unwrap()),
         ],
     );
     // explicitly: after the first encode the new key holds the slot it was written at (channelmodes.js:314-319,
     // `if (k.slot == null) { ...; k.slot = n; }`), and the zones their written slots
     let mut cp = decode(&image_of("encode_slots_model"));
     let alg = dm32_codeplug::keyring::KeyAlg::from_token("dmr").unwrap();
-    cp.keyring.keys.push(dm32_codeplug::keyring::Key::new(
+    cp.add_key(dm32_codeplug::keyring::Key::new(
         alg,
         20,
         0,
         &"3CC3".repeat(16),
-    ));
-    assert_eq!(cp.keyring.keys[0].slot, None);
+    ))
+    .unwrap();
+    assert_eq!(cp.keyring().keys()[0].slot(), None);
     cp.encode_in_place().unwrap();
-    assert_eq!(cp.keyring.keys[0].slot, Some(0));
+    assert_eq!(cp.keyring().keys()[0].slot(), Some(0));
     assert_eq!(
-        cp.zones.iter().map(|z| z.slot).collect::<Vec<_>>(),
+        cp.zones().iter().map(|z| z.slot()).collect::<Vec<_>>(),
         [Some(0), Some(1)]
     );
 }
@@ -554,19 +548,19 @@ fn a_record_with_a_blank_number_takes_the_lowest_free_one_and_its_references_fol
     let mut cp = decode(&image_of("assign_blank_number"));
     cp.unnumber(Table::Channels, 130).unwrap();
     assert!(!cp.is_numbered(Table::Channels, ch_named(&cp, "BANK1")));
-    let zb = cp.zones[1].channels.clone();
+    let zb = cp.zones()[1].channels().to_vec();
     cp.assign_numbers();
     assert_eq!(ch_named(&cp, "BANK1"), 8);
-    assert_eq!(cp.zones[1].channels, [zb[0], zb[1], 8]);
+    assert_eq!(cp.zones()[1].channels(), [zb[0], zb[1], 8]);
 }
 
 fn ch_named(cp: &Codeplug, name: &str) -> u16 {
-    cp.channels
+    cp.channels()
         .iter()
         .find(|e| e.channel.name == name)
         .unwrap()
         .channel
-        .number
+        .number()
 }
 
 // --- the property: every reference resolves to the same record after any renumbering ---
@@ -583,33 +577,33 @@ fn resolve(cp: &Codeplug) -> BTreeMap<String, To> {
     let chan = |n: u16| match n {
         0 => To::None,
         n => cp
-            .channels
+            .channels()
             .iter()
-            .find(|e| e.channel.number == n)
+            .find(|e| e.channel.number() == n)
             .map_or(To::Dangling(n), |e| To::Rec(e.channel.name.clone())),
     };
     let contact = |n: u16| match n {
         0 => To::None,
         n => cp
-            .contacts
+            .contacts()
             .iter()
-            .find(|c| c.number == n)
+            .find(|c| c.number() == n)
             .map_or(To::Dangling(n), |c| To::Rec(c.name.clone())),
     };
     let list = |n: u8| match n {
         0 => To::None,
         n => cp
-            .rx_lists
+            .rx_lists()
             .iter()
-            .find(|l| l.number == n)
+            .find(|l| l.number() == n)
             .map_or(To::Dangling(n as u16), |l| To::Rec(l.name.clone())),
     };
     let system = |n: Option<u8>| match n {
         None => To::None,
         Some(n) => cp
-            .systems
+            .systems()
             .iter()
-            .find(|s| s.number == n)
+            .find(|s| s.number() == n)
             .map_or(To::Dangling(n as u16), |s| To::Rec(s.name.clone())),
     };
     let fb = |f: Option<FallbackRef>| match f {
@@ -622,43 +616,43 @@ fn resolve(cp: &Codeplug) -> BTreeMap<String, To> {
     let aprs = |n: u8| match n {
         0 => To::None,
         n => cp
-            .aprs
+            .aprs()
             .iter()
-            .find(|a| a.number == n)
+            .find(|a| a.number() == n)
             .map_or(To::Dangling(n as u16), |a| To::Rec(a.name.clone())),
     };
     let mut out = BTreeMap::new();
     for (i, v) in cp.vfo().iter().enumerate() {
         if let Some(c) = v {
-            let d = c.dangling;
+            let d = c.dangling();
             out.insert(
                 format!("vfo{i}.contact"),
-                loose(d.contact, c.tx_contact, contact(c.tx_contact)),
+                loose(d.contact, c.tx_contact(), contact(c.tx_contact())),
             );
             out.insert(
                 format!("vfo{i}.rx_list"),
-                loose(d.rx_list, c.rx_list as u16, list(c.rx_list)),
+                loose(d.rx_list, c.rx_list() as u16, list(c.rx_list())),
             );
             out.insert(
                 format!("vfo{i}.aprs"),
-                loose(d.aprs, c.aprs as u16, aprs(c.aprs)),
+                loose(d.aprs, c.aprs() as u16, aprs(c.aprs())),
             );
         }
     }
-    for e in &cp.channels {
+    for e in cp.channels() {
         let c = &e.channel;
-        let d = c.dangling;
+        let d = c.dangling();
         out.insert(
             format!("{}.aprs", c.name),
-            loose(d.aprs, c.aprs as u16, aprs(c.aprs)),
+            loose(d.aprs, c.aprs() as u16, aprs(c.aprs())),
         );
         out.insert(
             format!("{}.contact", c.name),
-            loose(d.contact, c.tx_contact, contact(c.tx_contact)),
+            loose(d.contact, c.tx_contact(), contact(c.tx_contact())),
         );
         out.insert(
             format!("{}.rx_list", c.name),
-            loose(d.rx_list, c.rx_list as u16, list(c.rx_list)),
+            loose(d.rx_list, c.rx_list() as u16, list(c.rx_list())),
         );
         out.insert(
             format!("{}.system", c.name),
@@ -676,41 +670,43 @@ fn resolve(cp: &Codeplug) -> BTreeMap<String, To> {
             },
         );
     }
-    for (i, z) in cp.zones.iter().enumerate() {
-        for (j, &n) in z.channels.iter().enumerate() {
+    for (i, z) in cp.zones().iter().enumerate() {
+        for (j, &n) in z.channels().iter().enumerate() {
             out.insert(
                 format!("zone {i}.{j}"),
-                loose(member_dangling(&z.dangling, j), n, chan(n)),
+                loose(member_dangling(z.dangling(), j), n, chan(n)),
             );
         }
     }
-    for l in &cp.rx_lists {
-        for (j, &n) in l.members.iter().enumerate() {
+    for l in cp.rx_lists() {
+        for (j, &n) in l.members().iter().enumerate() {
             out.insert(
                 format!("{}.{j}", l.name),
-                loose(member_dangling(&l.dangling, j), n, contact(n)),
+                loose(member_dangling(l.dangling(), j), n, contact(n)),
             );
         }
     }
-    for s in &cp.systems {
-        out.insert(format!("{}.fallback", s.name), fb(s.fallback));
+    for s in cp.systems() {
+        out.insert(format!("{}.fallback", s.name), fb(s.fallback()));
     }
     out
 }
 
-/// Every record renamed to a unique stable identity (the names are the test's, not the image's).
+/// Every record renamed to a unique stable identity (the names are the test's, not the image's). Names are open
+/// fields; `raw` (tests only) reaches every record whatever its number.
 fn with_identities(mut cp: Codeplug) -> Codeplug {
-    for (i, e) in cp.channels.iter_mut().enumerate() {
+    let t = raw::tables(&mut cp);
+    for (i, e) in t.channels.iter_mut().enumerate() {
         e.channel.name = format!("C{i}");
     }
-    for (i, c) in cp.contacts.iter_mut().enumerate() {
+    for (i, c) in t.contacts.iter_mut().enumerate() {
         c.name = format!("K{i}");
     }
-    for (i, l) in cp.rx_lists.iter_mut().enumerate() {
+    for (i, l) in t.rx_lists.iter_mut().enumerate() {
         l.name = format!("L{i}");
     }
     // a system of a type this crate does not know is written back as found, its name too
-    for (i, s) in cp
+    for (i, s) in t
         .systems
         .iter_mut()
         .enumerate()
@@ -737,12 +733,16 @@ impl Rng {
 
 fn numbers(cp: &Codeplug, t: Table) -> Vec<u16> {
     match t {
-        Table::Channels => cp.channels.iter().map(|e| e.channel.number).collect(),
-        Table::Contacts => cp.contacts.iter().map(|c| c.number).collect(),
-        Table::RxLists => cp.rx_lists.iter().map(|l| l.number as u16).collect(),
-        Table::Systems => cp.systems.iter().map(|s| s.number as u16).collect(),
-        Table::Dtmf => cp.dtmf_contacts.iter().map(|d| d.number as u16).collect(),
-        Table::Aprs => cp.aprs.iter().map(|a| a.number as u16).collect(),
+        Table::Channels => cp.channels().iter().map(|e| e.channel.number()).collect(),
+        Table::Contacts => cp.contacts().iter().map(|c| c.number()).collect(),
+        Table::RxLists => cp.rx_lists().iter().map(|l| l.number() as u16).collect(),
+        Table::Systems => cp.systems().iter().map(|s| s.number() as u16).collect(),
+        Table::Dtmf => cp
+            .dtmf_contacts()
+            .iter()
+            .map(|d| d.number() as u16)
+            .collect(),
+        Table::Aprs => cp.aprs().iter().map(|a| a.number() as u16).collect(),
     }
 }
 
@@ -834,10 +834,12 @@ fn a_tag_follows_its_channel_and_a_stale_tag_is_kept() {
     assert!(back.kv.entries.iter().all(|(k, _)| *k != 0x0403));
     // a tag whose check is the image's name at its number goes; any other (stale) tag stays
     run("stale_tags", |cp| {
-        cp.channels[1].channel.name = "NEWNAME".into();
+        let n = cp.channels()[1].channel.number();
+        cp.edit_channel(n, |c| c.name = "NEWNAME".into()).unwrap();
     });
     let mut cp = decode(&image_of("stale_tags"));
-    cp.channels[1].channel.name = "NEWNAME".into();
+    let n = cp.channels()[1].channel.number();
+    cp.edit_channel(n, |c| c.name = "NEWNAME".into()).unwrap();
     let out = decode(&encode(&cp).unwrap());
     let tag1 = out
         .kv

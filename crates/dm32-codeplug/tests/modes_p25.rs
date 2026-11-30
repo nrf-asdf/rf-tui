@@ -278,13 +278,12 @@ fn kind_validate_nac_errors() {
 #[test]
 fn tg_range_is_a_warning_above_16_bits() {
     use dm32_codeplug::records::{CallType, Contact};
-    let contact = |call, id| Contact {
-        number: 1,
-        name: "T".into(),
-        id,
-        call,
-        ts: None,
-        raw_ring: [0, 0],
+    let contact = |call, id| {
+        let mut c = dm32_codeplug::raw::numbered(Contact::new_js(), 1);
+        c.name = "T".into();
+        c.id = id;
+        c.call = call;
+        c
     };
     let mut out = Vec::new();
     p25::tg_range(Some(&contact(CallType::Group, 0xFFFF)), &mut out);

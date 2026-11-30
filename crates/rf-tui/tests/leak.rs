@@ -253,9 +253,10 @@ fn validate_carries_no_key() {
 fn bad_image() -> PathBuf {
     use dm32_codeplug::image::Image;
     let mut cp = dm32_codeplug::model::decode(&Image::from_bytes(CORPUS));
-    let mut k = cp.keyring.keys[0].clone();
-    k.slot = None;
-    cp.keyring.keys.push(k);
+    // the same algorithm, ID, flags and (fake) key, with no slot yet
+    let k = &cp.keyring().keys()[0];
+    let k = dm32_codeplug::keyring::Key::new(k.alg, k.id(), k.flags, k.expose_hex());
+    cp.add_key(k).unwrap();
     let p = scratch("bad").join("bad.bin");
     std::fs::write(&p, cp.encode_in_place().unwrap().bytes()).unwrap();
     p

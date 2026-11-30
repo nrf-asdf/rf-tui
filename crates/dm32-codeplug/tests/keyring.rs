@@ -13,6 +13,7 @@ use dm32_codeplug::kv::{
     AreaState, KV_ADDR, KV_SIZE, KvArea, crc32, encode_area, get_value, parse_area,
 };
 use dm32_codeplug::model::{Codeplug, decode, encode};
+use dm32_codeplug::raw;
 use dm32_codeplug::records::{PrivacyKind, channel_offset};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -82,7 +83,7 @@ fn keys_of(img: &Image) -> Vec<u16> {
 }
 
 fn ring_key(cp: &Codeplug, alg: KeyAlg) -> &Key {
-    cp.keyring.keys.iter().find(|k| k.alg == alg).unwrap()
+    cp.keyring().keys().iter().find(|k| k.alg == alg).unwrap()
 }
 
 /// A key record as the radio stores it.
@@ -180,10 +181,10 @@ fn decode_reads_every_algorithm_and_leaves_what_it_cannot_decode_alone() {
         (6, KeyAlg::Arc4, 9, 1, "8BB88BB88B"),
         (2, KeyAlg::NxdnScrambler, 3, 0, "5D6E"),
     ];
-    assert_eq!(cp.keyring.keys.len(), want.len());
-    for (k, (slot, alg, id, flags, key)) in cp.keyring.keys.iter().zip(want) {
+    assert_eq!(cp.keyring().keys().len(), want.len());
+    for (k, (slot, alg, id, flags, key)) in cp.keyring().keys().iter().zip(want) {
         assert_eq!(
-            (k.slot, k.alg, k.id, k.flags),
+            (k.slot(), k.alg, k.id(), k.flags),
             (Some(slot), alg, id, flags),
             "key at slot {slot}"
         );
@@ -192,10 +193,10 @@ fn decode_reads_every_algorithm_and_leaves_what_it_cannot_decode_alone() {
     }
     // the short known-algorithm record, the unknown algorithm and the other system's key are no model keys
     assert!(
-        cp.keyring
-            .keys
+        cp.keyring()
+            .keys()
             .iter()
-            .all(|k| !matches!(k.slot, Some(7..=9)))
+            .all(|k| !matches!(k.slot(), Some(7..=9)))
     );
     for slot in [7u16, 8, 9] {
         assert!(get_value(&cp.kv.entries, KEY_BASE + slot).is_some());
@@ -204,18 +205,18 @@ fn decode_reads_every_algorithm_and_leaves_what_it_cannot_decode_alone() {
 
 #[test]
 fn a_blank_image_has_no_keys_and_a_bad_area_has_none() {
-    assert!(decode(&Image::blank()).keyring.keys.is_empty());
+    assert!(decode(&Image::blank()).keyring().keys().is_empty());
     let mut b = CORPUS.to_vec();
     b[KV_ADDR] = 0; // the magic broken: the area is not valid, so nothing is read from it
-    assert!(decode(&Image::from_bytes(&b)).keyring.keys.is_empty());
+    assert!(decode(&Image::from_bytes(&b)).keyring().keys().is_empty());
 }
 
 #[test]
 fn the_keyring_serialises_without_its_bytes_and_matches_the_web_apps_redacted_json() {
     let cp = decode(&corpus());
-    let ours = serde_json::to_value(&cp.keyring).unwrap();
+    let ours = serde_json::to_value(cp.keyring()).unwrap();
     assert_eq!(ours, golden()["codeplug"]["keyring"]);
-    let text = serde_json::to_string(&cp.keyring).unwrap();
+    let text = serde_json::to_string(&cp.keyring()).unwrap();
     assert!(text.contains("\"slot\"") && !text.contains("\"key\"") && !text.contains("bytes"));
     assert!(!text.to_lowercase().contains("b11b"));
 }
@@ -233,20 +234,19 @@ fn a_key_with_no_slot_takes_the_first_free_slot_and_encode_stays_pure() {
     let img = corpus();
     let mut cp = decode(&img);
     // slots 0..6 are the model's, 7..9 are records the editor cannot decode: the first free is 10
-    cp.keyring
-        .keys
-        .push(Key::new(KeyAlg::Dmr, 20, 0, &"3CC3".repeat(16)));
-    let before = cp.keyring.clone();
+    cp.add_key(Key::new(KeyAlg::Dmr, 20, 0, &"3CC3".repeat(16)))
+        .unwrap();
+    let before = cp.keyring().clone();
     let out = encode(&cp).unwrap();
     assert!(
-        cp.keyring == before,
+        *cp.keyring() == before,
         "encode took &Codeplug and must not change the model"
     );
     assert!(value_at(&out, KEY_BASE + 10).unwrap()[..5] == [0xFF, 0x25, 20, 0, 0]);
     assert!(value_at(&out, KEY_BASE + 10).unwrap().len() == 37);
     // assign_key_slots writes the slot encode used back (JS `k.slot = n`) and encode then gives the same bytes
     cp.assign_key_slots().unwrap();
-    assert_eq!(cp.keyring.keys.last().unwrap().slot, Some(10));
+    assert_eq!(cp.keyring().keys().last().unwrap().slot(), Some(10));
     assert!(
         encode(&cp).unwrap() == out,
         "an assigned key encodes like a new one"
@@ -262,15 +262,13 @@ fn the_first_free_slot_is_the_lowest_one_and_skips_every_record_there() {
         (KEY_BASE + 3, record(0x21, 1, 0, &[2; 5])),
     ]);
     let mut cp = decode(&img);
-    assert_eq!(cp.keyring.keys.len(), 2);
-    cp.keyring
-        .keys
-        .push(Key::new(KeyAlg::Arc4, 4, 0, "0102030405"));
-    cp.keyring
-        .keys
-        .push(Key::new(KeyAlg::Arc4, 5, 0, "0102030406"));
+    assert_eq!(cp.keyring().keys().len(), 2);
+    cp.add_key(Key::new(KeyAlg::Arc4, 4, 0, "0102030405"))
+        .unwrap();
+    cp.add_key(Key::new(KeyAlg::Arc4, 5, 0, "0102030406"))
+        .unwrap();
     cp.assign_key_slots().unwrap();
-    let slots: Vec<_> = cp.keyring.keys.iter().map(|k| k.slot).collect();
+    let slots: Vec<_> = cp.keyring().keys().iter().map(|k| k.slot()).collect();
     assert_eq!(slots, [Some(0), Some(3), Some(2), Some(4)]);
     let out = encode(&cp).unwrap();
     assert!(value_at(&out, KEY_BASE + 2).unwrap()[2] == 4);
@@ -283,7 +281,8 @@ fn the_first_free_slot_is_the_lowest_one_and_skips_every_record_there() {
 fn a_record_of_a_known_algorithm_the_model_no_longer_has_goes() {
     let img = corpus();
     let mut cp = decode(&img);
-    cp.keyring.keys.retain(|k| k.alg != KeyAlg::P25Des);
+    let i = ring_index(&cp, KeyAlg::P25Des);
+    cp.remove_key(i).unwrap();
     let out = encode(&cp).unwrap();
     assert!(value_at(&out, KEY_BASE + 1).is_none());
     // the others, and the three records the editor cannot decode, stay
@@ -297,7 +296,7 @@ fn a_record_of_a_known_algorithm_the_model_no_longer_has_goes() {
 fn a_record_the_editor_cannot_decode_is_never_deleted() {
     let img = corpus();
     let mut cp = decode(&img);
-    cp.keyring.keys.clear();
+    clear_ring(&mut cp);
     let out = encode(&cp).unwrap();
     assert_eq!(
         keys_of(&out)
@@ -322,19 +321,19 @@ fn a_key_with_invalid_hex_is_skipped_and_its_old_record_kept() {
         (KeyAlg::Dmr, ""),
     ] {
         let mut cp = decode(&img);
-        let k = cp.keyring.keys.iter_mut().find(|k| k.alg == alg).unwrap();
-        k.set_hex(bad);
-        assert!(!k.is_valid());
+        let i = ring_index(&cp, alg);
+        cp.edit_key(i, |k| k.set_hex(bad)).unwrap();
+        assert!(!cp.keyring().keys()[i].is_valid());
         let out = encode(&cp).unwrap();
         // the record is not deleted although its key is "wrong", and not rewritten
         assert!(out == img, "an invalid key must leave its record as it was");
     }
     // a key that is invalid and has no slot takes none
     let mut cp = decode(&img);
-    cp.keyring.keys.push(Key::new(KeyAlg::Dmr128, 30, 0, "00"));
+    cp.add_key(Key::new(KeyAlg::Dmr128, 30, 0, "00")).unwrap();
     assert!(encode(&cp).unwrap() == img);
     cp.assign_key_slots().unwrap();
-    assert_eq!(cp.keyring.keys.last().unwrap().slot, None);
+    assert_eq!(cp.keyring().keys().last().unwrap().slot(), None);
 }
 
 #[test]
@@ -343,34 +342,30 @@ fn trailing_bytes_are_kept_while_the_algorithm_is_the_same() {
     // the NXDN key at slot 3 carries three trailing bytes (C0 DE 77)
     assert!(value_at(&img, KEY_BASE + 3).unwrap()[37..] == [0xC0, 0xDE, 0x77]);
     let mut cp = decode(&img);
-    let k = cp
-        .keyring
-        .keys
-        .iter_mut()
-        .find(|k| k.alg == KeyAlg::Nxdn)
-        .unwrap();
-    k.id = 6;
-    k.flags = 2;
-    k.set_hex(&"7AA7".repeat(16));
+    cp.set_key_id(KeyAlg::Nxdn, 5, 6).unwrap();
+    let i = ring_index(&cp, KeyAlg::Nxdn);
+    cp.edit_key(i, |k| {
+        k.flags = 2;
+        k.set_hex(&"7AA7".repeat(16));
+    })
+    .unwrap();
     let out = encode(&cp).unwrap();
     let v = value_at(&out, KEY_BASE + 3).unwrap();
     assert!(v.len() == 40 && v[37..] == [0xC0, 0xDE, 0x77] && v[..5] == [0xFF, 3, 6, 0, 2]);
     // another algorithm drops them
     let mut cp = decode(&img);
-    let k = cp
-        .keyring
-        .keys
-        .iter_mut()
-        .find(|k| k.alg == KeyAlg::Nxdn)
-        .unwrap();
-    k.alg = KeyAlg::Dmr;
+    let i = ring_index(&cp, KeyAlg::Nxdn);
+    cp.edit_key(i, |k| k.alg = KeyAlg::Dmr).unwrap();
     let v = value_at(&encode(&cp).unwrap(), KEY_BASE + 3).unwrap();
     assert!(v.len() == 37, "the algorithm changed: no trailing bytes");
     // a record shorter than the new one has nothing to keep
     let img = image_with(vec![(KEY_BASE, record(0x21, 1, 0, &[1; 5]))]);
     let mut cp = decode(&img);
-    cp.keyring.keys[0].alg = KeyAlg::P25;
-    cp.keyring.keys[0].set_hex(P25);
+    cp.edit_key(0, |k| {
+        k.alg = KeyAlg::P25;
+        k.set_hex(P25);
+    })
+    .unwrap();
     assert!(value_at(&encode(&cp).unwrap(), KEY_BASE).unwrap().len() == 37);
 }
 
@@ -378,22 +373,36 @@ fn trailing_bytes_are_kept_while_the_algorithm_is_the_same() {
 fn the_slot_of_a_key_is_where_its_record_is_written() {
     let img = corpus();
     let mut cp = decode(&img);
-    ring_key_mut(&mut cp, KeyAlg::Dmr128).slot = Some(12);
+    let i = ring_index(&cp, KeyAlg::Dmr128);
+    cp.set_key_slot(i, Some(12)).unwrap();
     let out = encode(&cp).unwrap();
     assert!(
         value_at(&out, KEY_BASE + 5).is_none(),
         "its old record is no longer the model's"
     );
     assert!(value_at(&out, KEY_BASE + 12).unwrap().len() == 21);
-    // a slot past the family's 0x400 is written nowhere (JS would write a key outside the family)
+    // a slot past the family's 0x400 is written nowhere (JS would write a key outside the family). The setter
+    // refuses it; only a direct write (raw, tests only) makes one, and the encoder still skips it
     let mut cp = decode(&img);
-    ring_key_mut(&mut cp, KeyAlg::Dmr128).slot = Some(KEY_MAX);
+    let i = ring_index(&cp, KeyAlg::Dmr128);
+    assert!(cp.set_key_slot(i, Some(KEY_MAX)).is_err());
+    raw::set_key_slot(&mut raw::tables(&mut cp).keys[i], Some(KEY_MAX));
     let out = encode(&cp).unwrap();
     assert!(!keys_of(&out).iter().any(|k| *k >= KEY_BASE + KEY_MAX));
 }
 
-fn ring_key_mut(cp: &mut Codeplug, alg: KeyAlg) -> &mut Key {
-    cp.keyring.keys.iter_mut().find(|k| k.alg == alg).unwrap()
+fn ring_index(cp: &Codeplug, alg: KeyAlg) -> usize {
+    cp.keyring()
+        .keys()
+        .iter()
+        .position(|k| k.alg == alg)
+        .unwrap()
+}
+
+fn clear_ring(cp: &mut Codeplug) {
+    while !cp.keyring().keys().is_empty() {
+        cp.remove_key(0).unwrap();
+    }
 }
 
 #[test]
@@ -403,13 +412,13 @@ fn keys_do_not_touch_the_rest_of_the_area_and_a_newer_area_is_never_rewritten() 
     b[KV_ADDR + 4] = 9;
     let img = Image::from_bytes(&b);
     let mut cp = decode(&img);
-    cp.keyring
-        .keys
-        .push(Key::new(KeyAlg::Arc4, 1, 0, "0102030405"));
+    cp.add_key(Key::new(KeyAlg::Arc4, 1, 0, "0102030405"))
+        .unwrap();
     assert!(encode(&cp).unwrap() == img);
     cp.assign_key_slots().unwrap();
     assert_eq!(
-        cp.keyring.keys[0].slot, None,
+        cp.keyring().keys()[0].slot(),
+        None,
         "no key was written, so none has a slot"
     );
 }
@@ -436,7 +445,7 @@ fn the_web_apps_nxdn_scrambler_case() {
     patch(&mut b, &n["keyed_patch"]);
     // A: two kinded channels, no keys. Their tag params are the web app's: [4, 0, 0, 2, 0] for the scrambler
     let cp = decode(&a);
-    assert!(cp.keyring.keys.is_empty());
+    assert!(cp.keyring().keys().is_empty());
     let want_params: Vec<u8> = n["tag_params5"]
         .as_array()
         .unwrap()
@@ -444,15 +453,18 @@ fn the_web_apps_nxdn_scrambler_case() {
         .map(|v| v.as_u64().unwrap() as u8)
         .collect();
     assert_eq!(want_params, [4, 0, 0, 2, 0]);
-    assert!(tag_params(&cp.channels[0])[..5] == want_params[..]);
+    assert!(tag_params(&cp.channels()[0])[..5] == want_params[..]);
     assert_eq!(n["tag_flags_low2"], 1);
     // the three keys of the test, none with a slot, go in at slots 0, 1, 2
     let mut cp = decode(&a);
-    cp.keyring.keys = vec![
+    clear_ring(&mut cp);
+    for k in [
         Key::new(KeyAlg::NxdnScrambler, 0, 0, &scrambler_key_hex(4660)),
         Key::new(KeyAlg::NxdnScrambler, 63, 0, &scrambler_key_hex(32767)),
         Key::new(KeyAlg::Nxdn, 0, 0, &"AB".repeat(32)),
-    ];
+    ] {
+        cp.add_key(k).unwrap();
+    }
     let out = encode(&cp).unwrap();
     if out != b {
         let diffs: Vec<usize> = (0..out.bytes().len())
@@ -466,15 +478,16 @@ fn the_web_apps_nxdn_scrambler_case() {
     assert!(rec == [0xFF, 1, 0, 0, 0, 0x34, 0x12]);
     // and back: the keys decode, the scrambler channel reads receive-only and TX on
     let back = decode(&out);
-    assert_eq!(back.keyring.keys.len(), 3);
+    assert_eq!(back.keyring().keys().len(), 3);
     assert!(
-        back.keyring.keys[0].expose_hex() == "3412" && back.keyring.keys[1].expose_hex() == "FF7F"
+        back.keyring().keys()[0].expose_hex() == "3412"
+            && back.keyring().keys()[1].expose_hex() == "FF7F"
     );
     assert!(encode(&back).unwrap() == out);
     // withoutSecrets takes the keys; the channel's key id (a parameter, not a secret) stays
     let clean = decode(&without_secrets(&out));
-    assert!(clean.keyring.keys.is_empty());
-    assert!(tag_params(&clean.channels[0])[..5] == want_params[..]);
+    assert!(clean.keyring().keys().is_empty());
+    assert!(tag_params(&clean.channels()[0])[..5] == want_params[..]);
 }
 
 /// The parameter bytes of a channel's tag as stored.
@@ -661,34 +674,34 @@ fn every_privacy_marker_but_basic_keeps_its_key() {
 fn the_redacted_model_has_no_secret_and_refuses_to_encode() {
     let img = corpus();
     let cp = decode(&img);
-    assert!(cp.systems.iter().any(|s| s.has_secret()));
-    assert!(cp.keyring.keys.iter().all(Key::is_valid));
+    assert!(cp.systems().iter().any(|s| s.has_secret()));
+    assert!(cp.keyring().keys().iter().all(Key::is_valid));
     let r = redacted(&cp);
     // the keys stay (slot, algorithm, id, flags) with their bytes gone
-    assert_eq!(r.keyring.keys.len(), cp.keyring.keys.len());
-    for (a, b) in r.keyring.keys.iter().zip(&cp.keyring.keys) {
+    assert_eq!(r.keyring().keys().len(), cp.keyring().keys().len());
+    for (a, b) in r.keyring().keys().iter().zip(cp.keyring().keys()) {
         assert_eq!(
-            (a.slot, a.alg, a.id, a.flags),
-            (b.slot, b.alg, b.id, b.flags)
+            (a.slot(), a.alg, a.id(), a.flags),
+            (b.slot(), b.alg, b.id(), b.flags)
         );
         assert!(!a.is_valid() && a.expose_hex().is_empty());
     }
-    assert!(r.systems.iter().all(|s| !s.has_secret()));
+    assert!(r.systems().iter().all(|s| !s.has_secret()));
     assert!(
-        r.systems
+        r.systems()
             .iter()
-            .map(|s| (s.number, &s.name))
-            .eq(cp.systems.iter().map(|s| (s.number, &s.name)))
+            .map(|s| (s.number(), &s.name))
+            .eq(cp.systems().iter().map(|s| (s.number(), &s.name)))
     );
     let basic: Vec<_> = r
-        .channels
+        .channels()
         .iter()
         .filter_map(|e| e.channel.privacy)
         .filter(|p| p.kind == PrivacyKind::Basic)
         .collect();
     assert!(!basic.is_empty() && basic.iter().all(|p| p.key == 0));
     let aes = r
-        .channels
+        .channels()
         .iter()
         .find_map(|e| e.channel.privacy.filter(|p| p.kind == PrivacyKind::Aes));
     assert_eq!(aes.unwrap().key, 7);
@@ -700,8 +713,8 @@ fn the_redacted_model_has_no_secret_and_refuses_to_encode() {
         "withoutSecrets(encode(live)) differs from withoutSecrets(image)"
     );
     // the original model is untouched
-    assert!(cp.keyring.keys.iter().all(Key::is_valid));
-    assert!(cp.systems.iter().any(|s| s.has_secret()));
+    assert!(cp.keyring().keys().iter().all(Key::is_valid));
+    assert!(cp.systems().iter().any(|s| s.has_secret()));
     // idempotent
     assert!(redacted(&r).base() == r.base());
 }
@@ -717,7 +730,7 @@ fn the_redacted_model_carries_no_secret_in_its_base_or_settings_area() {
     assert!(r.kv.state == AreaState::Valid);
     // a model the radio never had a keyring in
     let blank = redacted(&decode(&Image::blank()));
-    assert!(blank.keyring == Keyring::default());
+    assert!(*blank.keyring() == Keyring::default());
 }
 
 // ---- Debug summarises, Key hides ----
@@ -758,7 +771,7 @@ fn a_key_never_shows_its_bytes() {
     }
     let j = serde_json::to_string(k).unwrap();
     assert_eq!(j, r#"{"slot":0,"alg":"p25","id":4660,"flags":0}"#);
-    let ring = format!("{:?}", cp.keyring);
+    let ring = format!("{:?}", cp.keyring());
     assert!(!ring.to_lowercase().contains("b11b") && !ring.contains("[177, 27"));
     // Key and KeyBytes implement no Display, so `{}` cannot print a key: that is a compile-time fact, not a test
 }
@@ -769,15 +782,17 @@ fn a_keyless_key_before_an_explicit_slot_is_overwritten_as_in_js() {
     // first key picks slot 10 and is written back as 10, then the second, explicitly at 10, overwrites it
     let img = corpus();
     let mut cp = decode(&img);
-    cp.keyring
-        .keys
-        .push(Key::new(KeyAlg::Dmr, 50, 0, &"3CC3".repeat(16)));
-    cp.keyring
-        .keys
-        .push(Key::new(KeyAlg::Dmr, 51, 0, &"3CC3".repeat(16)).with_slot(10));
+    cp.add_key(Key::new(KeyAlg::Dmr, 50, 0, &"3CC3".repeat(16)))
+        .unwrap();
+    cp.add_key(
+        Key::new(KeyAlg::Dmr, 51, 0, &"3CC3".repeat(16))
+            .with_slot(10)
+            .unwrap(),
+    )
+    .unwrap();
     cp.assign_key_slots().unwrap();
-    let n = cp.keyring.keys.len();
-    assert_eq!(cp.keyring.keys[n - 2].slot, Some(10));
+    let n = cp.keyring().keys().len();
+    assert_eq!(cp.keyring().keys()[n - 2].slot(), Some(10));
     let out = encode(&cp).unwrap();
     assert!(value_at(&out, KEY_BASE + 10).unwrap()[2] == 51);
 }

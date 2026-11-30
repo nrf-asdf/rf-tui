@@ -6,6 +6,8 @@ use dm32_codeplug::image::Image;
 use dm32_codeplug::integrity::{IntegrityProblem, check};
 use dm32_codeplug::keyring::{Key, KeyAlg, redacted};
 use dm32_codeplug::model::{Codeplug, EncodeError, decode, encode};
+use dm32_codeplug::raw::{self, Number};
+use dm32_codeplug::records::Dangling;
 use dm32_codeplug::validate::{EncodeRefused, ValidateOpts, encode_checked};
 
 mod common;
@@ -59,7 +61,8 @@ fn has(p: &[IntegrityProblem], table: &str, field: &str) -> bool {
     p.iter().any(|x| x.table == table && x.field == field)
 }
 
-// --- finding 2: direct writes to the public number and table fields ---
+// --- finding 2: direct writes to the number and table fields (sealed since stage 4: only `raw`, a tests-only
+// feature, can make them; the pass stays as the backstop) ---
 
 #[test]
 fn the_corpora_decode_to_models_the_pass_accepts() {
@@ -74,13 +77,13 @@ fn the_corpora_decode_to_models_the_pass_accepts() {
 #[test]
 fn a_direct_channel_number_write_is_refused() {
     let mut cp = live(CORPUS);
-    assert!(cp.zones.iter().any(|z| z.channels.contains(&1)));
+    assert!(cp.zones().iter().any(|z| z.channels().contains(&1)));
     let i = cp
-        .channels
+        .channels()
         .iter()
-        .position(|e| e.channel.number == 1)
+        .position(|e| e.channel.number() == 1)
         .unwrap();
-    cp.channels[i].channel.number = 1000;
+    raw::tables(&mut cp).channels[i].set_number(1000);
     let p = refused(&mut cp);
     assert!(has(&p, "zones", "channels"), "{p:?}");
     // the safe API moves the references with the record
@@ -95,52 +98,54 @@ fn a_direct_remove_of_a_referenced_record_is_refused() {
     // a channel a zone lists
     let mut cp = live(CORPUS);
     let n = cp
-        .zones
+        .zones()
         .iter()
-        .find_map(|z| z.channels.first().copied())
+        .find_map(|z| z.channels().first().copied())
         .unwrap();
-    cp.channels.retain(|e| e.channel.number != n);
+    raw::tables(&mut cp)
+        .channels
+        .retain(|e| e.channel.number() != n);
     assert!(has(&refused(&mut cp), "zones", "channels"));
     // a contact a channel or a list uses
     let mut cp = live(CORPUS);
     let n = cp
-        .channels
+        .channels()
         .iter()
-        .map(|e| e.channel.tx_contact)
+        .map(|e| e.channel.tx_contact())
         .find(|&c| c != 0)
         .unwrap();
-    cp.contacts.retain(|c| c.number != n);
+    raw::tables(&mut cp).contacts.retain(|c| c.number() != n);
     assert!(has(&refused(&mut cp), "channels", "contact"));
     // an rx list and an APRS configuration a channel uses
     let mut cp = live(CORPUS);
     let n = cp
-        .channels
+        .channels()
         .iter()
-        .map(|e| e.channel.rx_list)
+        .map(|e| e.channel.rx_list())
         .find(|&c| c != 0)
         .unwrap();
-    cp.rx_lists.retain(|l| l.number != n);
+    raw::tables(&mut cp).rx_lists.retain(|l| l.number() != n);
     assert!(has(&refused(&mut cp), "channels", "rx_list"));
     let mut cp = live(CORPUS);
     let n = cp
-        .channels
+        .channels()
         .iter()
-        .map(|e| e.channel.aprs)
+        .map(|e| e.channel.aprs())
         .find(|&c| c != 0)
         .unwrap();
-    cp.aprs.retain(|a| a.number != n);
+    raw::tables(&mut cp).aprs.retain(|a| a.number() != n);
     assert!(has(&refused(&mut cp), "channels", "aprs"));
     // a system a channel is on
     let mut cp = live(MODES_CORPUS);
-    let n = cp.channels.iter().find_map(|e| e.system()).unwrap();
-    cp.systems.retain(|s| s.number != n);
+    let n = cp.channels().iter().find_map(|e| e.system()).unwrap();
+    raw::tables(&mut cp).systems.retain(|s| s.number() != n);
     assert!(has(&refused(&mut cp), "channels", "system"));
     // the safe removals are accepted
     let mut cp = live(CORPUS);
     let n = cp
-        .zones
+        .zones()
         .iter()
-        .find_map(|z| z.channels.first().copied())
+        .find_map(|z| z.channels().first().copied())
         .unwrap();
     cp.remove_channel(n).unwrap();
     assert!(encode_checked(&mut cp, &opts()).is_ok());
@@ -149,8 +154,8 @@ fn a_direct_remove_of_a_referenced_record_is_refused() {
 #[test]
 fn a_number_two_records_share_is_refused() {
     let mut cp = live(CORPUS);
-    let n = cp.channels[0].channel.number;
-    cp.channels[1].channel.number = n;
+    let n = cp.channels()[0].channel.number();
+    raw::tables(&mut cp).channels[1].set_number(n);
     let p = refused(&mut cp);
     assert!(
         p.iter()
@@ -172,13 +177,17 @@ fn a_provisional_or_blank_number_is_not_a_problem() {
 fn a_number_as_read_is_not_a_problem_and_findings_name_table_record_and_field() {
     let mut cp = live(CORPUS);
     let i = cp
-        .channels
+        .channels()
         .iter()
-        .position(|e| e.channel.tx_contact != 0)
+        .position(|e| e.channel.tx_contact() != 0)
         .unwrap();
     // a reference to no record, unmarked: refused, and the problem names where
-    cp.channels[i].channel.tx_contact = 999;
-    let n = cp.channels[i].channel.number as u32;
+    {
+        let c = &mut raw::tables(&mut cp).channels[i].channel;
+        let (rx, aprs) = (c.rx_list(), c.aprs());
+        raw::set_refs(c, 999, rx, aprs);
+    }
+    let n = cp.channels()[i].channel.number() as u32;
     let p = check(&cp);
     assert!(
         p.iter()
@@ -187,7 +196,14 @@ fn a_number_as_read_is_not_a_problem_and_findings_name_table_record_and_field() 
     );
     assert!(p[0].to_string().contains("contact"));
     // the same reference marked as a number as read is the web app's own state
-    cp.channels[i].channel.dangling.contact = true;
+    {
+        let c = &mut raw::tables(&mut cp).channels[i].channel;
+        let d = Dangling {
+            contact: true,
+            ..c.dangling()
+        };
+        raw::set_dangling(c, d);
+    }
     assert!(check(&cp).is_empty());
 }
 
@@ -200,24 +216,32 @@ fn fake_key(id: u16) -> Key {
 #[test]
 fn a_key_slot_out_of_range_or_shared_is_refused() {
     let mut cp = live(CORPUS);
-    cp.keyring.keys.clear();
-    cp.keyring.keys.push(fake_key(1).with_slot(0x400));
+    // the setter refuses this slot; only a direct write (raw, tests only) makes it
+    assert!(fake_key(1).with_slot(0x400).is_err());
+    let keys = raw::tables(&mut cp).keys;
+    keys.clear();
+    let mut k = fake_key(1);
+    raw::set_key_slot(&mut k, Some(0x400));
+    keys.push(k);
     let p = refused(&mut cp);
     assert!(has(&p, "keyring", "slot"));
 
     let mut cp = live(CORPUS);
-    cp.keyring.keys.clear();
-    cp.keyring.keys.push(fake_key(1).with_slot(5));
-    cp.keyring.keys.push(fake_key(2).with_slot(5));
+    let keys = raw::tables(&mut cp).keys;
+    keys.clear();
+    keys.push(fake_key(1).with_slot(5).unwrap());
+    keys.push(fake_key(2).with_slot(5).unwrap());
     let p = refused(&mut cp);
     assert!(has(&p, "keyring", "slot"));
 
     // distinct in-range explicit slots, and slotless keys, are fine
     let mut cp = live(CORPUS);
-    cp.keyring.keys.clear();
-    cp.keyring.keys.push(fake_key(1).with_slot(5));
-    cp.keyring.keys.push(fake_key(2).with_slot(0x3FF));
-    cp.keyring.keys.push(fake_key(3));
-    cp.keyring.keys.push(fake_key(4));
+    while !cp.keyring().keys().is_empty() {
+        cp.remove_key(0).unwrap();
+    }
+    cp.add_key(fake_key(1).with_slot(5).unwrap()).unwrap();
+    cp.add_key(fake_key(2).with_slot(0x3FF).unwrap()).unwrap();
+    cp.add_key(fake_key(3)).unwrap();
+    cp.add_key(fake_key(4)).unwrap();
     assert!(encode_checked(&mut cp, &opts()).is_ok());
 }

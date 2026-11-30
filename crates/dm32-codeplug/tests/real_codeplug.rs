@@ -289,13 +289,13 @@ fn check(bytes: &[u8], js_dir: &Path) {
     check_validate(&cp, bytes, js_dir);
     eprintln!(
         "real codeplug OK: {} channels ({} tagged), {} zones, {} contacts, {} rx lists, {} DTMF, {} APRS",
-        cp.channels.len(),
-        cp.channels.iter().filter(|e| e.kind().is_some()).count(),
-        cp.zones.len(),
-        cp.contacts.len(),
-        cp.rx_lists.len(),
-        cp.dtmf_contacts.len(),
-        cp.aprs.len()
+        cp.channels().len(),
+        cp.channels().iter().filter(|e| e.kind().is_some()).count(),
+        cp.zones().len(),
+        cp.contacts().len(),
+        cp.rx_lists().len(),
+        cp.dtmf_contacts().len(),
+        cp.aprs().len()
     );
 }
 

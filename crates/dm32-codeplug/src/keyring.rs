@@ -26,7 +26,7 @@ use serde::Serialize;
 
 use crate::image::Image;
 use crate::kv::{AreaState, KV_ADDR, KV_SIZE, KvArea, dedupe, encode_area, parse_area};
-use crate::model::Codeplug;
+use crate::model::{Codeplug, EditError};
 use crate::records::{CH_SIZE, MAX_CHANNELS, PrivacyKind, channel_offset, privacy_kind};
 use crate::systems::{Entries, SECRET_KEY};
 
@@ -100,6 +100,26 @@ impl KeyAlg {
         ALGS.iter().find(|r| r.2 == t).map(|r| r.0)
     }
 
+    /// KEY_ALGS' `idMin` (0 when absent) and `idMax`: the IDs a key of the algorithm can have.
+    pub fn id_bounds(self) -> (u16, u16) {
+        match self {
+            KeyAlg::P25 | KeyAlg::P25Des => (0, 0xFFFF),
+            KeyAlg::Nxdn | KeyAlg::NxdnScrambler => (0, 63),
+            KeyAlg::Dmr | KeyAlg::Dmr128 | KeyAlg::Arc4 => (1, 255),
+        }
+    }
+
+    /// The DMR privacy kind of a channel that names a key of this algorithm (modesview.js `DMR_KEY_PRIVACY`); `None`
+    /// for an algorithm no DMR channel names.
+    pub fn dmr_privacy(self) -> Option<PrivacyKind> {
+        match self {
+            KeyAlg::Arc4 => Some(PrivacyKind::Enhanced),
+            KeyAlg::Dmr128 => Some(PrivacyKind::Aes128),
+            KeyAlg::Dmr => Some(PrivacyKind::Aes),
+            _ => None,
+        }
+    }
+
     /// The key's length in bytes (`keyBytes`).
     pub fn key_len(self) -> usize {
         self.row().3
@@ -120,10 +140,13 @@ impl std::fmt::Debug for KeyBytes {
 /// A traffic key of the keyring (JS `{slot, alg, id, flags, key}`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Key {
-    /// The record's slot (`0x1900 + slot`); `None` for a new key, which `encode` puts at the first free one.
-    pub slot: Option<u16>,
+    /// The record's slot (`0x1900 + slot`); `None` for a new key, which `encode` puts at the first free one. Sealed:
+    /// [`Key::with_slot`] and `Codeplug::set_key_slot` refuse a slot past the family, and the keyring refuses one
+    /// another key holds.
+    pub(crate) slot: Option<u16>,
     pub alg: KeyAlg,
-    pub id: u16,
+    /// Sealed: channels name a key by its ID, so it changes only through `Codeplug::set_key_id`, which moves them.
+    pub(crate) id: u16,
     pub flags: u8,
     /// Skipped by serde: a serialised key has no bytes in it, redacted or otherwise.
     #[serde(skip)]
@@ -143,10 +166,21 @@ impl Key {
         }
     }
 
-    /// The same key at a slot.
-    pub fn with_slot(mut self, slot: u16) -> Key {
+    /// The same key at a slot; a slot past the keyring family (`>= KEY_MAX`) is refused.
+    pub fn with_slot(mut self, slot: u16) -> Result<Key, EditError> {
+        check_slot(slot)?;
         self.slot = Some(slot);
-        self
+        Ok(self)
+    }
+
+    /// The record's slot; `None` for a key not yet written.
+    pub fn slot(&self) -> Option<u16> {
+        self.slot
+    }
+
+    /// The key's ID (what a channel names it by).
+    pub fn id(&self) -> u16 {
+        self.id
     }
 
     /// Replace the key's hex (wrong hex is kept and skipped by `encode`).
@@ -176,10 +210,27 @@ impl Key {
     }
 }
 
-/// The keys of the radio's own keyring, in the order the settings area lists them (JS `m.keyring`).
+/// A slot is one of the keyring family's: `0..KEY_MAX`.
+pub(crate) fn check_slot(slot: u16) -> Result<(), EditError> {
+    if slot >= KEY_MAX {
+        return Err(EditError::KeySlot { slot });
+    }
+    Ok(())
+}
+
+/// The keys of the radio's own keyring, in the order the settings area lists them (JS `m.keyring`). Sealed: read with
+/// [`Keyring::keys`], changed through the model (`Codeplug::add_key`, `remove_key`, `edit_key`, `set_key_slot`,
+/// `set_key_id`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Keyring {
-    pub keys: Vec<Key>,
+    pub(crate) keys: Vec<Key>,
+}
+
+impl Keyring {
+    /// The keys, in order.
+    pub fn keys(&self) -> &[Key] {
+        &self.keys
+    }
 }
 
 /// channelmodes.js `hexToBytes`, for a string `valid_key_hex` accepted: pairs of digits.

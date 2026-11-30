@@ -9,6 +9,8 @@ pub mod kv;
 pub mod messages;
 pub mod model;
 pub mod modes;
+#[cfg(feature = "test-util")]
+pub mod raw;
 pub mod records;
 pub mod systems;
 pub mod tags;

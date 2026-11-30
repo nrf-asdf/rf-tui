@@ -94,13 +94,6 @@ fn run(name: &str, edit: impl FnOnce(&mut Codeplug)) {
     assert_eq!(runs(&img, &out), case(name).expect, "{name}");
 }
 
-fn chan(cp: &mut Codeplug, n: u16) -> &mut ChannelEntry {
-    cp.channels
-        .iter_mut()
-        .find(|e| e.channel.number == n)
-        .unwrap()
-}
-
 #[test]
 fn blank_roundtrip() {
     let img = Image::blank();
@@ -111,9 +104,9 @@ fn blank_roundtrip() {
 #[test]
 fn decode_reads_the_records() {
     let cp = decode(&image_of("settled_unedited"));
-    let nums: Vec<u16> = cp.channels.iter().map(|e| e.channel.number).collect();
+    let nums: Vec<u16> = cp.channels().iter().map(|e| e.channel.number()).collect();
     assert_eq!(nums, [1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 130]);
-    let kinds: Vec<Option<Kind>> = cp.channels.iter().map(|e| e.kind()).collect();
+    let kinds: Vec<Option<Kind>> = cp.channels().iter().map(|e| e.kind()).collect();
     // live tags: NXDN (3), P25T (4), NXDN (9, 10); the unknown kind (7) shows as the base mode;
     // the stale tag on 6 is not live
     assert_eq!(kinds[2], Some(Kind::Nxdn));
@@ -122,20 +115,20 @@ fn decode_reads_the_records() {
     assert_eq!(kinds[5], None);
     assert_eq!(kinds[6], None);
     assert!(
-        cp.channels[6].tag().is_some(),
+        cp.channels()[6].tag().is_some(),
         "the unknown kind's tag is kept"
     );
     assert_eq!(kinds[7], Some(Kind::Nxdn));
     let zones: Vec<(u8, &str, &[u16])> = cp
-        .zones
+        .zones()
         .iter()
-        .map(|z| (z.slot.unwrap(), z.name.as_str(), z.channels.as_slice()))
+        .map(|z| (z.slot().unwrap(), z.name.as_str(), z.channels()))
         .collect();
     assert_eq!(zones, [(0, "ZA", &[1, 2][..]), (1, "ZB", &[4, 5, 130][..])]);
     let contacts: Vec<(u16, &str, u32)> = cp
-        .contacts
+        .contacts()
         .iter()
-        .map(|c| (c.number, c.name.as_str(), c.id))
+        .map(|c| (c.number(), c.name.as_str(), c.id))
         .collect();
     assert_eq!(
         contacts,
@@ -146,9 +139,9 @@ fn decode_reads_the_records() {
         ]
     );
     let lists: Vec<(u8, &str)> = cp
-        .rx_lists
+        .rx_lists()
         .iter()
-        .map(|l| (l.number, l.name.as_str()))
+        .map(|l| (l.number(), l.name.as_str()))
         .collect();
     assert_eq!(lists, [(1, "LIST1"), (3, "LIST3")]);
     assert_eq!(cp.general.callsign, "N0CALL");
@@ -170,7 +163,7 @@ fn undecodable_bit_dropped() {
     let (bm, bit, _) = channel_offset(8);
     assert_ne!(img.bytes()[bm] & (1 << bit), 0);
     let cp = decode(&img);
-    assert!(cp.channels.iter().all(|e| e.channel.number != 8));
+    assert!(cp.channels().iter().all(|e| e.channel.number() != 8));
     let out = enc(&cp);
     assert_eq!(out.bytes()[bm] & (1 << bit), 0);
 }
@@ -191,11 +184,13 @@ fn settled_is_stable() {
 
 #[test]
 fn edit_one_channel_changes_record_only() {
-    run("rename5", |cp| chan(cp, 5).channel.name = "RENAMED5".into());
+    run("rename5", |cp| {
+        cp.edit_channel(5, |c| c.name = "RENAMED5".into()).unwrap()
+    });
     // and by hand: exactly channel 5's 16 name bytes, nothing else
     let img = image_of("rename5");
     let mut cp = decode(&img);
-    chan(&mut cp, 5).channel.name = "RENAMED5".into();
+    cp.edit_channel(5, |c| c.name = "RENAMED5".into()).unwrap();
     let at = channel_offset(5).2;
     let changed: Vec<usize> = img
         .bytes()
@@ -211,33 +206,40 @@ fn edit_one_channel_changes_record_only() {
 #[test]
 fn renaming_a_fallback_target_or_tagged_channel_updates_the_tags() {
     run("rename1_fallback_target", |cp| {
-        chan(cp, 1).channel.name = "SIMPLEX2".into();
+        cp.edit_channel(1, |c| c.name = "SIMPLEX2".into()).unwrap();
     });
     run("rename3_tagged", |cp| {
-        chan(cp, 3).channel.name = "NXDN3".into();
+        cp.edit_channel(3, |c| c.name = "NXDN3".into()).unwrap();
     });
 }
 
 #[test]
 fn edits_to_every_modelled_table() {
     run("edit_many", |cp| {
-        cp.contacts.iter_mut().find(|c| c.number == 2).unwrap().name = "Priv2".into();
-        cp.contacts.iter_mut().find(|c| c.number == 1).unwrap().id = 92;
-        cp.contacts.retain(|c| c.number != 4);
-        cp.zones[0].name = "ZAA".into();
-        cp.zones[1].channels.push(6);
-        cp.rx_lists[0].members.pop();
+        cp.edit_contact(2, |c| c.name = "Priv2".into()).unwrap();
+        cp.edit_contact(1, |c| c.id = 92).unwrap();
+        cp.remove_contact(4).unwrap();
+        cp.edit_zone(0, |z| z.name = "ZAA".into()).unwrap();
+        let mut zb = cp.zones()[1].channels().to_vec();
+        zb.push(6);
+        cp.set_zone_channels(1, zb).unwrap();
+        let l = &cp.rx_lists()[0];
+        let (n, mut members) = (l.number(), l.members().to_vec());
+        members.pop();
+        cp.set_members(n, members).unwrap();
         cp.general.callsign = "AB1CDE".into();
         cp.general.dmr_id = Some(7_654_321);
         cp.general.group_hang = 9;
         cp.general.boot_line2 = "BYE".into();
-        let c1 = chan(cp, 1);
-        c1.channel.rx_hz = 146_580_000;
-        c1.channel.tx_tone = dm32_codeplug::fields::Tone::Dcs {
-            code: 0o23,
-            inverted: false,
-        };
-        chan(cp, 10).channel.name = "OWNB".into();
+        cp.edit_channel(1, |c| {
+            c.rx_hz = 146_580_000;
+            c.tx_tone = dm32_codeplug::fields::Tone::Dcs {
+                code: 0o23,
+                inverted: false,
+            };
+        })
+        .unwrap();
+        cp.edit_channel(10, |c| c.name = "OWNB".into()).unwrap();
     });
     run("dmrid_cleared", |cp| cp.general.dmr_id = None);
 }
@@ -245,10 +247,7 @@ fn edits_to_every_modelled_table() {
 #[test]
 fn deleting_a_channel_clears_its_bit_and_zone_slot_entry() {
     run("drop_zone_and_channel", |cp| {
-        cp.channels.retain(|e| e.channel.number != 5);
-        for z in &mut cp.zones {
-            z.channels.retain(|&n| n != 5);
-        }
+        cp.remove_channel(5).unwrap();
     });
 }
 
@@ -262,9 +261,9 @@ fn sparse_zones_packed() {
     assert_eq!(bm, 0x03);
     let again = decode(&out);
     let slots: Vec<(u8, &str)> = again
-        .zones
+        .zones()
         .iter()
-        .map(|z| (z.slot.unwrap(), z.name.as_str()))
+        .map(|z| (z.slot().unwrap(), z.name.as_str()))
         .collect();
     assert_eq!(slots, [(0, "ZA"), (1, "ZB")]);
     // and the table the web app writes
@@ -275,7 +274,11 @@ fn sparse_zones_packed() {
 fn zone_table_16_upgrades_to_80() {
     run("zone16_upgrade", |_| {});
     // an empty zone model leaves the 16-channel data alone and clears the bitmap
-    run("zone16_empty_model", |cp| cp.zones.clear());
+    run("zone16_empty_model", |cp| {
+        while !cp.zones().is_empty() {
+            cp.remove_zone(0).unwrap();
+        }
+    });
 }
 
 #[test]
@@ -307,7 +310,7 @@ fn newer_area_is_never_written() {
     run("kv_newer_unedited", |_| {});
     run("kv_newer_edit", |cp| {
         cp.kv.entries.push((1, vec![5, 0, 0, 0]));
-        chan(cp, 1).channel.name = "TWO".into();
+        cp.edit_channel(1, |c| c.name = "TWO".into()).unwrap();
     });
     let out = enc(&decode(&image_of("kv_newer_edit")));
     assert_eq!(
@@ -362,17 +365,17 @@ fn t3_and_p25t_records_follow_their_systems_control_channel() {
     run("standin_unedited", |_| {});
     // an edit of such a channel's rx_hz is forced back
     run("standin_edit", |cp| {
-        chan(cp, 1).channel.rx_hz = 100_000_000;
-        chan(cp, 1).channel.tx_hz = 100_000_000;
-        chan(cp, 2).channel.rx_hz = 99_000_000;
+        cp.edit_channel(1, |c| c.rx_hz = 100_000_000).unwrap();
+        cp.edit_channel(1, |c| c.tx_hz = 100_000_000).unwrap();
+        cp.edit_channel(2, |c| c.rx_hz = 99_000_000).unwrap();
     });
     // and the result: ch 1 = entry 0x0201 (0x0200 has no control bit), ch 2 = tx falls back to rx
     let out = enc(&decode(&image_of("standin_unedited")));
     let cp = decode(&out);
     let c = |n| {
-        cp.channels
+        cp.channels()
             .iter()
-            .find(|e| e.channel.number == n)
+            .find(|e| e.channel.number() == n)
             .unwrap()
             .channel
             .clone()
@@ -398,36 +401,33 @@ fn system_header_idlen_and_stale_fallback_check_are_normalised() {
     // a fallback naming a channel follows its name; a stale number is kept as read
     run("sys_fallback_unedited", |_| {});
     run("sys_fallback_renamed", |cp| {
-        chan(cp, 1).channel.name = "FBCH2".into();
+        cp.edit_channel(1, |c| c.name = "FBCH2".into()).unwrap();
     });
 }
 
 #[test]
 fn deleting_an_rx_list_zeroes_its_count() {
-    run("rxlist_deleted", |cp| cp.rx_lists.retain(|l| l.number != 1));
+    // the JS case filters the array directly (its channels keep the reference): only `raw` (tests only) can
+    run("rxlist_deleted", |cp| {
+        dm32_codeplug::raw::tables(cp)
+            .rx_lists
+            .retain(|l| l.number() != 1)
+    });
 }
 
 #[test]
 fn records_without_a_number_take_the_lowest_free_one() {
     run("number_zero_lowest_free", |cp| {
-        cp.contacts.push(Contact {
-            number: 0,
-            name: "NEWC".into(),
-            id: 5,
-            call: CallType::Group,
-            ts: None,
-            raw_ring: [0, 0],
-        });
-        let mut clone = chan(cp, 1).clone();
-        clone.channel.number = 0;
-        clone.channel.name = "CLONE".into();
-        cp.channels.push(clone);
-        cp.rx_lists.push(RxList {
-            number: 0,
-            name: "NEWL".into(),
-            members: vec![1],
-            dangling: Vec::new(),
-        });
+        let mut c = Contact::new_js();
+        c.name = "NEWC".into();
+        c.id = 5;
+        c.call = CallType::Group;
+        cp.add_contact(c).unwrap();
+        let mut clone = cp.channel(1).unwrap().channel.clone();
+        clone.name = "CLONE".into();
+        cp.add_channel(clone).unwrap();
+        let l = cp.add_rx_list(RxList::new("NEWL")).unwrap();
+        cp.set_members(l as u8, vec![1]).unwrap();
     });
 }
 
@@ -442,12 +442,12 @@ fn a_fallback_whose_target_was_removed_is_dropped() {
 fn a_live_base_own_tag_of_an_unknown_kind_is_kept() {
     let img = image_of("unknown_kind_baseown");
     let cp = decode(&img);
-    assert_eq!(cp.channels[0].kind(), None);
-    assert_eq!(cp.channels[0].kind_id(), Some(0x42));
-    let tag = dm32_codeplug::tags::parse_tag(cp.channels[0].tag().unwrap()).unwrap();
+    assert_eq!(cp.channels()[0].kind(), None);
+    assert_eq!(cp.channels()[0].kind_id(), Some(0x42));
+    let tag = dm32_codeplug::tags::parse_tag(cp.channels()[0].tag().unwrap()).unwrap();
     assert_eq!(tag.params, [7, 8]);
     assert_eq!(
-        cp.channels[0].params(),
+        cp.channels()[0].params(),
         None,
         "an unknown kind has no decoded parameters"
     );
@@ -457,13 +457,13 @@ fn a_live_base_own_tag_of_an_unknown_kind_is_kept() {
 #[test]
 fn channels_in_every_bank_and_1024() {
     let cp = decode(&image_of("banks_unedited"));
-    let nums: Vec<u16> = cp.channels.iter().map(|e| e.channel.number).collect();
+    let nums: Vec<u16> = cp.channels().iter().map(|e| e.channel.number()).collect();
     assert_eq!(nums, [129, 257, 385, 513, 641, 769, 897, 1024]);
     run("banks_unedited", |_| {});
     run("banks_edit", |cp| {
-        chan(cp, 1024).channel.name = "LAST".into();
-        chan(cp, 385).channel.rx_hz = 146_000_000;
-        cp.channels.retain(|e| e.channel.number != 641);
+        cp.edit_channel(1024, |c| c.name = "LAST".into()).unwrap();
+        cp.edit_channel(385, |c| c.rx_hz = 146_000_000).unwrap();
+        cp.remove_channel(641).unwrap();
     });
 }
 

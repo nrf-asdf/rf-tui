@@ -1,0 +1,792 @@
+{
+ "commit": "c33a716",
+ "cases": [
+  {
+   "name": "dmr_moves",
+   "note": "AES-256 key 7 to 42: the plain DMR channels of AES naming 7 follow",
+   "ops": [
+    [
+     "privacy",
+     13,
+     "aes",
+     7
+    ]
+   ],
+   "key": {
+    "alg": "dmr",
+    "id": 7
+   },
+   "typed": "42",
+   "error": null,
+   "keyring": [
+    {
+     "alg": "p25",
+     "id": 4660
+    },
+    {
+     "alg": "p25des",
+     "id": 170
+    },
+    {
+     "alg": "nxdn",
+     "id": 5
+    },
+    {
+     "alg": "dmr",
+     "id": 42
+    },
+    {
+     "alg": "dmr128",
+     "id": 8
+    },
+    {
+     "alg": "arc4",
+     "id": 9
+    },
+    {
+     "alg": "nxdn_scrambler",
+     "id": 3
+    }
+   ],
+   "privacy": [
+    [
+     13,
+     1,
+     42
+    ],
+    [
+     14,
+     1,
+     42
+    ]
+   ]
+  },
+  {
+   "name": "dmr_not_fm_kind_or_other_kind",
+   "note": "AES-256 key 7 to 43: an FM channel, a channel of a kind and an AES-128 channel naming 7 stay",
+   "ops": [
+    [
+     "privacy",
+     1,
+     "aes",
+     7
+    ],
+    [
+     "privacy",
+     3,
+     "aes",
+     7
+    ],
+    [
+     "privacy",
+     13,
+     "aes128",
+     7
+    ]
+   ],
+   "key": {
+    "alg": "dmr",
+    "id": 7
+   },
+   "typed": "43",
+   "error": null,
+   "keyring": [
+    {
+     "alg": "p25",
+     "id": 4660
+    },
+    {
+     "alg": "p25des",
+     "id": 170
+    },
+    {
+     "alg": "nxdn",
+     "id": 5
+    },
+    {
+     "alg": "dmr",
+     "id": 43
+    },
+    {
+     "alg": "dmr128",
+     "id": 8
+    },
+    {
+     "alg": "arc4",
+     "id": 9
+    },
+    {
+     "alg": "nxdn_scrambler",
+     "id": 3
+    }
+   ],
+   "privacy": [
+    [
+     1,
+     1,
+     7
+    ],
+    [
+     3,
+     1,
+     7
+    ],
+    [
+     13,
+     5,
+     7
+    ],
+    [
+     14,
+     1,
+     43
+    ]
+   ]
+  },
+  {
+   "name": "dmr128_moves",
+   "note": "AES-128 key 8 to 20; an AES-256 channel naming 8 stays",
+   "ops": [
+    [
+     "privacy",
+     13,
+     "aes128",
+     8
+    ],
+    [
+     "privacy",
+     14,
+     "aes",
+     8
+    ]
+   ],
+   "key": {
+    "alg": "dmr128",
+    "id": 8
+   },
+   "typed": "20",
+   "error": null,
+   "keyring": [
+    {
+     "alg": "p25",
+     "id": 4660
+    },
+    {
+     "alg": "p25des",
+     "id": 170
+    },
+    {
+     "alg": "nxdn",
+     "id": 5
+    },
+    {
+     "alg": "dmr",
+     "id": 7
+    },
+    {
+     "alg": "dmr128",
+     "id": 20
+    },
+    {
+     "alg": "arc4",
+     "id": 9
+    },
+    {
+     "alg": "nxdn_scrambler",
+     "id": 3
+    }
+   ],
+   "privacy": [
+    [
+     13,
+     5,
+     20
+    ],
+    [
+     14,
+     1,
+     8
+    ]
+   ]
+  },
+  {
+   "name": "arc4_moves",
+   "note": "ARC4 key 9 to 10: Enhanced Privacy channels follow",
+   "ops": [
+    [
+     "privacy",
+     13,
+     "enhanced",
+     9
+    ]
+   ],
+   "key": {
+    "alg": "arc4",
+    "id": 9
+   },
+   "typed": "10",
+   "error": null,
+   "keyring": [
+    {
+     "alg": "p25",
+     "id": 4660
+    },
+    {
+     "alg": "p25des",
+     "id": 170
+    },
+    {
+     "alg": "nxdn",
+     "id": 5
+    },
+    {
+     "alg": "dmr",
+     "id": 7
+    },
+    {
+     "alg": "dmr128",
+     "id": 8
+    },
+    {
+     "alg": "arc4",
+     "id": 10
+    },
+    {
+     "alg": "nxdn_scrambler",
+     "id": 3
+    }
+   ],
+   "privacy": [
+    [
+     13,
+     3,
+     10
+    ],
+    [
+     14,
+     1,
+     7
+    ]
+   ]
+  },
+  {
+   "name": "dmr_zero",
+   "note": "AES-256 key ID 0 is out of range (1..255)",
+   "ops": [],
+   "key": {
+    "alg": "dmr",
+    "id": 7
+   },
+   "typed": "0",
+   "error": "editor.err.range",
+   "keyring": [
+    {
+     "alg": "p25",
+     "id": 4660
+    },
+    {
+     "alg": "p25des",
+     "id": 170
+    },
+    {
+     "alg": "nxdn",
+     "id": 5
+    },
+    {
+     "alg": "dmr",
+     "id": 7
+    },
+    {
+     "alg": "dmr128",
+     "id": 8
+    },
+    {
+     "alg": "arc4",
+     "id": 9
+    },
+    {
+     "alg": "nxdn_scrambler",
+     "id": 3
+    }
+   ],
+   "privacy": [
+    [
+     13,
+     2,
+     null
+    ],
+    [
+     14,
+     1,
+     7
+    ]
+   ]
+  },
+  {
+   "name": "dmr_256",
+   "note": "AES-256 key ID 256 is out of range",
+   "ops": [],
+   "key": {
+    "alg": "dmr",
+    "id": 7
+   },
+   "typed": "256",
+   "error": "editor.err.range",
+   "keyring": [
+    {
+     "alg": "p25",
+     "id": 4660
+    },
+    {
+     "alg": "p25des",
+     "id": 170
+    },
+    {
+     "alg": "nxdn",
+     "id": 5
+    },
+    {
+     "alg": "dmr",
+     "id": 7
+    },
+    {
+     "alg": "dmr128",
+     "id": 8
+    },
+    {
+     "alg": "arc4",
+     "id": 9
+    },
+    {
+     "alg": "nxdn_scrambler",
+     "id": 3
+    }
+   ],
+   "privacy": [
+    [
+     13,
+     2,
+     null
+    ],
+    [
+     14,
+     1,
+     7
+    ]
+   ]
+  },
+  {
+   "name": "nxdn_64",
+   "note": "NXDN key ID 64 is out of range (0..63)",
+   "ops": [],
+   "key": {
+    "alg": "nxdn",
+    "id": 5
+   },
+   "typed": "64",
+   "error": "editor.err.range",
+   "keyring": [
+    {
+     "alg": "p25",
+     "id": 4660
+    },
+    {
+     "alg": "p25des",
+     "id": 170
+    },
+    {
+     "alg": "nxdn",
+     "id": 5
+    },
+    {
+     "alg": "dmr",
+     "id": 7
+    },
+    {
+     "alg": "dmr128",
+     "id": 8
+    },
+    {
+     "alg": "arc4",
+     "id": 9
+    },
+    {
+     "alg": "nxdn_scrambler",
+     "id": 3
+    }
+   ],
+   "privacy": [
+    [
+     13,
+     2,
+     null
+    ],
+    [
+     14,
+     1,
+     7
+    ]
+   ]
+  },
+  {
+   "name": "nxdn_0",
+   "note": "NXDN key ID 0 is in range",
+   "ops": [],
+   "key": {
+    "alg": "nxdn",
+    "id": 5
+   },
+   "typed": "0",
+   "error": null,
+   "keyring": [
+    {
+     "alg": "p25",
+     "id": 4660
+    },
+    {
+     "alg": "p25des",
+     "id": 170
+    },
+    {
+     "alg": "nxdn",
+     "id": 0
+    },
+    {
+     "alg": "dmr",
+     "id": 7
+    },
+    {
+     "alg": "dmr128",
+     "id": 8
+    },
+    {
+     "alg": "arc4",
+     "id": 9
+    },
+    {
+     "alg": "nxdn_scrambler",
+     "id": 3
+    }
+   ],
+   "privacy": [
+    [
+     13,
+     2,
+     null
+    ],
+    [
+     14,
+     1,
+     7
+    ]
+   ]
+  },
+  {
+   "name": "p25_hex",
+   "note": "P25 key IDs are typed in hex: FFFF",
+   "ops": [],
+   "key": {
+    "alg": "p25",
+    "id": 4660
+   },
+   "typed": "FFFF",
+   "error": null,
+   "keyring": [
+    {
+     "alg": "p25",
+     "id": 65535
+    },
+    {
+     "alg": "p25des",
+     "id": 170
+    },
+    {
+     "alg": "nxdn",
+     "id": 5
+    },
+    {
+     "alg": "dmr",
+     "id": 7
+    },
+    {
+     "alg": "dmr128",
+     "id": 8
+    },
+    {
+     "alg": "arc4",
+     "id": 9
+    },
+    {
+     "alg": "nxdn_scrambler",
+     "id": 3
+    }
+   ],
+   "privacy": [
+    [
+     13,
+     2,
+     null
+    ],
+    [
+     14,
+     1,
+     7
+    ]
+   ]
+  },
+  {
+   "name": "same",
+   "note": "the key's own ID: nothing changes",
+   "ops": [
+    [
+     "privacy",
+     13,
+     "aes",
+     7
+    ]
+   ],
+   "key": {
+    "alg": "dmr",
+    "id": 7
+   },
+   "typed": "7",
+   "error": null,
+   "keyring": [
+    {
+     "alg": "p25",
+     "id": 4660
+    },
+    {
+     "alg": "p25des",
+     "id": 170
+    },
+    {
+     "alg": "nxdn",
+     "id": 5
+    },
+    {
+     "alg": "dmr",
+     "id": 7
+    },
+    {
+     "alg": "dmr128",
+     "id": 8
+    },
+    {
+     "alg": "arc4",
+     "id": 9
+    },
+    {
+     "alg": "nxdn_scrambler",
+     "id": 3
+    }
+   ],
+   "privacy": [
+    [
+     13,
+     1,
+     7
+    ],
+    [
+     14,
+     1,
+     7
+    ]
+   ]
+  },
+  {
+   "name": "duplicate",
+   "note": "another AES-256 key has ID 11",
+   "ops": [
+    [
+     "key",
+     "dmr",
+     11,
+     "3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C"
+    ]
+   ],
+   "key": {
+    "alg": "dmr",
+    "id": 7
+   },
+   "typed": "11",
+   "error": "editor.problem.key_duplicate",
+   "keyring": [
+    {
+     "alg": "p25",
+     "id": 4660
+    },
+    {
+     "alg": "p25des",
+     "id": 170
+    },
+    {
+     "alg": "nxdn",
+     "id": 5
+    },
+    {
+     "alg": "dmr",
+     "id": 7
+    },
+    {
+     "alg": "dmr128",
+     "id": 8
+    },
+    {
+     "alg": "arc4",
+     "id": 9
+    },
+    {
+     "alg": "nxdn_scrambler",
+     "id": 3
+    },
+    {
+     "alg": "dmr",
+     "id": 11
+    }
+   ],
+   "privacy": [
+    [
+     13,
+     2,
+     null
+    ],
+    [
+     14,
+     1,
+     7
+    ]
+   ]
+  },
+  {
+   "name": "other_alg_same_id",
+   "note": "an AES-128 key has ID 7: not a duplicate of an AES-256 ID",
+   "ops": [
+    [
+     "privacy",
+     14,
+     "aes",
+     7
+    ]
+   ],
+   "key": {
+    "alg": "dmr128",
+    "id": 8
+   },
+   "typed": "7",
+   "error": null,
+   "keyring": [
+    {
+     "alg": "p25",
+     "id": 4660
+    },
+    {
+     "alg": "p25des",
+     "id": 170
+    },
+    {
+     "alg": "nxdn",
+     "id": 5
+    },
+    {
+     "alg": "dmr",
+     "id": 7
+    },
+    {
+     "alg": "dmr128",
+     "id": 7
+    },
+    {
+     "alg": "arc4",
+     "id": 9
+    },
+    {
+     "alg": "nxdn_scrambler",
+     "id": 3
+    }
+   ],
+   "privacy": [
+    [
+     13,
+     2,
+     null
+    ],
+    [
+     14,
+     1,
+     7
+    ]
+   ]
+  },
+  {
+   "name": "invalid_key_no_move",
+   "note": "a key with invalid hex changes its ID but moves no channel",
+   "ops": [
+    [
+     "key",
+     "dmr",
+     12,
+     "00"
+    ],
+    [
+     "privacy",
+     13,
+     "aes",
+     12
+    ]
+   ],
+   "key": {
+    "alg": "dmr",
+    "id": 12
+   },
+   "typed": "13",
+   "error": null,
+   "keyring": [
+    {
+     "alg": "p25",
+     "id": 4660
+    },
+    {
+     "alg": "p25des",
+     "id": 170
+    },
+    {
+     "alg": "nxdn",
+     "id": 5
+    },
+    {
+     "alg": "dmr",
+     "id": 7
+    },
+    {
+     "alg": "dmr128",
+     "id": 8
+    },
+    {
+     "alg": "arc4",
+     "id": 9
+    },
+    {
+     "alg": "nxdn_scrambler",
+     "id": 3
+    },
+    {
+     "alg": "dmr",
+     "id": 13
+    }
+   ],
+   "privacy": [
+    [
+     13,
+     1,
+     12
+    ],
+    [
+     14,
+     1,
+     7
+    ]
+   ]
+  }
+ ]
+}

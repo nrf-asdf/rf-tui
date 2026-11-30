@@ -13,6 +13,7 @@ use dm32_codeplug::image::Image;
 use dm32_codeplug::keyring::{Key, KeyAlg, redacted};
 use dm32_codeplug::model::{Codeplug, decode};
 use dm32_codeplug::modes::{EntryFields, Params, SysFields, system_type};
+use dm32_codeplug::raw::{self, Number};
 use dm32_codeplug::records::{
     AprsConfig, CallType, Contact, DtmfContact, RxList, Zone, blank_channel, decode_channel,
 };
@@ -89,15 +90,13 @@ fn new_channel(f: &Value) -> dm32_codeplug::records::Channel {
     rec[0x14..0x18].copy_from_slice(&hz);
     let mut c = decode_channel(1, &rec).expect("a blank channel decodes");
     let n = f["number"].as_u64().unwrap() as u16;
-    c.number = n;
+    c.set_number(n);
     c.name = format!("CH{n}");
     c.dmr = false;
     c.color_code = 1;
     c.rx_tone = Tone::None;
     c.tx_tone = Tone::None;
-    c.rx_list = 0;
-    c.tx_contact = 0;
-    c.aprs = 0;
+    raw::set_refs(&mut c, 0, 0, 0);
     c.dmr_id_override = None;
     c.flags.rx_only = false;
     if let Some(v) = f["name"].as_str() {
@@ -120,9 +119,12 @@ fn new_channel(f: &Value) -> dm32_codeplug::records::Channel {
     }
     c.dmr = f["mode"] == "dmr";
     c.flags.rx_only = f["rxOnly"].as_bool().unwrap_or(false);
-    c.tx_contact = f["contact"].as_u64().unwrap_or(0) as u16;
-    c.rx_list = f["rxList"].as_u64().unwrap_or(0) as u8;
-    c.aprs = f["aprs"].as_u64().unwrap_or(0) as u8;
+    raw::set_refs(
+        &mut c,
+        f["contact"].as_u64().unwrap_or(0) as u16,
+        f["rxList"].as_u64().unwrap_or(0) as u8,
+        f["aprs"].as_u64().unwrap_or(0) as u8,
+    );
     c.dmr_id_override = f["dmrId"].as_u64().filter(|&v| v != 0).map(|v| v as u32);
     c
 }
@@ -136,14 +138,37 @@ fn call(t: &str) -> CallType {
 }
 
 fn contact(f: &Value) -> Contact {
-    Contact {
-        number: f["number"].as_u64().unwrap() as u16,
-        name: f["name"].as_str().unwrap().to_string(),
-        id: f["id"].as_u64().unwrap() as u32,
-        call: call(f["type"].as_str().unwrap()),
-        ts: None,
-        raw_ring: [0, 0],
-    }
+    let mut c = raw::numbered(Contact::new_js(), f["number"].as_u64().unwrap() as u16);
+    c.name = f["name"].as_str().unwrap().to_string();
+    c.id = f["id"].as_u64().unwrap() as u32;
+    c.call = call(f["type"].as_str().unwrap());
+    c
+}
+
+/// The JS case's records carry their own numbers and references, which the sealed API would check or assign: these
+/// build them as given, through `raw` (tests only).
+fn rx_list(number: u64, name: &str, members: Vec<u16>) -> RxList {
+    let mut l = raw::numbered(RxList::new(name), number as u16);
+    *raw::members_mut(&mut l) = members;
+    l
+}
+
+fn zone(slot: Option<u8>, name: &str, channels: Vec<u16>) -> Zone {
+    let mut z = Zone::new(name);
+    raw::set_zone_slot(&mut z, slot);
+    *raw::zone_channels_mut(&mut z) = channels;
+    z
+}
+
+fn aprs(number: u64, name: &str, comment: &str) -> AprsConfig {
+    let mut a = raw::numbered(AprsConfig::new_config(), number as u16);
+    a.name = name.to_string();
+    a.comment = comment.to_string();
+    a
+}
+
+fn dtmf(number: u64, name: &str, code: &str) -> DtmfContact {
+    raw::numbered(DtmfContact::new(name, code), number as u16)
 }
 
 fn entry(sys: &System, f: &Value) -> Entry {
@@ -211,77 +236,57 @@ fn build(case: &Value) -> (Codeplug, Extras) {
                 "radioName" => cp.general.callsign = a[1].as_str().unwrap().to_string(),
                 f => panic!("general {f}"),
             },
-            "ch" => cp
+            "ch" => raw::tables(&mut cp)
                 .channels
                 .push(dm32_codeplug::model::ChannelEntry::plain(new_channel(
                     &a[0],
                 ))),
-            "contact" => cp.contacts.push(contact(&a[0])),
-            "rxlist" => cp.rx_lists.push(RxList {
-                number: a[0]["number"].as_u64().unwrap() as u8,
-                name: a[0]["name"].as_str().unwrap().to_string(),
-                members: a[0]["contacts"]
+            "contact" => raw::tables(&mut cp).contacts.push(contact(&a[0])),
+            "rxlist" => raw::tables(&mut cp).rx_lists.push(rx_list(
+                a[0]["number"].as_u64().unwrap(),
+                a[0]["name"].as_str().unwrap(),
+                a[0]["contacts"]
                     .as_array()
                     .unwrap()
                     .iter()
                     .map(|n| n.as_u64().unwrap() as u16)
                     .collect(),
-                dangling: Vec::new(),
-            }),
-            "zone" => cp.zones.push(Zone {
-                slot: a[0]["slot"].as_u64().map(|s| s as u8),
-                name: a[0]["name"].as_str().unwrap().to_string(),
-                channels: a[0]["channels"]
+            )),
+            "zone" => raw::tables(&mut cp).zones.push(zone(
+                a[0]["slot"].as_u64().map(|s| s as u8),
+                a[0]["name"].as_str().unwrap(),
+                a[0]["channels"]
                     .as_array()
                     .unwrap()
                     .iter()
                     .map(|n| n.as_u64().unwrap() as u16)
                     .collect(),
-                dangling: Vec::new(),
-            }),
-            "dtmf" => cp.dtmf_contacts.push(DtmfContact {
-                number: a[0]["number"].as_u64().unwrap() as u8,
-                name: a[0]["name"].as_str().unwrap().to_string(),
-                code: a[0]["code"].as_str().unwrap().to_string(),
-            }),
-            "aprs" => cp.aprs.push(AprsConfig {
-                number: a[0]["number"].as_u64().unwrap() as u8,
-                name: a[0]["name"].as_str().unwrap().to_string(),
-                comment: a[0]["comment"].as_str().unwrap().to_string(),
-                ..AprsConfig::new_config()
-            }),
+            )),
+            "dtmf" => raw::tables(&mut cp).dtmf_contacts.push(dtmf(
+                a[0]["number"].as_u64().unwrap(),
+                a[0]["name"].as_str().unwrap(),
+                a[0]["code"].as_str().unwrap(),
+            )),
+            "aprs" => raw::tables(&mut cp).aprs.push(aprs(
+                a[0]["number"].as_u64().unwrap(),
+                a[0]["name"].as_str().unwrap(),
+                a[0]["comment"].as_str().unwrap(),
+            )),
             "pad" => {
                 let count = a[1].as_u64().unwrap() as usize;
+                let t = raw::tables(&mut cp);
                 for i in 1..=count {
                     match a[0].as_str().unwrap() {
-                        "channels" => cp.channels.push(dm32_codeplug::model::ChannelEntry::plain(
+                        "channels" => t.channels.push(dm32_codeplug::model::ChannelEntry::plain(
                             new_channel(&json!({"number": i, "name": format!("P{i}")})),
                         )),
-                        "contacts" => cp.contacts.push(contact(
+                        "contacts" => t.contacts.push(contact(
                             &json!({"number": i, "name": format!("P{i}"), "id": i, "type": "group"}),
                         )),
-                        "rxLists" => cp.rx_lists.push(RxList {
-                            number: i as u8,
-                            name: format!("P{i}"),
-                            members: vec![],
-                            dangling: Vec::new(),
-                        }),
-                        "zones" => cp.zones.push(Zone {
-                            slot: Some((i - 1) as u8),
-                            name: format!("P{i}"),
-                            channels: vec![1],
-                            dangling: Vec::new(),
-                        }),
-                        "dtmfContacts" => cp.dtmf_contacts.push(DtmfContact {
-                            number: i as u8,
-                            name: format!("P{i}"),
-                            code: "1".into(),
-                        }),
-                        "aprs" => cp.aprs.push(AprsConfig {
-                            number: i as u8,
-                            name: format!("P{i}"),
-                            ..AprsConfig::new_config()
-                        }),
+                        "rxLists" => t.rx_lists.push(rx_list(i as u64, &format!("P{i}"), vec![])),
+                        "zones" => t.zones.push(zone(Some((i - 1) as u8), &format!("P{i}"), vec![1])),
+                        "dtmfContacts" => t.dtmf_contacts.push(dtmf(i as u64, &format!("P{i}"), "1")),
+                        "aprs" => t.aprs.push(aprs(i as u64, &format!("P{i}"), "")),
                         t => panic!("pad {t}"),
                     }
                 }
@@ -293,7 +298,7 @@ fn build(case: &Value) -> (Codeplug, Extras) {
                     f["name"].as_str().unwrap(),
                 )
                 .expect("a known type");
-                s.number = f["number"].as_u64().unwrap_or(0) as u8;
+                s.set_number(f["number"].as_u64().unwrap_or(0) as u16);
                 s.own_id = f["ownId"].as_u64().unwrap_or(0) as u32;
                 s.set_needs_key(f["needsKey"].as_bool().unwrap_or(false));
                 if let Some(fields) = f.get("fields") {
@@ -313,17 +318,25 @@ fn build(case: &Value) -> (Codeplug, Extras) {
                         }
                     }
                 }
-                cp.systems.push(s);
+                raw::tables(&mut cp).systems.push(s);
             }
             "entry" => {
                 let n = a[0].as_u64().unwrap() as u8;
-                let s = cp.systems.iter_mut().find(|s| s.number == n).unwrap();
+                let s = raw::tables(&mut cp)
+                    .systems
+                    .iter_mut()
+                    .find(|s| s.number() == n)
+                    .unwrap();
                 let e = entry(s, &a[1]);
                 s.entries.push(e);
             }
             "pad_entries" => {
                 let n = a[0].as_u64().unwrap() as u8;
-                let s = cp.systems.iter_mut().find(|s| s.number == n).unwrap();
+                let s = raw::tables(&mut cp)
+                    .systems
+                    .iter_mut()
+                    .find(|s| s.number() == n)
+                    .unwrap();
                 for _ in 0..a[1].as_u64().unwrap() {
                     let e = entry(s, &json!({"cls": 0, "group": 255, "control": false}));
                     s.entries.push(e);
@@ -355,13 +368,14 @@ fn build(case: &Value) -> (Codeplug, Extras) {
                 .unwrap(),
             "sysfb" => {
                 let n = a[0].as_u64().unwrap() as u8;
-                cp.systems
+                let s = raw::tables(&mut cp)
+                    .systems
                     .iter_mut()
-                    .find(|s| s.number == n)
-                    .unwrap()
-                    .fallback = fallback(&a[1]);
+                    .find(|s| s.number() == n)
+                    .unwrap();
+                raw::set_system_fallback(s, fallback(&a[1]));
             }
-            "key" => cp.keyring.keys.push(Key::new(
+            "key" => raw::tables(&mut cp).keys.push(Key::new(
                 KeyAlg::from_token(a[0].as_str().unwrap()).unwrap(),
                 a[1].as_u64().unwrap() as u16,
                 0,
@@ -369,7 +383,7 @@ fn build(case: &Value) -> (Codeplug, Extras) {
             )),
             "keys" => {
                 for i in 1..=a[1].as_u64().unwrap() {
-                    cp.keyring.keys.push(Key::new(
+                    raw::tables(&mut cp).keys.push(Key::new(
                         KeyAlg::from_token(a[0].as_str().unwrap()).unwrap(),
                         i as u16,
                         0,
@@ -406,21 +420,26 @@ fn build(case: &Value) -> (Codeplug, Extras) {
 /// What JS's reference by object makes of a number no record holds: it stays a number (`decode`'s `linkRefs`).
 /// The ops above write numbers; this marks the ones that name no record, as a decoded model carries them.
 fn mark_dangling(cp: &mut Codeplug) {
-    let contacts: BTreeSet<u16> = cp.contacts.iter().map(|c| c.number).collect();
-    let lists: BTreeSet<u16> = cp.rx_lists.iter().map(|l| l.number as u16).collect();
-    let aprs: BTreeSet<u16> = cp.aprs.iter().map(|a| a.number as u16).collect();
-    let chans: BTreeSet<u16> = cp.channels.iter().map(|e| e.channel.number).collect();
-    for e in &mut cp.channels {
+    let contacts: BTreeSet<u16> = cp.contacts().iter().map(|c| c.number()).collect();
+    let lists: BTreeSet<u16> = cp.rx_lists().iter().map(|l| l.number() as u16).collect();
+    let aprs: BTreeSet<u16> = cp.aprs().iter().map(|a| a.number() as u16).collect();
+    let chans: BTreeSet<u16> = cp.channels().iter().map(|e| e.channel.number()).collect();
+    let t = raw::tables(cp);
+    for e in t.channels.iter_mut() {
         let c = &mut e.channel;
-        c.dangling.contact |= c.tx_contact != 0 && !contacts.contains(&c.tx_contact);
-        c.dangling.rx_list |= c.rx_list != 0 && !lists.contains(&(c.rx_list as u16));
-        c.dangling.aprs |= c.aprs != 0 && !aprs.contains(&(c.aprs as u16));
+        let mut d = c.dangling();
+        d.contact |= c.tx_contact() != 0 && !contacts.contains(&c.tx_contact());
+        d.rx_list |= c.rx_list() != 0 && !lists.contains(&(c.rx_list() as u16));
+        d.aprs |= c.aprs() != 0 && !aprs.contains(&(c.aprs() as u16));
+        raw::set_dangling(c, d);
     }
-    for z in &mut cp.zones {
-        z.dangling = z.channels.iter().map(|n| !chans.contains(n)).collect();
+    for z in t.zones.iter_mut() {
+        let d = z.channels().iter().map(|n| !chans.contains(n)).collect();
+        *raw::zone_dangling_mut(z) = d;
     }
-    for l in &mut cp.rx_lists {
-        l.dangling = l.members.iter().map(|n| !contacts.contains(n)).collect();
+    for l in t.rx_lists.iter_mut() {
+        let d = l.members().iter().map(|n| !contacts.contains(n)).collect();
+        *raw::list_dangling_mut(l) = d;
     }
 }
 
@@ -713,7 +732,7 @@ fn encode_checked_refuses_on_errors_and_not_on_warnings() {
     assert!(encode_checked(&mut cp, &o).is_ok(), "warnings never block");
     // an error refuses, with the errors only, in validate's order
     let (mut cp, _) = build(&case("ch_everything_dmr"));
-    let numbers_before: Vec<u16> = cp.channels.iter().map(|e| e.channel.number).collect();
+    let numbers_before: Vec<u16> = cp.channels().iter().map(|e| e.channel.number()).collect();
     match encode_checked(&mut cp, &o) {
         Err(EncodeRefused::Problems(ps)) => {
             assert_eq!(codes(&ps), ["range", "id_range"]);
@@ -724,9 +743,9 @@ fn encode_checked_refuses_on_errors_and_not_on_warnings() {
     }
     assert_eq!(
         numbers_before,
-        cp.channels
+        cp.channels()
             .iter()
-            .map(|e| e.channel.number)
+            .map(|e| e.channel.number())
             .collect::<Vec<_>>()
     );
 }
@@ -811,7 +830,7 @@ fn extras_of_reads_what_decode_reads() {
     // the corpus holds no startup image or area keys of its own; its APRS configurations are the model's
     let cp = decode(&Image::from_bytes(CORPUS));
     let x = Extras::of(&cp);
-    assert_eq!(cp.aprs.len(), 3);
+    assert_eq!(cp.aprs().len(), 3);
     assert!(x.boot_image.is_none());
     assert!(x.area_keys.is_empty() && x.record_keys.is_empty());
     let _ = (EntryFields::T3Channel { cc: None }, Level::Error);

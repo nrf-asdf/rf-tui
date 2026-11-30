@@ -57,7 +57,13 @@ into the same model (`then`), unknown headers,
 `;` and tab delimiters, BOM and none, quoting, every kind's columns, low-band FM, the web app's own tests
 (tests/ysf-deviation, tests/low-band-fm, tests/fm-squelch, generator/nxdn-scrambler case 2) and each corpus's own
 export imported back. `tests/csv_import.rs` replays them on the crate's model.
-`regen.sh --check` covers the trace, the corpus, the model cases, the modes corpus, the validate cases and the CSV
+`codeplug/keyid-cases.json` (from `keyid-cases.mjs`) holds 13 key-ID changes driven through the web app's own editor:
+`editor/modesview.js` `keyringPart` rendered with a stand-in `h` (no DOM), an ID typed into a key's field and its
+`change` listener fired. Each case starts from the modes corpus, sets some channels' DMR privacy or adds a (fake) key,
+and records the error the field showed (`editor.err.range`, `editor.problem.key_duplicate`), the keyring's algorithm
+and ID, and every channel's privacy kind and key afterwards (a Basic Privacy key, a secret, as null).
+`tests/sealed.rs` holds `Codeplug::set_key_id` to it.
+`regen.sh --check` covers the trace, the corpus, the model cases, the modes corpus, the validate cases, the key-ID cases and the CSV
 values.
 
 ## Local decode (real radio)

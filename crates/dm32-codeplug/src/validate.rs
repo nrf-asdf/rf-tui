@@ -472,11 +472,8 @@ fn radio_runs(features: &str, kind: Kind) -> bool {
 
 /// KEY_ALGS' `idMin` / `idMax`.
 fn key_id_bounds(a: KeyAlg) -> (u32, u32) {
-    match a {
-        KeyAlg::P25 | KeyAlg::P25Des => (0, 0xFFFF),
-        KeyAlg::Nxdn | KeyAlg::NxdnScrambler => (0, 63),
-        KeyAlg::Dmr | KeyAlg::Dmr128 | KeyAlg::Arc4 => (1, 255),
-    }
+    let (lo, hi) = a.id_bounds();
+    (lo.into(), hi.into())
 }
 
 /// Validate the **live** model as the web app's `validate` does, with what the model came from for the parts it does
@@ -1144,7 +1141,7 @@ fn general_entries(x: &Extras, out: &mut crate::systems::Entries) {
 pub enum EncodeRefused {
     /// The model has error-level problems (only those, in `validate`'s order); the web app's Save and Write stop here.
     Problems(Vec<Problem>),
-    /// Validation passed, but the model is in a state only a direct write to its public fields makes (see
+    /// Validation passed, but the model is in a state only a direct write to its sealed fields makes (see
     /// [`crate::integrity`]); a Rust-only refusal, which no model the web app could produce raises.
     Integrity(Vec<IntegrityProblem>),
     /// Validation passed, the encoder refused (settings area full, or fields of another kind).

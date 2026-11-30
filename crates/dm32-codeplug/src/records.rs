@@ -159,9 +159,9 @@ pub struct ChannelFlags {
 /// rxList, aprs, dmrPrivacy+Key (`privacy`), dmrId (`dmr_id_override`), lat, lon.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Channel {
-    /// The record's number. /// Write through the safe API (`renumber`, `remove_*`, `set_*`): a direct write is refused by `encode_checked`'s
-    /// integrity pass ([`crate::integrity`]); only `encode_checked` runs it, `encode` and `encode_in_place` do not.
-    pub number: u16,
+    /// The record's number. /// Sealed: read it with the getter; it changes only through the model's safe API (`add_*`, `renumber`, `unnumber`,
+    /// `assign_numbers`, `remove_*`), so a record never shares or loses a number behind the references' back.
+    pub(crate) number: u16,
     pub name: String,
     pub rx_hz: u32,
     pub tx_hz: u32,
@@ -179,9 +179,11 @@ pub struct Channel {
     pub tx_tone: Tone,
     pub color_code: u8,
     pub ts2: bool,
-    pub rx_list: u8,
-    pub tx_contact: u16,
-    pub aprs: u8,
+    /// The references (sealed: read them with the getters, set them with `Codeplug::set_rx_list`, `set_contact` and
+    /// `set_aprs`, which check that the record they name is there).
+    pub(crate) rx_list: u8,
+    pub(crate) tx_contact: u16,
+    pub(crate) aprs: u8,
     /// 0..=22; a stored value above 22 decodes as 10, as in JS.
     pub squelch: u8,
     pub flags: ChannelFlags,
@@ -194,7 +196,7 @@ pub struct Channel {
     /// Which references hold a number as read that named no record (JS keeps those as numbers, not objects). Not
     /// serialised; see [`Dangling`].
     #[serde(skip)]
-    pub dangling: Dangling,
+    pub(crate) dangling: Dangling,
 }
 
 /// A channel's references that are numbers as read, not records (model.js `linkRefs` leaves a number no record holds
@@ -211,6 +213,31 @@ pub struct Dangling {
 }
 
 impl Channel {
+    /// The record's number (0: none yet).
+    pub fn number(&self) -> u16 {
+        self.number
+    }
+
+    /// The transmit contact's number (0: none).
+    pub fn tx_contact(&self) -> u16 {
+        self.tx_contact
+    }
+
+    /// The RX group list's number (0: none).
+    pub fn rx_list(&self) -> u8 {
+        self.rx_list
+    }
+
+    /// The APRS configuration's number (0: none).
+    pub fn aprs(&self) -> u8 {
+        self.aprs
+    }
+
+    /// Which references are numbers as read (see [`Dangling`]).
+    pub fn dangling(&self) -> Dangling {
+        self.dangling
+    }
+
     /// JS `c.tot`, in seconds: `tot_s` while it still rounds up to `tot_15s`, else `tot_15s * 15`.
     pub fn tot_seconds(&self) -> u32 {
         match self.tot_s {
@@ -473,13 +500,42 @@ fn encode_record(c: &Channel, stored: &[u8; CH_SIZE], memory: bool) -> [u8; CH_S
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Zone {
     /// The slot the zone was read from or last written at (JS `z.slot`); `None` for a zone not yet written.
-    pub slot: Option<u8>,
+    /// Sealed: `encode_in_place` sets it.
+    pub(crate) slot: Option<u8>,
     pub name: String,
-    pub channels: Vec<u16>,
+    /// Sealed: set with `Codeplug::set_zone_channels`, which checks every member is a channel.
+    pub(crate) channels: Vec<u16>,
     /// Parallel to `channels`: the members that are numbers as read, naming no channel (see [`Dangling`]). A
     /// missing entry is false. Not serialised.
     #[serde(skip)]
-    pub dangling: Vec<bool>,
+    pub(crate) dangling: Vec<bool>,
+}
+
+impl Zone {
+    /// model.js `newZone`: a zone with a name, no channels and no slot yet.
+    pub fn new(name: &str) -> Zone {
+        Zone {
+            slot: None,
+            name: name.to_string(),
+            channels: Vec::new(),
+            dangling: Vec::new(),
+        }
+    }
+
+    /// The slot it was read from or last written at.
+    pub fn slot(&self) -> Option<u8> {
+        self.slot
+    }
+
+    /// Its channels, by number.
+    pub fn channels(&self) -> &[u16] {
+        &self.channels
+    }
+
+    /// Parallel to [`Zone::channels`]: which members are numbers as read (a missing entry is false).
+    pub fn dangling(&self) -> &[bool] {
+        &self.dangling
+    }
 }
 
 /// Channels per zone record: 80 when the layout byte at `ZONE_LAYOUT` is <= 0x04, else 16.
@@ -529,9 +585,9 @@ pub enum CallType {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Contact {
-    /// /// Write through the safe API (`renumber`, `remove_*`, `set_*`): a direct write is refused by `encode_checked`'s
-    /// integrity pass ([`crate::integrity`]); only `encode_checked` runs it, `encode` and `encode_in_place` do not.
-    pub number: u16,
+    /// Sealed: read it with the getter; it changes only through the model's safe API (`add_*`, `renumber`, `unnumber`,
+    /// `assign_numbers`, `remove_*`), so a record never shares or loses a number behind the references' back.
+    pub(crate) number: u16,
     pub name: String,
     /// 24-bit DMR ID; 0xFFFFFF for an All Call.
     pub id: u32,
@@ -540,6 +596,25 @@ pub struct Contact {
     pub ts: Option<u8>,
     /// Bytes 0x15-0x16, kept as read (not a model field).
     pub raw_ring: [u8; 2],
+}
+
+impl Contact {
+    /// model.js `newContact()`: a group call with no name, ID or number.
+    pub fn new_js() -> Contact {
+        Contact {
+            number: 0,
+            name: String::new(),
+            id: 0,
+            call: CallType::Group,
+            ts: None,
+            raw_ring: [0, 0],
+        }
+    }
+
+    /// The record's number (0: none yet).
+    pub fn number(&self) -> u16 {
+        self.number
+    }
 }
 
 /// `None` for an empty slot: first byte 0xFF, type above 2, or a malformed / zero ID.
@@ -602,15 +677,43 @@ pub fn encode_contact(c: &Contact, stored: &[u8; CONTACT_SIZE]) -> [u8; CONTACT_
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct RxList {
-    /// /// Write through the safe API (`renumber`, `remove_*`, `set_*`): a direct write is refused by `encode_checked`'s
-    /// integrity pass ([`crate::integrity`]); only `encode_checked` runs it, `encode` and `encode_in_place` do not.
-    pub number: u8,
+    /// Sealed: read it with the getter; it changes only through the model's safe API (`add_*`, `renumber`, `unnumber`,
+    /// `assign_numbers`, `remove_*`), so a record never shares or loses a number behind the references' back.
+    pub(crate) number: u8,
     pub name: String,
-    pub members: Vec<u16>,
+    /// Sealed: set with `Codeplug::set_members`, which checks every member is a contact.
+    pub(crate) members: Vec<u16>,
     /// Parallel to `members`: the members that are numbers as read, naming no contact (see [`Dangling`]). A
     /// missing entry is false. Not serialised.
     #[serde(skip)]
-    pub dangling: Vec<bool>,
+    pub(crate) dangling: Vec<bool>,
+}
+
+impl RxList {
+    /// A list with a name, no members and no number.
+    pub fn new(name: &str) -> RxList {
+        RxList {
+            number: 0,
+            name: name.to_string(),
+            members: Vec::new(),
+            dangling: Vec::new(),
+        }
+    }
+
+    /// The record's number (0: none yet).
+    pub fn number(&self) -> u8 {
+        self.number
+    }
+
+    /// Its contacts, by number.
+    pub fn members(&self) -> &[u16] {
+        &self.members
+    }
+
+    /// Parallel to [`RxList::members`]: which members are numbers as read (a missing entry is false).
+    pub fn dangling(&self) -> &[bool] {
+        &self.dangling
+    }
 }
 
 /// Whether member `i` of a list whose dangling marks are `marks` is a number as read.
@@ -657,11 +760,27 @@ const DTMF: &[u8; 16] = b"0123456789ABCD*#";
 /// A DTMF contact (records.js `decodeDtmf`; JS `m.dtmfContacts[]`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct DtmfContact {
-    /// 1..=63; 0 (JS null) or above 63 is no number yet. /// Write through the safe API (`renumber`, `remove_*`, `set_*`): a direct write is refused by `encode_checked`'s
-    /// integrity pass ([`crate::integrity`]); only `encode_checked` runs it, `encode` and `encode_in_place` do not.
-    pub number: u8,
+    /// 1..=63; 0 (JS null) or above 63 is no number yet. /// Sealed: read it with the getter; it changes only through the model's safe API (`add_*`, `renumber`, `unnumber`,
+    /// `assign_numbers`, `remove_*`), so a record never shares or loses a number behind the references' back.
+    pub(crate) number: u8,
     pub name: String,
     pub code: String,
+}
+
+impl DtmfContact {
+    /// A DTMF contact with a name and code and no number.
+    pub fn new(name: &str, code: &str) -> DtmfContact {
+        DtmfContact {
+            number: 0,
+            name: name.to_string(),
+            code: code.to_string(),
+        }
+    }
+
+    /// The record's number (0: none yet).
+    pub fn number(&self) -> u8 {
+        self.number
+    }
 }
 
 /// records.js `decodeDtmf`: `None` for an empty slot (first byte 0xFF or 0x00). The code ends at the first byte
@@ -718,9 +837,9 @@ const APRS_MAGIC: u16 = 0x4153;
 /// An APRS configuration (records.js `decodeAprs`; JS `m.aprs[]`). Field names are the JS's in snake case.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct AprsConfig {
-    /// 1..=8; 0 (JS null) or above 8 is no number yet. /// Write through the safe API (`renumber`, `remove_*`, `set_*`): a direct write is refused by `encode_checked`'s
-    /// integrity pass ([`crate::integrity`]); only `encode_checked` runs it, `encode` and `encode_in_place` do not.
-    pub number: u8,
+    /// 1..=8; 0 (JS null) or above 8 is no number yet. /// Sealed: read it with the getter; it changes only through the model's safe API (`add_*`, `renumber`, `unnumber`,
+    /// `assign_numbers`, `remove_*`), so a record never shares or loses a number behind the references' back.
+    pub(crate) number: u8,
     pub name: String,
     pub ssid: u8,
     pub lat: f64,
@@ -742,6 +861,11 @@ pub struct AprsConfig {
 }
 
 impl AprsConfig {
+    /// The record's number (0: none yet).
+    pub fn number(&self) -> u8 {
+        self.number
+    }
+
     /// csv.js `TABLES.aprs.create()`: a new configuration with no number.
     pub fn new_config() -> AprsConfig {
         AprsConfig {

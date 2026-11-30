@@ -8,6 +8,7 @@ use dm32_codeplug::keyring::{Key, KeyAlg};
 use dm32_codeplug::kv::get_value;
 use dm32_codeplug::model::{Codeplug, Table, decode, encode};
 use dm32_codeplug::modes::{EntryFields, Secret, SysFields};
+use dm32_codeplug::raw::{self, Number};
 use dm32_codeplug::systems::{Entry, FallbackRef, SecretSlot, System, identity_key};
 use dm32_codeplug::tags::Kind;
 use serde_json::Value;
@@ -52,8 +53,25 @@ fn runs(a: &Image, b: &Image) -> Vec<(usize, String)> {
     out
 }
 
-fn sys(cp: &mut Codeplug, n: u8) -> &mut System {
-    cp.systems.iter_mut().find(|s| s.number == n).unwrap()
+/// Edit system `n` through the safe API.
+fn sys<R>(cp: &mut Codeplug, n: u8, f: impl FnOnce(&mut System) -> R) -> R {
+    cp.edit_system(n, f).unwrap()
+}
+
+/// The index of the first key of `alg`.
+fn key_of(cp: &Codeplug, alg: KeyAlg) -> usize {
+    cp.keyring()
+        .keys()
+        .iter()
+        .position(|k| k.alg == alg)
+        .unwrap()
+}
+
+/// Every key of `alg` removed (JS `m.keyring.filter`).
+fn remove_keys(cp: &mut Codeplug, alg: KeyAlg) {
+    while let Some(i) = cp.keyring().keys().iter().position(|k| k.alg == alg) {
+        cp.remove_key(i).unwrap();
+    }
 }
 
 #[test]
@@ -87,12 +105,12 @@ fn roundtrip_byte_identical() {
 #[test]
 fn decoded_shape() {
     let cp = decode(&corpus());
-    let nums: Vec<u8> = cp.systems.iter().map(|s| s.number).collect();
+    let nums: Vec<u8> = cp.systems().iter().map(|s| s.number()).collect();
     assert_eq!(nums, [1, 2, 3, 5]);
-    let s1 = &cp.systems[0];
+    let s1 = &cp.systems()[0];
     assert!(s1.tx() && s1.needs_key());
-    assert_eq!(s1.fallback, Some(FallbackRef::Channel(1)));
-    assert_eq!(cp.systems[1].fallback, Some(FallbackRef::Number(77)));
+    assert_eq!(s1.fallback(), Some(FallbackRef::Channel(1)));
+    assert_eq!(cp.systems()[1].fallback(), Some(FallbackRef::Number(77)));
     assert!(matches!(
         s1.fields,
         Some(SysFields::T3 { color_code: 3, .. })
@@ -102,7 +120,7 @@ fn decoded_shape() {
         s1.entries[1].fields,
         Some(EntryFields::T3Channel { cc: Some(5) })
     );
-    let unk = &cp.systems[3];
+    let unk = &cp.systems()[3];
     assert_eq!((unk.type_id, unk.fields.is_none()), (0x42, true));
     assert_eq!(unk.entries.len(), 1);
     assert_eq!(unk.entries[0].fields, None);
@@ -115,12 +133,18 @@ fn decoded_shape() {
 fn secrets_are_held_but_never_shown() {
     let cp = decode(&corpus());
     let has: Vec<(u8, bool)> = cp
-        .systems
+        .systems()
         .iter()
-        .map(|s| (s.number, s.has_secret()))
+        .map(|s| (s.number(), s.has_secret()))
         .collect();
     assert_eq!(has, [(1, true), (2, true), (3, false), (5, true)]);
-    let secret = |n: u8| cp.systems.iter().find(|s| s.number == n).unwrap().secret();
+    let secret = |n: u8| {
+        cp.systems()
+            .iter()
+            .find(|s| s.number() == n)
+            .unwrap()
+            .secret()
+    };
     match secret(1) {
         SecretSlot::Decoded(k) => {
             assert!(k.expose_key() == &KEY_1);
@@ -138,7 +162,7 @@ fn secrets_are_held_but_never_shown() {
     let shown = [
         serde_json::to_string(&cp).unwrap(),
         format!("{cp:?}"),
-        format!("{:?}", cp.systems),
+        format!("{:?}", cp.systems()),
         format!("{:?}", secret(1)),
         format!("{:?}", secret(5)),
     ];
@@ -159,20 +183,20 @@ fn identity_key_matches_js() {
     let golden: Value = serde_json::from_str(CORPUS_JSON).unwrap();
     let want = golden["identity_keys"].as_array().unwrap();
     let cp = decode(&corpus());
-    assert_eq!(want.len(), cp.systems.len());
-    for (s, w) in cp.systems.iter().zip(want) {
-        assert_eq!(u64::from(s.number), w["number"].as_u64().unwrap());
+    assert_eq!(want.len(), cp.systems().len());
+    for (s, w) in cp.systems().iter().zip(want) {
+        assert_eq!(u64::from(s.number()), w["number"].as_u64().unwrap());
         assert_eq!(
             identity_key(s).as_deref(),
             w["key"].as_str(),
             "system {}",
-            s.number
+            s.number()
         );
     }
     assert!(want.iter().any(|w| w["key"].is_null()));
-    let mut twin = cp.systems[0].clone();
+    let mut twin = cp.systems()[0].clone();
     twin.name = "Other".into();
-    assert_eq!(identity_key(&twin), identity_key(&cp.systems[0]));
+    assert_eq!(identity_key(&twin), identity_key(&cp.systems()[0]));
 }
 
 fn apply(cp: &mut Codeplug, op: &Value) {
@@ -180,35 +204,40 @@ fn apply(cp: &mut Codeplug, op: &Value) {
     let idx = || op["index"].as_u64().unwrap() as usize;
     match op["type"].as_str().unwrap() {
         "none" => {}
+        // the JS case filters the array (its channels keep their link): a direct write, `raw` (tests only)
         "delete_system" => {
             let n = n();
-            cp.systems.retain(|s| s.number != n);
+            raw::tables(cp).systems.retain(|s| s.number() != n);
         }
-        "rename_system" => sys(cp, n()).name = op["name"].as_str().unwrap().into(),
+        "rename_system" => sys(cp, n(), |s| s.name = op["name"].as_str().unwrap().into()),
         "set_entry_rx_hz" => {
             let hz = op["hz"].as_u64().unwrap() as u32;
-            sys(cp, n()).entries[idx()].freq.as_mut().unwrap().rx_hz = hz;
+            sys(cp, n(), |s| {
+                s.entries[idx()].freq.as_mut().unwrap().rx_hz = hz
+            });
         }
         "set_p25_plan_spacing" => {
             let hz = op["hz"].as_u64().unwrap() as u32;
-            match &mut sys(cp, n()).entries[idx()].fields {
+            sys(cp, n(), |s| match &mut s.entries[idx()].fields {
                 Some(EntryFields::P25Plan { spacing_hz, .. }) => *spacing_hz = hz,
                 _ => panic!("not a plan row"),
-            }
+            });
         }
-        "add_p25_site" => sys(cp, n()).entries.push(Entry {
-            cls: 1,
-            group: op["group"].as_u64().unwrap() as u8,
-            control: false,
-            flags: 0,
-            freq: None,
-            fields: Some(EntryFields::P25Site {
-                rfss: Some(op["rfss"].as_u64().unwrap() as u8),
-                site: Some(op["site"].as_u64().unwrap() as u8),
-            }),
-            raw: None,
+        "add_p25_site" => sys(cp, n(), |s| {
+            s.entries.push(Entry {
+                cls: 1,
+                group: op["group"].as_u64().unwrap() as u8,
+                control: false,
+                flags: 0,
+                freq: None,
+                fields: Some(EntryFields::P25Site {
+                    rfss: Some(op["rfss"].as_u64().unwrap() as u8),
+                    site: Some(op["site"].as_u64().unwrap() as u8),
+                }),
+                raw: None,
+            })
         }),
-        "set_t3_color_code_and_site" => match &mut sys(cp, n()).fields {
+        "set_t3_color_code_and_site" => sys(cp, n(), |s| match &mut s.fields {
             Some(SysFields::T3 {
                 color_code, sites, ..
             }) => {
@@ -216,43 +245,47 @@ fn apply(cp: &mut Codeplug, op: &Value) {
                 sites.push(op["site"].as_u64().unwrap() as u16);
             }
             _ => panic!("not T3"),
-        },
-        "set_t3_net" => match &mut sys(cp, n()).fields {
+        }),
+        "set_t3_net" => sys(cp, n(), |s| match &mut s.fields {
             Some(SysFields::T3 { net, .. }) => *net = op["net"].as_u64().unwrap() as u16,
             _ => panic!("not T3"),
-        },
-        "set_system_header" => {
-            let s = sys(cp, n());
+        }),
+        "set_system_header" => sys(cp, n(), |s| {
             s.set_tx(op["tx"].as_bool().unwrap());
             s.own_id = op["own_id"].as_u64().unwrap() as u32;
             s.sharing = op["sharing"].as_u64().unwrap() as u8;
-        }
-        "set_secret_psn" => {
-            let s = sys(cp, n());
+        }),
+        "set_secret_psn" => sys(cp, n(), |s| {
             let key = match s.secret() {
                 SecretSlot::Decoded(k) => *k.expose_key(),
                 _ => panic!("no T3 key"),
             };
             let psn = op["psn"].as_u64().unwrap() as u32;
             s.set_secret(SecretSlot::Decoded(Secret::new(key, psn).unwrap()));
-        }
-        "clear_secret" => sys(cp, n()).clear_secret(),
+        }),
+        "clear_secret" => sys(cp, n(), |s| s.clear_secret()),
+        // JS replaces the array element at a number: direct writes, `raw` (tests only)
         "replace_system" => {
             let n = n();
-            cp.systems.retain(|s| s.number != n);
-            let mut s = System::new(1, op["name"].as_str().unwrap()).unwrap();
-            s.number = n;
-            cp.systems.push(s);
+            let t = raw::tables(cp);
+            t.systems.retain(|s| s.number() != n);
+            let s = System::new(1, op["name"].as_str().unwrap()).unwrap();
+            t.systems.push(raw::numbered(s, n.into()));
         }
         "add_t3_system" => {
-            let mut s = System::new(1, op["name"].as_str().unwrap()).unwrap();
-            s.number = n();
-            cp.systems.push(s);
+            let s = System::new(1, op["name"].as_str().unwrap()).unwrap();
+            raw::tables(cp).systems.push(raw::numbered(s, n().into()));
         }
         "renumber_system" => {
-            // plain mutation: the secret is the system's and goes with it
-            let to = op["to"].as_u64().unwrap() as u8;
-            sys(cp, n()).number = to;
+            // plain mutation: the secret is the system's and goes with it (JS sets `.number`; `raw`, tests only)
+            let to = op["to"].as_u64().unwrap() as u16;
+            let n = n();
+            let t = raw::tables(cp);
+            t.systems
+                .iter_mut()
+                .find(|s| s.number() == n)
+                .unwrap()
+                .set_number(to);
         }
         "clear_orphans" => cp.orphan_entries.clear(),
         "renumber" => {
@@ -290,18 +323,26 @@ fn apply(cp: &mut Codeplug, op: &Value) {
         // the keyring: key bytes are FAKE fills ("7AA7" repeated to the algorithm's length) or an explicit bad hex
         "set_key" => {
             let alg = alg_of(op, "alg");
-            let k = cp.keyring.keys.iter_mut().find(|k| k.alg == alg).unwrap();
+            let i = key_of(cp, alg);
             let to = op.get("to_alg").map_or(alg, |_| alg_of(op, "to_alg"));
-            k.alg = to;
-            k.id = op["id"].as_u64().unwrap() as u16;
-            k.flags = op["flags"].as_u64().unwrap() as u8;
-            k.set_hex(&key_hex(op, to));
+            cp.edit_key(i, |k| {
+                k.alg = to;
+                k.flags = op["flags"].as_u64().unwrap() as u8;
+                k.set_hex(&key_hex(op, to));
+            })
+            .unwrap();
+            // JS sets `k.id` on the object: no channel follows (set_key_id would move them; `raw`, tests only)
+            raw::set_key_id(
+                &mut raw::tables(cp).keys[i],
+                op["id"].as_u64().unwrap() as u16,
+            );
         }
-        "delete_key" => {
-            let alg = alg_of(op, "alg");
-            cp.keyring.keys.retain(|k| k.alg != alg);
+        "delete_key" => remove_keys(cp, alg_of(op, "alg")),
+        "clear_keyring" => {
+            while !cp.keyring().keys().is_empty() {
+                cp.remove_key(0).unwrap();
+            }
         }
-        "clear_keyring" => cp.keyring.keys.clear(),
         "add_key" => {
             let alg = alg_of(op, "alg");
             let k = Key::new(
@@ -310,11 +351,10 @@ fn apply(cp: &mut Codeplug, op: &Value) {
                 op["flags"].as_u64().unwrap() as u8,
                 &key_hex(op, alg),
             );
-            cp.keyring.keys.push(k);
+            cp.add_key(k).unwrap();
         }
         "delete_and_add_key" => {
-            let gone = alg_of(op, "delete_alg");
-            cp.keyring.keys.retain(|k| k.alg != gone);
+            remove_keys(cp, alg_of(op, "delete_alg"));
             let alg = alg_of(op, "alg");
             let k = Key::new(
                 alg,
@@ -322,7 +362,7 @@ fn apply(cp: &mut Codeplug, op: &Value) {
                 op["flags"].as_u64().unwrap() as u8,
                 &key_hex(op, alg),
             );
-            cp.keyring.keys.push(k);
+            cp.add_key(k).unwrap();
         }
         "add_slot_quirk_keys" => {
             let first = Key::new(
@@ -337,41 +377,29 @@ fn apply(cp: &mut Codeplug, op: &Value) {
                 0,
                 &key_hex(op, KeyAlg::Dmr),
             )
-            .with_slot(op["slot"].as_u64().unwrap() as u16);
-            cp.keyring.keys.push(first);
-            cp.keyring.keys.push(second);
+            .with_slot(op["slot"].as_u64().unwrap() as u16)
+            .unwrap();
+            cp.add_key(first).unwrap();
+            cp.add_key(second).unwrap();
         }
         "clear_slot" => {
-            let alg = alg_of(op, "alg");
-            cp.keyring
-                .keys
-                .iter_mut()
-                .find(|k| k.alg == alg)
-                .unwrap()
-                .slot = None;
+            let i = key_of(cp, alg_of(op, "alg"));
+            cp.set_key_slot(i, None).unwrap();
         }
         "set_slot" => {
-            let alg = alg_of(op, "alg");
-            cp.keyring
-                .keys
-                .iter_mut()
-                .find(|k| k.alg == alg)
-                .unwrap()
-                .slot = Some(op["slot"].as_u64().unwrap() as u16);
+            let i = key_of(cp, alg_of(op, "alg"));
+            cp.set_key_slot(i, Some(op["slot"].as_u64().unwrap() as u16))
+                .unwrap();
         }
         "set_key_hex" => {
-            let alg = alg_of(op, "alg");
-            let k = cp.keyring.keys.iter_mut().find(|k| k.alg == alg).unwrap();
-            k.set_hex(op["hex"].as_str().unwrap());
+            let i = key_of(cp, alg_of(op, "alg"));
+            cp.edit_key(i, |k| k.set_hex(op["hex"].as_str().unwrap()))
+                .unwrap();
         }
         "set_dmr_privacy_key" => {
-            let n = n() as u16;
-            let e = cp
-                .channels
-                .iter_mut()
-                .find(|e| e.channel.number == n)
+            let key = op["key"].as_u64().unwrap() as u8;
+            cp.edit_channel(n().into(), |c| c.privacy.as_mut().unwrap().key = key)
                 .unwrap();
-            e.channel.privacy.as_mut().unwrap().key = op["key"].as_u64().unwrap() as u8;
         }
         other => panic!("unknown op {other}"),
     }
@@ -476,10 +504,10 @@ fn a_new_system_gets_the_lowest_free_number_and_its_entries() {
         }),
         raw: None,
     });
-    cp.systems.push(s);
+    assert_eq!(cp.add_system(s).unwrap(), 4);
     let back = decode(&encode(&cp).unwrap());
-    let s = back.systems.iter().find(|s| s.name == "New P25").unwrap();
-    assert_eq!(s.number, 4);
+    let s = back.systems().iter().find(|s| s.name == "New P25").unwrap();
+    assert_eq!(s.number(), 4);
     assert!(!s.tx());
     assert_eq!(s.entries.len(), 1);
     assert_eq!(
@@ -496,13 +524,19 @@ fn only_the_tx_and_needs_key_bits_are_written_from_the_model() {
     // JS models a system's flags as `tx` and `needsKey`; every other bit is the stored record's
     let img = corpus();
     let mut cp = decode(&img);
-    assert_eq!(sys(&mut cp, 2).flags, 0x42);
-    sys(&mut cp, 1).flags |= 0x40;
+    assert_eq!(sys(&mut cp, 2, |s| s.flags), 0x42);
+    sys(&mut cp, 1, |s| s.flags |= 0x40);
     let mut s = System::new(1, "Fresh").unwrap();
     s.flags = 0xF0 | 0x01;
-    cp.systems.push(s);
+    cp.add_system(s).unwrap();
     let back = decode(&encode(&cp).unwrap());
-    let flags = |n: u8| back.systems.iter().find(|s| s.number == n).unwrap().flags;
+    let flags = |n: u8| {
+        back.systems()
+            .iter()
+            .find(|s| s.number() == n)
+            .unwrap()
+            .flags
+    };
     assert_eq!(flags(1), 0x03);
     assert_eq!(flags(2), 0x42);
     assert_eq!(flags(4), 0x01);
@@ -519,20 +553,19 @@ fn a_fresh_system_at_a_deleted_systems_number_has_no_secret() {
     let img = corpus();
     assert!(area_value(&img, 0x0301).is_some());
     let mut cp = decode(&img);
-    cp.systems.retain(|s| s.number != 2);
-    let mut s = System::new(1, "T3 Fresh").unwrap();
-    s.number = 2;
+    cp.remove_system(2).unwrap();
+    let s = System::new(1, "T3 Fresh").unwrap();
     assert!(!s.has_secret());
-    cp.systems.push(s);
+    assert_eq!(cp.add_system(s).unwrap(), 2);
     let out = encode(&cp).unwrap();
     assert!(area_value(&out, 0x0101).is_some());
     assert!(area_value(&out, 0x0301).is_none());
     let back = decode(&out);
     assert!(
         !back
-            .systems
+            .systems()
             .iter()
-            .find(|s| s.number == 2)
+            .find(|s| s.number() == 2)
             .unwrap()
             .has_secret()
     );
@@ -544,7 +577,7 @@ fn a_renumbered_system_takes_its_secret_and_leaves_its_own_records() {
     let was = area_value(&img, 0x0301).unwrap();
     assert!(area_value(&img, 0x0801).is_some() && area_value(&img, 0x0901).is_some());
     let mut cp = decode(&img);
-    sys(&mut cp, 2).number = 4;
+    cp.renumber(Table::Systems, 2, 4).unwrap();
     let out = encode(&cp).unwrap();
     // compared without printing: the record holds a (fake) key
     assert!(

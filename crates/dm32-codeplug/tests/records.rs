@@ -1,4 +1,5 @@
 use dm32_codeplug::fields::Tone;
+use dm32_codeplug::raw;
 use dm32_codeplug::records::*;
 
 fn h(s: &str) -> Vec<u8> {
@@ -60,7 +61,7 @@ fn channel_decode_matches_js() {
             && c.flags.dmo
     );
     assert_eq!(
-        (c.color_code, c.tx_contact, c.rx_list, c.aprs),
+        (c.color_code, c.tx_contact(), c.rx_list(), c.aprs()),
         (7, 5, 2, 1)
     );
     assert_eq!(c.dmr_id_override, Some(1_234_567));
@@ -194,32 +195,24 @@ fn zone_rec(len: usize, name: &str, chans: &[u16]) -> Vec<u8> {
 fn zone_80_and_16_layout_decode() {
     let z = decode_zone(3, &zone_rec(0xB0, "Local", &[1, 2, 300]), true).unwrap();
     assert_eq!(
-        z,
-        Zone {
-            slot: Some(3),
-            name: "Local".into(),
-            channels: vec![1, 2, 300],
-            dangling: Vec::new(),
-        }
+        (z.slot(), z.name.as_str(), z.channels(), z.dangling()),
+        (Some(3), "Local", &[1u16, 2, 300][..], &[][..])
     );
     // 16-channel record: the list is cut at 16 even with more data after it
     let all: Vec<u16> = (1..=16).collect();
     let z = decode_zone(0, &zone_rec(0x30, "Full", &all), false).unwrap();
-    assert_eq!(z.channels, all);
+    assert_eq!(z.channels(), all);
     // a 0 ends the list early
     let z = decode_zone(0, &zone_rec(0x30, "Gap", &[5, 0, 6]), false).unwrap();
-    assert_eq!(z.channels, vec![5]);
+    assert_eq!(z.channels(), vec![5]);
     // unused slots
     assert!(decode_zone(0, &[0xFF; 0xB0], true).is_none());
     assert!(decode_zone(0, &[0; 0xB0], true).is_none());
     assert!(zone_is_80(0x04) && !zone_is_80(0x05));
     // encode: always the 80-channel layout, zeros after the last
-    let z = Zone {
-        slot: Some(0),
-        name: "Local".into(),
-        channels: vec![1, 2, 300],
-        dangling: Vec::new(),
-    };
+    let mut z = Zone::new("Local");
+    raw::set_zone_slot(&mut z, Some(0));
+    *raw::zone_channels_mut(&mut z) = vec![1, 2, 300];
     let e = encode_zone(&z, &[0xFF; ZONE_RECORD]);
     assert_eq!(e.to_vec(), zone_rec(0xB0, "Local", &[1, 2, 300]));
 }
@@ -240,17 +233,12 @@ fn contact_rec(name: &str, id: [u8; 4], ty: u8, ts: u8) -> [u8; CONTACT_SIZE] {
 fn contact_empty_rules() {
     let ok = contact_rec("TG 91", [0, 0, 0, 0x91], 0, 0x02);
     let c = decode_contact(4, &ok).unwrap();
-    assert_eq!(
-        c,
-        Contact {
-            number: 4,
-            name: "TG 91".into(),
-            id: 91,
-            call: CallType::Group,
-            ts: Some(2),
-            raw_ring: [0x12, 0x34]
-        }
-    );
+    let mut want = raw::numbered(Contact::new_js(), 4);
+    want.name = "TG 91".into();
+    want.id = 91;
+    want.ts = Some(2);
+    want.raw_ring = [0x12, 0x34];
+    assert_eq!(c, want);
     let mut r = ok;
     r[0] = 0xFF;
     assert!(decode_contact(1, &r).is_none(), "first byte 0xFF");
@@ -307,30 +295,29 @@ fn rx_list_count_rules() {
     assert!(decode_rx_list(1, 0, &r).is_none());
     assert!(decode_rx_list(1, 0xFF, &r).is_none());
     // count 1 = an empty list
-    assert_eq!(decode_rx_list(1, 1, &r).unwrap().members, Vec::<u16>::new());
+    assert_eq!(
+        decode_rx_list(1, 1, &r).unwrap().members(),
+        Vec::<u16>::new()
+    );
     // count - 1 members, stopping at a number above 1024
-    assert_eq!(decode_rx_list(2, 3, &r).unwrap().members, vec![7, 8]);
+    assert_eq!(decode_rx_list(2, 3, &r).unwrap().members(), vec![7, 8]);
     let l = decode_rx_list(2, 10, &r).unwrap();
     assert_eq!(
-        (l.number, l.name.as_str(), l.members),
-        (2, "RX", vec![7, 8, 9])
+        (l.number(), l.name.as_str(), l.members()),
+        (2, "RX", &[7, 8, 9][..])
     );
     // a 0 ends the list
     r[20..22].copy_from_slice(&0u16.to_le_bytes());
-    assert_eq!(decode_rx_list(2, 10, &r).unwrap().members, vec![7, 8]);
+    assert_eq!(decode_rx_list(2, 10, &r).unwrap().members(), vec![7, 8]);
     // count 33 reads 32 at most
     let mut full = [0u8; LIST_SIZE];
     for i in 0..32 {
         full[16 + 2 * i] = i as u8 + 1;
     }
-    assert_eq!(decode_rx_list(1, 0xFE, &full).unwrap().members.len(), 32);
+    assert_eq!(decode_rx_list(1, 0xFE, &full).unwrap().members().len(), 32);
     // encode rewrites the whole record
-    let l = RxList {
-        number: 1,
-        name: "RX".into(),
-        members: vec![7, 8],
-        dangling: Vec::new(),
-    };
+    let mut l = raw::numbered(RxList::new("RX"), 1);
+    *raw::members_mut(&mut l) = vec![7, 8];
     let e = encode_rx_list(&l, &[0xFF; LIST_SIZE]);
     assert_eq!(&e[..4], b"RX\xff\xff");
     assert_eq!(&e[16..20], &[7, 0, 8, 0]);

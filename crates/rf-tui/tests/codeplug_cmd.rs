@@ -11,11 +11,13 @@ use dm32_proto::cps::CpsTiming;
 use dm32_proto::transport::Transport;
 use dm32_sim::{SimConfig, SimRadio};
 use rf_tui::codeplug_cmd::{
-    Source, What, abandon_message, classify_file, run_export_csv_with, run_read_with, run_show_with,
+    Source, What, abandon_message, classify_file, run_export_csv_with, run_read_with,
+    run_show_with, run_validate_with,
 };
 use rf_tui::safe_write::CommitOps;
 
 const CORPUS: &[u8] = include_bytes!("../../../conformance/codeplug/corpus.bin");
+const MODES: &[u8] = include_bytes!("../../../conformance/codeplug/modes-corpus.bin");
 const CORPUS_JSON: &str = include_str!("../../../conformance/codeplug/corpus.json");
 
 /// serde_json tells 0 from 0.0; JS does not (same normalisation as the codeplug crate's test).
@@ -181,7 +183,7 @@ fn show_file_lists_channels() {
     ] {
         assert!(header.contains(col), "{header}");
     }
-    for e in &cp.channels {
+    for e in cp.channels() {
         assert!(
             out.contains(&e.channel.name),
             "missing {}: {out}",
@@ -202,15 +204,18 @@ fn show_other_tables() {
     for (what, names) in [
         (
             What::Zones,
-            cp.zones.iter().map(|z| z.name.clone()).collect::<Vec<_>>(),
+            cp.zones()
+                .iter()
+                .map(|z| z.name.clone())
+                .collect::<Vec<_>>(),
         ),
         (
             What::Contacts,
-            cp.contacts.iter().map(|c| c.name.clone()).collect(),
+            cp.contacts().iter().map(|c| c.name.clone()).collect(),
         ),
         (
             What::RxLists,
-            cp.rx_lists.iter().map(|l| l.name.clone()).collect(),
+            cp.rx_lists().iter().map(|l| l.name.clone()).collect(),
         ),
     ] {
         let (code, out, err) = show(Source::File(p.clone()), what, false);
@@ -224,7 +229,7 @@ fn show_other_tables() {
     assert_eq!(code, 0);
     assert!(out.contains(&cp.general.callsign), "{out}");
     assert!(
-        out.contains(&format!("channels: {}", cp.channels.len())),
+        out.contains(&format!("channels: {}", cp.channels().len())),
         "{out}"
     );
 }
@@ -614,4 +619,58 @@ fn partial_is_created_only_after_the_read_succeeded() {
     assert_eq!(code, 0, "{}", String::from_utf8_lossy(&e));
     assert!(used.get() > 0, "the spy saw no traffic");
     assert!(f.exists() && !partial(&f).exists());
+}
+
+fn validate(src: Source) -> (i32, String, String) {
+    let (mut o, mut e) = (Vec::new(), Vec::new());
+    let code = run_validate_with(src, true, &mut o, &mut e);
+    (
+        code,
+        String::from_utf8(o).unwrap(),
+        String::from_utf8(e).unwrap(),
+    )
+}
+
+fn codes(json: &str, code: &str) -> usize {
+    let v: serde_json::Value = serde_json::from_str(json).unwrap();
+    v["problems"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| p["code"] == code)
+        .count()
+}
+
+fn sim_with_features(features: &str) -> SimConfig {
+    let mut cfg = SimConfig::firmware_dm32().with_codeplug(MODES);
+    cfg.version_text = format!("proto=1\ngit=0123abcd\nboard=DM-32UV\nfeatures={features}\n");
+    cfg
+}
+
+#[test]
+fn validate_port_checks_the_modes_against_the_radios_features() {
+    let port = |features: &'static str| Source::Port {
+        open: Box::new(move |_| {
+            Ok(Box::new(SimRadio::new(sim_with_features(features))) as Box<dyn Transport>)
+        }),
+        port: "fake".into(),
+        timing: CpsTiming::fast(),
+    };
+    // a radio that runs FM and DMR only: every channel of a kind is one it cannot run
+    let (_, out, err) = validate(port("FM,DMR"));
+    let tagged = decode(&Image::from_bytes(MODES))
+        .channels()
+        .iter()
+        .filter(|e| e.kind().is_some())
+        .count();
+    assert!(tagged > 0);
+    assert_eq!(codes(&out, "mode_not_in_radio"), tagged, "{out}\n{err}");
+    // a radio that runs every kind of the corpus: none
+    let all = "FM,DMR,DMR_TRUNK,P25,P25_TRUNK,NXDN,AM_RX,YSF,M17,NXDN_SCRAMBLER,DSTAR";
+    let (_, out_all, err) = validate(port(all));
+    assert_eq!(codes(&out_all, "mode_not_in_radio"), 0, "{out_all}\n{err}");
+    // a file is validated as the editor does with no radio connected: no features, no such warning
+    let p = corpus_file("valfile", MODES);
+    let (_, out, _) = validate(Source::File(p));
+    assert_eq!(codes(&out, "mode_not_in_radio"), 0, "{out}");
 }

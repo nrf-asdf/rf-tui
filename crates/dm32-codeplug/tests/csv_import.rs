@@ -10,6 +10,7 @@
 use dm32_codeplug::csv::{CsvTable, detect, export_all, import_all, import_table, parse};
 use dm32_codeplug::image::Image;
 use dm32_codeplug::model::{Codeplug, decode};
+use dm32_codeplug::raw::{self, Number};
 use dm32_codeplug::validate::{ValidateOpts, validate};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -371,25 +372,29 @@ fn parse_and_detect_are_the_web_apps() {
     }
 }
 
-/// Carry-over (c): removing a channel whose number another channel also holds (only a direct edit of the pub fields
+/// Carry-over (c): removing a channel whose number another channel also holds (only a direct write to the sealed fields
 /// can make that) leaves the references to the number, which now name the other channel.
 #[test]
 fn removing_a_channel_with_a_shared_number_keeps_the_others_references() {
     let mut cp = decode(&Image::from_bytes(CORPUS));
-    let five = cp.zones[0].channels.iter().filter(|&&c| c == 5).count();
+    let five = cp.zones()[0].channels().iter().filter(|&&c| c == 5).count();
     assert_eq!(five, 1);
     let i = cp
-        .channels
+        .channels()
         .iter()
-        .position(|e| e.channel.number == 1)
+        .position(|e| e.channel.number() == 1)
         .unwrap();
-    cp.channels[i].channel.number = 5;
+    // two channels sharing a number: only a direct write makes that (raw, tests only)
+    raw::tables(&mut cp).channels[i].set_number(5);
     cp.remove_channel(5).unwrap();
-    assert_eq!(cp.zones[0].channels.iter().filter(|&&c| c == 5).count(), 1);
+    assert_eq!(
+        cp.zones()[0].channels().iter().filter(|&&c| c == 5).count(),
+        1
+    );
     assert!(cp.channel(5).is_some());
     // and with the number no longer shared, its references go
     cp.remove_channel(5).unwrap();
-    assert!(!cp.zones.iter().any(|z| z.channels.contains(&5)));
+    assert!(!cp.zones().iter().any(|z| z.channels().contains(&5)));
 }
 
 /// A blank Number on a row matched by name renumbers the record to the lowest free number, and every reference
@@ -399,23 +404,29 @@ fn a_blank_number_renumbers_and_references_follow() {
     let c = case("contacts_blank_number");
     let mut cp = decode(&Image::from_bytes(CORPUS));
     run_import(&mut cp, &c).unwrap();
-    let n = |name: &str| cp.contacts.iter().find(|k| k.name == name).unwrap().number;
+    let n = |name: &str| {
+        cp.contacts()
+            .iter()
+            .find(|k| k.name == name)
+            .unwrap()
+            .number()
+    };
     assert_eq!((n("TG91 World"), n("TG9 Local")), (2, 1));
     // channel 7 sent to TG91 World and list 2 held it: both now name 2; list 1 held TG9 Local (2): now 1
-    assert_eq!(cp.channel(7).unwrap().channel.tx_contact, 2);
-    assert_eq!(cp.rx_lists[1].members, [2, 5]);
-    assert_eq!(cp.rx_lists[0].members, [1, 5, 6]);
+    assert_eq!(cp.channel(7).unwrap().channel.tx_contact(), 2);
+    assert_eq!(cp.rx_lists()[1].members(), [2, 5]);
+    assert_eq!(cp.rx_lists()[0].members(), [1, 5, 6]);
 
     let c = case("channels_blank_number");
     let mut cp = decode(&Image::from_bytes(CORPUS));
     run_import(&mut cp, &c).unwrap();
     let bank = cp
-        .channels
+        .channels()
         .iter()
         .find(|e| e.channel.name == "Bank One")
         .unwrap();
-    assert_eq!(bank.channel.number, 17);
-    assert!(cp.zones[2].channels.contains(&17) && !cp.zones[2].channels.contains(&200));
+    assert_eq!(bank.channel.number(), 17);
+    assert!(cp.zones()[2].channels().contains(&17) && !cp.zones()[2].channels().contains(&200));
 }
 
 /// Carry-over (a): a reference that is a number as read (the corpus's channel 28 names APRS 2, which no configuration
@@ -427,12 +438,12 @@ fn a_blank_number_renumbers_and_references_follow() {
 fn a_dangling_reference_stays_a_number_when_a_record_takes_it() {
     use dm32_codeplug::model::Table;
     let mut cp = decode(&Image::from_bytes(CORPUS));
-    let ch = |cp: &Codeplug, n: u16| cp.channel(n).unwrap().channel.aprs;
+    let ch = |cp: &Codeplug, n: u16| cp.channel(n).unwrap().channel.aprs();
     assert_eq!((ch(&cp, 27), ch(&cp, 28)), (3, 2));
     cp.unnumber(Table::Aprs, 3).unwrap();
     cp.assign_numbers();
     assert_eq!(
-        cp.aprs.iter().map(|a| a.number).collect::<Vec<_>>(),
+        cp.aprs().iter().map(|a| a.number()).collect::<Vec<_>>(),
         [1, 2, 4]
     );
     assert_eq!((ch(&cp, 27), ch(&cp, 28)), (2, 2));
@@ -476,13 +487,13 @@ fn a_dangling_system_link_stays_a_number_when_a_system_takes_it() {
     use dm32_codeplug::systems::System;
     let mut cp = decode(&Image::from_bytes(MODES_CORPUS));
     let n = cp
-        .channels
+        .channels()
         .iter()
         .find(|e| e.channel.name == "T3 Chan")
         .unwrap()
         .channel
-        .number;
-    assert!(!cp.systems.iter().any(|s| s.number == 4));
+        .number();
+    assert!(!cp.systems().iter().any(|s| s.number() == 4));
     cp.set_system(n, Some(4)).unwrap();
     let missing = |cp: &Codeplug| {
         validate(cp, &ValidateOpts::dm32_default())
@@ -491,11 +502,14 @@ fn a_dangling_system_link_stays_a_number_when_a_system_takes_it() {
     };
     assert!(cp.channel(n).unwrap().system_dangling() && missing(&cp));
     // a new T3 system, numbered by assign_numbers, takes 4: the link stays a number
-    let mut s = System::new(1, "LATE").expect("T3 is a known type");
-    s.number = 0;
-    cp.systems.push(s);
+    let s = System::new(1, "LATE").expect("T3 is a known type");
+    assert_eq!(cp.add_system(s).unwrap(), 4);
     cp.assign_numbers();
-    assert!(cp.systems.iter().any(|s| s.number == 4 && s.name == "LATE"));
+    assert!(
+        cp.systems()
+            .iter()
+            .any(|s| s.number() == 4 && s.name == "LATE")
+    );
     assert!(missing(&cp));
     cp.renumber(Table::Systems, 4, 6).unwrap();
     assert_eq!(cp.channel(n).unwrap().system(), Some(4));

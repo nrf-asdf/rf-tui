@@ -411,6 +411,7 @@ dependencies = [
 name = "dm32-codeplug"
 version = "0.1.0"
 dependencies = [
+ "dm32-codeplug",
  "serde",
  "serde_json",
  "sha2",

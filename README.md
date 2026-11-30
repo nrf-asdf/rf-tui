@@ -112,7 +112,11 @@ Codeplug access (exit codes: see the table above).
 - `codeplug validate (--file IMG | --port PATH)` runs the web app's validation on the codeplug as
   stored and prints one line per problem (`level: Table #item field: code: message`) and
   `N errors, M warnings`; `--json` prints `{errors, warnings, problems[]}`. Exit 0 without errors,
-  3 with. Only codes, locations and messages are printed, never key bytes.
+  3 with. Only codes, locations and messages are printed, never key bytes. As in the web app's
+  editor, `--file` validates with no radio connected, while `--port` is a connected radio: its
+  VERSION features (read-only identify, before the read) say which channel modes it runs, and a
+  channel of a mode it lacks warns `mode_not_in_radio`. A radio that answers only through the CPS
+  shim reports no features, so every channel of a mode warns.
 - `codeplug import-csv --file IMG --csv DIR|FILE... --out NEW.bin` imports CSV files as the web
   app's Import does, then writes a new image. `--csv` takes a directory (its `*.csv`) or
   individual files, matched to tables by their columns; files that match none are listed and
@@ -133,7 +137,10 @@ Codeplug access (exit codes: see the table above).
   Import problems (a cell that is not a value, a name that matches no record) do not block, as in the
   web app: the row is skipped or the cell left alone, the image is written and the exit code is 0. A
   one-line summary always goes to stderr (`N import problems (K rows skipped), M unknown columns -- see
-  above`). With `--strict` any import problem, or any column the editor does not use, refuses instead: exit 3, nothing written.
+  above`). When a channel of a mode the editor does not know became plain (the CSV has no word for
+  its mode, so its mode tag is dropped), one more stderr line lists those channels by number only:
+  `note: 1 channel of a mode the editor does not know became plain (the mode tag is dropped): 30`.
+  With `--strict` any import problem, or any column the editor does not use, refuses instead: exit 3, nothing written.
   The base `--file` must be a full codeplug image, as `codeplug read` writes: anything else (a 64 KiB
   EEPROM dump, a 16 MiB flash dump, a file shorter than 0xAEE60 bytes) is refused with exit 3 and
   `import-csv needs a full codeplug image (from `codeplug read`); FILE is a <kind>; nothing was written`.

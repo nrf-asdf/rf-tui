@@ -100,8 +100,8 @@ fn csv_channels_kind_columns_filled() {
     }
     let col = |h: &str| head.iter().position(|x| x == h).unwrap();
     let mut tagged = 0;
-    for (e, (g, w)) in cp.channels.iter().zip(got[1..].iter().zip(&want[1..])) {
-        assert_eq!(g, w, "channel {}", e.channel.number);
+    for (e, (g, w)) in cp.channels().iter().zip(got[1..].iter().zip(&want[1..])) {
+        assert_eq!(g, w, "channel {}", e.channel.number());
         if e.kind().is_some() {
             tagged += 1;
         }
@@ -116,7 +116,11 @@ fn csv_channels_kind_columns_filled() {
 #[test]
 fn csv_latin1_name() {
     let mut cp = corpus();
-    cp.contacts[0].name = "Caf\u{e9} \u{a0}".to_string();
+    {
+        let n = cp.contacts()[0].number();
+        cp.edit_contact(n, |c| c.name = "Caf\u{e9} \u{a0}".to_string())
+            .unwrap();
+    }
     let bytes = get(&cp, "contacts.csv");
     // U+00E9 is two UTF-8 bytes; a trailing NBSP is JS whitespace, so the cell is quoted
     let want = "\u{FEFF}Number,Name,ID,Call Type,Timeslot\r\n1,\"Caf\u{e9} \u{a0}\",91,Group,\r\n";
@@ -127,9 +131,15 @@ fn csv_latin1_name() {
 #[test]
 fn csv_duplicate_name_uses_hash_n() {
     let mut cp = corpus();
-    let dup = cp.contacts[1].name.clone();
-    cp.contacts[0].name = dup;
-    cp.contacts[2].name = "A|B".to_string();
+    let dup = cp.contacts()[1].name.clone();
+    {
+        let n = cp.contacts()[0].number();
+        cp.edit_contact(n, |c| c.name = dup).unwrap();
+    }
+    {
+        let n = cp.contacts()[2].number();
+        cp.edit_contact(n, |c| c.name = "A|B".to_string()).unwrap();
+    }
     let text = String::from_utf8(get(&cp, "rx-group-lists.csv")).unwrap();
     // list 1 holds contacts 2, 5, 6 (TG9 Local, now shared by 1 and 2)
     assert!(
@@ -143,11 +153,18 @@ fn csv_duplicate_name_uses_hash_n() {
     let row = text.lines().find(|l| l.starts_with("8,DMR TS2,")).unwrap();
     assert_eq!(row.split(',').nth(26), Some("#3"), "name with | uses #n");
     // a leading space is quoted too
-    cp.contacts[0].name = " x".to_string();
+    {
+        let n = cp.contacts()[0].number();
+        cp.edit_contact(n, |c| c.name = " x".to_string()).unwrap();
+    }
     let text = String::from_utf8(get(&cp, "contacts.csv")).unwrap();
     assert!(text.lines().any(|l| l == "1,\" x\",91,Group,"), "{text}");
     // quotes and commas
-    cp.contacts[0].name = "a,\"b\"".to_string();
+    {
+        let n = cp.contacts()[0].number();
+        cp.edit_contact(n, |c| c.name = "a,\"b\"".to_string())
+            .unwrap();
+    }
     let text = String::from_utf8(get(&cp, "contacts.csv")).unwrap();
     assert!(text.contains("\r\n1,\"a,\"\"b\"\"\",91,"));
 }

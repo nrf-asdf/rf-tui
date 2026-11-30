@@ -31,7 +31,7 @@ use serde::Serialize;
 
 use crate::fields::{bcd_id_decode, bcd_id_encode, name_decode, name_encode};
 use crate::image::Image;
-use crate::keyring::{self, Keyring};
+use crate::keyring::{self, Key, KeyAlg, Keyring};
 use crate::kv::{
     AreaFull, AreaState, KV_ADDR, KV_SIZE, KvArea, dedupe, encode_area, get_value, parse_area,
 };
@@ -236,31 +236,62 @@ impl ChannelEntry {
     }
 }
 
-/// The tables (`channels`, `zones`, `contacts`, `rx_lists`, `dtmf_contacts`, `aprs`, `systems`) and every record's
-/// `number` are public fields, but **write through the safe API** (`renumber`, `remove_*`, `set_*`): the records refer
-/// to each other by number, and a direct write (`Vec::remove`, `number = n`) leaves references the safe API would
-/// have moved or cleared. `encode_checked` refuses such a model ([`crate::integrity`]). Sealing the fields behind
-/// accessors and `add_*` is stage 4's first task.
+/// A decoded codeplug.
+///
+/// # Sealed
+///
+/// The records refer to each other by number, so the tables (`channels`, `zones`, `contacts`, `rx_lists`,
+/// `dtmf_contacts`, `aprs`, `systems`, `keyring`), every record's number and every reference field are **private**:
+/// read them through the accessors ([`Codeplug::channels`], [`crate::records::Channel::number`], ...) and change them
+/// only through the safe API: `add_*`, `remove_*`, `edit_*` (which cannot move a number or a reference), `renumber`,
+/// `unnumber`, `assign_numbers`, the reference setters (`set_contact`, `set_rx_list`, `set_aprs`, `set_members`,
+/// `set_zone_channels`, `set_system`, `set_fallback`, `set_system_fallback`, which check their targets) and the
+/// keyring's (`add_key`, `set_key_slot`, `set_key_id`). The integrity pass ([`crate::integrity`], run by
+/// `encode_checked`) stays as a backstop.
+///
+/// A direct write does not compile:
+///
+/// ```compile_fail,E0616
+/// # use dm32_codeplug::{image::Image, model::{ChannelEntry, decode}, records::Channel};
+/// let mut cp = decode(&Image::blank());
+/// cp.channels.push(ChannelEntry::plain(Channel::new_js()));
+/// ```
+///
+/// ```compile_fail,E0616
+/// # use dm32_codeplug::records::Channel;
+/// let mut ch = Channel::new_js();
+/// ch.number = 5;
+/// ```
+///
+/// while the safe API does:
+///
+/// ```
+/// # use dm32_codeplug::{image::Image, model::decode, records::Channel};
+/// let mut cp = decode(&Image::blank());
+/// let n = cp.add_channel(Channel::new_js()).unwrap();
+/// cp.edit_channel(n, |ch| ch.name = "Simplex".into()).unwrap();
+/// assert_eq!(cp.channels()[0].channel.number(), n);
+/// ```
 #[derive(Clone, Serialize)]
 pub struct Codeplug {
     pub general: General,
-    pub channels: Vec<ChannelEntry>,
-    pub zones: Vec<Zone>,
-    pub contacts: Vec<Contact>,
-    pub rx_lists: Vec<RxList>,
+    pub(crate) channels: Vec<ChannelEntry>,
+    pub(crate) zones: Vec<Zone>,
+    pub(crate) contacts: Vec<Contact>,
+    pub(crate) rx_lists: Vec<RxList>,
     /// The DTMF contacts (JS `m.dtmfContacts`).
-    pub dtmf_contacts: Vec<DtmfContact>,
+    pub(crate) dtmf_contacts: Vec<DtmfContact>,
     /// The APRS configurations (JS `m.aprs`); a channel's `aprs` refers to one by number.
-    pub aprs: Vec<AprsConfig>,
+    pub(crate) aprs: Vec<AprsConfig>,
     /// Trunking systems by number, with their entries (channelmodes.js `m.systems`).
-    pub systems: Vec<System>,
+    pub(crate) systems: Vec<System>,
     /// Entry records no system owns, kept as stored (JS `m.orphanEntries`); one whose system
     /// byte names a system the model has is dropped on encode.
     pub orphan_entries: Vec<Vec<u8>>,
     /// The kinds' radio-wide settings records (JS `m.modeSettings`).
     pub kind_settings: KindSettings,
     /// The radio's own keyring (JS `m.keyring`); the keys' bytes are private to `Key` and never serialised.
-    pub keyring: Keyring,
+    pub(crate) keyring: Keyring,
     /// The two VFO records (JS `m.vfo`), `None` when one does not decode. Only their references
     /// are edited here (by `remove_*` and `renumber`); not serialised.
     #[serde(skip)]
@@ -284,6 +315,46 @@ impl Codeplug {
     /// The VFO records (JS `m.vfo`).
     pub fn vfo(&self) -> &[Option<Channel>; 2] {
         &self.vfo
+    }
+
+    /// The channels, in model order.
+    pub fn channels(&self) -> &[ChannelEntry] {
+        &self.channels
+    }
+
+    /// The zones, in model order (the order they are written in).
+    pub fn zones(&self) -> &[Zone] {
+        &self.zones
+    }
+
+    /// The contacts, in model order.
+    pub fn contacts(&self) -> &[Contact] {
+        &self.contacts
+    }
+
+    /// The RX group lists, in model order.
+    pub fn rx_lists(&self) -> &[RxList] {
+        &self.rx_lists
+    }
+
+    /// The DTMF contacts (JS `m.dtmfContacts`).
+    pub fn dtmf_contacts(&self) -> &[DtmfContact] {
+        &self.dtmf_contacts
+    }
+
+    /// The APRS configurations (JS `m.aprs`).
+    pub fn aprs(&self) -> &[AprsConfig] {
+        &self.aprs
+    }
+
+    /// The trunking systems (JS `m.systems`).
+    pub fn systems(&self) -> &[System] {
+        &self.systems
+    }
+
+    /// The radio's own keyring (JS `m.keyring`).
+    pub fn keyring(&self) -> &Keyring {
+        &self.keyring
     }
 }
 
@@ -1245,6 +1316,20 @@ pub enum EditError {
     Params(ParamsMismatch),
     /// Not offered for this table (`unnumber` of a system: its number has no provisional range).
     Unsupported { table: Table },
+    /// No zone or key at this index (`what`: "zones" or "keyring").
+    NoIndex { what: &'static str, index: usize },
+    /// The table holds as many records as the radio does (`what`: "zones" or "keyring").
+    Full { what: &'static str, max: usize },
+    /// A key slot past the keyring family (`>= KEY_MAX`).
+    KeySlot { slot: u16 },
+    /// Another key holds this slot.
+    KeySlotTaken { slot: u16 },
+    /// No key of this algorithm has this ID.
+    NoKey { alg: KeyAlg, id: u16 },
+    /// Not an ID a key of this algorithm can have (KEY_ALGS `idMin`..`idMax`; the editor's `editor.err.range`).
+    KeyIdRange { alg: KeyAlg, id: u16 },
+    /// Another key of this algorithm has this ID (the editor's `editor.problem.key_duplicate`).
+    KeyIdTaken { alg: KeyAlg, id: u16 },
 }
 
 impl std::fmt::Display for EditError {
@@ -1268,6 +1353,24 @@ impl std::fmt::Display for EditError {
             EditError::NotAKind { channel } => write!(f, "channel {channel} has no kind"),
             EditError::Params(e) => e.fmt(f),
             EditError::Unsupported { table } => write!(f, "{table:?} cannot be unnumbered"),
+            EditError::NoIndex { what, index } => write!(f, "no {what} entry at index {index}"),
+            EditError::Full { what, max } => write!(f, "{what} holds {max} already"),
+            EditError::KeySlot { slot } => {
+                write!(
+                    f,
+                    "key slot {slot} is past the keyring (0..{})",
+                    keyring::KEY_MAX
+                )
+            }
+            EditError::KeySlotTaken { slot } => write!(f, "another key holds slot {slot}"),
+            EditError::NoKey { alg, id } => write!(f, "no {} key with ID {id}", alg.token()),
+            EditError::KeyIdRange { alg, id } => {
+                let (lo, hi) = alg.id_bounds();
+                write!(f, "{id} is not a {} key ID ({lo}..={hi})", alg.token())
+            }
+            EditError::KeyIdTaken { alg, id } => {
+                write!(f, "another {} key has ID {id}", alg.token())
+            }
         }
     }
 }
@@ -1418,8 +1521,10 @@ impl Codeplug {
         Ok(())
     }
 
-    /// Set channel `n`'s (of a kind) fallback (JS `c.fallback`).
+    /// Set channel `n`'s (of a kind) fallback (JS `c.fallback`): a `Channel` must be a channel of the model; a
+    /// `Number` (a number as read) never follows one.
     pub fn set_fallback(&mut self, n: u16, fb: Option<FallbackRef>) -> Result<(), EditError> {
+        self.check_fallback(fb)?;
         self.tag_mut(n)?.fallback = fb;
         Ok(())
     }
@@ -1492,8 +1597,8 @@ impl Codeplug {
     /// model.js `remove(m, "channels", [c])`: the channel leaves the zones, and every fallback to it
     /// (a channel's or a system's) goes (channelmodes.js `removeModes`).
     ///
-    /// References are numbers: when another channel still holds `n` (numbers shared, which only a direct edit of
-    /// the pub fields can make), the references to `n` are left alone, as they now name that channel; the same holds
+    /// References are numbers: when another channel still holds `n` (numbers shared, which only a direct write to
+    /// the sealed fields can make), the references to `n` are left alone, as they now name that channel; the same holds
     /// for every `remove_*`.
     pub fn remove_channel(&mut self, n: u16) -> Result<(), EditError> {
         let i = self.chan_index(n)?;
@@ -1920,6 +2025,568 @@ impl Codeplug {
             self.set_number(t, i, n);
         }
         self.remap(t, &map);
+    }
+}
+
+// --- the sealed API: adding records, editing them, setting references, the keyring ---
+
+/// A record whose number and references are sealed: what an `edit_*` closure may not change, saved before it runs
+/// and put back after (even when it panics), so replacing the whole record changes only its open fields.
+pub(crate) trait Sealed {
+    type Saved;
+    fn save(&self) -> Self::Saved;
+    fn restore(&mut self, saved: Self::Saved);
+}
+
+impl Sealed for Channel {
+    type Saved = (u16, u16, u8, u8, Dangling);
+    fn save(&self) -> Self::Saved {
+        (
+            self.number,
+            self.tx_contact,
+            self.rx_list,
+            self.aprs,
+            self.dangling,
+        )
+    }
+    fn restore(&mut self, s: Self::Saved) {
+        (
+            self.number,
+            self.tx_contact,
+            self.rx_list,
+            self.aprs,
+            self.dangling,
+        ) = s;
+    }
+}
+
+impl Sealed for Contact {
+    type Saved = u16;
+    fn save(&self) -> u16 {
+        self.number
+    }
+    fn restore(&mut self, s: u16) {
+        self.number = s;
+    }
+}
+
+impl Sealed for RxList {
+    type Saved = (u8, Vec<u16>, Vec<bool>);
+    fn save(&self) -> Self::Saved {
+        (self.number, self.members.clone(), self.dangling.clone())
+    }
+    fn restore(&mut self, s: Self::Saved) {
+        (self.number, self.members, self.dangling) = s;
+    }
+}
+
+impl Sealed for Zone {
+    type Saved = (Option<u8>, Vec<u16>, Vec<bool>);
+    fn save(&self) -> Self::Saved {
+        (self.slot, self.channels.clone(), self.dangling.clone())
+    }
+    fn restore(&mut self, s: Self::Saved) {
+        (self.slot, self.channels, self.dangling) = s;
+    }
+}
+
+impl Sealed for DtmfContact {
+    type Saved = u8;
+    fn save(&self) -> u8 {
+        self.number
+    }
+    fn restore(&mut self, s: u8) {
+        self.number = s;
+    }
+}
+
+impl Sealed for AprsConfig {
+    type Saved = u8;
+    fn save(&self) -> u8 {
+        self.number
+    }
+    fn restore(&mut self, s: u8) {
+        self.number = s;
+    }
+}
+
+impl Sealed for System {
+    type Saved = (u8, Option<FallbackRef>);
+    fn save(&self) -> Self::Saved {
+        (self.number, self.fallback)
+    }
+    fn restore(&mut self, s: Self::Saved) {
+        (self.number, self.fallback) = s;
+    }
+}
+
+impl Sealed for Key {
+    type Saved = (Option<u16>, u16);
+    fn save(&self) -> Self::Saved {
+        (self.slot, self.id)
+    }
+    fn restore(&mut self, s: Self::Saved) {
+        (self.slot, self.id) = s;
+    }
+}
+
+/// Runs `f` on `rec`; its sealed fields are as they were afterwards, however `f` returns.
+fn edit_sealed<T: Sealed, R>(rec: &mut T, f: impl FnOnce(&mut T) -> R) -> R {
+    struct Restore<'a, T: Sealed> {
+        rec: &'a mut T,
+        saved: Option<T::Saved>,
+    }
+    impl<T: Sealed> Drop for Restore<'_, T> {
+        fn drop(&mut self) {
+            if let Some(s) = self.saved.take() {
+                self.rec.restore(s);
+            }
+        }
+    }
+    let saved = rec.save();
+    let g = Restore {
+        rec,
+        saved: Some(saved),
+    };
+    f(&mut *g.rec)
+}
+
+impl Codeplug {
+    fn has(&self, t: Table, n: u16) -> bool {
+        n != 0 && self.numbers(t).contains(&n)
+    }
+
+    /// `Ok` when `n` is 0 (no reference) or a record of `t` has it.
+    fn check_ref(&self, t: Table, n: u16) -> Result<(), EditError> {
+        if n == 0 || self.has(t, n) {
+            Ok(())
+        } else {
+            Err(EditError::NoRecord {
+                table: t,
+                number: n,
+            })
+        }
+    }
+
+    fn check_fallback(&self, fb: Option<FallbackRef>) -> Result<(), EditError> {
+        match fb {
+            Some(FallbackRef::Channel(c)) if c == 0 || !self.has(Table::Channels, c) => {
+                Err(EditError::NoRecord {
+                    table: Table::Channels,
+                    number: c,
+                })
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// The number model.js `numberAll` gives a record appended to table `t` now (records without a number before
+    /// it take theirs first, in model order); `NoFreeNumber` when none is left. On success the table's numbers are
+    /// applied (the new record's included, as the last) and the references follow; on error nothing changed.
+    fn number_new(&mut self, t: Table, push: impl FnOnce(&mut Self)) -> Result<u16, EditError> {
+        let mut nums = self.numbers(t);
+        nums.push(0);
+        let (new, map) = number_table(&nums, t.max());
+        let n = *new.last().expect("one pushed");
+        if n == 0 {
+            return Err(EditError::NoFreeNumber { table: t });
+        }
+        push(self);
+        for (i, k) in new.into_iter().enumerate() {
+            self.set_number(t, i, k);
+        }
+        self.remap(t, &map);
+        Ok(n)
+    }
+
+    /// Add a channel (plain; give it a kind with [`Codeplug::set_kind`]) at the number `assign_numbers` would give
+    /// it, which is returned. Its contact, RX list and APRS references must name records of the model (or none);
+    /// `NoFreeNumber` when every number is taken.
+    pub fn add_channel(&mut self, mut ch: Channel) -> Result<u16, EditError> {
+        self.check_ref(Table::Contacts, ch.tx_contact)?;
+        self.check_ref(Table::RxLists, ch.rx_list.into())?;
+        self.check_ref(Table::Aprs, ch.aprs.into())?;
+        ch.dangling = Dangling::default();
+        ch.number = 0;
+        self.number_new(Table::Channels, |cp| {
+            cp.channels.push(ChannelEntry::plain(ch))
+        })
+    }
+
+    /// Add a contact; returns its number.
+    pub fn add_contact(&mut self, mut c: Contact) -> Result<u16, EditError> {
+        c.number = 0;
+        self.number_new(Table::Contacts, |cp| cp.contacts.push(c))
+    }
+
+    /// Add an RX group list; every member must be a contact of the model. Returns its number.
+    pub fn add_rx_list(&mut self, mut l: RxList) -> Result<u16, EditError> {
+        for &m in &l.members {
+            self.check_ref(Table::Contacts, m)?;
+        }
+        l.members.retain(|&m| m != 0);
+        l.dangling = Vec::new();
+        l.number = 0;
+        self.number_new(Table::RxLists, |cp| cp.rx_lists.push(l))
+    }
+
+    /// Add a DTMF contact; returns its number.
+    pub fn add_dtmf(&mut self, mut d: DtmfContact) -> Result<u16, EditError> {
+        d.number = 0;
+        self.number_new(Table::Dtmf, |cp| cp.dtmf_contacts.push(d))
+    }
+
+    /// Add an APRS configuration; returns its number.
+    pub fn add_aprs(&mut self, mut a: AprsConfig) -> Result<u16, EditError> {
+        a.number = 0;
+        self.number_new(Table::Aprs, |cp| cp.aprs.push(a))
+    }
+
+    /// Add a trunking system; its fallback, if a channel, must be one of the model. Returns its number.
+    pub fn add_system(&mut self, mut s: System) -> Result<u16, EditError> {
+        self.check_fallback(s.fallback)?;
+        s.number = 0;
+        self.number_new(Table::Systems, |cp| cp.systems.push(s))
+    }
+
+    /// Add a zone at the end (zones are not numbered: their order is the order written); every member must be a
+    /// channel of the model. Returns its index. `Full` past the radio's zones.
+    pub fn add_zone(&mut self, mut z: Zone) -> Result<usize, EditError> {
+        if self.zones.len() >= MAX_ZONES {
+            return Err(EditError::Full {
+                what: "zones",
+                max: MAX_ZONES,
+            });
+        }
+        for &c in &z.channels {
+            self.check_ref(Table::Channels, c)?;
+        }
+        z.channels.retain(|&c| c != 0);
+        z.dangling = Vec::new();
+        z.slot = None;
+        self.zones.push(z);
+        Ok(self.zones.len() - 1)
+    }
+
+    /// Remove the zone at `index` (nothing refers to a zone).
+    pub fn remove_zone(&mut self, index: usize) -> Result<Zone, EditError> {
+        if index >= self.zones.len() {
+            return Err(EditError::NoIndex {
+                what: "zones",
+                index,
+            });
+        }
+        Ok(self.zones.remove(index))
+    }
+
+    fn channel_entry_mut(&mut self, n: u16) -> Result<&mut ChannelEntry, EditError> {
+        let i = self.chan_index(n)?;
+        Ok(&mut self.channels[i])
+    }
+
+    fn index_of(&self, t: Table, n: u16) -> Result<usize, EditError> {
+        self.numbers(t)
+            .iter()
+            .position(|&x| n != 0 && x == n)
+            .ok_or(EditError::NoRecord {
+                table: t,
+                number: n,
+            })
+    }
+
+    /// Edit channel `n`'s record: every field but its number and its references, which stay as they are even if
+    /// `f` replaces the whole record (use the `set_*` setters for those). Its kind is changed by `set_kind`.
+    pub fn edit_channel<R>(
+        &mut self,
+        n: u16,
+        f: impl FnOnce(&mut Channel) -> R,
+    ) -> Result<R, EditError> {
+        Ok(edit_sealed(&mut self.channel_entry_mut(n)?.channel, f))
+    }
+
+    /// Edit contact `n` (everything but its number).
+    pub fn edit_contact<R>(
+        &mut self,
+        n: u16,
+        f: impl FnOnce(&mut Contact) -> R,
+    ) -> Result<R, EditError> {
+        let i = self.index_of(Table::Contacts, n)?;
+        Ok(edit_sealed(&mut self.contacts[i], f))
+    }
+
+    /// Edit RX list `n` (its name: its number and members are sealed; see [`Codeplug::set_members`]).
+    pub fn edit_rx_list<R>(
+        &mut self,
+        n: u8,
+        f: impl FnOnce(&mut RxList) -> R,
+    ) -> Result<R, EditError> {
+        let i = self.index_of(Table::RxLists, n.into())?;
+        Ok(edit_sealed(&mut self.rx_lists[i], f))
+    }
+
+    /// Edit DTMF contact `n` (everything but its number).
+    pub fn edit_dtmf<R>(
+        &mut self,
+        n: u8,
+        f: impl FnOnce(&mut DtmfContact) -> R,
+    ) -> Result<R, EditError> {
+        let i = self.index_of(Table::Dtmf, n.into())?;
+        Ok(edit_sealed(&mut self.dtmf_contacts[i], f))
+    }
+
+    /// Edit APRS configuration `n` (everything but its number).
+    pub fn edit_aprs<R>(
+        &mut self,
+        n: u8,
+        f: impl FnOnce(&mut AprsConfig) -> R,
+    ) -> Result<R, EditError> {
+        let i = self.index_of(Table::Aprs, n.into())?;
+        Ok(edit_sealed(&mut self.aprs[i], f))
+    }
+
+    /// Edit system `n` (everything but its number and fallback; see [`Codeplug::set_system_fallback`]). The
+    /// channels of a kind linked to it take its control channel again, as `syncModes` would.
+    pub fn edit_system<R>(
+        &mut self,
+        n: u8,
+        f: impl FnOnce(&mut System) -> R,
+    ) -> Result<R, EditError> {
+        let i = self.index_of(Table::Systems, n.into())?;
+        let r = edit_sealed(&mut self.systems[i], f);
+        for c in 0..self.channels.len() {
+            if self.channels[c].system() == Some(n) && !self.channels[c].system_dangling() {
+                self.sync_stand_in(c);
+            }
+        }
+        Ok(r)
+    }
+
+    /// Edit the zone at `index` (its name: its slot and channels are sealed; see
+    /// [`Codeplug::set_zone_channels`]).
+    pub fn edit_zone<R>(
+        &mut self,
+        index: usize,
+        f: impl FnOnce(&mut Zone) -> R,
+    ) -> Result<R, EditError> {
+        let z = self.zones.get_mut(index).ok_or(EditError::NoIndex {
+            what: "zones",
+            index,
+        })?;
+        Ok(edit_sealed(z, f))
+    }
+
+    /// Channel `ch`'s transmit contact: `Some(n)` must be a contact of the model; `None` clears it.
+    pub fn set_contact(&mut self, ch: u16, contact: Option<u16>) -> Result<(), EditError> {
+        let n = contact.unwrap_or(0);
+        if contact.is_some() && !self.has(Table::Contacts, n) {
+            return Err(EditError::NoRecord {
+                table: Table::Contacts,
+                number: n,
+            });
+        }
+        let c = &mut self.channel_entry_mut(ch)?.channel;
+        c.tx_contact = n;
+        c.dangling.contact = false;
+        Ok(())
+    }
+
+    /// Channel `ch`'s RX group list: `Some(n)` must be a list of the model; `None` clears it.
+    pub fn set_rx_list(&mut self, ch: u16, list: Option<u8>) -> Result<(), EditError> {
+        let n = list.unwrap_or(0);
+        if list.is_some() && !self.has(Table::RxLists, n.into()) {
+            return Err(EditError::NoRecord {
+                table: Table::RxLists,
+                number: n.into(),
+            });
+        }
+        let c = &mut self.channel_entry_mut(ch)?.channel;
+        c.rx_list = n;
+        c.dangling.rx_list = false;
+        Ok(())
+    }
+
+    /// Channel `ch`'s APRS configuration: `Some(n)` must be one of the model; `None` clears it.
+    pub fn set_aprs(&mut self, ch: u16, aprs: Option<u8>) -> Result<(), EditError> {
+        let n = aprs.unwrap_or(0);
+        if aprs.is_some() && !self.has(Table::Aprs, n.into()) {
+            return Err(EditError::NoRecord {
+                table: Table::Aprs,
+                number: n.into(),
+            });
+        }
+        let c = &mut self.channel_entry_mut(ch)?.channel;
+        c.aprs = n;
+        c.dangling.aprs = false;
+        Ok(())
+    }
+
+    /// RX list `list`'s members, in order; each must be a contact of the model.
+    pub fn set_members(&mut self, list: u8, members: Vec<u16>) -> Result<(), EditError> {
+        let i = self.index_of(Table::RxLists, list.into())?;
+        for &m in &members {
+            if !self.has(Table::Contacts, m) {
+                return Err(EditError::NoRecord {
+                    table: Table::Contacts,
+                    number: m,
+                });
+            }
+        }
+        let l = &mut self.rx_lists[i];
+        l.members = members;
+        l.dangling = Vec::new();
+        Ok(())
+    }
+
+    /// The channels of the zone at `index`, in order; each must be a channel of the model.
+    pub fn set_zone_channels(&mut self, index: usize, channels: Vec<u16>) -> Result<(), EditError> {
+        if index >= self.zones.len() {
+            return Err(EditError::NoIndex {
+                what: "zones",
+                index,
+            });
+        }
+        for &c in &channels {
+            if !self.has(Table::Channels, c) {
+                return Err(EditError::NoRecord {
+                    table: Table::Channels,
+                    number: c,
+                });
+            }
+        }
+        let z = &mut self.zones[index];
+        z.channels = channels;
+        z.dangling = Vec::new();
+        Ok(())
+    }
+
+    /// System `n`'s fallback (JS `s.fallback`): a `Channel` must be a channel of the model; a `Number` (a number as
+    /// read) never follows one.
+    pub fn set_system_fallback(&mut self, n: u8, fb: Option<FallbackRef>) -> Result<(), EditError> {
+        let i = self.index_of(Table::Systems, n.into())?;
+        self.check_fallback(fb)?;
+        self.systems[i].fallback = fb;
+        Ok(())
+    }
+
+    // --- the keyring ---
+
+    fn check_free_slot(&self, slot: Option<u16>, except: Option<usize>) -> Result<(), EditError> {
+        let Some(s) = slot else { return Ok(()) };
+        keyring::check_slot(s)?;
+        if self
+            .keyring
+            .keys
+            .iter()
+            .enumerate()
+            .any(|(i, k)| Some(i) != except && k.slot == Some(s))
+        {
+            return Err(EditError::KeySlotTaken { slot: s });
+        }
+        Ok(())
+    }
+
+    /// Add a key to the keyring (the editor's Add: any ID, which validate checks); its slot, if any, must be free.
+    /// Returns its index. `Full` at `KEY_MAX` keys.
+    pub fn add_key(&mut self, k: Key) -> Result<usize, EditError> {
+        let max = keyring::KEY_MAX as usize;
+        if self.keyring.keys.len() >= max {
+            return Err(EditError::Full {
+                what: "keyring",
+                max,
+            });
+        }
+        self.check_free_slot(k.slot, None)?;
+        self.keyring.keys.push(k);
+        Ok(self.keyring.keys.len() - 1)
+    }
+
+    /// Remove the key at `index` (the editor's Delete). A channel naming it keeps the ID, which validate reports.
+    pub fn remove_key(&mut self, index: usize) -> Result<Key, EditError> {
+        if index >= self.keyring.keys.len() {
+            return Err(EditError::NoIndex {
+                what: "keyring",
+                index,
+            });
+        }
+        Ok(self.keyring.keys.remove(index))
+    }
+
+    /// The slot of the key at `index`: a slot of the family no other key holds, or `None` (the first free one on
+    /// encode).
+    pub fn set_key_slot(&mut self, index: usize, slot: Option<u16>) -> Result<(), EditError> {
+        if index >= self.keyring.keys.len() {
+            return Err(EditError::NoIndex {
+                what: "keyring",
+                index,
+            });
+        }
+        self.check_free_slot(slot, Some(index))?;
+        self.keyring.keys[index].slot = slot;
+        Ok(())
+    }
+
+    /// Edit the key at `index`: its algorithm, flags and key (its slot and ID are sealed; see
+    /// [`Codeplug::set_key_slot`] and [`Codeplug::set_key_id`]).
+    pub fn edit_key<R>(
+        &mut self,
+        index: usize,
+        f: impl FnOnce(&mut Key) -> R,
+    ) -> Result<R, EditError> {
+        let k = self.keyring.keys.get_mut(index).ok_or(EditError::NoIndex {
+            what: "keyring",
+            index,
+        })?;
+        Ok(edit_sealed(k, f))
+    }
+
+    /// The editor's key-ID change (modesview.js `keyringPart`, the ID field's `change`, :300-332): the first key of
+    /// `alg` with ID `old` takes ID `new`, and when `alg` is a DMR privacy algorithm (ARC4, AES-128, AES-256) and
+    /// the key is valid, every plain DMR channel whose privacy is that algorithm's and names `old` names `new`.
+    /// Refused, the model unchanged, when `new` is out of the algorithm's range (`KeyIdRange`, checked first, as the
+    /// editor does) or another key of `alg` has it (`KeyIdTaken`); `new == old` changes nothing.
+    pub fn set_key_id(&mut self, alg: KeyAlg, old: u16, new: u16) -> Result<(), EditError> {
+        let i = self
+            .keyring
+            .keys
+            .iter()
+            .position(|k| k.alg == alg && k.id == old)
+            .ok_or(EditError::NoKey { alg, id: old })?;
+        let (lo, hi) = alg.id_bounds();
+        if !(lo..=hi).contains(&new) {
+            return Err(EditError::KeyIdRange { alg, id: new });
+        }
+        if new == old {
+            return Ok(());
+        }
+        if self
+            .keyring
+            .keys
+            .iter()
+            .enumerate()
+            .any(|(j, k)| j != i && k.alg == alg && k.id == new)
+        {
+            return Err(EditError::KeyIdTaken { alg, id: new });
+        }
+        self.keyring.keys[i].id = new;
+        let Some(kind) = alg.dmr_privacy() else {
+            return Ok(());
+        };
+        if !self.keyring.keys[i].is_valid() {
+            return Ok(());
+        }
+        // JS `ch.mode === "dmr" && !ch.kind`: a channel with any live tag (an unknown kind too) is not plain
+        for e in self.channels.iter_mut().filter(|e| e.kind_id().is_none()) {
+            let c = &mut e.channel;
+            if let Some(p) = c.privacy.as_mut()
+                && c.dmr
+                && p.kind == kind
+                && u16::from(p.key) == old
+            {
+                // a DMR algorithm's IDs are 1..=255
+                p.key = new as u8;
+            }
+        }
+        Ok(())
     }
 }
 
