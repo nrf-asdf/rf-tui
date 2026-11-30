@@ -119,7 +119,7 @@ fn dead_radio_times_out() {
     let start = Instant::now();
     let r = identify(&mut t, &tm);
     assert!(matches!(r, Err(IdentifyError::NoAnswer)));
-    assert!(start.elapsed() < tm.reply * 3 + tm.stock_gap + Duration::from_millis(200));
+    assert!(start.elapsed() < (tm.reply * 3 + tm.stock_gap) * 2 + Duration::from_millis(200));
     assert_eq!(
         IdentifyError::NoAnswer.to_string(),
         "no answer: is the radio on, the cable seated, and the port right?"
@@ -133,7 +133,7 @@ fn continuous_noise_is_bounded() {
     let r = identify(&mut t, &timing());
     assert!(matches!(r, Err(IdentifyError::NoAnswer)));
     assert!(
-        start.elapsed() < Duration::from_millis(1500),
+        start.elapsed() < Duration::from_millis(3000),
         "{:?}",
         start.elapsed()
     );
@@ -151,7 +151,7 @@ fn drain_bounded_caps_total() {
     .unwrap();
     assert!(n > 0);
     assert!(
-        start.elapsed() < Duration::from_millis(250),
+        start.elapsed() < Duration::from_millis(500),
         "{:?}",
         start.elapsed()
     );

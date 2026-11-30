@@ -55,7 +55,11 @@ pub fn allowed(bytes: &[u8]) -> bool {
 }
 
 /// Minimum quiet time between the end of one guarded write and the start of the next.
-pub const MIN_WRITE_GAP: Duration = Duration::from_millis(60);
+///
+/// The shim's partial-request stall is 50 ms. The margin over it (70 ms) covers
+/// USB transfer latency and tick jitter, neither of which has been measured on
+/// real hardware, so it is deliberately generous.
+pub const MIN_WRITE_GAP: Duration = Duration::from_millis(120);
 
 /// Wraps a transport so that only read requests reach the radio.
 ///

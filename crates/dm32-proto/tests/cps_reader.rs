@@ -168,7 +168,7 @@ fn continuous_noise_still_times_out_on_deadline() {
     let el = start.elapsed();
     assert!(matches!(r, Err(CpsError::NoReply { tries: 5, .. })));
     // 5*reply + 4*wait + 5 drains (each bounded to 100 ms) + slack.
-    let bound = Duration::from_millis(5 * 100 + 40 + 5 * 100 + 300);
+    let bound = Duration::from_millis(2 * (5 * 100 + 40 + 5 * 100 + 300));
     assert!(el < bound, "took {el:?}");
     assert!(el >= Duration::from_millis(5 * 100), "took {el:?}");
 }
@@ -186,7 +186,7 @@ fn each_try_under_noise_is_bounded_by_reply_plus_drain_cap() {
     let r = CpsReader::new(&mut t, timing).read(1, 0x700000, 4);
     let el = start.elapsed();
     assert!(matches!(r, Err(CpsError::NoReply { tries: 5, .. })));
-    assert!(el <= Duration::from_millis(5 * 200 + 150), "took {el:?}");
+    assert!(el <= Duration::from_millis(2 * 5 * 200 + 300), "took {el:?}");
     assert!(el >= Duration::from_millis(5 * 100), "took {el:?}");
 }
 

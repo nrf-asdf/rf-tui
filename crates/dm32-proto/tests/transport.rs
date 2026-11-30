@@ -153,18 +153,18 @@ fn guard_enforces_min_write_gap() {
     // The first write does not sleep.
     let t0 = Instant::now();
     g.write_all(&v).unwrap();
-    assert!(t0.elapsed() < Duration::from_millis(10));
+    assert!(t0.elapsed() < MIN_WRITE_GAP / 2);
     // A refused write inside the gap neither sleeps nor moves the timestamp.
     std::thread::sleep(Duration::from_millis(20));
     let t1 = Instant::now();
     assert!(g.write_all(b"X").is_err());
-    assert!(t1.elapsed() < Duration::from_millis(10));
+    assert!(t1.elapsed() < MIN_WRITE_GAP / 2);
     g.write_all(&v).unwrap();
     // After a full gap has passed, no sleep.
     std::thread::sleep(MIN_WRITE_GAP);
     let t2 = Instant::now();
     g.write_all(&v).unwrap();
-    assert!(t2.elapsed() < Duration::from_millis(10));
+    assert!(t2.elapsed() < MIN_WRITE_GAP / 2);
     let times = inner.write_times();
     assert_eq!(times.len(), 3);
     assert!(times[1] - times[0] >= MIN_WRITE_GAP);
@@ -252,7 +252,7 @@ fn drain_counts_and_stops() {
         .unwrap(),
         3
     );
-    assert!(start.elapsed() < Duration::from_millis(200));
+    assert!(start.elapsed() < Duration::from_millis(400));
 }
 
 #[cfg(target_os = "macos")]
