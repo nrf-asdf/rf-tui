@@ -421,6 +421,7 @@ dependencies = [
 name = "dm32-proto"
 version = "0.1.0"
 dependencies = [
+ "dm32-codeplug",
  "serde_json",
  "serialport",
  "thiserror 2.0.21",

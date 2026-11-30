@@ -2,6 +2,8 @@
 //! and the CPS read commands. Two profiles: `jsfake_dm32` copies the web app's
 //! `FakeCpsRadio` exactly; `firmware_dm32` follows the real firmware.
 
+#![forbid(unsafe_code)]
+
 pub mod image;
 pub mod radio;
 

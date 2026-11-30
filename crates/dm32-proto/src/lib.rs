@@ -1,6 +1,9 @@
 //! Pure protocol layer for the DM-32UV debug link: CRC and framing,
 //! plus the IO boundary (transport, serial, port list, read-only guard).
 
+// `guard::GatesPassed` is an `unsafe trait`: a crate that cannot write `unsafe` cannot mint a write permit.
+#![deny(unsafe_code)]
+
 pub mod chip;
 pub mod cps;
 pub mod crc;

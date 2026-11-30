@@ -1,0 +1,668 @@
+#![cfg(feature = "test-util")]
+//! The write commands and the permit-gated `WriteGuard`, against a recording transport.
+
+use dm32_proto::cps::{self, ProtoError, close_c5, expect_echo, x_commit, x_merge, x_prepare};
+use dm32_proto::debuglink::encode;
+use dm32_proto::guard::{
+    GuardError, MIN_WRITE_GAP, ReadOnlyGuard, WriteGuard, WritePermit, allowed, stream_hazard,
+};
+use dm32_proto::testutil::{ScriptedTransport, TestGates};
+use dm32_proto::transport::Transport;
+use std::io::ErrorKind;
+use std::time::{Duration, Instant};
+
+/// A recording transport the test keeps a handle to.
+#[derive(Clone)]
+struct Shared(std::rc::Rc<std::cell::RefCell<ScriptedTransport>>);
+
+impl Shared {
+    fn new() -> Self {
+        Self(Default::default())
+    }
+    fn on(&self, req: &[u8], reply: &[u8]) -> &Self {
+        self.0.borrow_mut().on(req, reply);
+        self
+    }
+    fn noise(&self, b: &[u8]) {
+        self.0.borrow_mut().noise(b);
+    }
+    fn written(&self) -> Vec<Vec<u8>> {
+        self.0.borrow().written().to_vec()
+    }
+    fn write_times(&self) -> Vec<Instant> {
+        self.0.borrow().write_times().to_vec()
+    }
+}
+
+impl Transport for Shared {
+    fn write_all(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        self.0.borrow_mut().write_all(bytes)
+    }
+    fn read(&mut self, buf: &mut [u8], timeout: Duration) -> std::io::Result<usize> {
+        self.0.borrow_mut().read(buf, timeout)
+    }
+}
+
+const PHYS: u32 = 0x700000;
+
+fn permit() -> WritePermit {
+    WritePermit::new(TestGates)
+}
+
+fn guard(t: &Shared, ranges: &[(u32, u32)]) -> WriteGuard<Shared> {
+    WriteGuard::new(ReadOnlyGuard::new(t.clone()), permit(), ranges)
+        .expect("ranges accepted")
+        .with_reply_timeout(Duration::from_millis(30))
+}
+
+/// The radio answering the whole of one sector's write with the exact echoes.
+fn script_sector(t: &Shared, sector: u32, merges: &[(u32, &[u8])]) {
+    t.on(&x_prepare((sector + PHYS) >> 12), &[0x58, 0x01]);
+    for (a, d) in merges {
+        t.on(&x_merge(a + PHYS, d).unwrap(), &[0x58, 0x02]);
+    }
+    t.on(&x_commit(), &[0x58, 0x03]);
+    t.on(&close_c5(), &[0x2D]);
+}
+
+// --- Encoders (link.js :486-515) ---
+
+#[test]
+fn encoders_match_link_js() {
+    // link.js: [0x58, 1, sector >> 16, (sector >> 8) & 0xFF, sector & 0xFF], sector = addr >>> 12
+    assert_eq!(x_prepare(0x707), [0x58, 0x01, 0x00, 0x07, 0x07]);
+    assert_eq!(x_prepare(0xABCDEF), [0x58, 0x01, 0xAB, 0xCD, 0xEF]);
+    // link.js: concat([0x58, 2], be32(a + o), [len >> 8, len & 0xFF], part)
+    assert_eq!(
+        x_merge(0x0070_7010, &[0xAA, 0xBB, 0xCC]).unwrap(),
+        vec![
+            0x58, 0x02, 0x00, 0x70, 0x70, 0x10, 0x00, 0x03, 0xAA, 0xBB, 0xCC
+        ]
+    );
+    let full = x_merge(0x0070_7000, &[0x11; 1024]).unwrap();
+    assert_eq!(
+        &full[..8],
+        &[0x58, 0x02, 0x00, 0x70, 0x70, 0x00, 0x04, 0x00]
+    );
+    assert_eq!(full.len(), 8 + 1024);
+    assert_eq!(
+        x_merge(0x0070_7000, &[0x11; 1025]).unwrap_err(),
+        ProtoError::MergeTooLong { len: 1025 }
+    );
+    assert_eq!(x_commit(), [0x58, 0x03]);
+    assert_eq!(close_c5(), [0x43, 0x05]);
+}
+
+#[test]
+#[should_panic(expected = "24-bit")]
+fn x_prepare_refuses_a_sector_past_24_bits() {
+    let _ = x_prepare(0x0100_0000);
+}
+
+#[test]
+fn exact_echo_table() {
+    let x1 = x_prepare(0x707);
+    let x2 = x_merge(0x0070_7000, &[1, 2]).unwrap();
+    let x3 = x_commit();
+    let c5 = close_c5();
+    let ok: [(&[u8], &[u8]); 4] = [
+        (&x1, &[0x58, 0x01]),
+        (&x2, &[0x58, 0x02]),
+        (&x3, &[0x58, 0x03]),
+        (&c5, &[0x2D]),
+    ];
+    for (req, reply) in ok {
+        expect_echo(req, reply).unwrap_or_else(|e| panic!("{req:02X?}: {e}"));
+    }
+    let mismatch: [(&[u8], &[u8]); 9] = [
+        (&x1, &[0x58, 0x02]),
+        (&x1, &[0x58]),
+        (&x1, &[0x58, 0x01, 0x00]),
+        (&x1, &[0xFC, 0x58]),
+        (&x1, &[]),
+        (&x3, &[0x58, 0x01]),
+        (&c5, &[0x43, 0x05]),
+        (&c5, &[0x2D, 0x2D]),
+        (&c5, &[]),
+    ];
+    for (req, reply) in mismatch {
+        assert!(
+            matches!(
+                expect_echo(req, reply),
+                Err(ProtoError::EchoMismatch { .. })
+            ),
+            "{req:02X?} / {reply:02X?}"
+        );
+    }
+    for req in [&x1[..], &x2, &x3] {
+        assert!(matches!(
+            expect_echo(req, &[0x2D]),
+            Err(ProtoError::Refused { .. })
+        ));
+    }
+    for req in [
+        &cps::read_request(1, 0x700000, 16)[..],
+        &[0x43, 0x06, 0x00],
+        &[0x43, 0x00],
+        &[0x58, 0x04],
+        &[0x58],
+        &[],
+    ] {
+        assert!(
+            matches!(expect_echo(req, &[0x2D]), Err(ProtoError::NotEchoed { .. })),
+            "{req:02X?}"
+        );
+    }
+}
+
+// --- Construction: the approved ranges ---
+
+#[test]
+fn new_refuses_ranges_outside_policy() {
+    let refused: &[(&str, (u32, u32))] = &[
+        ("empty", (0x8000, 0)),
+        ("below the first region", (0x0, 0x10)),
+        ("straddles a region start", (0x7F, 2)),
+        ("just past a region end", (0x6060, 1)),
+        ("between regions", (0xC000, 0x10)),
+        ("calibration / radio settings", (0x10000, 0x10)),
+        ("KEEP_OUT first byte", (0x604B, 1)),
+        ("KEEP_OUT last byte", (0x605F, 1)),
+        ("runs into KEEP_OUT", (0x6040, 0x0C)),
+        ("crosses a sector", (0x8FF0, 0x20)),
+        ("crosses a sector in the flash image", (0x20FFF, 2)),
+        ("address overflow", (0xFFFF_FFFF, 2)),
+    ];
+    for (name, r) in refused {
+        let t = Shared::new();
+        let e = WriteGuard::new(ReadOnlyGuard::new(t.clone()), permit(), &[*r]);
+        assert!(e.is_err(), "{name} accepted");
+        assert!(t.written().is_empty());
+    }
+    // one bad range spoils the lot
+    let t = Shared::new();
+    assert!(
+        WriteGuard::new(
+            ReadOnlyGuard::new(t),
+            permit(),
+            &[(0x8000, 0x10), (0x604B, 1)]
+        )
+        .is_err()
+    );
+    let ok = [
+        (0x80, 0x10),
+        (0x6040, 0x0B), // ends at KEEP_OUT, not in it
+        (0x8000, 0x1000),
+        (0xE000, 0x1000),
+        (0x20000, 0x10),
+        (0x9B000, 0x10),
+        (0xAEE50, 0x10), // the last bytes of the last region
+    ];
+    for r in ok {
+        WriteGuard::new(ReadOnlyGuard::new(Shared::new()), permit(), &[r])
+            .unwrap_or_else(|e| panic!("{r:X?}: {e}"));
+    }
+}
+
+#[test]
+fn keep_out_and_editor_regions_come_from_dm32_codeplug() {
+    // One definition: the guard checks against the codeplug crate's constants.
+    use dm32_codeplug::image::{EDITOR_REGIONS, KEEP_OUT};
+    assert_eq!(KEEP_OUT, [(0x604B, 0x6060)]);
+    for &(a, b) in &EDITOR_REGIONS {
+        let (a, b) = (a as u32, b as u32);
+        let t = Shared::new();
+        // a byte just inside each end that is not KEEP_OUT is accepted
+        let r = if KEEP_OUT
+            .iter()
+            .any(|&(k, l)| b as usize > k && (b as usize) <= l)
+        {
+            (KEEP_OUT[0].0 as u32 - 1, 1)
+        } else {
+            (b - 1, 1)
+        };
+        WriteGuard::new(ReadOnlyGuard::new(t.clone()), permit(), &[(a, 1), r]).unwrap();
+        assert!(WriteGuard::new(ReadOnlyGuard::new(t), permit(), &[(b, 1)]).is_err());
+    }
+}
+
+// --- The typed API ---
+
+#[test]
+fn typed_write_of_one_sector_sends_exactly_the_js_bytes() {
+    let t = Shared::new();
+    let data = [0x5Au8; 32];
+    script_sector(&t, 0x8000, &[(0x8010, &data)]);
+    let mut g = guard(&t, &[(0x8010, 32)]);
+    g.prepare(0x8000).unwrap();
+    assert_eq!(g.pending(), Some(0x8000));
+    g.merge(0x8010, &data).unwrap();
+    assert_eq!(g.commit().unwrap(), 0x8000);
+    assert_eq!(g.pending(), None);
+    g.close().unwrap();
+    assert_eq!(
+        t.written(),
+        vec![
+            vec![0x58, 0x01, 0x00, 0x07, 0x08],
+            x_merge(0x0070_8010, &data).unwrap(),
+            vec![0x58, 0x03],
+            vec![0x43, 0x05],
+        ]
+    );
+}
+
+#[test]
+fn prepare_refuses_unapproved_and_misaligned_sectors() {
+    let t = Shared::new();
+    let mut g = guard(&t, &[(0x8010, 32)]);
+    for (s, why) in [
+        (0x9000, "unapproved"),
+        (0x8010, "misaligned"),
+        (0x6000, "unapproved"),
+    ] {
+        assert!(g.prepare(s).is_err(), "{why} 0x{s:X}");
+    }
+    assert!(t.written().is_empty());
+}
+
+#[test]
+fn merge_is_checked_against_ranges_sector_and_size() {
+    let t = Shared::new();
+    t.on(&x_prepare((0x8000 + PHYS) >> 12), &[0x58, 0x01]);
+    let mut g = guard(&t, &[(0x8000, 0x1000), (0x9000, 0x10)]);
+    // nothing pending yet
+    assert!(matches!(
+        g.merge(0x8000, &[1]),
+        Err(GuardError::NoPendingSector)
+    ));
+    g.prepare(0x8000).unwrap();
+    let before = t.written().len();
+    let cases: &[(&str, u32, usize)] = &[
+        ("over 1024 bytes", 0x8000, 1025),
+        ("empty", 0x8000, 0),
+        ("another approved sector", 0x9000, 0x10),
+        ("crosses the sector", 0x8FF0, 0x20),
+        ("outside every range", 0x6040, 1),
+    ];
+    for (name, a, n) in cases {
+        assert!(g.merge(*a, &vec![0x11; *n]).is_err(), "{name}");
+    }
+    assert!(matches!(
+        g.merge(0x8000, &[0x11; 1025]),
+        Err(GuardError::MergeTooLong { .. })
+    ));
+    assert!(matches!(
+        g.merge(0x9000, &[0x11; 0x10]),
+        Err(GuardError::MergeOutsidePendingSector { .. })
+    ));
+    assert_eq!(
+        t.written().len(),
+        before,
+        "a refused merge reached the port"
+    );
+    // a refusal leaves the pending sector as it was
+    assert_eq!(g.pending(), Some(0x8000));
+}
+
+#[test]
+fn merge_partly_outside_its_range_is_refused() {
+    let t = Shared::new();
+    t.on(&x_prepare((0x8000 + PHYS) >> 12), &[0x58, 0x01]);
+    let mut g = guard(&t, &[(0x8010, 0x20)]);
+    g.prepare(0x8000).unwrap();
+    for (a, n) in [(0x8000, 0x11), (0x8020, 0x20), (0x800F, 2), (0x802F, 2)] {
+        assert!(matches!(
+            g.merge(a, &vec![0; n]),
+            Err(GuardError::MergeOutsideRanges { .. })
+        ));
+    }
+    assert_eq!(t.written().len(), 1);
+}
+
+#[test]
+fn commit_needs_a_pending_sector() {
+    let t = Shared::new();
+    script_sector(&t, 0x8000, &[]);
+    let mut g = guard(&t, &[(0x8000, 0x10)]);
+    assert!(matches!(g.commit(), Err(GuardError::NoPendingSector)));
+    g.prepare(0x8000).unwrap();
+    g.commit().unwrap();
+    assert!(matches!(g.commit(), Err(GuardError::NoPendingSector)));
+    assert_eq!(t.written().len(), 2);
+}
+
+#[test]
+fn a_refused_prepare_leaves_nothing_pending() {
+    let t = Shared::new();
+    t.on(&x_prepare((0x8000 + PHYS) >> 12), &[0x2D]);
+    let mut g = guard(&t, &[(0x8000, 0x10)]);
+    assert!(matches!(
+        g.prepare(0x8000),
+        Err(GuardError::Proto {
+            source: ProtoError::Refused { .. },
+            ..
+        })
+    ));
+    assert_eq!(g.pending(), None);
+    assert!(matches!(
+        g.merge(0x8000, &[1]),
+        Err(GuardError::NoPendingSector)
+    ));
+    assert!(matches!(g.commit(), Err(GuardError::NoPendingSector)));
+    assert_eq!(t.written().len(), 1);
+}
+
+#[test]
+fn a_wrong_or_late_byte_fails_the_step() {
+    // the wrong echo
+    let t = Shared::new();
+    t.on(&x_prepare((0x8000 + PHYS) >> 12), &[0x58, 0x02]);
+    let mut g = guard(&t, &[(0x8000, 0x10)]);
+    assert!(matches!(
+        g.prepare(0x8000),
+        Err(GuardError::Proto {
+            source: ProtoError::EchoMismatch { .. },
+            ..
+        })
+    ));
+    assert_eq!(g.pending(), None);
+    // a stray noise byte ahead of a right echo: not skipped, a failure
+    let t = Shared::new();
+    t.on(&x_prepare((0x8000 + PHYS) >> 12), &[0x58, 0x01]);
+    t.noise(&[0xFC]);
+    let mut g = guard(&t, &[(0x8000, 0x10)]);
+    assert!(g.prepare(0x8000).is_err());
+    assert_eq!(g.pending(), None);
+    // C 5 answered with anything but exactly 2D
+    let t = Shared::new();
+    t.on(&close_c5(), &[0x43, 0x05]);
+    let mut g = guard(&t, &[(0x8000, 0x10)]);
+    assert!(g.close().is_err());
+}
+
+#[test]
+fn no_answer_is_its_own_error_and_drops_the_pending_sector() {
+    let t = Shared::new();
+    let mut g = guard(&t, &[(0x8000, 0x10)]);
+    assert!(matches!(
+        g.prepare(0x8000),
+        Err(GuardError::NoAnswer { .. })
+    ));
+    assert_eq!(g.pending(), None);
+    // a merge that goes unanswered: the guard no longer trusts the sector to be pending
+    let t = Shared::new();
+    t.on(&x_prepare((0x8000 + PHYS) >> 12), &[0x58, 0x01]);
+    let mut g = guard(&t, &[(0x8000, 0x10)]);
+    g.prepare(0x8000).unwrap();
+    assert!(matches!(
+        g.merge(0x8000, &[1]),
+        Err(GuardError::NoAnswer { .. })
+    ));
+    assert_eq!(g.pending(), None);
+    assert!(matches!(g.commit(), Err(GuardError::NoPendingSector)));
+}
+
+#[test]
+fn a_commit_drops_the_pending_sector_even_when_it_fails() {
+    // The firmware drops the sector on every X 3, refused or not.
+    let t = Shared::new();
+    t.on(&x_prepare((0x8000 + PHYS) >> 12), &[0x58, 0x01]);
+    t.on(&x_commit(), &[0x2D]);
+    let mut g = guard(&t, &[(0x8000, 0x10)]);
+    g.prepare(0x8000).unwrap();
+    assert!(g.commit().is_err());
+    assert_eq!(g.pending(), None);
+}
+
+#[test]
+fn prepare_while_pending_is_sent_and_the_old_sector_forgotten() {
+    // The firmware refuses X 1 while a sector is pending, and drops it: the writer's retry depends on that.
+    let t = Shared::new();
+    t.0.borrow_mut()
+        .on_nth(&x_prepare((0x8000 + PHYS) >> 12), 1, &[0x58, 0x01])
+        .on_nth(&x_prepare((0x8000 + PHYS) >> 12), 2, &[0x2D])
+        .on_nth(&x_prepare((0x8000 + PHYS) >> 12), 3, &[0x58, 0x01]);
+    let mut g = guard(&t, &[(0x8000, 0x10)]);
+    g.prepare(0x8000).unwrap();
+    assert!(g.prepare(0x8000).is_err());
+    assert_eq!(g.pending(), None);
+    g.prepare(0x8000).unwrap();
+    assert_eq!(g.pending(), Some(0x8000));
+}
+
+#[test]
+fn close_drops_the_pending_sector() {
+    let t = Shared::new();
+    script_sector(&t, 0x8000, &[]);
+    let mut g = guard(&t, &[(0x8000, 0x10)]);
+    g.prepare(0x8000).unwrap();
+    g.close().unwrap();
+    assert_eq!(g.pending(), None);
+    assert!(matches!(g.commit(), Err(GuardError::NoPendingSector)));
+}
+
+#[test]
+fn the_session_timeout_drops_the_pending_sector() {
+    let t = Shared::new();
+    script_sector(&t, 0x8000, &[]);
+    let mut g = guard(&t, &[(0x8000, 0x10)]).with_session_timeout(Duration::from_millis(150));
+    g.prepare(0x8000).unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(g.pending(), None);
+    assert!(matches!(g.commit(), Err(GuardError::NoPendingSector)));
+}
+
+#[test]
+fn the_session_timeout_can_only_be_shortened() {
+    let t = Shared::new();
+    let g = guard(&t, &[(0x8000, 0x10)]).with_session_timeout(Duration::from_secs(3600));
+    assert_eq!(g.session_timeout(), dm32_proto::guard::CPS_SESSION);
+}
+
+// --- The raw path: reads only ---
+
+#[test]
+fn raw_path_refuses_every_write_and_control_command() {
+    let refused: Vec<(&str, Vec<u8>)> = vec![
+        ("C 0", vec![0x43, 0x00]),
+        ("C 6 0", vec![0x43, 0x06, 0x00]),
+        ("C 6 1", vec![0x43, 0x06, 0x01]),
+        ("C 6 2", vec![0x43, 0x06, 0x02]),
+        ("C 5 raw", close_c5().to_vec()),
+        ("X 1 raw", x_prepare(0x707).to_vec()),
+        ("X 2 raw", x_merge(0x0070_7000, &[1]).unwrap()),
+        ("X 3 raw", x_commit().to_vec()),
+        ("X 0", vec![0x58, 0x00]),
+        ("X 4", vec![0x58, 0x04, 0, 0, 0, 0, 0, 0]),
+        ("W 1", vec![0x57, 0x01, 0, 0, 0]),
+        ("D", vec![0x44]),
+        ("empty", vec![]),
+    ];
+    for (name, bytes) in refused {
+        let t = Shared::new();
+        let mut g = guard(&t, &[(0x8000, 0x10)]);
+        let e = g.write_all(&bytes).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::PermissionDenied, "{name}");
+        assert!(t.written().is_empty(), "{name} reached the port");
+    }
+    let t = Shared::new();
+    let mut g = guard(&t, &[(0x8000, 0x10)]);
+    for ok in [
+        cps::read_request(1, 0x0070_7000, 4096).to_vec(),
+        cps::R9_REQUEST.to_vec(),
+        b"PSEARCH".to_vec(),
+        encode(0x02, 1, &[]).unwrap(),
+    ] {
+        g.write_all(&ok).unwrap();
+    }
+    assert_eq!(t.written().len(), 4);
+}
+
+#[test]
+fn debug_link_frames_wait_until_no_sector_is_pending() {
+    let t = Shared::new();
+    script_sector(&t, 0x8000, &[]);
+    let mut g = guard(&t, &[(0x8000, 0x10)]);
+    let version = encode(0x02, 1, &[]).unwrap();
+    g.prepare(0x8000).unwrap();
+    assert_eq!(
+        g.write_all(&version).unwrap_err().kind(),
+        ErrorKind::PermissionDenied
+    );
+    // a CPS read is fine mid-sector: R leaves the pending sector alone
+    g.write_all(&cps::read_request(1, 0x0070_7000, 16)).unwrap();
+    g.commit().unwrap();
+    g.write_all(&version).unwrap();
+}
+
+// --- The byte-stream hazard ---
+
+#[test]
+fn stream_hazard_table() {
+    let rows: &[(&[u8], Option<usize>)] = &[
+        (
+            &[0x58, 0x02, 0x00, 0x70, 0x70, 0x00, 0x00, 0x01, 0xAA],
+            None,
+        ),
+        (&[0x58, 0x03], None), // the frame's own command is offset 0
+        (&[0x43, 0x05], None),
+        (&[0x52, 0x01, 0x00, 0x70, 0x43, 0x06, 0x00, 0x10], Some(4)),
+        (&[0x00, 0x58, 0x01], Some(1)),
+        (&[0x00, 0x58, 0x02], Some(1)),
+        (&[0x00, 0x58, 0x03], Some(1)),
+        (&[0x00, 0x43, 0x06], Some(1)),
+        (&[0x00, 0x58, 0x04], None),
+        (&[0x00, 0x58, 0x00], None),
+        (&[0x00, 0x43, 0x00], None), // C 0 alone arms nothing we ever send (see the module docs)
+        (&[0x00, 0x43, 0x05], None),
+        (&[0x00, 0x00, 0x43], None),
+        (&[0x00, 0x00, 0x58], None),
+    ];
+    for (f, want) in rows {
+        assert_eq!(stream_hazard(f).map(|h| h.0), *want, "{f:02X?}");
+    }
+}
+
+#[test]
+fn merge_data_that_could_parse_as_a_command_is_refused() {
+    for bad in [
+        &[0x00, 0x43, 0x06, 0x00][..],
+        &[0x43, 0x06, 0x01],
+        &[0xFF, 0x58, 0x03],
+        &[0x58, 0x02, 0x00, 0x70, 0x60, 0x4B, 0x00, 0x01, 0x00],
+        &[0x58, 0x01, 0x00, 0x07, 0x06],
+    ] {
+        let t = Shared::new();
+        t.on(&x_prepare((0x8000 + PHYS) >> 12), &[0x58, 0x01]);
+        let mut g = guard(&t, &[(0x8000, 0x100)]);
+        g.prepare(0x8000).unwrap();
+        assert!(
+            matches!(g.merge(0x8000, bad), Err(GuardError::StreamHazard { .. })),
+            "{bad:02X?}"
+        );
+        assert_eq!(t.written().len(), 1, "{bad:02X?} reached the port");
+        assert_eq!(g.pending(), Some(0x8000));
+    }
+}
+
+#[test]
+fn a_merge_whose_header_could_parse_as_a_command_is_refused() {
+    // image 0x5803 + 0x800000 = 00 70 58 03: a lost first byte leaves `58 03` (commit) at the front
+    let t = Shared::new();
+    t.on(&x_prepare((0x5000 + PHYS) >> 12), &[0x58, 0x01]);
+    let mut g = guard(&t, &[(0x5800, 0x10)]);
+    g.prepare(0x5000).unwrap();
+    assert!(matches!(
+        g.merge(0x5803, &[0]),
+        Err(GuardError::StreamHazard { offset: 4, .. })
+    ));
+    assert_eq!(t.written().len(), 1);
+}
+
+#[test]
+fn reads_that_could_parse_as_a_command_are_refused_by_the_write_guard() {
+    // R 1 0x704306: its address holds `43 06`
+    let r = cps::read_request(1, 0x0070_4306, 16);
+    // READ_MEM with seq 0x43: the stage 2 hazard, `43 06 00` inside the frame
+    let mut p = 0x0300_0000u32.to_le_bytes().to_vec();
+    p.extend_from_slice(&16u16.to_le_bytes());
+    let mem = encode(0x0C, 0x43, &p).unwrap();
+    for f in [&r[..], &mem] {
+        assert!(allowed(f), "the read allowlist itself still takes it");
+        let t = Shared::new();
+        let mut g = guard(&t, &[(0x8000, 0x10)]);
+        assert_eq!(
+            g.write_all(f).unwrap_err().kind(),
+            ErrorKind::PermissionDenied
+        );
+        assert!(t.written().is_empty());
+    }
+}
+
+// --- The gap ---
+
+#[test]
+fn every_frame_keeps_the_minimum_gap_including_the_first_after_read_only() {
+    let t = Shared::new();
+    let data = [0x22u8; 4];
+    script_sector(&t, 0x8000, &[(0x8000, &data)]);
+    let mut ro = ReadOnlyGuard::new(t.clone());
+    ro.write_all(b"PSEARCH").unwrap();
+    let mut g = WriteGuard::new(ro, permit(), &[(0x8000, 0x10)])
+        .unwrap()
+        .with_reply_timeout(Duration::from_millis(30));
+    g.prepare(0x8000).unwrap();
+    g.merge(0x8000, &data).unwrap();
+    g.write_all(&cps::read_request(1, 0x0070_7000, 16)).unwrap();
+    g.commit().unwrap();
+    g.close().unwrap();
+    let times = t.write_times();
+    assert_eq!(times.len(), 6);
+    for w in times.windows(2) {
+        let gap = w[1].duration_since(w[0]);
+        assert!(gap >= MIN_WRITE_GAP, "gap {gap:?}");
+    }
+}
+
+#[test]
+fn a_refused_frame_does_not_restart_the_gap() {
+    // only frames that reach the port count
+    let t = Shared::new();
+    let mut g = guard(&t, &[(0x8000, 0x10)]);
+    let _ = g.prepare(0x9000);
+    let _ = g.write_all(&[0x43, 0x06, 0x00]);
+    assert!(t.written().is_empty());
+}
+
+// --- ReadOnlyGuard is untouched and still refuses every X ---
+
+#[test]
+fn read_only_guard_refuses_every_x() {
+    let mut frames: Vec<Vec<u8>> = vec![
+        x_prepare(0x707).to_vec(),
+        x_merge(0x0070_7000, &[1, 2, 3]).unwrap(),
+        x_merge(0x0070_7000, &[0; 1024]).unwrap(),
+        x_commit().to_vec(),
+        close_c5().to_vec(),
+        vec![0x43, 0x00],
+        vec![0x43, 0x06, 0x00],
+        vec![0x43, 0x06, 0x01],
+    ];
+    for sub in 0..=255u8 {
+        for extra in 0..=10usize {
+            let mut f = vec![0x58, sub];
+            f.extend(std::iter::repeat_n(0u8, extra));
+            frames.push(f);
+        }
+    }
+    for f in frames {
+        assert!(!allowed(&f), "{f:02X?}");
+        let t = Shared::new();
+        let mut ro = ReadOnlyGuard::new(t.clone());
+        assert_eq!(
+            ro.write_all(&f).unwrap_err().kind(),
+            ErrorKind::PermissionDenied
+        );
+        assert!(t.written().is_empty());
+    }
+}

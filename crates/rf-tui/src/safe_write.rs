@@ -2,6 +2,9 @@
 //! `<out>.partial` (created exclusively, 0600 on Unix), fsync, then commit without
 //! replacing anything that appeared meanwhile.
 
+// The no-replace rename primitives are OS calls (each `unsafe` block carries its SAFETY note).
+#![allow(unsafe_code)]
+
 use std::fs::OpenOptions;
 use std::io;
 use std::path::{Path, PathBuf};

@@ -15,6 +15,11 @@ pub const EDITOR_REGIONS: [(usize, usize); 5] = [
     (0x9B000, 0xAEE60),
 ];
 
+/// Half-open file-offset ranges inside [`EDITOR_REGIONS`] that a write never touches (transport.js `KEEP_OUT`): the
+/// radio's settings block starts there (open-firmware-cps.md 7.1). The one definition: the stage 4 planner masks it
+/// and `dm32_proto::guard::WriteGuard` refuses it independently.
+pub const KEEP_OUT: [(usize, usize); 1] = [(0x604B, 0x6060)];
+
 /// `Debug` is a summary (length, settings-area state and entry count), never the bytes: an image holds the
 /// radio's secrets (traffic keys, system secrets, DMR Basic Privacy keys) as stored.
 #[derive(Clone, PartialEq, Eq)]

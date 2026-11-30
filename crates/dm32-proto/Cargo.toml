@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+# EDITOR_REGIONS and KEEP_OUT: the write guard checks against the one definition (dm32-codeplug has no I/O and
+# does not depend on this crate, so there is no cycle)
+dm32-codeplug = { path = "../dm32-codeplug" }
 serialport = { version = "4.10.1", default-features = false }
 thiserror = "2"
 

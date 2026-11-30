@@ -1567,6 +1567,11 @@ impl Codeplug {
     /// Link channel `n` (of a kind) to system `system` (JS `c.system`), which must be a system of the model, or
     /// unlink it (`None`). The record follows the system's control channel, as `syncModes` would. A number no system
     /// holds is refused (`NoRecord`): the editor links a system object, and only `decode` makes a number as read.
+    ///
+    /// Unlike `set_fallback`, which takes a `FallbackRef::Number` equal to the value the channel already has, this
+    /// refuses even the channel's own dangling number: a fallback number is inert data carried as read, but setting a
+    /// system re-syncs the record to that system's control channel, and a dangling number has no system to sync to.
+    /// A dangling link survives by being left alone; `None` clears it.
     pub fn set_system(&mut self, n: u16, system: Option<u8>) -> Result<(), EditError> {
         if let Some(s) = system
             && !self.has(Table::Systems, s.into())
@@ -1604,6 +1609,7 @@ impl Codeplug {
     }
 
     /// `set_fallback` without the check (for `raw`, tests only).
+    #[cfg(any(test, feature = "test-util"))]
     pub(crate) fn set_fallback_unchecked(
         &mut self,
         n: u16,

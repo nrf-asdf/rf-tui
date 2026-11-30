@@ -1,3 +1,5 @@
+#![deny(unsafe_code)]
+
 use std::io;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Duration;

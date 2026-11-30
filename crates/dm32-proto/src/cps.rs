@@ -222,3 +222,95 @@ impl<'t> CpsReader<'t> {
         Ok(out)
     }
 }
+
+// --- Write commands (X 1/2/3) and close (C 5) ---
+//
+// Bytes as the web app sends them (link.js `cpsWriteParts`, `cpsClose`); behaviour as the firmware's shim has it
+// (cps_openfw.c `cmd_write`, `cmd_control`). These only encode and check: sending is `guard::WriteGuard`'s, and only
+// inside an approved plan.
+
+/// The refusal byte, `-`. Also the normal reply to every `C` command.
+pub const NAK: u8 = 0x2D;
+/// The most data one `X 2` carries (link.js chunks at 1024; the shim's request buffer is 2048 with the header).
+pub const X_MERGE_MAX: usize = 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ProtoError {
+    #[error("X 2 would carry {len} bytes; at most {X_MERGE_MAX}")]
+    MergeTooLong { len: usize },
+    #[error("{request:02X?} is not a request with an echo reply (X 1, X 2, X 3 or C 5)")]
+    NotEchoed { request: Vec<u8> },
+    #[error("the radio refused {request:02X?}")]
+    Refused { request: Vec<u8> },
+    #[error("the reply {got:02X?} is not the exact echo {expected:02X?}")]
+    EchoMismatch { expected: Vec<u8>, got: Vec<u8> },
+}
+
+/// `X 1`: prepare the sector `sector` (a physical address >> 12, 24 bits big-endian). The radio reads the sector
+/// into its buffer; nothing is written until `X 3`.
+///
+/// # Panics
+/// On a sector number wider than 24 bits (a caller bug: the wire cannot say it, and truncating would name a
+/// different sector).
+pub fn x_prepare(sector: u32) -> [u8; 5] {
+    assert!(
+        sector <= 0x00FF_FFFF,
+        "X 1 sector {sector:#X} is wider than 24-bit"
+    );
+    let s = sector.to_be_bytes();
+    [0x58, 0x01, s[1], s[2], s[3]]
+}
+
+/// `X 2`: merge `data` into the pending sector at the physical address `phys_addr` (`58 02 addr_be32 len_be16 data`).
+pub fn x_merge(phys_addr: u32, data: &[u8]) -> Result<Vec<u8>, ProtoError> {
+    if data.len() > X_MERGE_MAX {
+        return Err(ProtoError::MergeTooLong { len: data.len() });
+    }
+    let mut f = Vec::with_capacity(8 + data.len());
+    f.extend_from_slice(&[0x58, 0x02]);
+    f.extend_from_slice(&phys_addr.to_be_bytes());
+    f.extend_from_slice(&(data.len() as u16).to_be_bytes());
+    f.extend_from_slice(data);
+    Ok(f)
+}
+
+/// `X 3`: commit the pending sector (through the radio's sector journal).
+pub fn x_commit() -> [u8; 2] {
+    [0x58, 0x03]
+}
+
+/// `C 5`: close the session; the radio re-reads its codeplug if a sector was committed.
+pub fn close_c5() -> [u8; 2] {
+    [0x43, 0x05]
+}
+
+/// The exact reply `request` succeeds with: `58 0n` for `X n` (n = 1, 2, 3; the shim's `ack()`), `2D` for `C 5`.
+pub fn expected_echo(request: &[u8]) -> Result<&'static [u8], ProtoError> {
+    match request {
+        [0x58, 0x01, ..] => Ok(&[0x58, 0x01]),
+        [0x58, 0x02, ..] => Ok(&[0x58, 0x02]),
+        [0x58, 0x03] => Ok(&[0x58, 0x03]),
+        [0x43, 0x05] => Ok(&[NAK]),
+        _ => Err(ProtoError::NotEchoed {
+            request: request.to_vec(),
+        }),
+    }
+}
+
+/// Whether `reply` is exactly the echo `request` succeeds with. Stricter than the web app (which takes any two
+/// bytes that do not start with `2D`): a stray or late byte, a short reply or a long one is a failure, never a guess.
+pub fn expect_echo(request: &[u8], reply: &[u8]) -> Result<(), ProtoError> {
+    let expected = expected_echo(request)?;
+    if reply == expected {
+        Ok(())
+    } else if reply == [NAK] {
+        Err(ProtoError::Refused {
+            request: request.to_vec(),
+        })
+    } else {
+        Err(ProtoError::EchoMismatch {
+            expected: expected.to_vec(),
+            got: reply.to_vec(),
+        })
+    }
+}

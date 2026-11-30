@@ -1,5 +1,9 @@
 //! rf-tui library surface: the compat table, the CLI commands and the TUI.
 
+// `dm32_proto::guard::GatesPassed` is an `unsafe trait`: only a file that allows unsafe code back in can mint a
+// write permit (the gate module; and safe_write.rs, for its OS calls). tests/permit_callers.rs in dm32-proto checks.
+#![deny(unsafe_code)]
+
 pub mod app;
 pub mod cli;
 pub mod codeplug_cmd;

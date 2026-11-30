@@ -168,3 +168,11 @@ impl Transport for ReplayTransport {
         Ok(n)
     }
 }
+
+/// The tests' stand-in for the gate module's proof (see `guard::GatesPassed`). Feature `test-util` only, which only
+/// dev-dependencies enable: shipped code cannot name it.
+pub struct TestGates;
+
+#[allow(unsafe_code)]
+// SAFETY: radio safety, not memory safety: a test token, for tests against scripted transports and the sim.
+unsafe impl crate::guard::GatesPassed for TestGates {}
