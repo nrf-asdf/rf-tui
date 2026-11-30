@@ -1,13 +1,15 @@
-// Records every byte exchanged with the web app's own FakeCpsRadio and writes it as a golden trace.
-// usage: node regen.mjs <static/js dir, ?v= stripped> <out.json> <pinned web app commit>
+// Writes the conformance goldens from the web app's own modules, under <out dir>:
+//   traces/fakecps-dm32.json   every byte exchanged with its FakeCpsRadio
+//   codeplug/                  the codeplug corpus (image, decoded JSON, edits, CSV exports), see codeplug.mjs
+// usage: node regen.mjs <static/js dir, ?v= stripped> <out dir> <pinned web app commit>
 import { createHash } from "node:crypto";
-import { writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { join } from "node:path";
 
-const [jsDir, out, commit] = process.argv.slice(2);
-if (!jsDir || !out || !commit) {
-	console.error("usage: node regen.mjs <js dir> <out.json> <pinned commit>");
+const [jsDir, outDir, commit] = process.argv.slice(2);
+if (!jsDir || !outDir || !commit) {
+	console.error("usage: node regen.mjs <js dir> <out dir> <pinned commit>");
 	process.exit(2);
 }
 const load = (p) => import(pathToFileURL(join(jsDir, p)).href);
@@ -77,4 +79,8 @@ const trace = {
 	image: { len: LEN, seed: SEED, sha256: createHash("sha256").update(image).digest("hex") },
 	exchanges,
 };
-writeFileSync(out, JSON.stringify(trace, null, 1) + "\n");
+mkdirSync(join(outDir, "traces"), { recursive: true });
+writeFileSync(join(outDir, "traces", "fakecps-dm32.json"), JSON.stringify(trace, null, 1) + "\n");
+
+const { writeCorpus } = await import("./codeplug.mjs");
+await writeCorpus(load, join(outDir, "codeplug"), commit);

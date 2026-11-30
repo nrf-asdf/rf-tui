@@ -1,0 +1,207 @@
+// The codeplug conformance corpus, built with the web app's own model (called by regen.mjs).
+//
+// A realistic, entirely fake codeplug is built with model.js / channelmodes.js, encoded to corpus.bin, decoded back
+// to corpus.json (normalised to the Rust serde shape), edited, and exported to CSV. Deterministic: no clock, no
+// randomness. Every callsign, ID and name below is invented.
+import { createHash } from "node:crypto";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+
+const hex = (u) => Array.from(u, (x) => x.toString(16).padStart(2, "0")).join("");
+
+// Contiguous differing bytes of b against a, as [offset, hex]
+function runs(a, b) {
+	const out = [];
+	for (let i = 0; i < b.length;) {
+		if (a[i] !== b[i]) {
+			let j = i;
+			while (j < b.length && a[j] !== b[j]) j++;
+			out.push([i, hex(b.subarray(i, j))]);
+			i = j;
+		} else i++;
+	}
+	return out;
+}
+
+const KIND_NAMES = { 1: "t3", 2: "p25", 3: "p25_t", 4: "nxdn", 5: "am", 6: "ysf", 7: "m17", 8: "nxdn_s", 9: "dstar" };
+const PRIV_NAMES = { 1: "aes", 2: "basic", 3: "enhanced", 4: "off", 5: "aes128" };
+
+function tone(t) {
+	if (!t) return "none";
+	const m = /^D(\d{3})([NI])$/.exec(t);
+	if (m) return { dcs: { code: parseInt(m[1], 8), inverted: m[2] === "I" } };
+	return { ctcss: Math.round(parseFloat(t) * 10) };
+}
+
+export async function writeCorpus(load, outDir, commit) {
+	const { CodeplugImage, CODEPLUG_SPAN } = await load("codeplug/image.js");
+	const { decode, encode, newChannel, newContact, remove, refNumber } = await load("codeplug/model.js");
+	const { setKind } = await load("codeplug/channelmodes.js");
+	const { exportAll } = await load("codeplug/csv.js");
+	const { putName } = await load("codeplug/fields.js");
+	const { channelAddr, CONTACTS, CONTACT_SIZE } = await load("codeplug/records.js");
+	const { decodeArea, dedupe, putArea } = await load("codeplug/kv.js");
+
+	// ---- build the model ----
+	const m = decode(CodeplugImage.blank());
+	Object.assign(m.general, {
+		radioName: "ZL0TST", dmrId: 5300001, groupHang: 5, privateHang: 6,
+		bootLine1: "ZL0TST TEST", bootLine2: "FAKE CODEPLUG",
+	});
+
+	const contact = (number, name, id, type, timeslot) => {
+		const c = newContact({ number, name, id, type, timeslot });
+		m.contacts.push(c);
+		return c;
+	};
+	const tg91 = contact(1, "TG91 World", 91, "group", 0);
+	const tg9 = contact(2, "TG9 Local", 9, "group", 1);	// timeslot override
+	const priv = contact(3, "Test Private", 5300002, "private", 0);
+	const all = contact(4, "All Call", 0, "all", 0);
+	const tg2 = contact(5, "TG530 NZ", 530, "group", 2);	// timeslot override
+	const tg3 = contact(6, "TG5300", 5300, "group", 0);
+
+	const list = (number, name, contacts) => {
+		const l = { number, name, contacts };
+		m.rxLists.push(l);
+		return l;
+	};
+	const rx1 = list(1, "Local Net", [tg9, tg2, tg3]);
+	const rx2 = list(2, "World", [tg91, tg2]);
+
+	const ch = (number, f) => {
+		const c = newChannel({ number, ...f });
+		m.channels.push(c);
+		return c;
+	};
+	const fm = (n, name, rx, tx, f = {}) => ch(n, { name, rxHz: rx, txHz: tx, ...f });
+	// 12 channels of the brief
+	fm(1, "Simplex 1", 146520000, 146520000);
+	fm(2, "CTCSS Rpt", 147000000, 147600000, { rxTone: "88.5", txTone: "88.5", power: 2 });
+	fm(3, "DCS Normal", 147025000, 147625000, { rxTone: "D023N", txTone: "D023N" });
+	fm(4, "DCS Inverted", 147050000, 147650000, { rxTone: "D023I", txTone: "D023I" });
+	fm(5, "Wide 25k", 146550000, 146550000, { bw: 25 });
+	fm(6, "RX Only", 162550000, 162550000, { rxOnly: true, bw: 25 });
+	ch(7, { name: "DMR TS1", mode: "dmr", rxHz: 438100000, txHz: 431500000, timeslot: 1, colorCode: 1, contact: tg91, rxList: rx2, dmrId: 0 });
+	ch(8, { name: "DMR TS2", mode: "dmr", rxHz: 438200000, txHz: 431600000, timeslot: 2, colorCode: 3, contact: priv, rxList: rx1, dmrId: 5300003 });
+	fm(200, "Bank One", 145500000, 145500000);	// bank 1 (numbers 129..256)
+	fm(9, "Café 1", 145600000, 145600000);	// Latin-1
+	fm(10, "SIXTEENCHARNAME!", 145700000, 145700000);	// 16 characters
+	fm(11, "Pos Skip", 145800000, 145800000, { lat: -41.2865, lon: 174.7762, allSkip: true, zoneSkip: true, vox: true, squelch: 5, tot: 60 });
+	// filler to give the 20-channel zone something to hold
+	for (let i = 0; i < 5; i++) fm(12 + i, `Fill ${12 + i}`, 144000000 + i * 25000, 144000000 + i * 25000);
+	// 3 tagged channels, the kind set through channelmodes.js so the tag bytes are real
+	const tagged = (n, name, kind, rx) => {
+		const c = ch(n, { name, mode: "dmr", rxHz: rx, txHz: rx, rxOnly: true });
+		setKind(m, c, kind, "dmr");
+		return c;
+	};
+	tagged(20, "NXDN Live", 4, 440000000);
+	tagged(21, "YSF Old", 6, 440100000);	// renamed in the image below: a stale tag
+	tagged(22, "AM Live", 5, 125000000);
+
+	const chans = (...ns) => ns.map((n) => m.channels.find((c) => c.number === n));
+	m.zones.push({ name: "Local FM", channels: chans(1, 2, 3, 4, 5, 6), slot: 0 });
+	m.zones.push({ name: "Digital", channels: chans(7, 8, 20, 21, 22), slot: 1 });
+	m.zones.push({
+		name: "Everything", slot: 2,
+		channels: chans(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 200, 20, 21, 22),
+	});
+
+	// ---- encode, add the unknown settings key, make the YSF tag stale ----
+	const img0 = encode(m);
+	const b = img0.bytes;
+	const area = decodeArea(b);
+	if (area.state !== "valid") throw new Error("expected a valid settings area after tagging");
+	if (!putArea(b, [...dedupe(area.entries), { key: 0x7777, value: Uint8Array.of(1, 2, 3) }])) throw new Error("putArea refused");
+	putName(b, channelAddr(21), 16, "YSF New");	// the tag still checks "YSF Old"
+
+	// the corpus must be a fixed point of the web app's own round trip
+	const corpus = b;
+	if (corpus.length !== CODEPLUG_SPAN) throw new Error("corpus length");
+	const again = encode(decode(new CodeplugImage(corpus.slice()))).bytes;
+	if (runs(corpus, again).length) throw new Error("corpus is not a fixed point of encode(decode())");
+
+	// ---- corpus.json ----
+	const cm = decode(new CodeplugImage(corpus.slice()));
+	const json = {
+		webapp_commit: commit,
+		corpus_sha256: createHash("sha256").update(corpus).digest("hex"),
+		codeplug: normalize(cm, corpus),
+	};
+
+	// ---- edits ----
+	const chanOf = (mm, n) => mm.channels.find((c) => c.number === n);
+	const EDITS = [
+		{ name: "rename channel 5", op: { type: "rename_channel", number: 5, name: "Renamed 5" },
+			apply: (mm) => { chanOf(mm, 5).name = "Renamed 5"; } },
+		{ name: "change channel 3 rx frequency", op: { type: "set_rx_hz", number: 3, hz: 147075000 },
+			apply: (mm) => { chanOf(mm, 3).rxHz = 147075000; } },
+		{ name: "toggle channel 7 time slot", op: { type: "toggle_ts", number: 7 },
+			apply: (mm) => { const c = chanOf(mm, 7); c.timeslot = c.timeslot === 1 ? 2 : 1; } },
+		{ name: "delete contact 2", op: { type: "delete_contact", number: 2 },
+			apply: (mm) => remove(mm, "contacts", [mm.contacts.find((c) => c.number === 2)]) },
+		{ name: "add channel 300", op: { type: "add_channel", number: 300, name: "New 300", rx_hz: 146580000, tx_hz: 146580000 },
+			apply: (mm) => { mm.channels.push(newChannel({ number: 300, name: "New 300", rxHz: 146580000, txHz: 146580000 })); } },
+		{ name: "rename tagged channel 20", op: { type: "rename_channel", number: 20, name: "NXDN Renamed" },
+			apply: (mm) => { chanOf(mm, 20).name = "NXDN Renamed"; } },
+		{ name: "rename stale-tagged channel 21", op: { type: "rename_channel", number: 21, name: "YSF Old" },
+			apply: (mm) => { chanOf(mm, 21).name = "YSF Old"; } },
+	];
+	const edits = EDITS.map((e) => {
+		const mm = decode(new CodeplugImage(corpus.slice()));
+		e.apply(mm);
+		const out = encode(mm).bytes;
+		return { name: e.name, op: e.op, expect_patch: runs(corpus, out) };
+	});
+
+	// ---- CSV ----
+	const csv = exportAll(cm).filter((f) => ["contacts.csv", "rx-group-lists.csv", "zones.csv", "channels.csv"].includes(f.name));
+
+	mkdirSync(join(outDir, "csv"), { recursive: true });
+	writeFileSync(join(outDir, "corpus.bin"), corpus);
+	writeFileSync(join(outDir, "corpus.json"), JSON.stringify(json, null, 1) + "\n");
+	writeFileSync(join(outDir, "edits.json"), JSON.stringify(edits, null, 1) + "\n");
+	for (const f of csv) writeFileSync(join(outDir, "csv", f.name), f.data);
+
+	// The model as the Rust crate's serde output spells it. kv, base and the raw tag are not part of it.
+	function normalize(mm, bytes) {
+		const num = (x) => refNumber(x);
+		const channel = (c) => {
+			const dmr = c.mode === "dmr";
+			const pr = dmr ? c.dmrPrivacy ?? (c.dmrAesKid ? 1 : 0) : 0;
+			return {
+				number: c.number, name: c.name, rx_hz: c.rxHz, tx_hz: c.txHz, dmr, power: c.power, tot_15s: c.tot / 15,
+				rx_tone: tone(c.rxTone), tx_tone: tone(c.txTone), color_code: c.colorCode, ts2: c.timeslot === 2,
+				rx_list: num(c.rxList), tx_contact: num(c.contact), aprs: num(c.aprs), squelch: c.squelch,
+				flags: {
+					no_beep: c.noBeep, no_eco: c.noEco, use_location: c.useLocation, dmo: c.dmo, sfr: c.sfr, roam: c.roam,
+					vox: c.vox, zone_skip: c.zoneSkip, all_skip: c.allSkip, rx_only: c.rxOnly, wide_25k: c.bw === 25,
+					tone_burst: c.toneBurst, accept_bad_crc: c.acceptBadCrc, talker_alias_ts1: c.aliasTs1,
+					talker_alias_ts2: c.aliasTs2, sfr_a: c.sfrA, sfr_b: c.sfrB,
+				},
+				lat: c.lat, lon: c.lon, dmr_id_override: c.dmrId || null,
+				privacy: pr ? { kind: PRIV_NAMES[pr], key: c.dmrPrivacyKey ?? c.dmrAesKid ?? 0 } : null,
+				kind: c.kind ? KIND_NAMES[c.kind] ?? { unknown: c.kind } : null,
+			};
+		};
+		const g = mm.general;
+		return {
+			general: {
+				callsign: g.radioName, dmr_id: g.dmrId || null, group_hang: g.groupHang, private_hang: g.privateHang,
+				boot_line1: g.bootLine1, boot_line2: g.bootLine2,
+			},
+			channels: mm.channels.map(channel),
+			zones: mm.zones.map((z) => ({ slot: z.slot, name: z.name, channels: z.channels.map(num) })),
+			contacts: mm.contacts.map((c) => {
+				const o = CONTACTS + (c.number - 1) * CONTACT_SIZE;
+				return {
+					number: c.number, name: c.name, id: c.id, call: c.type, ts: c.timeslot || null,
+					raw_ring: [bytes[o + 0x15], bytes[o + 0x16]],
+				};
+			}),
+			rx_lists: mm.rxLists.map((l) => ({ number: l.number, name: l.name, members: l.contacts.map(num) })),
+		};
+	}
+	return { corpus, json, edits };
+}

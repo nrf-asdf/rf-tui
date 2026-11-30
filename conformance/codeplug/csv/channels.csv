@@ -1,0 +1,21 @@
+﻿Number,Name,Mode,RX Frequency (MHz),TX Frequency (MHz),Power,Timeout (s),Bandwidth (kHz),RX Tone,TX Tone,Squelch,Color Code,Timeslot,RX RAN,TX RAN,M17 CAN,M17 Destination,Accept Invalid CRC,YSF DT,Deviation,RX DG-ID,TX DG-ID,Destination,D-STAR URCALL,D-STAR RPT1,D-STAR RPT2,TX Contact,RX Group List,APRS,DMR ID,RX Only,NXDN Scrambler Key ID,NXDN Scrambler TX,All Skip,Zone Skip,VOX,Tone Burst,No Beep,No Eco,DMO,Roaming,Talker Alias TS1,Talker Alias TS2,Use Location,Latitude,Longitude,SFR,SFR A,SFR B
+1,Simplex 1,FM,146.520,146.520,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0
+2,CTCSS Rpt,FM,147.000,147.600,2,0,12.5,88.5,88.5,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0
+3,DCS Normal,FM,147.025,147.625,Default,0,12.5,D023N,D023N,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0
+4,DCS Inverted,FM,147.050,147.650,Default,0,12.5,D023I,D023I,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0
+5,Wide 25k,FM,146.550,146.550,Default,0,25,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0
+6,RX Only,FM,162.550,162.550,Default,0,25,,,0,1,1,,,,,,,,,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0
+7,DMR TS1,DMR,438.100,431.500,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,TG91 World,World,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0
+8,DMR TS2,DMR,438.200,431.600,Default,0,12.5,,,0,3,2,,,,,,,,,,,,,,Test Private,Local Net,,5300003,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0
+9,Café 1,FM,145.600,145.600,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0
+10,SIXTEENCHARNAME!,FM,145.700,145.700,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0
+11,Pos Skip,FM,145.800,145.800,Default,60,12.5,,,5,1,1,,,,,,,,,,,,,,,,,,No,,,Yes,Yes,Yes,No,No,No,No,No,0,0,No,-41.2865,174.7762,No,0,0
+12,Fill 12,FM,144.000,144.000,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0
+13,Fill 13,FM,144.025,144.025,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0
+14,Fill 14,FM,144.050,144.050,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0
+15,Fill 15,FM,144.075,144.075,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0
+16,Fill 16,FM,144.100,144.100,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0
+20,NXDN Live,NXDN 9600,440.000,440.000,Default,0,12.5,,,0,1,1,0,,,,,,,,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0
+21,YSF New,DMR,440.100,440.100,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0
+22,AM Live,AM,125.000,125.000,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0
+200,Bank One,FM,145.500,145.500,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0

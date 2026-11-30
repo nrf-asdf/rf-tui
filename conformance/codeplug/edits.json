@@ -1,0 +1,172 @@
+[
+ {
+  "name": "rename channel 5",
+  "op": {
+   "type": "rename_channel",
+   "number": 5,
+   "name": "Renamed 5"
+  },
+  "expect_patch": [
+   [
+    14448,
+    "52656e616d65642035"
+   ]
+  ]
+ },
+ {
+  "name": "change channel 3 rx frequency",
+  "op": {
+   "type": "set_rx_hz",
+   "number": 3,
+   "hz": 147075000
+  },
+  "expect_patch": [
+   [
+    14353,
+    "75"
+   ]
+  ]
+ },
+ {
+  "name": "toggle channel 7 time slot",
+  "op": {
+   "type": "toggle_ts",
+   "number": 7
+  },
+  "expect_patch": [
+   [
+    14609,
+    "40"
+   ]
+  ]
+ },
+ {
+  "name": "delete contact 2",
+  "op": {
+   "type": "delete_contact",
+   "number": 2
+  },
+  "expect_patch": [
+   [
+    685624,
+    "ffffffffffffffffff"
+   ],
+   [
+    685640,
+    "ffffffffffffffff"
+   ],
+   [
+    710176,
+    "03"
+   ],
+   [
+    710320,
+    "05"
+   ],
+   [
+    710322,
+    "06"
+   ],
+   [
+    710324,
+    "00"
+   ]
+  ]
+ },
+ {
+  "name": "add channel 300",
+  "op": {
+   "type": "add_channel",
+   "number": 300,
+   "name": "New 300",
+   "rx_hz": 146580000,
+   "tx_hz": 146580000
+  },
+  "expect_patch": [
+   [
+    642501,
+    "08"
+   ],
+   [
+    644920,
+    "4e657720333030"
+   ],
+   [
+    644936,
+    "00806514008065140000000000000000"
+   ],
+   [
+    644956,
+    "0000000016000000010000000000000000000000"
+   ]
+  ]
+ },
+ {
+  "name": "rename tagged channel 20",
+  "op": {
+   "type": "rename_channel",
+   "number": 20,
+   "name": "NXDN Renamed"
+  },
+  "expect_patch": [
+   [
+    15293,
+    "52656e616d6564"
+   ],
+   [
+    57352,
+    "c5187979"
+   ],
+   [
+    57366,
+    "3294"
+   ]
+  ]
+ },
+ {
+  "name": "rename stale-tagged channel 21",
+  "op": {
+   "type": "rename_channel",
+   "number": 21,
+   "name": "YSF Old"
+  },
+  "expect_patch": [
+   [
+    15348,
+    "4f6c64"
+   ],
+   [
+    57350,
+    "1e"
+   ],
+   [
+    57352,
+    "2d0cb3a1"
+   ],
+   [
+    57374,
+    "15"
+   ],
+   [
+    57376,
+    "05"
+   ],
+   [
+    57378,
+    "05"
+   ],
+   [
+    57380,
+    "7589"
+   ],
+   [
+    57383,
+    "77770300010203ffffffffffffffffffffff"
+   ],
+   [
+    57402,
+    "ffffffffffffffffffff"
+   ]
+  ]
+ }
+]

@@ -1,0 +1,4 @@
+﻿Name,Channels
+Local FM,Simplex 1|CTCSS Rpt|DCS Normal|DCS Inverted|Wide 25k|RX Only
+Digital,DMR TS1|DMR TS2|NXDN Live|YSF New|AM Live
+Everything,Simplex 1|CTCSS Rpt|DCS Normal|DCS Inverted|Wide 25k|RX Only|DMR TS1|DMR TS2|Café 1|SIXTEENCHARNAME!|Pos Skip|Fill 12|Fill 13|Fill 14|Fill 15|Fill 16|Bank One|NXDN Live|YSF New|AM Live

@@ -14,3 +14,11 @@ Never edit the trace by hand. If the sim disagrees, fix the sim; a deliberate di
 
 `DM32_WEBAPP_DIR` points at the checkout (default `~/Projects/github.com/donttellmeimcute/dm32-web-cps-flasher`),
 which must be at the commit in `UPSTREAM.lock`.
+
+## Codeplug corpus
+
+`codeplug/` is a fake codeplug (callsign ZL0TST, invented IDs) built with the web app's own `model.js` /
+`channelmodes.js` by `codeplug.mjs`: `corpus.bin` (0x120000 bytes), `corpus.json` (`decode` normalised to the Rust
+serde shape, plus the image's sha256), `edits.json` (scripted edits with the byte patch the web app's `encode`
+gives) and `csv/` (`exportAll`, BOM and CRLF, for stage 3a's CSV tests). `crates/dm32-codeplug/tests/conformance.rs`
+holds the crate to all of it. `regen.sh --check` covers the trace and the corpus.
