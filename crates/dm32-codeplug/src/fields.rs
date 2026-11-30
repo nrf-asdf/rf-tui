@@ -135,3 +135,31 @@ pub fn mhz(hz: u32) -> String {
     let t = s.strip_suffix("00").or_else(|| s.strip_suffix('0')).unwrap_or(&s);
     t.to_string()
 }
+
+/// getCoord: 24-bit location (7.3.3): bit 23 sign (south / west), bits 22-15 whole degrees,
+/// bits 14-0 in 1/10000 degree (capped at 9999).
+pub fn coord_decode(hi: u8, mid: u8, lo: u8) -> f64 {
+    let v = ((hi as u32) << 16) | ((mid as u32) << 8) | lo as u32;
+    let deg = (v >> 15) & 0xFF;
+    let frac = (v & 0x7FFF).min(9999);
+    let x = deg as f64 + frac as f64 / 10000.0;
+    if v & 0x80_0000 != 0 {
+        -x
+    } else {
+        x
+    }
+}
+
+/// coordBytes: `[hi, mid, lo]`. JS `Math.round` rounds halves up.
+pub fn coord_encode(x: f64) -> [u8; 3] {
+    let x = if x.is_nan() { 0.0 } else { x };
+    let a = x.abs().min(255.9999);
+    let mut deg = a.floor() as u32;
+    let mut frac = ((a - deg as f64) * 10000.0 + 0.5).floor() as u32;
+    if frac > 9999 {
+        deg += 1;
+        frac = 0;
+    }
+    let v = (if x < 0.0 { 0x80_0000 } else { 0 }) | (deg << 15) | frac;
+    [(v >> 16) as u8, (v >> 8) as u8, v as u8]
+}

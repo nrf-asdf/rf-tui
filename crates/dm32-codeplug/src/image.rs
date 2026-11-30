@@ -19,11 +19,11 @@ pub const EDITOR_REGIONS: [(usize, usize); 5] = [
 pub struct Image(Vec<u8>);
 
 impl Image {
-    /// Truncate to [`CODEPLUG_SPAN`], or pad with 0xFF up to it.
+    /// Pad with 0xFF up to [`CODEPLUG_SPAN`]; longer input is kept whole (image.js
+    /// `CodeplugImage.from` grows for a large ID DB).
     pub fn from_bytes(b: &[u8]) -> Image {
-        let mut v = vec![0xFF; CODEPLUG_SPAN];
-        let n = b.len().min(CODEPLUG_SPAN);
-        v[..n].copy_from_slice(&b[..n]);
+        let mut v = vec![0xFF; b.len().max(CODEPLUG_SPAN)];
+        v[..b.len()].copy_from_slice(b);
         Image(v)
     }
 

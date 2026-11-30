@@ -75,7 +75,10 @@ fn image_layout() {
     let a = Image::from_bytes(&[1, 2, 3]);
     assert_eq!(a.bytes().len(), CODEPLUG_SPAN);
     assert_eq!(&a.bytes()[..4], &[1, 2, 3, 0xFF]);
-    assert_eq!(Image::from_bytes(&vec![7; CODEPLUG_SPAN + 5]).bytes().len(), CODEPLUG_SPAN);
+    // bytes past the span are kept (CodeplugImage.from grows for a large ID DB)
+    let big = Image::from_bytes(&vec![7; CODEPLUG_SPAN + 5]);
+    assert_eq!(big.bytes().len(), CODEPLUG_SPAN + 5);
+    assert!(big.bytes().iter().all(|&x| x == 7));
 }
 
 #[test]
