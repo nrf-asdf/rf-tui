@@ -112,7 +112,7 @@ export async function writeModeVectors(load, outDir, commit) {
 	const rpts = [["", ""], ["DB0ABC B", "DB0ABC G"], ["DB0ABC  B", "DB0ABC   G"], ["db0abc b", "w1aw g"], ["W1AW G", "W1AW   G"], ["W1AWXYZ G", "W1AWXY  G"], ["W1AW", ""], ["", "W1AW   G"], [" W1AW B ", "ABCDEF  Z"]];
 	for (const ur of urs) dstarP.push({ ur, rpt1: "", rpt2: "" });
 	// an empty URCALL with a route set still writes, over no prev (the empty-block rule needs every call empty)
-	dstarP.push({ ur: "", rpt1: "W1AW   G", rpt2: "DB0ABC B" }, { ur: "", rpt1: "", rpt2: "X" });
+	dstarP.push({ ur: "", rpt1: "W1AW   G", rpt2: "DB0ABC B" }, { ur: "", rpt1: "", rpt2: "X" }, { ur: "", rpt1: "X", rpt2: "" });
 	for (const [rpt1, rpt2] of rpts) dstarP.push({ ur: "CQCQCQ", rpt1, rpt2 });
 	mod("dstar", dstar, (p, prev) => dstar.encode(p, prev), (b) => dstar.decode(b),
 		blocks([23, 24, 25, 32], [calls("CQCQCQ", "DB0ABC B", "DB0ABC G"), calls("", "", ""), calls("U", "x", "y"), Uint8Array.from([...calls("A", "B", "C")].map((x, i) => (i % 5 === 0 ? 0xE9 : x))), Uint8Array.from([0xA0, 0x41, 0x85, 0x20, 0x09, 0x0D, 0xA0, 0xA0])]),

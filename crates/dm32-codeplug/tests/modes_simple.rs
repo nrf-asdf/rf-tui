@@ -266,6 +266,12 @@ fn mismatched_params_are_an_error_never_bytes() {
     for id in [4u8, 5, 6, 7, 8, 9] {
         let c = kind_codec(id).unwrap();
         for p in &all {
+            // with and without a prev: a mismatch is an Err either way, never bytes
+            assert_eq!(
+                c.encode(p, None).is_ok(),
+                *p == c.new_params(),
+                "kind {id} prev None"
+            );
             let r = c.encode(p, Some(&[1, 2, 3]));
             if *p == c.new_params() {
                 assert!(r.is_ok(), "kind {id} refuses its own params");
