@@ -3,7 +3,7 @@
 use crate::crc::crc16_ccitt_false;
 use crate::transport::Transport;
 use std::io;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const PSEARCH: &[u8] = b"PSEARCH";
 const CMD_VERSION: u8 = 0x02;
@@ -54,29 +54,57 @@ pub fn allowed(bytes: &[u8]) -> bool {
     bytes == PSEARCH || cps_read_allowed(bytes) || debug_frame_allowed(bytes)
 }
 
-pub struct ReadOnlyGuard<T: Transport>(T);
+/// Minimum quiet time between the end of one guarded write and the start of the next.
+pub const MIN_WRITE_GAP: Duration = Duration::from_millis(60);
+
+/// Wraps a transport so that only read requests reach the radio.
+///
+/// Stream-safety invariant: the radio parses a byte stream, not separate
+/// writes. An allowed debug frame can be read by the CPS shim as a harmful
+/// request if it arrives within 3 ms of the previous byte during a CPS session,
+/// or within the shim's 50 ms stall window after a partial `R` or `PSEARCH`
+/// (cps-protocol.md sections 1 and 2.1). Example: READ_MEM with seq 0x43 is
+/// `A5 5A 0C 43 06 00 ...`; the shim drops A5/5A/0C as junk and parses
+/// `43 06 00` as `C 6 0`, which saves and reboots the radio. Seq 0x58 can begin
+/// an `X 1` request. So the guard does not rely on callers draining first: it
+/// enforces [`MIN_WRITE_GAP`] between consecutive writes.
+pub struct ReadOnlyGuard<T: Transport> {
+    inner: T,
+    last_write_end: Option<Instant>,
+}
 
 impl<T: Transport> ReadOnlyGuard<T> {
     pub fn new(inner: T) -> Self {
-        Self(inner)
+        Self {
+            inner,
+            last_write_end: None,
+        }
     }
+    #[cfg(any(test, feature = "test-util"))]
     pub fn into_inner(self) -> T {
-        self.0
+        self.inner
     }
 }
 
 impl<T: Transport> Transport for ReadOnlyGuard<T> {
     fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
-        if allowed(bytes) {
-            self.0.write_all(bytes)
-        } else {
-            Err(io::Error::new(
+        if !allowed(bytes) {
+            return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "refused by read-only guard",
-            ))
+            ));
         }
+        if let Some(t) = self.last_write_end {
+            let left = MIN_WRITE_GAP.saturating_sub(t.elapsed());
+            if !left.is_zero() {
+                std::thread::sleep(left);
+            }
+        }
+        self.inner.write_all(bytes)?;
+        self.last_write_end = Some(Instant::now());
+        Ok(())
     }
     fn read(&mut self, buf: &mut [u8], timeout: Duration) -> io::Result<usize> {
-        self.0.read(buf, timeout)
+        self.inner.read(buf, timeout)
     }
 }

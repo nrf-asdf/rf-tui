@@ -54,11 +54,21 @@ fn guard_allowlist_table() {
     let mut nine_r = rd(1, 0, 16);
     nine_r.push(0);
     let mem = |len: u16| {
-        let mut p = 3u32.to_le_bytes().to_vec();
+        let mut p = 0x0300_0000u32.to_le_bytes().to_vec();
         p.extend_from_slice(&len.to_le_bytes());
         dbg(0x0C, &p)
     };
+    let mut trailing = dbg(0x0B, &[]);
+    trailing.push(0);
+    let mut two_r = rd(1, 0x700000, 16);
+    two_r.extend(rd(1, 0x700010, 16));
+    let mut overclaim = dbg(0x0B, &[]);
+    overclaim[4] = 6; // length field claims 6 payload bytes, none carried
     let rows: Vec<(&str, Vec<u8>, bool)> = vec![
+        ("valid frame + trailing byte", trailing, false),
+        ("two R in one write", two_r, false),
+        ("length field overclaims", overclaim, false),
+        ("STORAGE empty payload", dbg(0x0F, &[]), false),
         ("VERSION", dbg(0x02, &[]), true),
         ("INFO_CHIP", dbg(0x0B, &[]), true),
         ("READ_MEM 1000", mem(1000), true),
@@ -107,6 +117,28 @@ fn guard_allowlist_table() {
             );
         }
     }
+}
+
+#[test]
+fn guard_enforces_min_write_gap() {
+    use dm32_proto::guard::MIN_WRITE_GAP;
+    let v = dbg(0x02, &[]);
+    let mut g = ReadOnlyGuard::new(ScriptedTransport::new());
+    g.write_all(&v).unwrap();
+    g.write_all(&v).unwrap();
+    // A refused write neither sleeps nor moves the timestamp.
+    let t0 = Instant::now();
+    assert!(g.write_all(b"X").is_err());
+    assert!(t0.elapsed() < Duration::from_millis(10));
+    // After a full gap has passed, no sleep.
+    std::thread::sleep(MIN_WRITE_GAP);
+    let t1 = Instant::now();
+    g.write_all(&v).unwrap();
+    assert!(t1.elapsed() < Duration::from_millis(10));
+    let times = g.into_inner().write_times().to_vec();
+    assert_eq!(times.len(), 3);
+    assert!(times[1] - times[0] >= MIN_WRITE_GAP);
+    assert!(times[2] - times[1] >= MIN_WRITE_GAP);
 }
 
 /// The allowlist must match what the real producers send, byte for byte.
@@ -177,9 +209,7 @@ fn ports_mac_filters_tty() {
 }
 
 mod open_mapping {
-    use dm32_proto::serial::{
-        OpenError, OpenErrorKind as K, Os, SerialTransport, classify_serialport_error,
-    };
+    use dm32_proto::serial::{OpenErrorKind as K, Os, classify_serialport_error};
     use serialport::ErrorKind as SK;
     use std::io::ErrorKind;
 
@@ -223,19 +253,6 @@ mod open_mapping {
                 K::Busy
             );
         }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn existing_non_serial_path_is_not_reported_missing() {
-        let p = std::env::temp_dir().join(format!("dm32-notaport-{}", std::process::id()));
-        std::fs::write(&p, b"x").unwrap();
-        let r = SerialTransport::open(p.to_str().unwrap());
-        std::fs::remove_file(&p).unwrap();
-        assert!(
-            !matches!(r, Err(OpenError::NotFound(_))),
-            "got NotFound for an existing path"
-        );
     }
 }
 

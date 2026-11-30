@@ -58,7 +58,7 @@ pub struct SerialTransport {
 }
 
 impl SerialTransport {
-    pub fn open(path: &str) -> Result<SerialTransport, OpenError> {
+    pub(crate) fn open(path: &str) -> Result<SerialTransport, OpenError> {
         let mut port = serialport::new(path, 115_200)
             .data_bits(serialport::DataBits::Eight)
             .parity(serialport::Parity::None)
@@ -138,5 +138,23 @@ impl Transport for SerialTransport {
             Err(e) if e.kind() == io::ErrorKind::TimedOut => Ok(0),
             Err(e) => Err(e),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn existing_non_serial_path_is_not_reported_missing() {
+        let p = std::env::temp_dir().join(format!("dm32-notaport-{}", std::process::id()));
+        std::fs::write(&p, b"x").unwrap();
+        let r = SerialTransport::open(p.to_str().unwrap());
+        std::fs::remove_file(&p).unwrap();
+        assert!(
+            !matches!(r, Err(OpenError::NotFound(_))),
+            "got NotFound for an existing path"
+        );
     }
 }
