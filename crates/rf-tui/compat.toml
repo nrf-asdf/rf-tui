@@ -1,0 +1,4 @@
+# Firmware this build was ported and tested against (spec 6.8). Add entries only with regenerated goldens.
+[[known]]
+git = "144fc773"
+release = "v2026.11.29-144fc773"

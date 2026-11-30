@@ -1,4 +1,5 @@
 use clap::Parser;
+use rf_tui::cli::{self, Command};
 
 /// Terminal programmer and flasher for the Baofeng DM-32UV.
 #[derive(Parser)]
@@ -10,8 +11,16 @@ use clap::Parser;
         ", firmware ", env!("DM32_FW_GIT"), ")"
     )
 )]
-struct Cli {}
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
+}
 
 fn main() {
-    let _cli = Cli::parse();
+    match Cli::parse().command {
+        Some(cmd) => std::process::exit(cli::run(cmd)),
+        None => {
+            println!("TUI not built yet; try `rf-tui ports` or `rf-tui identify --port PATH`")
+        }
+    }
 }

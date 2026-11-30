@@ -16,3 +16,14 @@ fn version_names_pins() {
         )
     );
 }
+
+#[test]
+fn identify_bad_port_exit3() {
+    let out = Command::new(env!("CARGO_BIN_EXE_rf-tui"))
+        .args(["identify", "--port", "/nonexistent"])
+        .output()
+        .expect("run rf-tui");
+    assert_eq!(out.status.code(), Some(3));
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("no such port"), "stderr: {stderr}");
+}
