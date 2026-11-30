@@ -31,7 +31,7 @@ pub enum Command {
     Info(IdentifyArgs),
     /// Read a range of the radio's flash to a file; never overwrites.
     Dump(DumpArgs),
-    /// Codeplug access: read from the radio, show, export CSV, validate, import CSV into a new image (offline).
+    /// Codeplug access: read from the radio, show, export CSV, validate, import CSV into a new image (offline), write to the radio.
     #[command(subcommand, after_help = CODEPLUG_EXIT_CODES)]
     Codeplug(CodeplugCmd),
 }
@@ -45,7 +45,8 @@ Exit codes:
      import-csv) the codeplug has error-level problems, or import-csv matched no table, or --strict met an
      import problem, or the base is not a full codeplug image or a CSV is not UTF-8; import-csv then writes nothing
   4  import-csv only: the codeplug passed validation but a safety check or the encoder refused it (an integrity
-     problem, a redacted model, settings area full, or fields of another type); nothing is written";
+     problem, a redacted model, settings area full, or fields of another type); nothing is written
+write has its own codes, 0 and 2-7: see `rf-tui codeplug write --help`";
 
 #[derive(Args)]
 pub struct DumpArgs {

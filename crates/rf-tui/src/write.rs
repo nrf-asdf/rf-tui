@@ -43,13 +43,22 @@
 //!   until the journal replays at the next boot. A re-run's fresh plan picks such a byte up.
 //! - **The VFO window 0x7590..0x7600 is compared too** (the web app skips it). On this firmware a read overlays only
 //!   VFO A, 0x7590..0x75C8, with the live VFO (cps_openfw.c :145-153); 0x75C8..0x7600 reads raw. `have` is a live
-//!   read, and the write sends `have`'s window whenever it writes sector 0x7000 (Task 7), so the read-back equals the
+//!   read, and the write sends `have`'s window whenever it writes sector 0x7000 (`gates`, gate 6), so the read-back equals the
 //!   expected bytes exactly. Skipping the window would hide an `X 2` tail cut inside it, and a corrupted VFO A that
 //!   the commit decodes into the live settings.
 //!
-//! The risk this adds is a false failure, which fails safe (no `C 5`, the user writes again): a byte of a written
-//! sector that the radio itself changes between the read and the verify. The only such bytes known in the write
-//! ranges are VFO A's, which change when the user tunes the VFO on the keypad mid-write. Bytes of a written sector
+//! What the radio itself changes in a written sector between the read and the verify is a different matter, and the
+//! only such bytes known in the write ranges are VFO A's, which change when the user tunes the VFO on the keypad:
+//!
+//! - **A tune between the read and the commit of sector 0x7000 is silently reverted**, not caught. The write sends
+//!   `have`'s window (the VFO as it was read), the commit decodes that record into the live settings
+//!   (cps_openfw.c `cps_openfw_vfo_written`), so the radio is back on the VFO as read, and the read-back then equals
+//!   what was sent: verify passes. Nothing here can tell; the typed confirmation says so instead ("Don't touch the
+//!   radio until the write finishes (a VFO change in that window is reverted)", `gates::DONT_TOUCH`).
+//! - A tune after that commit and before the verify read-back is a false failure: no `C 5`, the radio loads what it
+//!   holds at its session end, and the user writes again (which converges).
+//!
+//! Bytes of a written sector
 //! outside the write ranges (0x0000..0x0080, `KEEP_OUT` 0x604B..0x6060 and 0x6060..0x7000 in sector 0x6000,
 //! 0x7000..0x7500 in sector 0x7000, 0x211A0..0x22000 in sector 0x21000) are not compared: a read of the editor
 //! regions does not give them, and the radio's own settings live there.
@@ -73,8 +82,8 @@
 //!
 //! The guard waits [`dm32_proto::guard::MIN_WRITE_GAP`] (120 ms) before every frame and drains before every step,
 //! so the time goes on frames, not bytes: the hotspot edit (`X 1`, one `X 2`, `X 3`, one read, `C 5`) takes about
-//! 0.85 s, and a large write runs at about 1.8 KB/s (255 data bytes an `X 2` frame). The reviewer's estimate, for
-//! Task 7 to show before the confirmation.
+//! 0.85 s, and a large write runs at about 1.8 KB/s (255 data bytes an `X 2` frame). The reviewer's estimate;
+//! `gates` shows it before the confirmation.
 
 use dm32_codeplug::image::Image;
 use dm32_codeplug::plan::{Run, SECTOR, sectors, write_ranges};
@@ -130,8 +139,9 @@ pub enum FailClass {
     Guard,
     /// The port failed.
     Io,
-    /// The guard saw the radio's session expire mid-sector (more than 10 s between frames: the host stalled), so the
-    /// radio dropped the pending sector. Not retried.
+    /// The guard no longer held the sector pending mid-sector, which in this writer means its session timer expired
+    /// (more than 10 s between frames: the host stalled), so the radio dropped the pending sector too. Inferred from
+    /// the guard's `NoPendingSector`, which assumes that expiry (see `classify`). Not retried.
     SessionExpired,
 }
 
@@ -320,6 +330,9 @@ fn classify(e: &GuardError) -> (FailClass, Option<Step>) {
         GuardError::Proto { step, .. } => (FailClass::Guard, Some(*step)),
         GuardError::Io { step, .. } => (FailClass::Io, Some(*step)),
         GuardError::StreamHazard { .. } => (FailClass::Hazard, None),
+        // An assumption, not an observation: in `send_sector` every merge and commit follows a prepare that was
+        // answered, so the guard can only have lost its pending sector to its session timer (`CPS_SESSION` with no
+        // frame: the host stalled). A caller that merged or committed without a prepare would be misreported here.
         GuardError::NoPendingSector => (FailClass::SessionExpired, None),
         _ => (FailClass::Guard, None),
     }

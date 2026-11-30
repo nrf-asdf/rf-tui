@@ -91,6 +91,8 @@ fn only_the_gate_module_mints_a_permit() {
             "{f} constructs a WritePermit: only {GATES} may (after every gate has passed)"
         );
     }
+    // and it does: the scan is not vacuous
+    assert!(users("WritePermit::new").iter().any(|f| f == GATES));
 }
 
 #[test]
@@ -98,6 +100,7 @@ fn only_the_gate_module_implements_gates_passed() {
     for f in users("GatesPassed for") {
         assert_eq!(f, GATES, "{f} implements GatesPassed: only {GATES} may");
     }
+    assert_eq!(users("GatesPassed for"), vec![GATES.to_string()]);
 }
 
 #[test]
@@ -221,6 +224,27 @@ fn no_target_holds_the_test_token_and_a_port() {
             }
         }
     }
+}
+
+/// The write command's library entry builds a real permit once its gates pass, and the gates trust the transport's
+/// `Simulated` to allow `--yes`: a test or example that calls it must never name a real port either.
+#[test]
+fn no_target_calls_the_write_entry_with_a_port() {
+    for (target, files) in non_src_targets() {
+        let Some((token, _)) = files.iter().find(|(_, t)| code_has(t, "run_write_with")) else {
+            continue;
+        };
+        for port in PORT_NEEDLES {
+            if let Some((f, _)) = files.iter().find(|(_, t)| code_has(t, port)) {
+                panic!(
+                    "target {target}: {token} calls the write entry and {f} names {port}: the write entry's tests run \
+                     on the sim only"
+                );
+            }
+        }
+    }
+    // the rule has something to check
+    assert!(users("run_write_with").iter().any(|f| !in_src(f)));
 }
 
 #[test]

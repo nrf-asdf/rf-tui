@@ -3,6 +3,8 @@
 //! own half of this), print and write no key, system secret or DMR Basic Privacy key, in hex, as decimal bytes or as
 //! raw bytes. The same holds for `validate` and `import-csv` (stdout and stderr, text and `--json`, on success and on
 //! refusal), while the image `import-csv` writes DOES carry every key: it is the user's complete codeplug.
+//! `write` (run through its library entry on the sim: the binary has no sim port) prints no key either, on a write, a
+//! dry run and a refusal, and names the keys it changes by algorithm and ID only.
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -335,4 +337,145 @@ fn a_refused_import_prints_no_key() {
         assert_clean(&format!("refused import json={json}"), &out, &err);
         assert!(!out_img.exists());
     }
+}
+
+// --- write ---
+
+/// The two keys only the write test's images hold (FAKE): one on the radio alone, one in the file alone.
+fn write_keys() -> [(&'static str, String); 2] {
+    [
+        ("radio-only", "7aa7".repeat(16)),
+        ("file-only", "4bb4".repeat(16)),
+    ]
+}
+
+fn write_leaks(hay: &[u8]) -> Vec<&'static str> {
+    let mut found = leaks(hay);
+    for (name, hex) in write_keys() {
+        let b: Vec<u8> = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect();
+        if needles(&b)
+            .iter()
+            .any(|n| hay.windows(n.len()).any(|w| w == n.as_slice()))
+        {
+            found.push(name);
+        }
+    }
+    found
+}
+
+/// The modes corpus with `key` added.
+fn corpus_with(alg: dm32_codeplug::keyring::KeyAlg, id: u16, hex: &str) -> Vec<u8> {
+    use dm32_codeplug::image::Image;
+    let mut cp = dm32_codeplug::model::decode(&Image::from_bytes(CORPUS));
+    cp.add_key(dm32_codeplug::keyring::Key::new(alg, id, 0, hex))
+        .unwrap();
+    cp.encode_in_place().unwrap().bytes().to_vec()
+}
+
+/// `codeplug write` of `file` to a sim holding `radio`, through the library entry; (exit, stdout, stderr).
+fn write_on_sim(radio: &[u8], file: &[u8], dry_run: bool) -> (i32, Vec<u8>, Vec<u8>) {
+    use rf_tui::gates::{WriteEnv, WriteRequest, WriteWhat, run_write_with};
+    let d = scratch("write");
+    let f = d.join("new.bin");
+    std::fs::write(&f, file).unwrap();
+    let req = WriteRequest {
+        what: WriteWhat::File(f),
+        keep_identity: false,
+        backup: Some(d.join("backup.bin")),
+        dry_run,
+        yes: true,
+        allow_scripted: false,
+    };
+    let sim = dm32_sim::SimRadio::new(dm32_sim::SimConfig::firmware_dm32().with_codeplug(radio));
+    let mut env = WriteEnv {
+        backup_dir: None,
+        pacing: rf_tui::write::Pacing {
+            delay: Box::new(|_| {}),
+        },
+        ..WriteEnv::default()
+    };
+    let (mut o, mut e) = (Vec::new(), Vec::new());
+    let code = run_write_with(
+        move |_| Ok(dm32_proto::guard::ReadOnlyGuard::new(sim)),
+        "sim",
+        &req,
+        &mut env,
+        &mut std::io::empty(),
+        &mut o,
+        &mut e,
+    );
+    // the backup is the radio's own bytes: every key it held is in it
+    let backup = std::fs::read(d.join("backup.bin")).unwrap_or_default();
+    if !backup.is_empty() {
+        let kept = write_leaks(&backup);
+        for name in write_leaks(radio) {
+            assert!(kept.contains(&name), "the backup lost {name}");
+        }
+    }
+    (code, o, e)
+}
+
+#[test]
+fn write_prints_no_key_and_names_key_changes_by_id_only() {
+    use dm32_codeplug::keyring::KeyAlg;
+    let [(_, radio_key), (_, file_key)] = write_keys();
+    let radio = corpus_with(KeyAlg::Dmr, 201, &radio_key);
+    let file = corpus_with(KeyAlg::P25, 0x4242, &file_key);
+    // the same slot on both sides: the radio's key is named as replaced (key_changes names the radio's key then)
+    for dry in [true, false] {
+        let (code, out, err) = write_on_sim(&radio, &file, dry);
+        let text = String::from_utf8_lossy(&out);
+        assert_eq!(
+            code,
+            0,
+            "dry={dry}\n{text}\n{}",
+            String::from_utf8_lossy(&err)
+        );
+        assert!(
+            text.contains("key changes:\n  replaced: dmr key, ID 201\n"),
+            "{text}"
+        );
+        assert!(
+            write_leaks(&out).is_empty(),
+            "dry={dry}: stdout carries {:?}",
+            write_leaks(&out)
+        );
+        assert!(
+            write_leaks(&err).is_empty(),
+            "dry={dry}: stderr carries {:?}",
+            write_leaks(&err)
+        );
+    }
+    // a key the radio does not have, and one the file drops
+    for (radio, file, line) in [
+        (
+            CORPUS.to_vec(),
+            file.clone(),
+            "  added: p25 key, ID 16962\n",
+        ),
+        (
+            radio.clone(),
+            CORPUS.to_vec(),
+            "  deleted: dmr key, ID 201\n",
+        ),
+    ] {
+        let (code, out, err) = write_on_sim(&radio, &file, true);
+        let text = String::from_utf8_lossy(&out);
+        assert_eq!(code, 0, "{text}\n{}", String::from_utf8_lossy(&err));
+        assert!(text.contains(line), "{line:?} missing:\n{text}");
+        assert!(write_leaks(&out).is_empty() && write_leaks(&err).is_empty());
+    }
+}
+
+#[test]
+fn a_refused_write_prints_no_key() {
+    // the file fails validation (key_duplicate): its problems are printed, no key
+    let bad = std::fs::read(bad_image()).unwrap();
+    let (code, out, err) = write_on_sim(CORPUS, &bad, false);
+    assert_eq!(code, 3, "{}", String::from_utf8_lossy(&err));
+    assert!(String::from_utf8_lossy(&out).contains("key_duplicate"));
+    assert_clean("refused write", &out, &err);
 }

@@ -19,13 +19,15 @@ Upstream revisions are pinned in `UPSTREAM.lock`.
     rf-tui codeplug export-csv (--port PATH | --file FILE) --out DIR
     rf-tui codeplug validate (--port PATH | --file FILE) [--json]
     rf-tui codeplug import-csv --file IMG --csv DIR|FILE... --out NEW.bin [--json] [--strict]
+    rf-tui codeplug write --port PATH --file NEW.bin [--keep-identity] [--backup PATH] [--dry-run] [--yes]
 
 `--sim` only applies to the TUI; combining it with a subcommand is a usage error. In the
 TUI, `q` or Ctrl-C quits, `Esc` goes back, `r` refreshes the port list.
 
-All commands are read-only towards the radio: the guard in `dm32-proto` refuses to send anything but
-identification and read requests, and every port is opened read-only, so these commands cannot change the radio.
-`codeplug import-csv` is offline: it reads a file and writes a new file.
+Every command but `codeplug write` is read-only towards the radio: the guard in `dm32-proto` refuses to send anything
+but identification and read requests, and every port is opened read-only, so these commands cannot change the radio.
+`codeplug import-csv` is offline: it reads a file and writes a new file. `codeplug write` is the one command that
+writes, and only after its eight gates have passed (see [`codeplug write`](#codeplug-write)).
 
 ### Exit codes (`identify`, `info`, `dump`, `codeplug`)
 
@@ -35,6 +37,8 @@ identification and read requests, and every port is opened read-only, so these c
 | 2 | `identify` and `info`: the radio gave no answer (also clap usage errors, such as bad flags) |
 | 3 | the port could not be opened, or an I/O, debug-link or dump error occurred; `validate` and `import-csv`: the codeplug has error-level problems; a refusal to overwrite |
 | 4 | `import-csv` only: validation passed but a safety check or the encoder refused the codeplug: an integrity problem (a reference to a record that is not there, two records with one number, a key slot out of range or shared), a redacted model, settings area full, or fields of another type |
+
+`codeplug write` has its own codes (0 and 2-7): see [`codeplug write`](#codeplug-write).
 
 `dump` only ever exits 0 or 3; `codeplug` exits 0, 3 or (`import-csv`) 4: a radio that does not answer is a
 failed read there (3), and `validate --port`, which identifies the radio first, exits 3 on no answer too, as `read`
@@ -181,6 +185,59 @@ with `--port`, is also checked for open-firmware codeplug records; if there are 
 codeplug, or stock firmware) a warning says so, and the command carries on. The exception is
 `validate --port`, which identifies the radio before reading: on stock firmware it exits 3 there
 and reads nothing.
+
+### `codeplug write`
+
+    rf-tui codeplug write --port PATH --file NEW.bin [--keep-identity] [--backup PATH] [--dry-run] [--yes]
+
+Writes a full codeplug image (from `codeplug read`, or from `import-csv` on one) to the radio, sending only the
+bytes that differ from what the radio holds. Before anything is sent, in this order (the file is read and checked,
+and the backup path checked free, before the port is opened):
+
+1. **identify**: open firmware over the debug link, at a version this build knows (see below), programming not
+   locked, a DM-32 board (`DM-32`, `DM-32UV`, `dm32`);
+2. **validate and encode** the file, with the radio's features, as the web app does before a write (error-level
+   problems refuse; warnings do not);
+3. **storage**: the radio's settings region is RadioFoundry's and it has a flash map (a region still holding the
+   original firmware's data is refused: prepare it with the web app's Codeplug Editor), and it keeps its codeplug at
+   `0x700000`;
+4. **a fresh read**: the chip UID, the editor regions, the chip UID again (a change means another radio: it reads
+   again, and refuses on a second change);
+5. **the settings area** (0xE000) merged as the web app merges it for a file sent as it is; a conflict refuses, and
+   so does an area the radio would acknowledge and silently not write;
+6. **the plan**: the sectors and runs that differ. The radio's live VFO (0x7590-0x7600) as read is kept, never the
+   file's, and goes with any write of sector 0x7000. If nothing differs: `the radio already holds this codeplug`,
+   exit 0, nothing sent;
+7. **the backup**: the fresh read, saved through the same safe writer as `read` (never overwrites, 0600), to
+   `--backup PATH` or `~/.local/share/rf-tui/backups/codeplug-before-write-<UTC time>.bin`. If it cannot be saved,
+   nothing is sent;
+8. **the typed confirmation**: the plan (sectors, bytes, each run's address and length), the estimated time (about
+   0.85 s for a one-sector edit, about 1.8 KB/s for a large write), the traffic keys the write adds, deletes or
+   replaces (algorithm and ID, never key bytes), a warning if the radio's settings area is unreadable and will be
+   replaced, and `Don't touch the radio until the write finishes (a VFO change in that window is reverted). Keep it
+   connected and on.` You type the number of sectors to go on. With `--dry-run`, with no answer, or when stdin is
+   not a terminal, it stops there: a dry run, exit 0, nothing sent. The chip UID is read once more after the answer:
+   a radio swapped while the prompt waited refuses.
+
+The write then sends each sector (`X 1`, `X 2` frames, `X 3`; one retry per sector as the web app does), reads every
+written sector back whole and compares it, and only then ends the session (`C 5`). If the write or the verify
+fails, the message says so plainly: the radio will load what it now holds when its session ends; write it again
+(each sector is wholly old or wholly new, and a new run plans from a fresh read, so it converges).
+
+`--yes` skips the typed confirmation. It exists for scripted tests against the simulated radio; on a real port it is
+refused (exit 2) unless `DM32_ALLOW_SCRIPTED_WRITE=1` is set in the environment.
+
+| code | meaning |
+|------|---------|
+| 0 | written and verified; or nothing sent: a dry run, no confirmation, or the radio already holds the codeplug |
+| 2 | usage error (bad flags, or `--yes` on a real port without `DM32_ALLOW_SCRIPTED_WRITE=1`); nothing sent |
+| 3 | refused or failed before anything was sent: a gate (identify, validation errors, storage, chip UID, settings area, plan), the file, the port, the read, or the backup |
+| 4 | the codeplug passed validation but a safety check or the encoder refused it (as `import-csv`); nothing sent |
+| 5 | the typed answer was not the number of sectors; nothing sent |
+| 6 | the write or its read-back verify failed after sending: the radio will load what it now holds when its session ends; write it again (the backup holds what it held before) |
+| 7 | written and verified, but ending the session (`C 5`) failed: the radio loads the new codeplug when its session ends or it restarts |
+
+The same table is in `rf-tui codeplug write --help`.
 
 ### Read-only vs read & write
 

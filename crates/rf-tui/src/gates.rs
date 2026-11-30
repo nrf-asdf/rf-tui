@@ -1,0 +1,1178 @@
+//! `rf-tui codeplug write`: the eight write gates, run in order, and the one place a [`WritePermit`] is built.
+//!
+//! # The gates, as built
+//!
+//! Before the port is opened, the flags are checked (`--yes` on a real port needs `DM32_ALLOW_SCRIPTED_WRITE=1`;
+//! `--touch`'s sector) and the file is read, size-checked and decoded, and the backup path is checked to be free: a
+//! wrong file or flag never touches the radio. Then, over one port:
+//!
+//! 2. **Identify.** Open firmware over the debug link, at a firmware this build knows (`compat`), programming lock
+//!    not closed, and a board in the web app's DM-32 list (radios.json `codeplug.names`).
+//! 1. **`encode_checked`** on the file's model with [`ValidateOpts::connected`] and the radio's features (gate 1 runs
+//!    second because it needs the features identify reports; nothing has been sent but the identify probes). The
+//!    image it returns is *want*; a redacted model cannot get here (`encode_checked` refuses one). `--touch` has no
+//!    file: it runs this gate on the model of the fresh read, after gate 4.
+//! 3. **STORAGE INFO**: the region is ours (a foreign region or no flash map is refused with the web app's words),
+//!    and GET_VIEW `cps.openfw_eeprom` is 0x700000, the base every address here assumes.
+//! 4. **Chip UID, fresh read, chip UID.** The editor regions are read into *have*. If the UID read after differs
+//!    from the one before (a radio swapped mid-read), the read is done again; a second change refuses.
+//! 5. **Settings-area merge** (not for `--touch`, which never sends 0xE000): `area_for_write` with no base (a file
+//!    sent as it is, the Task 4 note) and the file's channel-mode tags forced; any [`AreaConflict`] refuses, naming
+//!    the key ID where it has one; `apply_area`; then `image_would_keep` refuses a settings sector the firmware would
+//!    ACK and silently not write. `key_changes` and a Bad radio area being replaced go to the confirmation.
+//! 6. **Plan.** *have*'s VFO window 0x7590..0x7600 overlaid on *want* (migrate.js :79/:132), `plan`, *have*'s VFO
+//!    window added as a run whenever sector 0x7000 is written (`X 1` loads the stored bytes, which would revert the
+//!    live VFO), `make_framable`, `cps::preflight`. An empty plan says "the radio already holds this codeplug" and
+//!    exits 0 having sent nothing.
+//! 7. **Backup**: *have*, the full image, through the safe writer (never overwrites, 0600). A failure sends nothing.
+//! 8. **Typed confirmation**: the plan, the time, the key changes, the warnings; the user types the number of
+//!    sectors. Without it (`--dry-run`, no answer, stdin not a terminal) the command is a dry run: exit 0, no `X`.
+//!    Then the chip UID is read once more: a radio swapped while the prompt waited refuses.
+//!
+//! Only then is the permit minted ([`Passed`], private to this file, is the one `GatesPassed`; [`permit`] takes every
+//! gate's token by value) and the [`WriteGuard`] opened over the same port, with the plan's ranges.
+//!
+//! # Exit codes
+//!
+//! 0 written and verified, or nothing sent (a dry run, no confirmation, or the radio already holds the codeplug);
+//! 2 usage (`--yes` refused); 3 refused before anything was sent (any gate, I/O, the backup); 4 the encoder refused;
+//! 5 the typed answer was not the sector count, nothing sent; 6 the write or its verify failed after sending (write it
+//! again); 7 written and verified, but `C 5` failed.
+
+use std::io::{BufRead, Write};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use dm32_codeplug::image::{EDITOR_REGIONS, Image};
+use dm32_codeplug::keyring::KeyAlg;
+use dm32_codeplug::kv::{AreaState, KV_ADDR, KV_SIZE};
+use dm32_codeplug::kvmerge::{
+    AreaChoice, AreaConflict, KeyChange, KeyChangeKind, apply_area, area_for_write, forced_tags,
+    image_would_keep, key_changes,
+};
+use dm32_codeplug::model::{Codeplug, decode};
+use dm32_codeplug::plan::{PlanOpts, Run, SECTOR, VFOS, effective_want, plan, sectors};
+use dm32_codeplug::validate::{ValidateOpts, encode_checked};
+use dm32_proto::cps::{self, CpsTiming, DM32_FLASH_BASE};
+use dm32_proto::guard::{GatesPassed, ReadOnlyGuard, WriteGuard, WritePermit};
+use dm32_proto::identify::{Firmware, IdentifyError, Link, Timing, identify};
+use dm32_proto::memory::ReadError;
+use dm32_proto::serial::{OpenError, SerialTransport};
+use dm32_proto::session::{DebugLink, LinkError};
+use dm32_proto::storage::Region;
+use dm32_proto::transport::Transport;
+use dm32_sim::SimRadio;
+use sha2::{Digest, Sha256};
+
+use crate::codeplug_cmd::{EXIT_ENCODE_REFUSED, classify_file, read_regions, refusal_exit};
+use crate::compat::{Access, access_for, describe};
+use crate::safe_write::{CommitOps, create_partial, exists_message, finalize, hex, partial_path};
+use crate::write::{Pacing, WriteFailure, close, verify_with, write_verify_close};
+
+/// `--yes` refused (on a real port without `DM32_ALLOW_SCRIPTED_WRITE=1`), or another flag that cannot be met.
+pub const EXIT_USAGE: i32 = 2;
+/// Refused or failed before anything was sent: a gate, the file, the port, the read, the backup.
+pub const EXIT_REFUSED: i32 = 3;
+/// The typed answer was not the number of sectors: nothing was sent.
+pub const EXIT_NOT_CONFIRMED: i32 = 5;
+/// The write or its verify failed after something was sent: the radio may hold a mix of old and new sectors.
+pub const EXIT_WRITE_FAILED: i32 = 6;
+/// Written and verified; the closing `C 5` was not answered as expected.
+pub const EXIT_CLOSE_FAILED: i32 = 7;
+
+/// The environment variable that lets `--yes` drive a real port.
+pub const ALLOW_SCRIPTED_WRITE: &str = "DM32_ALLOW_SCRIPTED_WRITE";
+
+/// The board names the web app's codeplug editor knows as the DM-32UV (data/radios.json `codeplug.names`), compared
+/// without case.
+pub const DM32_BOARDS: [&str; 3] = ["DM-32", "DM-32UV", "dm32"];
+
+/// Where the open-firmware "EEPROM" image sits in the radio's data flash: every address here is relative to it.
+const OPENFW_EEPROM: u32 = DM32_FLASH_BASE;
+/// GET_VIEW sections (debuglink.h): `storage` and `cps`.
+const VIEW_STORAGE: u8 = 9;
+const VIEW_CPS: u8 = 27;
+const CMD_GET_VIEW: u8 = 0x09;
+/// Full codeplug image sizes `write --file` takes (as `import-csv`'s base): at least the network `codeplug.bin`,
+/// never a 16 MiB flash dump.
+const TFTP_SIZE: usize = 0xAEE60;
+const FLASH_16MIB: usize = 0x100_0000;
+
+/// The radio's words, from the web app (en/codeplug, `editor.storage.text`, `editor.radio_err.no_storage`,
+/// `editor.radio_err.programming_locked`, `editor.radio_err.unknown_radio`, `editor.write_nothing`).
+const FOREIGN_TEXT: &str = "The radio still holds data from its original firmware in the area where RadioFoundry \
+     stores its settings. Until that area is prepared, the radio cannot store a codeplug, and it does not keep its \
+     settings when turned off. Prepare it with the web app's Codeplug Editor (Write to Radio offers it); rf-tui does \
+     not.";
+const NO_STORAGE_TEXT: &str = "This radio's memory chip is smaller than RadioFoundry needs to store a codeplug, so \
+     the Codeplug Editor cannot read or write it. The radio does not keep its settings when turned off.";
+const LOCKED_TEXT: &str = "Programming is locked. On the radio, open Settings \u{2192} My radio \u{2192} Unlock or \
+     relock programming, enter your PIN, and try again.";
+/// `editor.write_nothing`, without the radio's name.
+pub const NOTHING_TO_WRITE: &str = "the radio already holds this codeplug";
+/// The line before the typed confirmation (Task 6: a VFO tune between the read and the commit of sector 0x7000 is
+/// reverted, and one after the commit fails the verify).
+pub const DONT_TOUCH: &str = "Don't touch the radio until the write finishes (a VFO change in that window is \
+     reverted). Keep it connected and on.";
+/// What a failed write or verify leaves (Task 6: the radio's session end loads what it holds, `C 5` or not).
+pub const AFTER_FAILURE: &str =
+    "the radio will load what it now holds when its session ends; write it again";
+/// The Task 4 carry: a Bad radio area that the write replaces.
+pub const BAD_AREA_WARNING: &str = "the radio's settings area is unreadable and will be replaced; any keys in it are \
+     lost";
+
+/// Whether a port's transport is the simulated radio: the only kind `--yes` may drive without
+/// `DM32_ALLOW_SCRIPTED_WRITE=1`. A property of the type, so a port path can never claim it.
+pub trait Simulated {
+    const SIMULATED: bool;
+}
+
+impl Simulated for SerialTransport {
+    const SIMULATED: bool = false;
+}
+
+impl Simulated for SimRadio {
+    const SIMULATED: bool = true;
+}
+
+/// What to write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WriteWhat {
+    /// A full codeplug image file.
+    File(PathBuf),
+    /// `--touch SECTOR`: an idempotent `X 1` / `X 3` of one sector (image address), for the first real rung.
+    Touch(u32),
+}
+
+/// The command's flags.
+#[derive(Debug, Clone)]
+pub struct WriteRequest {
+    pub what: WriteWhat,
+    pub keep_identity: bool,
+    /// The backup's path; `None`: [`default_backup_path`].
+    pub backup: Option<PathBuf>,
+    pub dry_run: bool,
+    /// Confirmed without the typed answer.
+    pub yes: bool,
+    /// `DM32_ALLOW_SCRIPTED_WRITE=1` was set: `--yes` may drive a real port.
+    pub allow_scripted: bool,
+}
+
+/// Timings and waits: the defaults are the real ones; tests shorten them and move the sim's clock.
+pub struct WriteEnv<'a> {
+    pub identify: Timing,
+    pub link_timeout: Duration,
+    pub read: CpsTiming,
+    /// How long each write step waits for its echo (`WriteGuard::with_reply_timeout`).
+    pub reply_timeout: Duration,
+    pub pacing: Pacing<'a>,
+    pub commit_ops: CommitOps,
+    /// The directory a default backup goes in; `None`: refuse without `--backup`.
+    pub backup_dir: Option<PathBuf>,
+}
+
+impl Default for WriteEnv<'_> {
+    fn default() -> Self {
+        Self {
+            identify: Timing::default(),
+            link_timeout: Duration::from_millis(1500),
+            read: CpsTiming::default(),
+            reply_timeout: dm32_proto::guard::REPLY_TIMEOUT,
+            pacing: Pacing::default(),
+            commit_ops: CommitOps::real(),
+            backup_dir: default_backup_dir(),
+        }
+    }
+}
+
+/// `$HOME/.local/share/rf-tui/backups` (`%LOCALAPPDATA%\rf-tui\backups` on Windows): the user's own data, never
+/// the working directory (which may be the repo).
+pub fn default_backup_dir() -> Option<PathBuf> {
+    if cfg!(windows) {
+        std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("rf-tui").join("backups"))
+    } else {
+        std::env::var_os("HOME").map(|h| {
+            PathBuf::from(h)
+                .join(".local")
+                .join("share")
+                .join("rf-tui")
+                .join("backups")
+        })
+    }
+}
+
+/// `DIR/codeplug-before-write-YYYYMMDDTHHMMSSZ.bin`, UTC.
+pub fn default_backup_path(dir: &Path, now: std::time::SystemTime) -> PathBuf {
+    let secs = now
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let (days, rem) = (secs / 86_400, secs % 86_400);
+    let (y, m, d) = civil_from_days(days as i64);
+    dir.join(format!(
+        "codeplug-before-write-{y:04}{m:02}{d:02}T{:02}{:02}{:02}Z.bin",
+        rem / 3600,
+        rem / 60 % 60,
+        rem % 60
+    ))
+}
+
+/// Days since 1970-01-01 to (year, month, day), proleptic Gregorian (H. Hinnant's `civil_from_days`).
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (yoe + era * 400 + i64::from(m <= 2), m, d)
+}
+
+// --- the gates' tokens: each made by its gate only, all taken by `permit` ---
+
+/// Gate 1: *want*, from `encode_checked`.
+struct Checked {
+    want: Image,
+    model: Option<Codeplug>,
+}
+/// Gate 2: the radio's features.
+struct Identified {
+    features: String,
+}
+/// Gate 3.
+struct StorageOk;
+/// Gate 4: the chip UID and *have*.
+struct Fresh {
+    uid: [u32; 3],
+    have: Image,
+}
+/// Gate 5: the image to plan from, and what the confirmation must say.
+struct Merged {
+    want: Image,
+    keys: Vec<KeyChange>,
+    bad_area: bool,
+}
+/// Gate 6: the runs, framable and preflighted (never empty), or a touch's one sector.
+struct Planned {
+    runs: Vec<Run>,
+    touch: Option<u32>,
+}
+/// Gate 7.
+struct BackedUp;
+/// Gate 8 (and the chip UID unchanged since gate 4).
+struct Confirmed;
+
+/// The one `GatesPassed`: private to this file, made only in [`permit`].
+struct Passed {
+    _sealed: (),
+}
+
+// SAFETY (the trait's contract): a `Passed` is made only in `permit`, which takes every gate's token by value, and
+// each token is made only by its gate, after that gate passed.
+#[allow(unsafe_code)]
+unsafe impl GatesPassed for Passed {}
+
+/// Every gate passed: the write permit. The only call of `WritePermit::new` in the workspace.
+#[allow(clippy::too_many_arguments)] // one token per gate, which is the point
+fn permit(
+    _gate1_encoded: &Checked,
+    _gate2_identified: Identified,
+    _gate3_storage: StorageOk,
+    _gate4_fresh: &Fresh,
+    _gate5_merged: Merged,
+    _gate6_planned: &Planned,
+    _gate7_backed_up: BackedUp,
+    _gate8_confirmed: Confirmed,
+) -> WritePermit {
+    WritePermit::new(Passed { _sealed: () })
+}
+
+// --- helpers ---
+
+fn refuse(err: &mut dyn Write, what: &str) -> i32 {
+    let _ = writeln!(
+        err,
+        "refusing to write: {what}; nothing was sent to the radio"
+    );
+    EXIT_REFUSED
+}
+
+fn uid_of(t: &mut dyn Transport, timeout: Duration) -> Result<[u32; 3], ReadError> {
+    DebugLink::new(t, timeout).info_chip().map(|c| c.uid)
+}
+
+/// GET_VIEW `section`: the text after the status, clock and next-section bytes.
+fn view(t: &mut dyn Transport, timeout: Duration, section: u8) -> Result<String, LinkError> {
+    let r = DebugLink::new(t, timeout).request(CMD_GET_VIEW, &[section])?;
+    Ok(String::from_utf8_lossy(r.get(5..).unwrap_or_default()).into_owned())
+}
+
+fn view_value<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+    text.lines()
+        .filter_map(|l| l.split_once('='))
+        .find(|(k, _)| *k == key)
+        .map(|(_, v)| v.trim())
+}
+
+fn parse_num(v: &str) -> Option<u32> {
+    match v.strip_prefix("0x").or_else(|| v.strip_prefix("0X")) {
+        Some(h) => u32::from_str_radix(h, 16).ok(),
+        None => v.parse().ok(),
+    }
+}
+
+/// `storage.sector_skips` and `cps.commits`, for `--touch`.
+fn counters(t: &mut dyn Transport, timeout: Duration) -> Result<(u32, u32), String> {
+    let st = view(t, timeout, VIEW_STORAGE).map_err(|e| e.to_string())?;
+    let c = view(t, timeout, VIEW_CPS).map_err(|e| e.to_string())?;
+    let skips = view_value(&st, "storage.sector_skips").and_then(parse_num);
+    let commits = view_value(&c, "cps.commits").and_then(parse_num);
+    match (skips, commits) {
+        (Some(s), Some(c)) => Ok((s, c)),
+        _ => Err("GET_VIEW did not give storage.sector_skips and cps.commits".into()),
+    }
+}
+
+fn key_line(k: &KeyChange) -> String {
+    let alg = KeyAlg::from_byte(k.alg)
+        .map_or_else(|| format!("alg 0x{:02X}", k.alg), |a| a.token().to_string());
+    let what = match k.kind {
+        KeyChangeKind::Deleted => "deleted",
+        KeyChangeKind::Replaced => "replaced",
+        KeyChangeKind::Added => "added",
+    };
+    format!("{what}: {alg} key, ID {}", k.id)
+}
+
+/// About 0.85 s for a one-sector edit (X 1, one X 2, X 3, a read-back, C 5), about 1.8 KB/s for a large write
+/// (write.rs, "How long it takes").
+fn estimate_secs(sectors: usize, bytes: usize) -> f64 {
+    0.4 + 0.45 * sectors as f64 + bytes as f64 / 1800.0
+}
+
+fn plural(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+/// `runs` with *have*'s VFO window carried whenever sector 0x7000 is written: a run over the window is added, and runs
+/// that overlap or touch it are merged with it, their bytes taken from `want` (which holds *have*'s window).
+fn with_vfo_window(runs: Vec<Run>, want: &Image) -> Vec<Run> {
+    let (va, vb) = (VFOS.0 as u32, VFOS.1 as u32);
+    let vsector = va - va % SECTOR;
+    if !runs.iter().any(|r| r.addr - r.addr % SECTOR == vsector) {
+        return runs;
+    }
+    let (mut lo, mut hi) = (va, vb);
+    let mut out: Vec<Run> = Vec::with_capacity(runs.len() + 1);
+    let mut rest = Vec::new();
+    for r in runs {
+        if r.addr <= hi && r.end() >= lo {
+            lo = lo.min(r.addr);
+            hi = hi.max(r.end());
+        } else {
+            rest.push(r);
+        }
+    }
+    out.extend(rest);
+    out.push(Run {
+        addr: lo,
+        bytes: want.bytes()[lo as usize..hi as usize].to_vec(),
+    });
+    out.sort_by_key(|r| r.addr);
+    out
+}
+
+/// `--touch`: the sector must be wholly inside one editor region, and not one the firmware treats specially.
+pub fn touch_refusal(sector: u32) -> Option<String> {
+    if !sector.is_multiple_of(SECTOR) {
+        return Some(format!("0x{sector:05X} is not the start of a 4 KB sector"));
+    }
+    match sector {
+        0x6000 => {
+            return Some("sector 0x06000 holds KEEP_OUT, the radio's own settings block".into());
+        }
+        0x7000 => {
+            return Some("sector 0x07000 holds the live VFO record, which a commit decodes into the settings".into());
+        }
+        0xE000 => {
+            return Some(
+                "sector 0x0E000 is the settings area, which the firmware's keep rule judges".into(),
+            );
+        }
+        _ => {}
+    }
+    let (a, b) = (sector as usize, (sector + SECTOR) as usize);
+    if !EDITOR_REGIONS.iter().any(|&(s, e)| a >= s && b <= e) {
+        return Some(format!(
+            "sector 0x{sector:05X} is not wholly inside the editor regions"
+        ));
+    }
+    None
+}
+
+/// `codeplug write`: the gates in order over the port `open` gives, then the write. Returns the exit code (see the
+/// module docs). `confirm` is where the typed answer is read from (the terminal; an empty reader is no answer).
+#[allow(clippy::too_many_arguments)]
+pub fn run_write_with<T: Transport + Simulated>(
+    open: impl FnOnce(&str) -> Result<ReadOnlyGuard<T>, OpenError>,
+    port: &str,
+    req: &WriteRequest,
+    env: &mut WriteEnv<'_>,
+    confirm: &mut dyn BufRead,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    // --- before the port is opened ---
+    if req.yes && !req.dry_run && !T::SIMULATED && !req.allow_scripted {
+        let _ = writeln!(
+            err,
+            "--yes skips the typed confirmation and is for the simulated radio only; on a real port it needs \
+             {ALLOW_SCRIPTED_WRITE}=1 in the environment. Nothing was sent"
+        );
+        return EXIT_USAGE;
+    }
+    if let WriteWhat::Touch(s) = req.what {
+        if req.keep_identity {
+            let _ = writeln!(err, "--keep-identity does not apply to --touch");
+            return EXIT_USAGE;
+        }
+        if let Some(why) = touch_refusal(s) {
+            return refuse(err, &format!("--touch: {why}"));
+        }
+    }
+    let backup = match (&req.backup, &env.backup_dir) {
+        (Some(p), _) => p.clone(),
+        (None, Some(d)) => default_backup_path(d, std::time::SystemTime::now()),
+        (None, None) => {
+            return refuse(
+                err,
+                "no place for the backup (no home directory): give --backup PATH",
+            );
+        }
+    };
+    for p in [backup.clone(), partial_path(&backup)] {
+        if p.symlink_metadata().is_ok() {
+            let _ = writeln!(err, "{}", exists_message(&p, true));
+            return refuse(err, "the backup path is taken");
+        }
+    }
+    let file_model = match &req.what {
+        WriteWhat::File(p) => match load_file(p, err) {
+            Ok(m) => Some(m),
+            Err(c) => return c,
+        },
+        WriteWhat::Touch(_) => None,
+    };
+
+    let mut ro = match open(port) {
+        Ok(t) => t,
+        Err(e) => {
+            let _ = writeln!(err, "{e}");
+            return EXIT_REFUSED;
+        }
+    };
+    let t: &mut dyn Transport = &mut ro;
+
+    // --- gate 2: identify ---
+    let identified = match gate_identify(t, &env.identify, err) {
+        Ok(i) => i,
+        Err(c) => return c,
+    };
+    // --- gate 1: encode_checked, with the radio's features ---
+    let mut checked = match file_model {
+        Some(mut m) => match gate_encode(&mut m, &identified, out, err) {
+            Ok(want) => Some(Checked {
+                want,
+                model: Some(m),
+            }),
+            Err(c) => return c,
+        },
+        None => None,
+    };
+    // --- gate 3: storage ---
+    let storage = match gate_storage(t, env.link_timeout, err) {
+        Ok(s) => s,
+        Err(c) => return c,
+    };
+    // --- gate 4: chip UID and the fresh read ---
+    let fresh = match gate_fresh(t, env, err) {
+        Ok(f) => f,
+        Err(c) => return c,
+    };
+    // --touch: gate 1 on the model of the fresh read (the radio's own codeplug must pass what a write would)
+    let checked = match checked.take() {
+        Some(c) => c,
+        None => {
+            let mut m = decode(&fresh.have);
+            match gate_encode(&mut m, &identified, out, err) {
+                Ok(_) => Checked {
+                    want: fresh.have.clone(),
+                    model: None,
+                },
+                Err(c) => return c,
+            }
+        }
+    };
+    // --- gate 5: the settings area ---
+    let merged = match &req.what {
+        WriteWhat::File(_) => match gate_merge(&checked, &fresh, err) {
+            Ok(m) => m,
+            Err(c) => return c,
+        },
+        WriteWhat::Touch(_) => Merged {
+            want: fresh.have.clone(),
+            keys: Vec::new(),
+            bad_area: false,
+        },
+    };
+    // --- gate 6: the plan ---
+    let planned = match req.what {
+        WriteWhat::Touch(s) => Planned {
+            runs: Vec::new(),
+            touch: Some(s),
+        },
+        WriteWhat::File(_) => {
+            let opts = PlanOpts {
+                keep_identity: req.keep_identity,
+            };
+            match gate_plan(&fresh, &merged, &opts, err) {
+                Ok(Some(p)) => p,
+                Ok(None) => {
+                    let _ = writeln!(out, "{NOTHING_TO_WRITE}: nothing was sent");
+                    return 0;
+                }
+                Err(c) => return c,
+            }
+        }
+    };
+    // --- gate 7: the backup ---
+    let backed_up = match gate_backup(&fresh, &backup, &env.commit_ops, out, err) {
+        Ok(b) => b,
+        Err(c) => return c,
+    };
+    // --- gate 8: the typed confirmation ---
+    let n_sectors = match planned.touch {
+        Some(_) => 1,
+        None => sectors(&planned.runs).len(),
+    };
+    print_plan(&planned, &merged, out);
+    if req.dry_run {
+        let _ = writeln!(out, "dry run: nothing was sent");
+        return 0;
+    }
+    if !req.yes {
+        let _ = write!(
+            err,
+            "Type {n_sectors} (the number of sectors) to write them, anything else to stop: "
+        );
+        let _ = err.flush();
+        let mut answer = String::new();
+        let got = confirm.read_line(&mut answer);
+        let answer = answer.trim();
+        match got {
+            Ok(0) | Err(_) => {
+                let _ = writeln!(err);
+                let _ = writeln!(
+                    out,
+                    "no confirmation (not a terminal, or no answer): a dry run, nothing was sent"
+                );
+                return 0;
+            }
+            Ok(_) if answer.is_empty() => {
+                let _ = writeln!(out, "no confirmation: a dry run, nothing was sent");
+                return 0;
+            }
+            Ok(_) if answer != n_sectors.to_string() => {
+                let _ = writeln!(
+                    err,
+                    "the answer was not {n_sectors}: not confirmed, nothing was sent"
+                );
+                return EXIT_NOT_CONFIRMED;
+            }
+            Ok(_) => {}
+        }
+    }
+    // the prompt may have waited minutes: the radio on the cable must still be the one read
+    match uid_of(t, env.link_timeout) {
+        Ok(u) if u == fresh.uid => {}
+        Ok(_) => {
+            return refuse(
+                err,
+                "a different radio is on the cable (its chip UID changed since the read); run the write again",
+            );
+        }
+        Err(e) => return refuse(err, &format!("cannot read the chip UID again: {e}")),
+    }
+    let confirmed = Confirmed;
+
+    // --- every gate passed ---
+    let ranges: Vec<(u32, u32)> = match planned.touch {
+        Some(s) => vec![(s, SECTOR)],
+        None => planned
+            .runs
+            .iter()
+            .map(|r| (r.addr, r.bytes.len() as u32))
+            .collect(),
+    };
+    let have = fresh.have.clone();
+    let touch = planned.touch;
+    let runs = planned.runs.clone();
+    let p = permit(
+        &checked, identified, storage, &fresh, merged, &planned, backed_up, confirmed,
+    );
+    let mut guard = match WriteGuard::new(ro, p, &ranges) {
+        Ok(g) => g.with_reply_timeout(env.reply_timeout),
+        Err(e) => return refuse(err, &format!("the write guard refused the plan: {e}")),
+    };
+    match touch {
+        Some(s) => run_touch(&mut guard, &have, s, env, out, err),
+        None => {
+            let r = write_verify_close(
+                &mut guard,
+                &have,
+                &runs,
+                |p| {
+                    let _ = writeln!(
+                        err,
+                        "write: sector 0x{:05X} committed ({}/{})",
+                        p.sector, p.sectors_done, p.sectors_total
+                    );
+                },
+                &mut env.pacing,
+                env.read,
+            );
+            report(r, &backup, out, err)
+        }
+    }
+}
+
+fn report(
+    r: Result<crate::write::WriteReport, WriteFailure>,
+    backup: &Path,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    match r {
+        Ok(rep) => {
+            let _ = writeln!(
+                out,
+                "written and verified: {}, {} ({} X 2 frames, {}); the radio loads the new codeplug now",
+                plural(rep.sectors.len(), "sector", "sectors"),
+                plural(rep.bytes, "byte", "bytes"),
+                rep.frames,
+                plural(rep.retries, "retry", "retries"),
+            );
+            0
+        }
+        Err(WriteFailure::Write(e)) => {
+            let _ = writeln!(err, "{e}");
+            let _ = writeln!(err, "{AFTER_FAILURE}");
+            let _ = writeln!(
+                err,
+                "the backup of what it held before is {}",
+                backup.display()
+            );
+            EXIT_WRITE_FAILED
+        }
+        Err(WriteFailure::Verify(e)) => {
+            // the verify error's own words end with AFTER_FAILURE
+            let _ = writeln!(err, "{e}");
+            let _ = writeln!(
+                err,
+                "the backup of what it held before is {}",
+                backup.display()
+            );
+            EXIT_WRITE_FAILED
+        }
+        Err(e @ WriteFailure::Close(_)) => {
+            let _ = writeln!(err, "{e}");
+            EXIT_CLOSE_FAILED
+        }
+    }
+}
+
+/// `--touch`: `X 1`, `X 3` (no `X 2`: the sector is rewritten as it is), a whole-sector read-back that must equal
+/// *have*, `C 5`; GET_VIEW `storage.sector_skips` and `cps.commits` before and after.
+fn run_touch<T: Transport>(
+    guard: &mut WriteGuard<T>,
+    have: &Image,
+    sector: u32,
+    env: &WriteEnv<'_>,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    let before = match counters(guard, env.link_timeout) {
+        Ok(c) => c,
+        Err(e) => return refuse(err, &format!("--touch: {e}")),
+    };
+    if let Err(e) = guard
+        .prepare(sector)
+        .and_then(|()| guard.commit().map(|_| ()))
+    {
+        let _ = writeln!(err, "--touch: sector 0x{sector:05X}: {e}");
+        let _ = writeln!(err, "{AFTER_FAILURE}");
+        return EXIT_WRITE_FAILED;
+    }
+    // a run of the sector's own bytes: verify reads the whole sector back and compares it with `have`
+    let probe = [Run {
+        addr: sector,
+        bytes: have.bytes()[sector as usize..(sector + SECTOR) as usize].to_vec(),
+    }];
+    let ok = match verify_with(guard, have, &probe, env.read) {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = writeln!(err, "--touch: {e}");
+            return EXIT_WRITE_FAILED;
+        }
+    };
+    if let Err(e) = close(guard, ok) {
+        let _ = writeln!(err, "--touch: rewritten and verified, but C 5 failed: {e}");
+        return EXIT_CLOSE_FAILED;
+    }
+    let after = match counters(guard, env.link_timeout) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = writeln!(out, "touched sector 0x{sector:05X}: rewritten and verified");
+            let _ = writeln!(err, "--touch: counters after: {e}");
+            return 0;
+        }
+    };
+    let _ = writeln!(
+        out,
+        "touched sector 0x{sector:05X}: rewritten and verified; storage.sector_skips {} -> {} ({:+}), cps.commits {} \
+         -> {} ({:+})",
+        before.0,
+        after.0,
+        i64::from(after.0) - i64::from(before.0),
+        before.1,
+        after.1,
+        i64::from(after.1) - i64::from(before.1),
+    );
+    if (after.0, after.1) != (before.0 + 1, before.1 + 1) {
+        let _ = writeln!(
+            out,
+            "note: an identical-sector rewrite is expected to give +1 and +1"
+        );
+    }
+    0
+}
+
+/// The file: a full codeplug image (as `import-csv`'s base), decoded.
+fn load_file(p: &Path, err: &mut dyn Write) -> Result<Codeplug, i32> {
+    let bytes = std::fs::read(p).map_err(|e| {
+        let _ = writeln!(err, "cannot read {}: {e}", p.display());
+        EXIT_REFUSED
+    })?;
+    if bytes.len() < TFTP_SIZE || bytes.len() == FLASH_16MIB {
+        return Err(refuse(
+            err,
+            &format!(
+                "{} is a {}-byte file, not a full codeplug image (from `codeplug read` or `import-csv`)",
+                p.display(),
+                bytes.len()
+            ),
+        ));
+    }
+    let (img, warn) =
+        classify_file(&bytes).map_err(|e| refuse(err, &format!("{}: {e}", p.display())))?;
+    if let Some(w) = warn {
+        let _ = writeln!(err, "warning: {w}");
+    }
+    Ok(decode(&img))
+}
+
+fn gate_identify(
+    t: &mut dyn Transport,
+    timing: &Timing,
+    err: &mut dyn Write,
+) -> Result<Identified, i32> {
+    let fw = match identify(t, timing) {
+        Ok(fw) => fw,
+        Err(e @ (IdentifyError::NoAnswer | IdentifyError::Io(_))) => {
+            return Err(refuse(err, &format!("identify: {e}")));
+        }
+    };
+    if let Firmware::OpenFw { version, .. } = &fw
+        && version.programming_locked
+    {
+        return Err(refuse(err, LOCKED_TEXT));
+    }
+    let access = access_for(&fw);
+    if access != Access::ReadWrite {
+        return Err(refuse(err, &describe(&access)));
+    }
+    let Firmware::OpenFw {
+        version,
+        via: Link::DebugLink,
+        ..
+    } = fw
+    else {
+        return Err(refuse(err, "the radio did not answer over the debug link"));
+    };
+    if !DM32_BOARDS
+        .iter()
+        .any(|b| b.eq_ignore_ascii_case(&version.board))
+    {
+        return Err(refuse(
+            err,
+            &format!(
+                "the radio reports itself as {}, which the codeplug editor does not know (it knows {})",
+                if version.board.is_empty() {
+                    "?"
+                } else {
+                    &version.board
+                },
+                DM32_BOARDS.join(", ")
+            ),
+        ));
+    }
+    let _ = writeln!(err, "radio: {}, firmware {}", version.board, version.git);
+    Ok(Identified {
+        features: version.features.join(","),
+    })
+}
+
+fn gate_encode(
+    m: &mut Codeplug,
+    id: &Identified,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<Image, i32> {
+    match encode_checked(m, &ValidateOpts::connected(&id.features)) {
+        Ok(img) => Ok(img),
+        Err(r) => {
+            let c = refusal_exit(&r, false, out, err);
+            let _ = writeln!(err, "nothing was sent to the radio");
+            Err(if c == EXIT_ENCODE_REFUSED {
+                EXIT_ENCODE_REFUSED
+            } else {
+                EXIT_REFUSED
+            })
+        }
+    }
+}
+
+fn gate_storage(
+    t: &mut dyn Transport,
+    timeout: Duration,
+    err: &mut dyn Write,
+) -> Result<StorageOk, i32> {
+    match DebugLink::new(t, timeout).storage_info() {
+        Ok(st) => match st.region {
+            Region::Ours => {}
+            Region::Foreign => return Err(refuse(err, FOREIGN_TEXT)),
+            Region::None => return Err(refuse(err, NO_STORAGE_TEXT)),
+            Region::Other(n) => {
+                return Err(refuse(
+                    err,
+                    &format!("the radio's storage region is of an unknown kind ({n})"),
+                ));
+            }
+        },
+        Err(ReadError::Link(LinkError::Status { .. } | LinkError::ErrorFrame { .. })) => {
+            // STORAGE answers "unavailable" with no flash map (the web app's `nomap`)
+            return Err(refuse(err, NO_STORAGE_TEXT));
+        }
+        Err(e) => return Err(refuse(err, &format!("STORAGE INFO: {e}"))),
+    }
+    let text =
+        view(t, timeout, VIEW_CPS).map_err(|e| refuse(err, &format!("GET_VIEW cps: {e}")))?;
+    match view_value(&text, "cps.openfw_eeprom").and_then(parse_num) {
+        Some(OPENFW_EEPROM) => Ok(StorageOk),
+        Some(b) => Err(refuse(
+            err,
+            &format!(
+                "the radio keeps its codeplug at 0x{b:X}, not 0x{OPENFW_EEPROM:X}: every address here assumes \
+                 0x{OPENFW_EEPROM:X}"
+            ),
+        )),
+        None => Err(refuse(
+            err,
+            "the radio did not report where it keeps its codeplug (GET_VIEW cps.openfw_eeprom)",
+        )),
+    }
+}
+
+fn read_have(t: &mut dyn Transport, env: &WriteEnv<'_>, err: &mut dyn Write) -> Result<Image, i32> {
+    match read_regions(t, env.read, err) {
+        Ok(b) => Ok(Image::from_bytes(&b)),
+        Err(f) => Err(refuse(
+            err,
+            &format!("the read failed at 0x{:06X}: {}", f.at, f.what),
+        )),
+    }
+}
+
+fn gate_fresh(
+    t: &mut dyn Transport,
+    env: &WriteEnv<'_>,
+    err: &mut dyn Write,
+) -> Result<Fresh, i32> {
+    let uid = |t: &mut dyn Transport, err: &mut dyn Write| {
+        uid_of(t, env.link_timeout)
+            .map_err(|e| refuse(err, &format!("cannot read the chip UID: {e}")))
+    };
+    let before = uid(t, err)?;
+    let mut have = read_have(t, env, err)?;
+    let mut now = uid(t, err)?;
+    if now != before {
+        let _ = writeln!(
+            err,
+            "the chip UID changed during the read (another radio on the cable?): reading again"
+        );
+        have = read_have(t, env, err)?;
+        let again = uid(t, err)?;
+        if again != now {
+            return Err(refuse(
+                err,
+                "the chip UID changed again during the second read; check the cable and the radio",
+            ));
+        }
+        now = again;
+    }
+    Ok(Fresh { uid: now, have })
+}
+
+fn gate_merge(c: &Checked, f: &Fresh, err: &mut dyn Write) -> Result<Merged, i32> {
+    let model = c.model.as_ref().expect("a file's gate 1 keeps its model");
+    let mut want = c.want.clone();
+    // a file sent as it is: no base (Task 4), and its channel-mode tags travel with it (app.js :1155)
+    let choice = match area_for_write(&want, &f.have, None, &forced_tags(model)) {
+        Ok(ch) => ch,
+        Err(e) => {
+            let what = match e {
+                AreaConflict::RadioConflict { id } => format!("radio_conflict (key ID {id}): {e}"),
+                AreaConflict::RadioArea => format!("radio_area: {e}"),
+                _ => format!("the settings area: {e}"),
+            };
+            return Err(refuse(err, &what));
+        }
+    };
+    apply_area(&mut want, &choice, &f.have);
+    if image_would_keep(&f.have, &want) {
+        return Err(refuse(
+            err,
+            "the radio would acknowledge the settings area (0xE000) and silently not write it (its area is newer, or \
+             valid while the new one is not)",
+        ));
+    }
+    let sector = &want.bytes()[KV_ADDR..KV_ADDR + KV_SIZE];
+    let replaced = sector != &f.have.bytes()[KV_ADDR..KV_ADDR + KV_SIZE];
+    let bad_area = replaced && decode(&f.have).kv_state() == AreaState::Bad;
+    let keys = if matches!(choice, AreaChoice::Radio) {
+        Vec::new()
+    } else {
+        key_changes(&f.have, sector)
+    };
+    Ok(Merged {
+        want,
+        keys,
+        bad_area,
+    })
+}
+
+/// `Ok(None)`: nothing differs.
+fn gate_plan(
+    f: &Fresh,
+    m: &Merged,
+    opts: &PlanOpts,
+    err: &mut dyn Write,
+) -> Result<Option<Planned>, i32> {
+    let mut want = effective_want(&f.have, &m.want, opts);
+    // the live VFO, as read, never anything the file holds (migrate.js :79/:132)
+    want.bytes_mut()[VFOS.0..VFOS.1].copy_from_slice(&f.have.bytes()[VFOS.0..VFOS.1]);
+    let runs = plan(&f.have, &want, opts);
+    if runs.is_empty() {
+        return Ok(None);
+    }
+    let runs = with_vfo_window(runs, &want);
+    let runs = cps::make_framable(&runs, &f.have);
+    let pairs: Vec<(u32, &[u8])> = runs.iter().map(|r| (r.addr, &r.bytes[..])).collect();
+    if let Err(e) = cps::preflight(&pairs) {
+        return Err(refuse(err, &e.to_string()));
+    }
+    Ok(Some(Planned { runs, touch: None }))
+}
+
+fn gate_backup(
+    f: &Fresh,
+    path: &Path,
+    ops: &CommitOps,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<BackedUp, i32> {
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty())
+        && !dir.exists()
+    {
+        let mut b = std::fs::DirBuilder::new();
+        b.recursive(true);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+        if let Err(e) = b.create(dir) {
+            return Err(refuse(
+                err,
+                &format!("cannot create {} for the backup: {e}", dir.display()),
+            ));
+        }
+    }
+    let bytes = f.have.bytes();
+    let partial = partial_path(path);
+    let mut file = match create_partial(&partial) {
+        Ok(file) => file,
+        Err(e) => {
+            return Err(refuse(
+                err,
+                &format!("cannot create the backup {}: {e}", partial.display()),
+            ));
+        }
+    };
+    if let Err(e) = file.write_all(bytes) {
+        drop(file);
+        let removed = std::fs::remove_file(&partial);
+        let _ = writeln!(err, "cannot write the backup {}: {e}", partial.display());
+        if let Err(r) = removed {
+            let _ = writeln!(
+                err,
+                "{} is incomplete and could not be removed: {r}",
+                partial.display()
+            );
+        }
+        return Err(refuse(err, "the backup could not be saved"));
+    }
+    if !finalize(
+        "backup",
+        file,
+        &partial,
+        path,
+        ops,
+        0,
+        bytes.len() as u32,
+        err,
+    ) {
+        return Err(refuse(err, "the backup could not be saved"));
+    }
+    let _ = writeln!(
+        out,
+        "backup: {} ({} bytes) sha256 {}",
+        path.display(),
+        bytes.len(),
+        hex(&Sha256::digest(bytes))
+    );
+    Ok(BackedUp)
+}
+
+fn print_plan(p: &Planned, m: &Merged, out: &mut dyn Write) {
+    match p.touch {
+        Some(s) => {
+            let _ = writeln!(
+                out,
+                "plan: 1 sector, 0 bytes: X 1 and X 3 of sector 0x{s:05X} (rewritten as it is, no X 2), a read-back, \
+                 C 5"
+            );
+            let _ = writeln!(out, "estimated time: about {:.1} s", estimate_secs(1, 0));
+        }
+        None => {
+            let secs = sectors(&p.runs);
+            let bytes: usize = p.runs.iter().map(|r| r.bytes.len()).sum();
+            let _ = writeln!(
+                out,
+                "plan: {}, {}, {}",
+                plural(secs.len(), "sector", "sectors"),
+                plural(bytes, "byte", "bytes"),
+                plural(p.runs.len(), "run", "runs")
+            );
+            for s in &secs {
+                let runs: Vec<String> = p
+                    .runs
+                    .iter()
+                    .filter(|r| r.addr - r.addr % SECTOR == *s)
+                    .map(|r| format!("0x{:05X} +{}", r.addr, r.bytes.len()))
+                    .collect();
+                let _ = writeln!(out, "  sector 0x{s:05X}: {}", runs.join(", "));
+            }
+            let _ = writeln!(
+                out,
+                "estimated time: about {:.1} s (about 0.85 s for a one-sector edit, about 1.8 KB/s for a large write)",
+                estimate_secs(secs.len(), bytes)
+            );
+        }
+    }
+    if m.keys.is_empty() {
+        let _ = writeln!(out, "key changes: none");
+    } else {
+        let _ = writeln!(out, "key changes:");
+        for k in &m.keys {
+            let _ = writeln!(out, "  {}", key_line(k));
+        }
+    }
+    if m.bad_area {
+        let _ = writeln!(out, "warning: {BAD_AREA_WARNING}");
+    }
+    let _ = writeln!(out, "{DONT_TOUCH}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dm32_codeplug::image::CODEPLUG_SPAN;
+
+    #[test]
+    fn backup_names_are_utc_stamps() {
+        let t = std::time::UNIX_EPOCH + Duration::from_secs(1_796_083_200 + 3 * 3600 + 4 * 60 + 5);
+        let p = default_backup_path(Path::new("/b"), t);
+        assert_eq!(
+            p,
+            Path::new("/b/codeplug-before-write-20261201T030405Z.bin")
+        );
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(civil_from_days(11_016), (2000, 2, 29));
+    }
+
+    #[test]
+    fn the_vfo_window_rides_with_sector_0x7000_only() {
+        let mut img = vec![0u8; CODEPLUG_SPAN];
+        img[VFOS.0..VFOS.1].fill(0xAB);
+        let want = Image::from_bytes(&img);
+        let r = |addr: u32, n: usize| Run {
+            addr,
+            bytes: vec![0; n],
+        };
+        // no run in 0x7000: unchanged
+        assert_eq!(
+            with_vfo_window(vec![r(0x3000, 4)], &want),
+            vec![r(0x3000, 4)]
+        );
+        // a run elsewhere in 0x7000: the window is added as its own run
+        let got = with_vfo_window(vec![r(0x7540, 4)], &want);
+        assert_eq!(got.len(), 2);
+        assert_eq!((got[1].addr, got[1].bytes.len()), (0x7590, 0x70));
+        assert!(got[1].bytes.iter().all(|&b| b == 0xAB));
+        // a run overlapping it: merged into one, bytes from want
+        let got = with_vfo_window(vec![r(0x7580, 0x20), r(0x8000, 1)], &want);
+        assert_eq!(got.len(), 2);
+        assert_eq!((got[0].addr, got[0].end()), (0x7580, 0x7600));
+    }
+
+    #[test]
+    fn touch_takes_only_whole_editor_sectors_away_from_the_special_ones() {
+        assert!(touch_refusal(0x3000).is_none());
+        assert!(touch_refusal(0x9000).is_none());
+        for s in [
+            0x0000, 0x6000, 0x7000, 0xE000, 0x21000, 0xAE000, 0x3001, 0xF000,
+        ] {
+            assert!(touch_refusal(s).is_some(), "0x{s:X}");
+        }
+    }
+
+    #[test]
+    fn get_view_values_parse() {
+        let t = "section=cps\ncps.built=1\ncps.openfw_eeprom=0x700000\ncps.commits=12\n";
+        assert_eq!(
+            view_value(t, "cps.openfw_eeprom").and_then(parse_num),
+            Some(0x70_0000)
+        );
+        assert_eq!(view_value(t, "cps.commits").and_then(parse_num), Some(12));
+        assert_eq!(view_value(t, "cps.missing"), None);
+    }
+}

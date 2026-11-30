@@ -53,6 +53,66 @@ pub enum CodeplugCmd {
     Validate(ValidateArgs),
     /// Import CSV files into a codeplug image and write a new image (offline; never touches the radio).
     ImportCsv(ImportArgs),
+    /// Write a codeplug image to the radio: eight gates, a fresh backup, then a typed confirmation (a dry run without one).
+    #[command(after_help = WRITE_HELP)]
+    Write(WriteArgs),
+}
+
+/// `codeplug write --help`: what it does before anything is sent, and its exit codes.
+pub const WRITE_HELP: &str = "\
+Before anything is sent: identify (open firmware this build knows, a DM-32 board, programming not locked), validate
+and encode the file with the radio's features, check the radio's storage (ours, with a flash map, codeplug at
+0x700000), read the chip UID and the radio's codeplug afresh, merge the settings area, plan the sectors, and save
+the fresh read as a backup (never overwrites; mode 0600; default ~/.local/share/rf-tui/backups/). Then the plan,
+the estimated time and any key changes (algorithm and ID only) are shown and you type the number of sectors to
+write. Without that answer (--dry-run, no answer, or stdin not a terminal) it is a dry run: nothing is sent.
+After the write every written sector is read back and compared; only then is the session closed (C 5).
+
+--yes skips the typed answer. It is for the simulated radio; on a real port it is refused unless
+DM32_ALLOW_SCRIPTED_WRITE=1 is set in the environment.
+
+Exit codes:
+  0  written and verified; or nothing sent: a dry run, no confirmation, or the radio already holds this codeplug
+  2  usage error (bad flags, or --yes on a real port without DM32_ALLOW_SCRIPTED_WRITE=1); nothing sent
+  3  refused or failed before anything was sent: a gate (identify, validation errors, storage, chip UID, settings
+     area, plan), the file, the port, the read, or the backup; nothing sent
+  4  the codeplug passed validation but a safety check or the encoder refused it (as import-csv); nothing sent
+  5  the typed answer was not the number of sectors; nothing sent
+  6  the write or its read-back verify failed after sending: the radio will load what it now holds when its session
+     ends; write it again (the backup holds what it held before)
+  7  written and verified, but closing the session (C 5) failed: the radio loads the new codeplug when its session
+     ends or it restarts";
+
+#[derive(Args)]
+pub struct WriteArgs {
+    #[arg(long)]
+    pub port: String,
+    /// The codeplug image to write (from `codeplug read` or `import-csv`).
+    #[arg(long, required_unless_present = "touch", conflicts_with = "touch")]
+    pub file: Option<PathBuf>,
+    /// Keep the radio's own name, DMR ID and boot text.
+    #[arg(long, conflicts_with = "touch")]
+    pub keep_identity: bool,
+    /// Where to save the fresh read before anything is sent; it and PATH.partial must not exist.
+    #[arg(long, value_name = "PATH")]
+    pub backup: Option<PathBuf>,
+    /// Run every gate and save the backup, show the plan, send nothing.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Skip the typed confirmation (the simulated radio only; see below).
+    #[arg(long)]
+    pub yes: bool,
+    /// Developer: rewrite one sector as it is (X 1, X 3, read-back, C 5), through the same gates and backup.
+    #[arg(long, hide = true, value_name = "SECTOR", value_parser = parse_sector)]
+    pub touch: Option<u32>,
+}
+
+fn parse_sector(s: &str) -> Result<u32, String> {
+    let v = match s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        Some(h) => u32::from_str_radix(h, 16),
+        None => s.parse(),
+    };
+    v.map_err(|_| format!("{s:?} is not an address (0x3000 or 12288)"))
 }
 
 #[derive(Args)]
@@ -220,14 +280,14 @@ pub fn has_codeplug_evidence(img: &Image) -> bool {
         || (!cp.general.callsign.is_empty() && cp.general.dmr_id.is_some())
 }
 
-struct ReadFail {
+pub(crate) struct ReadFail {
     /// Physical address of the region that failed.
-    at: u32,
-    what: String,
+    pub(crate) at: u32,
+    pub(crate) what: String,
 }
 
 /// Reads every `EDITOR_REGIONS` span, each with its own `read_range`.
-fn read_regions(
+pub(crate) fn read_regions(
     t: &mut dyn Transport,
     timing: CpsTiming,
     err: &mut dyn Write,
@@ -1332,7 +1392,43 @@ pub fn run(cmd: CodeplugCmd, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
             out,
             err,
         ),
+        CodeplugCmd::Write(a) => run_write(a, out, err),
     }
+}
+
+/// `codeplug write` on a real serial port. The typed answer comes from the terminal only: piped input is no answer.
+fn run_write(a: WriteArgs, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    use std::io::IsTerminal;
+    let req = crate::gates::WriteRequest {
+        what: match (a.touch, a.file) {
+            (Some(s), _) => crate::gates::WriteWhat::Touch(s),
+            (None, Some(f)) => crate::gates::WriteWhat::File(f),
+            (None, None) => unreachable!("clap requires --file or --touch"),
+        },
+        keep_identity: a.keep_identity,
+        backup: a.backup,
+        dry_run: a.dry_run,
+        yes: a.yes,
+        allow_scripted: std::env::var(crate::gates::ALLOW_SCRIPTED_WRITE).is_ok_and(|v| v == "1"),
+    };
+    let stdin = std::io::stdin();
+    let mut none = std::io::empty();
+    let mut tty;
+    let confirm: &mut dyn std::io::BufRead = if stdin.is_terminal() {
+        tty = stdin.lock();
+        &mut tty
+    } else {
+        &mut none
+    };
+    crate::gates::run_write_with(
+        dm32_proto::serial::open_readonly,
+        &a.port,
+        &req,
+        &mut crate::gates::WriteEnv::default(),
+        confirm,
+        out,
+        err,
+    )
 }
 
 #[cfg(test)]
