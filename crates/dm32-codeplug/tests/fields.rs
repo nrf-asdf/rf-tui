@@ -14,23 +14,67 @@ fn freq_roundtrip() {
 #[test]
 fn tones() {
     assert_eq!(tone_decode(0x0670), Tone::Ctcss(670));
-    assert_eq!(tone_decode(0x8023), Tone::Dcs { code: 0o023, inverted: false });
-    assert_eq!(tone_decode(0xC023), Tone::Dcs { code: 0o023, inverted: true });
+    assert_eq!(
+        tone_decode(0x8023),
+        Tone::Dcs {
+            code: 0o023,
+            inverted: false
+        }
+    );
+    assert_eq!(
+        tone_decode(0xC023),
+        Tone::Dcs {
+            code: 0o023,
+            inverted: true
+        }
+    );
     for w in [0, 0xFFFF, 0x4023, 0x0299, 0x3001, 0x8823, 0x0A00] {
         assert_eq!(tone_decode(w), Tone::None, "{w:#x}");
     }
     assert_eq!(tone_decode(0x0300), Tone::Ctcss(300));
     assert_eq!(tone_decode(0x3000), Tone::Ctcss(3000));
     assert_eq!(tone_encode(&Tone::Ctcss(670)), 0x0670);
-    assert_eq!(tone_encode(&Tone::Dcs { code: 0o023, inverted: false }), 0x8023);
-    assert_eq!(tone_encode(&Tone::Dcs { code: 0o023, inverted: true }), 0xC023);
+    assert_eq!(
+        tone_encode(&Tone::Dcs {
+            code: 0o023,
+            inverted: false
+        }),
+        0x8023
+    );
+    assert_eq!(
+        tone_encode(&Tone::Dcs {
+            code: 0o023,
+            inverted: true
+        }),
+        0xC023
+    );
     assert_eq!(tone_encode(&Tone::None), 0xFFFF);
     assert_eq!(tone_encode(&Tone::Ctcss(299)), 0xFFFF);
-    assert_eq!(tone_encode(&Tone::Dcs { code: 0o1000, inverted: false }), 0xFFFF);
+    assert_eq!(
+        tone_encode(&Tone::Dcs {
+            code: 0o1000,
+            inverted: false
+        }),
+        0xFFFF
+    );
     assert_eq!(Tone::Ctcss(670).to_string(), "67.0");
     assert_eq!(Tone::Ctcss(2503).to_string(), "250.3");
-    assert_eq!(Tone::Dcs { code: 0o023, inverted: false }.to_string(), "D023N");
-    assert_eq!(Tone::Dcs { code: 0o023, inverted: true }.to_string(), "D023I");
+    assert_eq!(
+        Tone::Dcs {
+            code: 0o023,
+            inverted: false
+        }
+        .to_string(),
+        "D023N"
+    );
+    assert_eq!(
+        Tone::Dcs {
+            code: 0o023,
+            inverted: true
+        }
+        .to_string(),
+        "D023I"
+    );
     assert_eq!(Tone::None.to_string(), "");
 }
 
@@ -70,7 +114,13 @@ fn image_layout() {
     assert_eq!(CODEPLUG_SPAN, 0x120000);
     assert_eq!(
         EDITOR_REGIONS,
-        [(0x80, 0x6060), (0x7500, 0xB000), (0xE000, 0xF000), (0x20000, 0x211A0), (0x9B000, 0xAEE60)]
+        [
+            (0x80, 0x6060),
+            (0x7500, 0xB000),
+            (0xE000, 0xF000),
+            (0x20000, 0x211A0),
+            (0x9B000, 0xAEE60)
+        ]
     );
     let a = Image::from_bytes(&[1, 2, 3]);
     assert_eq!(a.bytes().len(), CODEPLUG_SPAN);

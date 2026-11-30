@@ -6,8 +6,8 @@
 use serde::Serialize;
 
 use crate::fields::{
-    bcd_id_decode, bcd_id_encode, coord_decode, coord_encode, freq_decode, freq_encode,
-    name_decode, name_encode, tone_decode, tone_encode, Tone,
+    Tone, bcd_id_decode, bcd_id_encode, coord_decode, coord_encode, freq_decode, freq_encode,
+    name_decode, name_encode, tone_decode, tone_encode,
 };
 use crate::image::FLASH_IMAGE_BASE;
 
@@ -52,6 +52,7 @@ fn put_name(r: &mut [u8], len: usize, text: &str) {
 /// `(bitmap byte, bit, record)` file offsets of channel `number` (1..=1024): the in-use bit is
 /// `image[bitmap byte] & (1 << bit)`. Bank 0 sits in the EEPROM image, banks 1-7 in flash.
 pub fn channel_offset(number: u16) -> (usize, u8, usize) {
+    debug_assert!((1..=MAX_CHANNELS).contains(&number));
     let n = number as usize - 1;
     let (bank, k) = (n / CH_PER_BANK, n % CH_PER_BANK);
     let bitmap = if bank == 0 {
@@ -210,7 +211,7 @@ pub fn decode_channel(number: u16, r: &[u8; CH_SIZE]) -> Option<Channel> {
             vox: f4 & 0x40 != 0,
             zone_skip: f4 & 0x20 != 0,
             all_skip: f4 & 0x10 != 0,
-            rx_only: f4 & 0x04 != 0 && !(dmr && kind == Some(PrivacyKind::Aes128)),
+            rx_only: f4 & 0x04 != 0 && !(dmr && u16le(r, 0x34) == DMR_AES128_TX),
             wide_25k: f4 & 0x02 != 0,
             tone_burst: b2a != 0xFF && b2a & 0x40 != 0,
             accept_bad_crc: b2a & 0x30 == 0x20,
@@ -342,7 +343,7 @@ pub fn zone_is_80(layout_byte: u8) -> bool {
 }
 
 /// A zone record: 0xB0 bytes (80 channels) or 0x30 (16). Returns `None` for an unused slot
-/// (first byte 0x00 or 0xFF, model.js:77); the channel list ends at the first 0.
+/// (first byte 0x00 or 0xFF, model.js:77) or a buffer shorter than the layout; the channel list ends at the first 0.
 pub fn decode_zone(slot: u8, rec: &[u8], eighty: bool) -> Option<Zone> {
     let per = if eighty { 80 } else { 16 };
     if rec.len() < 16 + 2 * per || rec[0] == 0x00 || rec[0] == 0xFF {
@@ -437,9 +438,11 @@ pub fn encode_contact(c: &Contact, stored: &[u8; CONTACT_SIZE]) -> [u8; CONTACT_
         r[0x15] = 0;
         r[0x16] = 0;
     }
-    if was.as_ref().map(|w| w.ts) != Some(c.ts) {
-        r[0x17] = match c.ts {
-            Some(ts) => (ts.wrapping_sub(1)) << 1,
+    // ts Some(0) is no override, as JS timeslot 0
+    let want = c.ts.filter(|&t| t != 0);
+    if was.as_ref().map(|w| w.ts) != Some(want) {
+        r[0x17] = match want {
+            Some(ts) => (ts - 1) << 1,
             None => 0x01,
         };
     }

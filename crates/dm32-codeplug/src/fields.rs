@@ -59,7 +59,10 @@ pub enum Tone {
     /// Tenths of Hz (670 = 67.0 Hz).
     Ctcss(u16),
     /// Octal value as written (0o023 for D023).
-    Dcs { code: u16, inverted: bool },
+    Dcs {
+        code: u16,
+        inverted: bool,
+    },
 }
 
 /// getTone: malformed words read as `None`.
@@ -76,7 +79,10 @@ pub fn tone_decode(v: u16) -> Tone {
             }
             code = code * 8 + d;
         }
-        return Tone::Dcs { code, inverted: v & 0x4000 != 0 };
+        return Tone::Dcs {
+            code,
+            inverted: v & 0x4000 != 0,
+        };
     }
     if v & 0x4000 != 0 {
         return Tone::None;
@@ -116,7 +122,10 @@ impl fmt::Display for Tone {
 
 /// getName: Latin-1 up to the first 0x00 or 0xFF.
 pub fn name_decode(b: &[u8]) -> String {
-    b.iter().take_while(|&&c| c != 0x00 && c != 0xFF).map(|&c| c as char).collect()
+    b.iter()
+        .take_while(|&&c| c != 0x00 && c != 0xFF)
+        .map(|&c| c as char)
+        .collect()
 }
 
 /// putName: the text then 0xFF padding. Works on UTF-16 code units like JS `charCodeAt`;
@@ -124,7 +133,11 @@ pub fn name_decode(b: &[u8]) -> String {
 pub fn name_encode(s: &str, len: usize) -> Vec<u8> {
     let mut out = vec![0xFF; len];
     for (slot, c) in out.iter_mut().zip(s.encode_utf16()) {
-        *slot = if c < 0x100 && c != 0xFF { c as u8 } else { 0x3F };
+        *slot = if c < 0x100 && c != 0xFF {
+            c as u8
+        } else {
+            0x3F
+        };
     }
     out
 }
@@ -132,7 +145,10 @@ pub fn name_encode(s: &str, len: usize) -> Vec<u8> {
 /// csv.js `mhz`: `toFixed(5)` then strip up to two trailing zeros.
 pub fn mhz(hz: u32) -> String {
     let s = format!("{:.5}", hz as f64 / 1e6);
-    let t = s.strip_suffix("00").or_else(|| s.strip_suffix('0')).unwrap_or(&s);
+    let t = s
+        .strip_suffix("00")
+        .or_else(|| s.strip_suffix('0'))
+        .unwrap_or(&s);
     t.to_string()
 }
 
@@ -143,11 +159,7 @@ pub fn coord_decode(hi: u8, mid: u8, lo: u8) -> f64 {
     let deg = (v >> 15) & 0xFF;
     let frac = (v & 0x7FFF).min(9999);
     let x = deg as f64 + frac as f64 / 10000.0;
-    if v & 0x80_0000 != 0 {
-        -x
-    } else {
-        x
-    }
+    if v & 0x80_0000 != 0 { -x } else { x }
 }
 
 /// coordBytes: `[hi, mid, lo]`. JS `Math.round` rounds halves up.

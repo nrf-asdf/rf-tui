@@ -333,3 +333,34 @@ fn rx_list_count_rules() {
     assert_eq!(&e[16..20], &[7, 0, 8, 0]);
     assert!(e[20..].iter().all(|&b| b == 0));
 }
+
+#[test]
+fn rx_only_aes128_marker_roundtrip() {
+    // DMR record with the rx-only AES-128 marker 0x5AA9 and rx-only bit 0x04 set
+    let mut r = rec(DMR);
+    r[0x34] = 0xA9;
+    r[0x35] = 0x5A;
+    r[0x36] = 3;
+    r[0x33] |= 0x04;
+    let c = decode_channel(1, &r).unwrap();
+    assert!(c.flags.rx_only);
+    assert_eq!(
+        c.privacy,
+        Some(Privacy {
+            kind: PrivacyKind::Aes128,
+            key: 3
+        })
+    );
+    assert_eq!(encode_channel(&c, &r), r);
+    // the TX marker 0x5AAA masks rx_only
+    r[0x34] = 0xAA;
+    assert!(!decode_channel(1, &r).unwrap().flags.rx_only);
+}
+
+#[test]
+fn contact_ts_some_zero_is_none() {
+    let r = contact_rec("TG", [0, 0, 0, 0x91], 0, 0x01);
+    let mut c = decode_contact(1, &r).unwrap();
+    c.ts = Some(0);
+    assert_eq!(encode_contact(&c, &r), r);
+}
