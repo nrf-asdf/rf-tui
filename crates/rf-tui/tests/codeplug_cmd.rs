@@ -1,0 +1,304 @@
+use std::path::{Path, PathBuf};
+
+use dm32_codeplug::csv::export_all;
+use dm32_codeplug::image::{CODEPLUG_SPAN, DM32_PHYS_BASE, EDITOR_REGIONS, Image};
+use dm32_codeplug::model::decode;
+use dm32_proto::cps::CpsTiming;
+use dm32_proto::transport::Transport;
+use dm32_sim::{SimConfig, SimRadio};
+use rf_tui::codeplug_cmd::{
+    Source, What, classify_file, run_export_csv_with, run_read_with, run_show_with,
+};
+use rf_tui::safe_write::CommitOps;
+
+const CORPUS: &[u8] = include_bytes!("../../../conformance/codeplug/corpus.bin");
+const CORPUS_JSON: &str = include_str!("../../../conformance/codeplug/corpus.json");
+
+/// serde_json tells 0 from 0.0; JS does not (same normalisation as the codeplug crate's test).
+fn canon(v: serde_json::Value) -> serde_json::Value {
+    use serde_json::Value;
+    match v {
+        Value::Number(n) => match n.as_f64() {
+            Some(f) if n.is_f64() && f.fract() == 0.0 && f.abs() < 1e15 => Value::from(f as i64),
+            _ => Value::Number(n),
+        },
+        Value::Array(a) => Value::Array(a.into_iter().map(canon).collect()),
+        Value::Object(o) => Value::Object(o.into_iter().map(|(k, v)| (k, canon(v))).collect()),
+        v => v,
+    }
+}
+
+fn scratch(name: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("dm32-cp-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn partial(p: &Path) -> PathBuf {
+    let mut s = p.as_os_str().to_owned();
+    s.push(".partial");
+    PathBuf::from(s)
+}
+
+fn read(cfg: SimConfig, out: &Path) -> (i32, String, String) {
+    let (mut o, mut e) = (Vec::new(), Vec::new());
+    let code = run_read_with(
+        move |_| Ok(Box::new(SimRadio::new(cfg)) as Box<dyn Transport>),
+        "fake",
+        out,
+        CpsTiming::fast(),
+        &CommitOps::real(),
+        &mut o,
+        &mut e,
+    );
+    (
+        code,
+        String::from_utf8(o).unwrap(),
+        String::from_utf8(e).unwrap(),
+    )
+}
+
+fn corpus_file(name: &str, bytes: &[u8]) -> PathBuf {
+    let p = scratch(name).join("in.bin");
+    std::fs::write(&p, bytes).unwrap();
+    p
+}
+
+fn show(src: Source, what: What, json: bool) -> (i32, String, String) {
+    let (mut o, mut e) = (Vec::new(), Vec::new());
+    let code = run_show_with(src, what, json, &mut o, &mut e);
+    (
+        code,
+        String::from_utf8(o).unwrap(),
+        String::from_utf8(e).unwrap(),
+    )
+}
+
+#[test]
+fn read_from_sim_equals_corpus() {
+    let f = scratch("read").join("cp.bin");
+    let cfg = SimConfig::firmware_dm32().with_codeplug(CORPUS);
+    let ov = cfg.vfo_overlay.clone().unwrap();
+    let mut want = vec![0xFF; CODEPLUG_SPAN];
+    for (a, b) in EDITOR_REGIONS {
+        want[a..b].copy_from_slice(&CORPUS[a..b]);
+    }
+    want[0x7590..0x7590 + ov.len()].copy_from_slice(&ov);
+    let (code, out, err) = read(cfg, &f);
+    assert_eq!(code, 0, "{err}");
+    let got = std::fs::read(&f).unwrap();
+    assert_eq!(got.len(), CODEPLUG_SPAN);
+    assert_eq!(got, want);
+    assert!(!partial(&f).exists());
+    assert!(out.contains("sha256 "), "{out}");
+    assert!(out.contains(&format!("{CODEPLUG_SPAN} bytes")), "{out}");
+}
+
+#[test]
+fn read_refuses_existing_out() {
+    let f = scratch("readow").join("cp.bin");
+    std::fs::write(&f, b"keep").unwrap();
+    let (code, _, err) = read(SimConfig::firmware_dm32(), &f);
+    assert_eq!(code, 3);
+    assert!(err.contains("refusing to overwrite"), "{err}");
+    assert_eq!(std::fs::read(&f).unwrap(), b"keep");
+}
+
+#[test]
+fn read_interrupted_keeps_partial() {
+    let f = scratch("readint").join("cp.bin");
+    let mut cfg = SimConfig::firmware_dm32().with_codeplug(CORPUS);
+    // Regions 1 (0x80..0x6060) read fine; region 2 starts at 0x7500 and is refused.
+    cfg.faults.refuse_area1_from = Some(DM32_PHYS_BASE + 0x7500);
+    let (code, _, err) = read(cfg, &f);
+    assert_eq!(code, 3, "{err}");
+    assert!(!f.exists(), "out must not exist after a failure");
+    assert!(err.contains("0x707500"), "address missing: {err}");
+    assert!(err.contains("cp.bin.partial"), "{err}");
+    let p = std::fs::read(partial(&f)).unwrap();
+    assert_eq!(p.len(), CODEPLUG_SPAN);
+    assert_eq!(&p[0x80..0x6060], &CORPUS[0x80..0x6060]);
+    assert!(p[0x7500..0xB000].iter().all(|&b| b == 0xFF));
+}
+
+#[test]
+fn read_io_error_keeps_partial() {
+    let f = scratch("readio").join("cp.bin");
+    let mut cfg = SimConfig::firmware_dm32().with_codeplug(CORPUS);
+    cfg.faults.io_error_after_reads = Some(2);
+    let (code, _, err) = read(cfg, &f);
+    assert_eq!(code, 3, "{err}");
+    assert!(!f.exists());
+    assert!(partial(&f).exists());
+    assert!(err.contains("0x70"), "{err}");
+}
+
+#[test]
+fn show_file_lists_channels() {
+    let p = corpus_file("showch", CORPUS);
+    let (code, out, err) = show(Source::File(p), What::Channels, false);
+    assert_eq!(code, 0, "{err}");
+    let cp = decode(&Image::from_bytes(CORPUS));
+    let header = out.lines().find(|l| l.starts_with("Number")).expect(&out);
+    for col in [
+        "Name", "Mode", "RX MHz", "TX MHz", "Tones/CC", "TS", "Contact",
+    ] {
+        assert!(header.contains(col), "{header}");
+    }
+    for e in &cp.channels {
+        assert!(
+            out.contains(&e.channel.name),
+            "missing {}: {out}",
+            e.channel.name
+        );
+    }
+    assert!(out.contains("Simplex 1"));
+    assert!(out.contains("146.52"));
+    assert!(out.contains("DMR"));
+    assert!(out.contains("FM"));
+    assert!(out.contains("settings area: "), "{out}");
+}
+
+#[test]
+fn show_other_tables() {
+    let p = corpus_file("showother", CORPUS);
+    let cp = decode(&Image::from_bytes(CORPUS));
+    for (what, names) in [
+        (
+            What::Zones,
+            cp.zones.iter().map(|z| z.name.clone()).collect::<Vec<_>>(),
+        ),
+        (
+            What::Contacts,
+            cp.contacts.iter().map(|c| c.name.clone()).collect(),
+        ),
+        (
+            What::RxLists,
+            cp.rx_lists.iter().map(|l| l.name.clone()).collect(),
+        ),
+    ] {
+        let (code, out, err) = show(Source::File(p.clone()), what, false);
+        assert_eq!(code, 0, "{err}");
+        assert!(!names.is_empty());
+        for n in names {
+            assert!(out.contains(&n), "missing {n}: {out}");
+        }
+    }
+    let (code, out, _) = show(Source::File(p), What::General, false);
+    assert_eq!(code, 0);
+    assert!(out.contains(&cp.general.callsign), "{out}");
+    assert!(
+        out.contains(&format!("channels: {}", cp.channels.len())),
+        "{out}"
+    );
+}
+
+#[test]
+fn show_json_matches_corpus_json() {
+    let p = corpus_file("showjson", CORPUS);
+    let (code, out, err) = show(Source::File(p), What::Channels, true);
+    assert_eq!(code, 0, "{err}");
+    let got: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let want: serde_json::Value = serde_json::from_str(CORPUS_JSON).unwrap();
+    assert_eq!(canon(got), canon(want["codeplug"].clone()));
+    assert!(err.contains("settings area: "), "{err}");
+}
+
+#[test]
+fn show_from_port_reads_in_memory() {
+    let cfg = SimConfig::firmware_dm32().with_codeplug(CORPUS);
+    let src = Source::Port {
+        open: Box::new(move |_| Ok(Box::new(SimRadio::new(cfg)) as Box<dyn Transport>)),
+        port: "fake".into(),
+        timing: CpsTiming::fast(),
+    };
+    let (code, out, err) = show(src, What::Channels, false);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("Simplex 1"), "{out}");
+}
+
+#[test]
+fn show_reports_rfkv_conditions() {
+    let mut img = CORPUS.to_vec();
+    img[0xE000..0xF000].fill(0xFF);
+    let p = corpus_file("kvempty", &img);
+    let (_, out, _) = show(Source::File(p), What::General, false);
+    assert!(out.contains("settings area: empty"), "{out}");
+    let mut img = CORPUS.to_vec();
+    img[0xE010] ^= 0xFF; // damage a payload byte
+    let p = corpus_file("kvbad", &img);
+    let (code, out, _) = show(Source::File(p), What::General, false);
+    assert_eq!(code, 0);
+    assert!(out.contains("settings area: "), "{out}");
+}
+
+#[test]
+fn file_classify_16mib_and_64kib() {
+    // 16 MiB: the window at 0x700000.
+    let mut flash = vec![0xFF; 0x100_0000];
+    flash[0x700000..0x700000 + CORPUS.len()].copy_from_slice(CORPUS);
+    let (img, warn) = classify_file(&flash).unwrap();
+    assert_eq!(img.bytes(), CORPUS);
+    assert!(warn.is_none());
+    // 64 KiB: EEPROM only, padded, with a warning.
+    let (img, warn) = classify_file(&CORPUS[..0x10000]).unwrap();
+    assert_eq!(img.bytes().len(), CODEPLUG_SPAN);
+    assert_eq!(&img.bytes()[..0x10000], &CORPUS[..0x10000]);
+    assert!(img.bytes()[0x10000..].iter().all(|&b| b == 0xFF));
+    let w = warn.expect("warning");
+    for k in ["banks 1-7", "contacts", "RX lists"] {
+        assert!(w.contains(k), "{w}");
+    }
+    // Full span and larger: as is.
+    let (img, warn) = classify_file(CORPUS).unwrap();
+    assert_eq!(img.bytes(), CORPUS);
+    assert!(warn.is_none());
+    let mut big = CORPUS.to_vec();
+    big.extend_from_slice(&[0x55; 0x1000]);
+    assert_eq!(classify_file(&big).unwrap().0.bytes().len(), big.len());
+    // Anything else: an error.
+    for n in [0usize, 1000, 0x10001, CODEPLUG_SPAN - 1] {
+        assert!(classify_file(&vec![0; n]).is_err(), "len {n}");
+    }
+}
+
+#[test]
+fn show_bad_file_length_exits_3() {
+    let p = corpus_file("badlen", &[0u8; 1000]);
+    let (code, _, err) = show(Source::File(p), What::Channels, false);
+    assert_eq!(code, 3);
+    assert!(err.contains("1000"), "{err}");
+}
+
+#[test]
+fn export_csv_writes_four_files() {
+    let p = corpus_file("csvok", CORPUS);
+    let dir = scratch("csvout").join("new/sub");
+    let (mut o, mut e) = (Vec::new(), Vec::new());
+    let code = run_export_csv_with(Source::File(p), &dir, &mut o, &mut e);
+    assert_eq!(code, 0, "{}", String::from_utf8_lossy(&e));
+    let cp = decode(&Image::from_bytes(CORPUS));
+    for f in export_all(&cp) {
+        assert_eq!(
+            std::fs::read(dir.join(f.name)).unwrap(),
+            f.bytes,
+            "{}",
+            f.name
+        );
+    }
+}
+
+#[test]
+fn export_csv_refuses_existing() {
+    let p = corpus_file("csvref", CORPUS);
+    let dir = scratch("csvrefout");
+    std::fs::write(dir.join("zones.csv"), b"keep").unwrap();
+    let (mut o, mut e) = (Vec::new(), Vec::new());
+    let code = run_export_csv_with(Source::File(p), &dir, &mut o, &mut e);
+    assert_eq!(code, 3);
+    assert!(String::from_utf8_lossy(&e).contains("zones.csv"));
+    assert_eq!(std::fs::read(dir.join("zones.csv")).unwrap(), b"keep");
+    // None of the others was written.
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+}

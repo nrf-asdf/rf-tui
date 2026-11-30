@@ -14,6 +14,7 @@ use dm32_proto::storage::{Region, Span};
 use dm32_proto::transport::Transport;
 use serde::Serialize;
 
+use crate::codeplug_cmd::{self, CodeplugCmd};
 use crate::compat::{Access, access_for, describe};
 use crate::dump::{DumpRange, run_dump_with};
 
@@ -30,6 +31,9 @@ pub enum Command {
     Info(IdentifyArgs),
     /// Read a range of the radio's flash to a file; never overwrites.
     Dump(DumpArgs),
+    /// Read-only codeplug access: read from the radio, show, export CSV.
+    #[command(subcommand)]
+    Codeplug(CodeplugCmd),
 }
 
 #[derive(Args)]
@@ -86,6 +90,7 @@ pub fn run(cmd: Command) -> i32 {
             &mut out,
             &mut err,
         ),
+        Command::Codeplug(c) => codeplug_cmd::run(c, &mut out, &mut err),
     }
 }
 

@@ -15,6 +15,7 @@ path = "src/main.rs"
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
+dm32-codeplug = { path = "../dm32-codeplug" }
 dm32-proto = { path = "../dm32-proto" }
 dm32-sim = { path = "../dm32-sim" }
 ratatui = "0.30.2"

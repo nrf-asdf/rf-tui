@@ -185,7 +185,6 @@ pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-
 /// Creates `partial` exclusively (mode 0600 on Unix).
 pub fn create_partial(partial: &Path) -> io::Result<std::fs::File> {
     let mut oo = OpenOptions::new();

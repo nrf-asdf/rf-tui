@@ -10,7 +10,7 @@ use dm32_proto::serial::OpenError;
 use dm32_proto::transport::Transport;
 use sha2::{Digest, Sha256};
 
-use crate::safe_write::{CommitOps, create_partial, finalize, failure_message, hex, partial_path};
+use crate::safe_write::{CommitOps, create_partial, failure_message, finalize, hex, partial_path};
 
 /// Exit code for every dump failure.
 const EXIT_FAIL: i32 = 3;

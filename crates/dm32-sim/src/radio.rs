@@ -106,6 +106,14 @@ impl SimConfig {
         }
     }
 
+    /// Places a codeplug image at physical 0x700000 of the data flash. The firmware profile's
+    /// VFO overlay still applies on top when read.
+    pub fn with_codeplug(mut self, image: &[u8]) -> Self {
+        let base = CODEPLUG_BASE as usize;
+        self.spi[base..base + image.len()].copy_from_slice(image);
+        self
+    }
+
     /// The real firmware's answers (VERSION and `R 9` are the captured bytes of a real radio).
     pub fn firmware_dm32() -> Self {
         let mut c = Self::jsfake_dm32();

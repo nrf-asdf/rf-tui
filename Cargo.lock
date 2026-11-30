@@ -1306,6 +1306,7 @@ name = "rf-tui"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "dm32-codeplug",
  "dm32-proto",
  "dm32-sim",
  "libc",

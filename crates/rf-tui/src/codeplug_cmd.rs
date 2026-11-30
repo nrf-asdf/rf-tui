@@ -1,1 +1,549 @@
+//! `rf-tui codeplug read|show|export-csv`: read-only access to the radio's codeplug, or to a
+//! codeplug file. Nothing here writes to the radio.
 
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use clap::{Args, Subcommand, ValueEnum};
+use dm32_codeplug::csv::export_all;
+use dm32_codeplug::fields::mhz;
+use dm32_codeplug::image::{CODEPLUG_SPAN, DM32_PHYS_BASE, EDITOR_REGIONS, Image};
+use dm32_codeplug::kv::AreaState;
+use dm32_codeplug::model::{Codeplug, decode};
+use dm32_codeplug::records::CallType;
+use dm32_proto::cps::{CpsReader, CpsTiming};
+use dm32_proto::serial::OpenError;
+use dm32_proto::transport::Transport;
+use sha2::{Digest, Sha256};
+
+use crate::safe_write::{CommitOps, create_partial, failure_message, finalize, hex, partial_path};
+
+/// Exit code for every failure here (open, I/O, link, bad file, refusal to overwrite).
+const EXIT_FAIL: i32 = 3;
+const CHUNK: u16 = 4096;
+const FLASH_16MIB: usize = 0x100_0000;
+const EEPROM_64KIB: usize = 0x1_0000;
+const CSV_NAMES: [&str; 4] = [
+    "contacts.csv",
+    "rx-group-lists.csv",
+    "zones.csv",
+    "channels.csv",
+];
+
+#[derive(Subcommand)]
+pub enum CodeplugCmd {
+    /// Read the codeplug off the radio into an image file; never overwrites.
+    Read(ReadArgs),
+    /// List channels, zones, contacts, RX lists or general settings.
+    Show(ShowArgs),
+    /// Write the four CSV files (contacts, RX lists, zones, channels).
+    ExportCsv(ExportArgs),
+}
+
+#[derive(Args)]
+pub struct ReadArgs {
+    #[arg(long)]
+    pub port: String,
+    /// Destination file; it and FILE.partial must not exist.
+    #[arg(long)]
+    pub out: PathBuf,
+}
+
+#[derive(Args)]
+pub struct SourceArgs {
+    /// Read from the radio on this serial port.
+    #[arg(long, conflicts_with = "file", required_unless_present = "file")]
+    pub port: Option<String>,
+    /// Read from a codeplug image, a 16 MiB flash dump or a 64 KiB EEPROM dump.
+    #[arg(long)]
+    pub file: Option<PathBuf>,
+}
+
+#[derive(Args)]
+pub struct ShowArgs {
+    #[command(flatten)]
+    pub source: SourceArgs,
+    #[arg(long, value_enum, default_value = "channels")]
+    pub what: What,
+    /// Print the whole decoded model as JSON (ignores --what).
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args)]
+pub struct ExportArgs {
+    #[command(flatten)]
+    pub source: SourceArgs,
+    /// Directory for the CSV files; created if missing, and none of the files may exist.
+    #[arg(long)]
+    pub out: PathBuf,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum What {
+    Channels,
+    Zones,
+    Contacts,
+    RxLists,
+    General,
+}
+
+type Opener = Box<dyn FnOnce(&str) -> Result<Box<dyn Transport>, OpenError>>;
+
+/// Where `show` and `export-csv` take the codeplug from.
+pub enum Source {
+    File(PathBuf),
+    Port {
+        open: Opener,
+        port: String,
+        timing: CpsTiming,
+    },
+}
+
+/// Classifies a file by length, as editor/files.js does, and returns the codeplug image plus a
+/// warning when the file cannot hold everything.
+///
+/// - exactly 16 MiB: a data-flash dump, so the window `0x700000..+CODEPLUG_SPAN`;
+/// - exactly 64 KiB: an EEPROM-only dump, padded with 0xFF;
+/// - `CODEPLUG_SPAN` or larger: the image as is;
+/// - anything else: an error.
+pub fn classify_file(bytes: &[u8]) -> Result<(Image, Option<String>), String> {
+    let base = DM32_PHYS_BASE as usize;
+    match bytes.len() {
+        FLASH_16MIB => Ok((
+            Image::from_bytes(&bytes[base..base + CODEPLUG_SPAN]),
+            None,
+        )),
+        EEPROM_64KIB => Ok((
+            Image::from_bytes(bytes),
+            Some(
+                "64 KiB EEPROM-only file: banks 1-7 (channels 129-1024), contacts and RX lists are \
+                 not in it, so they show as empty"
+                    .into(),
+            ),
+        )),
+        n if n >= CODEPLUG_SPAN => Ok((Image::from_bytes(bytes), None)),
+        n => Err(format!(
+            "unrecognised codeplug file: {n} bytes; expected at least {CODEPLUG_SPAN} (0x{CODEPLUG_SPAN:X}), \
+             exactly {FLASH_16MIB} (a 16 MiB flash dump) or exactly {EEPROM_64KIB} (an EEPROM dump)"
+        )),
+    }
+}
+
+struct ReadFail {
+    /// Physical address of the region that failed.
+    at: u32,
+    /// Bytes of regions read completely.
+    done: u32,
+    /// The image so far (unread areas 0xFF).
+    image: Vec<u8>,
+    what: String,
+}
+
+/// Reads every `EDITOR_REGIONS` span, each with its own `read_range`.
+fn read_regions(
+    t: &mut dyn Transport,
+    timing: CpsTiming,
+    err: &mut dyn Write,
+) -> Result<Vec<u8>, ReadFail> {
+    let mut image = vec![0xFF; CODEPLUG_SPAN];
+    let mut reader = CpsReader::new(t, timing);
+    let total: usize = EDITOR_REGIONS.iter().map(|(a, b)| b - a).sum();
+    let mut done = 0usize;
+    for (a, b) in EDITOR_REGIONS {
+        let phys = DM32_PHYS_BASE + a as u32;
+        match reader.read_range(1, phys, (b - a) as u32, CHUNK, &mut |_, _| {}) {
+            Ok(block) => {
+                image[a..a + block.len()].copy_from_slice(&block);
+                done += block.len();
+                let _ = writeln!(
+                    err,
+                    "read: 0x{phys:X} +{} ({}%)",
+                    block.len(),
+                    done * 100 / total
+                );
+            }
+            Err(e) => {
+                return Err(ReadFail {
+                    at: phys,
+                    done: done as u32,
+                    image,
+                    what: e.to_string(),
+                });
+            }
+        }
+    }
+    Ok(image)
+}
+
+/// `codeplug read`: exit 0 on success, 3 on any failure. On failure the image so far (unread
+/// areas 0xFF) stays in `<out>.partial` and `out` is never created.
+pub fn run_read_with(
+    open: impl FnOnce(&str) -> Result<Box<dyn Transport>, OpenError>,
+    port: &str,
+    out_path: &Path,
+    timing: CpsTiming,
+    ops: &CommitOps,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    let partial = partial_path(out_path);
+    for p in [out_path, partial.as_path()] {
+        if p.exists() {
+            let _ = writeln!(err, "refusing to overwrite {}", p.display());
+            return EXIT_FAIL;
+        }
+    }
+    let mut t = match open(port) {
+        Ok(t) => t,
+        Err(e) => {
+            let _ = writeln!(err, "{e}");
+            return EXIT_FAIL;
+        }
+    };
+    let mut file = match create_partial(&partial) {
+        Ok(f) => f,
+        Err(e) => {
+            let _ = writeln!(err, "cannot create {}: {e}", partial.display());
+            return EXIT_FAIL;
+        }
+    };
+    let image = match read_regions(&mut *t, timing, err) {
+        Ok(i) => i,
+        Err(f) => {
+            let kept = match file.write_all(&f.image).and_then(|()| file.sync_all()) {
+                Ok(()) => f.done,
+                Err(_) => 0,
+            };
+            let m = failure_message("read failed", &f.what, f.at, kept, &partial);
+            let _ = writeln!(err, "{m}");
+            let _ = writeln!(
+                err,
+                "the partial file is a full-size image; areas not yet read are 0xFF"
+            );
+            return EXIT_FAIL;
+        }
+    };
+    if let Err(e) = file.write_all(&image) {
+        let m = failure_message("write failed", &e, 0, 0, &partial);
+        let _ = writeln!(err, "{m}");
+        return EXIT_FAIL;
+    }
+    if !finalize(file, &partial, out_path, ops, 0, image.len() as u32, err) {
+        return EXIT_FAIL;
+    }
+    let _ = writeln!(
+        out,
+        "wrote {} ({} bytes) sha256 {}",
+        out_path.display(),
+        image.len(),
+        hex(&Sha256::digest(&image))
+    );
+    0
+}
+
+/// Loads the codeplug from `src`, writing warnings to `err`. `Err` is the exit code.
+fn load(src: Source, err: &mut dyn Write) -> Result<Codeplug, i32> {
+    let image = match src {
+        Source::File(p) => {
+            let bytes = std::fs::read(&p).map_err(|e| {
+                let _ = writeln!(err, "cannot read {}: {e}", p.display());
+                EXIT_FAIL
+            })?;
+            let (img, warn) = classify_file(&bytes).map_err(|e| {
+                let _ = writeln!(err, "{}: {e}", p.display());
+                EXIT_FAIL
+            })?;
+            if let Some(w) = warn {
+                let _ = writeln!(err, "warning: {w}");
+            }
+            img
+        }
+        Source::Port { open, port, timing } => {
+            let mut t = open(&port).map_err(|e| {
+                let _ = writeln!(err, "{e}");
+                EXIT_FAIL
+            })?;
+            match read_regions(&mut *t, timing, err) {
+                Ok(b) => Image::from_bytes(&b),
+                Err(f) => {
+                    let _ = writeln!(
+                        err,
+                        "read failed at 0x{:06X}: {}; nothing was saved",
+                        f.at, f.what
+                    );
+                    return Err(EXIT_FAIL);
+                }
+            }
+        }
+    };
+    Ok(decode(&image))
+}
+
+fn kv_condition(s: AreaState) -> &'static str {
+    match s {
+        AreaState::Valid => "valid",
+        AreaState::Empty => "empty",
+        AreaState::Bad => "bad CRC (not decoded)",
+        AreaState::Newer => "newer (not decoded)",
+    }
+}
+
+fn table(out: &mut dyn Write, header: &[&str], rows: &[Vec<String>]) {
+    let mut w: Vec<usize> = header.iter().map(|h| h.chars().count()).collect();
+    for r in rows {
+        for (i, c) in r.iter().enumerate() {
+            w[i] = w[i].max(c.chars().count());
+        }
+    }
+    let line = |cells: Vec<&str>| {
+        let s: Vec<String> = cells
+            .iter()
+            .enumerate()
+            .map(|(i, c)| format!("{c:<w$}", w = w[i]))
+            .collect();
+        s.join("  ").trim_end().to_string()
+    };
+    let _ = writeln!(out, "{}", line(header.to_vec()));
+    for r in rows {
+        let _ = writeln!(out, "{}", line(r.iter().map(String::as_str).collect()));
+    }
+}
+
+fn contact_name(cp: &Codeplug, n: u16) -> String {
+    if n == 0 {
+        return String::new();
+    }
+    cp.contacts
+        .iter()
+        .find(|c| c.number == n)
+        .map(|c| c.name.clone())
+        .unwrap_or_else(|| format!("#{n}"))
+}
+
+fn channel_rows(cp: &Codeplug) -> Vec<Vec<String>> {
+    cp.channels
+        .iter()
+        .map(|e| {
+            let c = &e.channel;
+            let mode = match e.kind {
+                Some(k) => k.display_name(&e.params()),
+                None if c.dmr => "DMR".to_string(),
+                None => "FM".to_string(),
+            };
+            let tones = if c.dmr {
+                format!("CC{}", c.color_code)
+            } else {
+                let t = |t: &dm32_codeplug::fields::Tone| {
+                    let s = t.to_string();
+                    if s.is_empty() { "-".to_string() } else { s }
+                };
+                format!("{}/{}", t(&c.rx_tone), t(&c.tx_tone))
+            };
+            let ts = if c.dmr {
+                if c.ts2 { "2" } else { "1" }.to_string()
+            } else {
+                "-".to_string()
+            };
+            vec![
+                c.number.to_string(),
+                c.name.clone(),
+                mode,
+                mhz(c.rx_hz),
+                mhz(c.tx_hz),
+                tones,
+                ts,
+                contact_name(cp, c.tx_contact),
+            ]
+        })
+        .collect()
+}
+
+fn show_text(cp: &Codeplug, what: What, out: &mut dyn Write) {
+    match what {
+        What::Channels => table(
+            out,
+            &[
+                "Number", "Name", "Mode", "RX MHz", "TX MHz", "Tones/CC", "TS", "Contact",
+            ],
+            &channel_rows(cp),
+        ),
+        What::Zones => {
+            let rows: Vec<Vec<String>> = cp
+                .zones
+                .iter()
+                .map(|z| {
+                    vec![
+                        z.slot.to_string(),
+                        z.name.clone(),
+                        z.channels.len().to_string(),
+                        z.channels
+                            .iter()
+                            .map(|n| n.to_string())
+                            .collect::<Vec<_>>()
+                            .join(","),
+                    ]
+                })
+                .collect();
+            table(out, &["Slot", "Name", "Count", "Channels"], &rows);
+        }
+        What::Contacts => {
+            let rows: Vec<Vec<String>> = cp
+                .contacts
+                .iter()
+                .map(|c| {
+                    vec![
+                        c.number.to_string(),
+                        c.name.clone(),
+                        c.id.to_string(),
+                        match c.call {
+                            CallType::Group => "Group",
+                            CallType::Private => "Private",
+                            CallType::All => "All",
+                        }
+                        .to_string(),
+                        c.ts.filter(|&t| t != 0)
+                            .map(|t| t.to_string())
+                            .unwrap_or_default(),
+                    ]
+                })
+                .collect();
+            table(out, &["Number", "Name", "ID", "Call", "TS"], &rows);
+        }
+        What::RxLists => {
+            let rows: Vec<Vec<String>> = cp
+                .rx_lists
+                .iter()
+                .map(|l| {
+                    vec![
+                        l.number.to_string(),
+                        l.name.clone(),
+                        l.members
+                            .iter()
+                            .map(|&m| contact_name(cp, m))
+                            .collect::<Vec<_>>()
+                            .join("|"),
+                    ]
+                })
+                .collect();
+            table(out, &["Number", "Name", "Contacts"], &rows);
+        }
+        What::General => {
+            let g = &cp.general;
+            let _ = writeln!(out, "callsign: {}", g.callsign);
+            let _ = writeln!(
+                out,
+                "dmr id: {}",
+                g.dmr_id.map(|v| v.to_string()).unwrap_or_default()
+            );
+            let _ = writeln!(out, "group hang: {}", g.group_hang);
+            let _ = writeln!(out, "private hang: {}", g.private_hang);
+            let _ = writeln!(out, "boot line 1: {}", g.boot_line1);
+            let _ = writeln!(out, "boot line 2: {}", g.boot_line2);
+            let _ = writeln!(out, "channels: {}", cp.channels.len());
+            let _ = writeln!(out, "zones: {}", cp.zones.len());
+            let _ = writeln!(out, "contacts: {}", cp.contacts.len());
+            let _ = writeln!(out, "rx lists: {}", cp.rx_lists.len());
+        }
+    }
+}
+
+/// `codeplug show`. The settings area's condition goes to stdout in text mode and to stderr in
+/// JSON mode (so the JSON stays clean).
+pub fn run_show_with(
+    src: Source,
+    what: What,
+    json: bool,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    let cp = match load(src, err) {
+        Ok(cp) => cp,
+        Err(c) => return c,
+    };
+    let kv = format!("settings area: {}", kv_condition(cp.kv.state));
+    if json {
+        let _ = writeln!(
+            out,
+            "{}",
+            serde_json::to_string_pretty(&cp).expect("serialize codeplug")
+        );
+        let _ = writeln!(err, "{kv}");
+    } else {
+        let _ = writeln!(out, "{kv}");
+        show_text(&cp, what, out);
+    }
+    0
+}
+
+/// `codeplug export-csv`: creates `dir`, refuses if any of the four files exists there, then
+/// writes each with exclusive create.
+pub fn run_export_csv_with(
+    src: Source,
+    dir: &Path,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    for n in CSV_NAMES {
+        let p = dir.join(n);
+        if p.symlink_metadata().is_ok() {
+            let _ = writeln!(err, "refusing to overwrite {}", p.display());
+            return EXIT_FAIL;
+        }
+    }
+    let cp = match load(src, err) {
+        Ok(cp) => cp,
+        Err(c) => return c,
+    };
+    if let Err(e) = std::fs::create_dir_all(dir) {
+        let _ = writeln!(err, "cannot create {}: {e}", dir.display());
+        return EXIT_FAIL;
+    }
+    for f in export_all(&cp) {
+        let p = dir.join(f.name);
+        let r = create_new(&p).and_then(|mut h| h.write_all(&f.bytes).and_then(|()| h.sync_all()));
+        if let Err(e) = r {
+            let _ = writeln!(err, "cannot write {}: {e}", p.display());
+            return EXIT_FAIL;
+        }
+        let _ = writeln!(out, "wrote {}", p.display());
+    }
+    0
+}
+
+fn create_new(p: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(p)
+}
+
+fn real_source(s: SourceArgs) -> Source {
+    match (s.file, s.port) {
+        (Some(f), _) => Source::File(f),
+        (None, Some(port)) => Source::Port {
+            open: Box::new(|p| {
+                Ok(Box::new(dm32_proto::serial::open_readonly(p)?) as Box<dyn Transport>)
+            }),
+            port,
+            timing: CpsTiming::default(),
+        },
+        (None, None) => unreachable!("clap requires --port or --file"),
+    }
+}
+
+pub fn run(cmd: CodeplugCmd, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    match cmd {
+        CodeplugCmd::Read(a) => run_read_with(
+            |p| Ok(Box::new(dm32_proto::serial::open_readonly(p)?) as Box<dyn Transport>),
+            &a.port,
+            &a.out,
+            CpsTiming::default(),
+            &CommitOps::real(),
+            out,
+            err,
+        ),
+        CodeplugCmd::Show(a) => run_show_with(real_source(a.source), a.what, a.json, out, err),
+        CodeplugCmd::ExportCsv(a) => run_export_csv_with(real_source(a.source), &a.out, out, err),
+    }
+}

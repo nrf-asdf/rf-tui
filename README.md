@@ -14,6 +14,9 @@ Upstream revisions are pinned in `UPSTREAM.lock`.
     rf-tui identify --port PATH [--json]  # identify the firmware and report access
     rf-tui info --port PATH [--json]      # chip UID, storage layout, flash ID (open firmware)
     rf-tui dump --port PATH --out FILE [--range eeprom|openfw|all|ADDR:LEN]
+    rf-tui codeplug read --port PATH --out FILE
+    rf-tui codeplug show (--port PATH | --file FILE) [--what channels|zones|contacts|rx-lists|general] [--json]
+    rf-tui codeplug export-csv (--port PATH | --file FILE) --out DIR
 
 `--sim` only applies to the TUI; combining it with a subcommand is a usage error. In the
 TUI, `q` or Ctrl-C quits, `Esc` goes back, `r` refreshes the port list.
@@ -65,6 +68,30 @@ stderr. `--range` is `eeprom` (default, `0x700000:0x10000`), `openfw` (`0x700000
 - If `FILE` exists at commit time, it is left untouched, `.partial` is kept with the full
   dump, and the exit code is 3. If the move fails for any other reason you get
   `dump complete but could not commit atomically; rename FILE.partial to FILE yourself`, exit 3.
+
+### `codeplug`
+
+Read-only codeplug access (exit 0 ok, 3 any failure).
+
+- `codeplug read` reads the editor's regions (about 176 KB, roughly 17 s) at physical
+  `0x700000` plus offset, one request chain per region, and writes a 0x120000-byte image with
+  everything else `0xFF`. It uses the same writer as `dump`: never overwrites, writes
+  `FILE.partial` (0600) then commits without replacing. If the radio stops answering, `FILE`
+  is never created, the message names the failing address, and `FILE.partial` keeps the
+  full-size image read so far (unread areas `0xFF`). It prints the sha256 and runs no identify.
+- `codeplug show` lists `--what channels` (default), `zones`, `contacts`, `rx-lists` or
+  `general` from the radio (`--port`, read in memory, nothing saved) or a file (`--file`).
+  Channel columns: `Number Name Mode RX MHz TX MHz Tones/CC TS Contact`. The first line states
+  the settings area: `valid`, `empty`, `bad CRC (not decoded)` or `newer (not decoded)`.
+  `--json` prints the whole decoded model (the settings-area line then goes to stderr).
+- `codeplug export-csv --out DIR` writes `contacts.csv`, `rx-group-lists.csv`, `zones.csv` and
+  `channels.csv` (the web app's format). It creates `DIR`, and refuses before writing anything
+  if any of the four files already exists.
+
+`--file` is classified by length: 0x120000 bytes or more is a codeplug image as is; exactly
+16 MiB is a flash dump (the window at `0x700000`); exactly 64 KiB is an EEPROM dump, padded
+with `0xFF` and reported with a warning that banks 1-7, contacts and RX lists are missing;
+any other length is an error.
 
 ### Read-only vs read & write
 
