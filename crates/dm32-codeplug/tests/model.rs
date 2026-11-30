@@ -494,7 +494,7 @@ fn every_generated_case_is_exercised_here() {
     .unwrap();
     let src = [include_str!("model.rs"), include_str!("model_edit.rs")].concat();
     let cases = all["cases"].as_array().unwrap();
-    assert_eq!(cases.len(), 64);
+    assert_eq!(cases.len(), 68);
     for c in cases {
         let name = c["name"].as_str().unwrap();
         assert!(

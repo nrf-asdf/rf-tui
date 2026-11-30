@@ -21,7 +21,7 @@ which must be at the commit in `UPSTREAM.lock`.
 `channelmodes.js` by `codeplug.mjs`: `corpus.bin` (0x120000 bytes), `corpus.json` (`decode` normalised to the Rust
 serde shape, plus the image's sha256), `edits.json` (scripted edits with the byte patch the web app's `encode`
 gives) and `csv/` (`exportAll`, BOM and CRLF, for stage 3a's CSV tests). `crates/dm32-codeplug/tests/conformance.rs`
-holds the crate to all of it. `codeplug/model-cases.json` (from `model-cases.mjs`) holds 64 model scenarios: an input
+holds the crate to all of it. `codeplug/model-cases.json` (from `model-cases.mjs`) holds 68 model scenarios: an input
 image as a patch against `CodeplugImage.blank()`, a named edit and the bytes `encode` changed; `tests/model.rs` and
 `tests/model_edit.rs` replay them. The edits from `kind_set_plain` on go through the web app's own editing API only
 (`setKind`, `remove`, setting `.number`, `assignNumbers`): kinds set and cleared, records removed, records renumbered

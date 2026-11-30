@@ -1,10 +1,11 @@
-// The model conformance cases: 64 scenarios run through the web app's own model.js (called by regen.mjs, written to
+// The model conformance cases: 68 scenarios run through the web app's own model.js (called by regen.mjs, written to
 // codeplug/model-cases.json). Each case is an input image given as a patch against CodeplugImage.blank() (a list of
 // [offset, hex] runs), a named edit applied after decode(), and the bytes encode() then changed, again as runs against
 // the input. The Rust tests (crates/dm32-codeplug/tests/model.rs) rebuild the image, apply the same edit by name and
 // compare. Deterministic: no clock, no randomness. Every name and number is invented.
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { loadNormalize } from "./codeplug.mjs";
 
 const hex = (u) => [...u].map((x) => x.toString(16).padStart(2, "0")).join("");
 
@@ -74,6 +75,10 @@ const EDITS = {
   vfo_remove_contact: "remove contact 1 (VFO A's contact and channel 2's)",
   vfo_renumber_refs: "contact 1 number 9, rx list 1 number 5, contact 2 number 3 (the VFOs' references follow)",
   stale_tags: "channel 2 renamed NEWNAME: its tag (the check of OLDNAME, the image's name there) goes; channel 1's stale tag stays",
+  renumber_tagged_fb_zone: "channel 1 (NXDN tag, zone Z1, channel 2's fallback) number 20",
+  encode_syncs_standin: "channel 1 (T3) rx/tx set to 145.5 MHz, encode (syncModes puts the control channel back in the model), setKind 0, encode",
+  encode_numbers_model: "channel 130 number null, encode (numberAll gives it 8 in the model), the channel numbered 8 renamed EIGHT, encode",
+  encode_slots_model: "a DMR key (FAKE) with no slot added, encode (it takes slot 0; zone ZB takes slot 1), zone ZB renamed ZB2, encode",
   assign_blank_tagged: "channel 10 (NXDN tag, its base its own) number null, then assignNumbers (it takes 8)",
 };
 
@@ -89,6 +94,7 @@ export async function writeModelCases(load, outDir, commit) {
   const { t3System } = await load("codeplug/mode_t3.js");
   const { p25System } = await load("codeplug/mode_p25.js");
   const blank = () => CodeplugImage.blank();
+  const normalize = await loadNormalize(load);
   function runs(a, b) { // contiguous differing bytes of b vs a
     const out = [];
     const n = Math.max(a.length, b.length);
@@ -373,6 +379,41 @@ export async function writeModelCases(load, outDir, commit) {
     img.bytes.set(encodeArea([{ key: tagKey(1), value: mkTag(4, "OTHER", 1, [0x04, 0, 0]) }, { key: tagKey(2), value: mkTag(4, "OLDNAME", 1, [0x04, 0, 0]) }]), KV_ADDR);
     return img;
   })(), (m) => { chan(m, 2).name = "NEWNAME"; });
+  scenario("renumber_tagged_fb_zone", (() => {
+    const img = blank(), b = img.bytes;
+    setChan(img, 1, { name: "NXFB", rxHz: 439100000, txHz: 439100000, mode: "dmr", rxOnly: true });
+    setChan(img, 2, { name: "P25TFB", rxHz: 439200000, txHz: 439200000, mode: "dmr", rxOnly: true });
+    setChan(img, 3, { name: "PLAIN3" });
+    encodeZone({ name: "Z1", channels: [3, 1, 2] }, b.subarray(ZONE_DATA, ZONE_DATA + ZONE_RECORD));
+    b[ZONE_BITMAP] |= 1;
+    b.set(encodeArea([
+      { key: tagKey(1), value: mkTag(4, "NXFB", 1, [0x04, 0, 0]) },
+      { key: tagKey(2), value: mkTag(3, "P25TFB", 1, [0], 0xFF, { chan: 1, check: nameCheck("NXFB") }) },
+    ]), KV_ADDR);
+    return img;
+  })(), (m) => { chan(m, 1).number = 20; });
+  // the web app's encode changes the live model (numberAll, syncModes, zone slots, key slots): a session encodes, edits
+  // on and encodes again. Each records the model after the last encode too.
+  function sequence(name, img, steps) {
+    if (!(name in EDITS)) throw new Error("no description for " + name);
+    const inp = img.bytes.slice();
+    const m = decode(img);
+    let o = null;
+    for (const step of steps) { step(m); o = encode(m).bytes; }
+    out.push({ name, edit: EDITS[name], input: runs(B, inp), expect_patch: runs(inp, o), model_after: normalize(m, o) });
+  }
+  sequence("encode_syncs_standin", kinds(), [
+    (m) => { chan(m, 1).rxHz = 145500000; chan(m, 1).txHz = 145500000; },
+    (m) => { setKind(m, chan(m, 1), 0); },
+  ]);
+  sequence("encode_numbers_model", S, [
+    (m) => { chan(m, 130).number = null; },
+    (m) => { chan(m, 8).name = "EIGHT"; },
+  ]);
+  sequence("encode_slots_model", rich(), [
+    (m) => { m.keyring.push({ slot: null, alg: 0x25, id: 20, flags: 0, key: "3CC3".repeat(16) }); },
+    (m) => { m.zones[1].name = "ZB2"; },
+  ]);
   scenario("assign_blank_number", S, (m) => { chan(m, 130).number = null; assignNumbers(m.channels, LIMITS.channels); });
   scenario("assign_blank_tagged", S, (m) => { chan(m, 10).number = null; assignNumbers(m.channels, LIMITS.channels); });
 

@@ -16,6 +16,9 @@ use dm32_codeplug::systems::FallbackRef;
 use dm32_codeplug::tags::{Kind, parse_tag};
 use serde_json::Value;
 
+mod common;
+use common::canon;
+
 type Runs = Vec<(usize, String)>;
 
 const CASES: &str = include_str!("../../../conformance/codeplug/model-cases.json");
@@ -313,6 +316,10 @@ fn renumbers_match_js() {
     run("renumber_system", |cp| {
         cp.renumber(Table::Systems, 1, 7).unwrap()
     });
+    // one tagged channel that is a zone member and another tagged channel's fallback target
+    run("renumber_tagged_fb_zone", |cp| {
+        cp.renumber(Table::Channels, 1, 20).unwrap()
+    });
     // the editor's move swaps two numbers: through a free one here, as a number is never shared
     run("swap_channels", |cp| {
         cp.renumber(Table::Channels, 1, 500).unwrap();
@@ -411,6 +418,103 @@ fn a_dangling_reference_is_never_aliased_by_renumber() {
     );
 }
 
+// --- encode in place: the web app's encode changes its live model ---
+
+type Step = Box<dyn Fn(&mut Codeplug)>;
+
+/// decode, then for each step the edit and `encode_in_place`: the last image's patch and the model after it must be
+/// the web app's (`model_after`, the corpus normaliser's serde shape).
+fn run_in_place(name: &str, steps: Vec<Step>) {
+    let img = image_of(name);
+    let mut cp = decode(&img);
+    let mut out = None;
+    for step in &steps {
+        step(&mut cp);
+        out = Some(cp.encode_in_place().unwrap());
+    }
+    let c = case(name);
+    assert_eq!(
+        runs(&img, &out.unwrap()),
+        runs_of(&c["expect_patch"]),
+        "{name}: bytes"
+    );
+    assert_eq!(
+        canon(serde_json::to_value(&cp).unwrap()),
+        canon(c["model_after"].clone()),
+        "{name}: the model after encode"
+    );
+}
+
+#[test]
+fn encode_in_place_syncs_the_stand_in_into_the_model() {
+    run_in_place(
+        "encode_syncs_standin",
+        vec![
+            Box::new(|cp| {
+                let c = cp
+                    .channels
+                    .iter_mut()
+                    .find(|e| e.channel.number == 1)
+                    .unwrap();
+                c.channel.rx_hz = 145_500_000;
+                c.channel.tx_hz = 145_500_000;
+            }),
+            Box::new(|cp| cp.set_kind(1, None).unwrap()),
+        ],
+    );
+    // the pure encode leaves the model as it was: the same two steps then write the perturbed frequency
+    let img = image_of("encode_syncs_standin");
+    let mut cp = decode(&img);
+    let c = cp
+        .channels
+        .iter_mut()
+        .find(|e| e.channel.number == 1)
+        .unwrap();
+    c.channel.rx_hz = 145_500_000;
+    encode(&cp).unwrap();
+    assert_eq!(ch(&cp, 1).channel.rx_hz, 145_500_000);
+    cp.sync_modes();
+    assert_eq!(ch(&cp, 1).channel.rx_hz, 451_000_000);
+}
+
+#[test]
+fn encode_in_place_numbers_the_model() {
+    run_in_place(
+        "encode_numbers_model",
+        vec![
+            Box::new(|cp| cp.unnumber(Table::Channels, 130).unwrap()),
+            Box::new(|cp| {
+                let c = cp
+                    .channels
+                    .iter_mut()
+                    .find(|e| e.channel.number == 8)
+                    .unwrap();
+                c.channel.name = "EIGHT".into();
+            }),
+        ],
+    );
+}
+
+#[test]
+fn encode_in_place_writes_the_zone_and_key_slots_back() {
+    // rich: zone ZB is stored at slot 3 and packed to 1; the new key (FAKE) takes slot 0
+    run_in_place(
+        "encode_slots_model",
+        vec![
+            Box::new(|cp| {
+                let alg = dm32_codeplug::keyring::KeyAlg::from_token("dmr").unwrap();
+                cp.keyring.keys.push(dm32_codeplug::keyring::Key::new(
+                    alg,
+                    20,
+                    0,
+                    &"3CC3".repeat(16),
+                ));
+            }),
+            Box::new(|cp| cp.zones[1].name = "ZB2".into()),
+        ],
+    );
+}
+
 // --- assign_numbers ---
 
 #[test]
@@ -493,9 +597,25 @@ fn resolve(cp: &Codeplug) -> BTreeMap<String, To> {
         Some(FallbackRef::Channel(n)) => chan(n),
         Some(FallbackRef::Number(n)) => To::Dangling(n),
     };
+    let aprs = |n: u8| match n {
+        0 => To::None,
+        n => cp
+            .aprs_names
+            .iter()
+            .find(|(a, _)| *a == n)
+            .map_or(To::Dangling(n as u16), |(_, s)| To::Rec(s.clone())),
+    };
     let mut out = BTreeMap::new();
+    for (i, v) in cp.vfo().iter().enumerate() {
+        if let Some(c) = v {
+            out.insert(format!("vfo{i}.contact"), contact(c.tx_contact));
+            out.insert(format!("vfo{i}.rx_list"), list(c.rx_list));
+            out.insert(format!("vfo{i}.aprs"), aprs(c.aprs));
+        }
+    }
     for e in &cp.channels {
         let c = &e.channel;
+        out.insert(format!("{}.aprs", c.name), aprs(c.aprs));
         out.insert(format!("{}.contact", c.name), contact(c.tx_contact));
         out.insert(format!("{}.rx_list", c.name), list(c.rx_list));
         out.insert(format!("{}.system", c.name), system(e.system()));

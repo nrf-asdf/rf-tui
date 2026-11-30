@@ -620,25 +620,57 @@ fn channel_names(b: &[u8]) -> HashMap<u16, String> {
         .collect()
 }
 
-/// model.js `encode`. `AreaFull` when the settings area's entries no longer fit (JS throws);
-/// `Fields` when a system or entry holds fields of another type or class.
+/// model.js `encode`'s image, **without** its changes to the model. `AreaFull` when the settings
+/// area's entries no longer fit (JS throws); `Fields` / `Params` when a system, entry or channel
+/// holds fields of another type, class or kind.
 ///
-/// Pure: a key of the keyring with no slot is written at the first free one, but its slot in `cp` stays `None`
-/// (JS's `encode` writes it back; [`Codeplug::assign_key_slots`] does that here).
+/// Pure: the image is the one JS writes, but `cp` is left as it was, where JS's `encode` also
+/// numbers the model, brings each channel of a kind to its stand-in record, and writes the zones'
+/// and new keys' slots back. Use it for read-only paths (show, export, a check). **A save path, or
+/// any session that edits on after encoding (`import-csv`, the stage 4 TUI), must use
+/// [`Codeplug::encode_in_place`]**, or a later edit sees a model the web app would not have.
 pub fn encode(cp: &Codeplug) -> Result<Image, EncodeError> {
     encode_with_slots(cp).map(|(img, _)| img)
 }
 
 impl Codeplug {
-    /// What JS's `encode` does to the model besides returning an image: each key of the keyring with no slot takes
-    /// the slot `encode` writes it at (the first free one). A key `encode` skips (invalid hex, no free slot) keeps
-    /// none. It runs the encoder, so it fails as `encode` does.
+    /// What JS's `encode` does to the keyring besides returning an image: each key with no slot takes the slot
+    /// `encode` writes it at (the first free one). A key `encode` skips (invalid hex, no free slot) keeps none. It
+    /// runs the encoder, so it fails as `encode` does. [`Codeplug::encode_in_place`] does this and the rest.
     pub fn assign_key_slots(&mut self) -> Result<(), EncodeError> {
         let (_, slots) = encode_with_slots(self)?;
         for (k, s) in self.keyring.keys.iter_mut().zip(slots) {
             k.slot = s;
         }
         Ok(())
+    }
+
+    /// channelmodes.js `syncModes`: every channel of a kind brought to its record (the stand-in:
+    /// DMR, receive only, and for a kind without frequencies of its own its system's first control
+    /// channel), unless its base stands on its own.
+    pub fn sync_modes(&mut self) {
+        for i in 0..self.channels.len() {
+            self.sync_stand_in(i);
+        }
+    }
+
+    /// model.js `encode` as the web app runs it on its live model, in its order: `numberAll`
+    /// ([`Codeplug::assign_numbers`], references following), `syncModes`
+    /// ([`Codeplug::sync_modes`]), each zone written takes its slot (`z.slot`), and each key of
+    /// the keyring with no slot takes the one it is written at. Then the image, as [`encode`].
+    /// The save path's encoder: a session that encodes, edits on and encodes again sees what the
+    /// web app's would.
+    pub fn encode_in_place(&mut self) -> Result<Image, EncodeError> {
+        self.assign_numbers();
+        self.sync_modes();
+        for (slot, z) in self.zones.iter_mut().take(MAX_ZONES).enumerate() {
+            z.slot = slot as u8;
+        }
+        let (img, slots) = encode_numbered(self)?;
+        for (k, s) in self.keyring.keys.iter_mut().zip(slots) {
+            k.slot = s;
+        }
+        Ok(img)
     }
 }
 
