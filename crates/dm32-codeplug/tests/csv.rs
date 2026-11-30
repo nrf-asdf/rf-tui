@@ -139,8 +139,8 @@ fn csv_duplicate_name_uses_hash_n() {
     );
     let text = String::from_utf8(get(&cp, "channels.csv")).unwrap();
     let row = text.lines().find(|l| l.starts_with("7,DMR TS1,")).unwrap();
-    // channel 7's TX contact is contact 1 (unchanged); channel 8's is contact 3, now named "A|B"
-    assert_eq!(row.split(',').nth(26), Some("TG91 World"));
+    // channel 7's TX contact is contact 1, whose name is now shared with contact 2
+    assert_eq!(row.split(',').nth(26), Some("#1"));
     let row = text.lines().find(|l| l.starts_with("8,DMR TS2,")).unwrap();
     assert_eq!(row.split(',').nth(26), Some("#3"), "name with | uses #n");
     // a leading space is quoted too
