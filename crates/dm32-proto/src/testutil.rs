@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub struct ScriptedTransport {
-    script: Vec<(Vec<u8>, Vec<u8>)>,
+    script: Vec<(Vec<u8>, Option<usize>, Vec<u8>)>,
     inbox: VecDeque<u8>,
     written: Vec<Vec<u8>>,
     write_times: Vec<Instant>,
@@ -20,7 +20,13 @@ impl ScriptedTransport {
     }
     /// When exactly `request` is written, queue `reply`.
     pub fn on(&mut self, request: &[u8], reply: &[u8]) -> &mut Self {
-        self.script.push((request.to_vec(), reply.to_vec()));
+        self.script.push((request.to_vec(), None, reply.to_vec()));
+        self
+    }
+    /// When `request` is written for the `n`th time (1-based), queue `reply`.
+    pub fn on_nth(&mut self, request: &[u8], n: usize, reply: &[u8]) -> &mut Self {
+        self.script
+            .push((request.to_vec(), Some(n), reply.to_vec()));
         self
     }
     /// Answer nothing (clears any scripted replies).
@@ -49,7 +55,16 @@ impl Transport for ScriptedTransport {
     fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
         self.written.push(bytes.to_vec());
         self.write_times.push(Instant::now());
-        if let Some((_, reply)) = self.script.iter().find(|(req, _)| req == bytes) {
+        let count = self
+            .written
+            .iter()
+            .filter(|w| w.as_slice() == bytes)
+            .count();
+        if let Some((_, _, reply)) = self
+            .script
+            .iter()
+            .find(|(req, nth, _)| req == bytes && nth.is_none_or(|n| n == count))
+        {
             self.inbox.extend(reply);
         }
         Ok(())
