@@ -426,6 +426,7 @@ fn records_without_a_number_take_the_lowest_free_one() {
             number: 0,
             name: "NEWL".into(),
             members: vec![1],
+            dangling: Vec::new(),
         });
     });
 }

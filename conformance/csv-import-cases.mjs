@@ -68,10 +68,22 @@ export async function writeCsvCases(load, outDir, commit) {
   writeFileSync(join(outDir, "csv-values.json"), JSON.stringify(values, null, 1) + "\n");
 
   // ---- bases ----
+  const corpusImage = () => new CodeplugImage(readFileSync(join(outDir, "corpus.bin")));
+  // the corpus with a zone member (#500) and an RX-list member (#900) that name no record, written by the web app's
+  // own encode: decode keeps each as a number
+  const danglingImage = () => {
+    const m = decode(corpusImage());
+    m.zones[0].channels.push(500);
+    m.rxLists[0].contacts.push(900);
+    return encode(m);
+  };
   const imageOf = (base) => {
     if (base === "blank") return CodeplugImage.blank();
+    if (base === "dangling") return danglingImage();
     return new CodeplugImage(readFileSync(join(outDir, `${base}.bin`)));
   };
+  // what a case records as its base: a file the Rust test has, or a patch over the corpus
+  const baseSpec = (base) => (base === "dangling" ? { from: "corpus", patch: runs(corpusImage().bytes, danglingImage().bytes) } : base);
   const exported = (base) => Object.fromEntries(exportAll(decode(imageOf(base))).map((f) => [f.name, f.data]));
   const CORPUS = exported("corpus"), MODES = exported("modes-corpus");
   const BOM = "﻿";
@@ -232,6 +244,29 @@ export async function writeCsvCases(load, outDir, commit) {
   C("zones_after_channels", "channels renamed to share a name in the same importAll: a zone naming it is ambiguous", "corpus",
     [["zones.csv", "Name,Channels\nLocal FM,Twin|#2\n"], ["channels.csv", edit(CH, (l) => (l.startsWith("1,Simplex 1,") ? l.replace("Simplex 1", "Twin") : l.startsWith("3,DCS Normal,") ? l.replace("DCS Normal", "Twin") : l))]], { all: true });
 
+  // ---- members that name no record (carry-over (a)): JS keeps them as numbers ----
+  {
+    const D = exported("dangling");
+    const strip = (t) => t.replace(/^\ufeff/, "");
+    const rowOf = (text, n) => strip(text).split("\r\n").find((l) => l.startsWith(n + ","));
+    const ch500 = strip(D["channels.csv"]) + rowOf(D["channels.csv"], 1).replace(/^1,Simplex 1,/, "500,New500,") + "\r\n";
+    const ct900 = strip(D["contacts.csv"]) + "900,New900,12345,Group,\r\n";
+    C("dangling_member_takes_new_channel", "a zone member #500 that names no channel; a channel 500 is added: the member stays a number (written 500, exported #500)", "dangling",
+      [["channels.csv", ch500]], { table: "channels", full: true });
+    C("dangling_add_then_drop_one_import", "in one importAll, a channels file adds 500 and a second drops it: the zone keeps #500", "dangling",
+      [["a.csv", ch500], ["b.csv", D["channels.csv"]]], { all: true, full: true });
+    C("dangling_add_then_drop", "channel 500 added, then dropped by a second import: the zone keeps #500", "dangling",
+      [["channels.csv", ch500]], { table: "channels", full: true, then: [{ files: [["channels.csv", D["channels.csv"]]], table: "channels" }] });
+    C("dangling_add_then_renumber", "channel 500 added, then renumbered to 501: the zone member stays 500", "dangling",
+      [["channels.csv", ch500]], { table: "channels", full: true, then: [{ files: [["channels.csv", ch500.replace("500,New500,", "501,New500,")]], table: "channels" }] });
+    C("dangling_contact_add_then_remove", "contact 900 added, then dropped: the RX list keeps #900", "dangling",
+      [["contacts.csv", ct900]], { table: "contacts", full: true, then: [{ files: [["contacts.csv", D["contacts.csv"]]], table: "contacts" }] });
+    C("dangling_web_export_round_trip", "the image's own six-file export imported back: no change", "dangling",
+      Object.entries(D), { all: true, full: true });
+    C("dangling_web_export_plus_row", "the image's own export with channel 500 added", "dangling",
+      Object.entries({ ...D, "channels.csv": ch500 }), { all: true, full: true });
+  }
+
   // ---- the web app's own tests ----
   C("webtest_ysf_deviation_wide", "tests/ysf-deviation: DN, Wide, DG-ID 0/7 into a blank codeplug", "blank",
     [["channels.csv", "Name,Mode,RX Frequency,TX Frequency,YSF DT,Deviation,RX DG-ID,TX DG-ID\nFusion,YSF,435.000,435.000,DN,Wide,0,7\n"]], { table: "channels", full: true });
@@ -261,10 +296,17 @@ export async function writeCsvCases(load, outDir, commit) {
   const out = [];
   for (const c of cases) {
     const m = decode(imageOf(c.base));
-    const rec = { name: c.name, desc: c.desc, base: c.base, files: c.files.map(([name, text]) => ({ name, text })), all: !!c.all, table: c.table ?? null };
+    const rec = { name: c.name, desc: c.desc, base: baseSpec(c.base), files: c.files.map(([name, text]) => ({ name, text })), all: !!c.all, table: c.table ?? null };
     try {
       if (c.all) rec.result = importAll(m, c.files.map(([name, text]) => ({ name, text })));
       else rec.result = importTable(m, c.files[0][1], c.table ?? undefined);
+      // later imports into the same live model, as the editor does (no encode between)
+      if (c.then) {
+        rec.then = c.then.map((t) => ({
+          files: t.files.map(([name, text]) => ({ name, text })), all: !!t.all, table: t.table ?? null,
+          result: t.all ? importAll(m, t.files.map(([name, text]) => ({ name, text }))) : importTable(m, t.files[0][1], t.table ?? undefined),
+        }));
+      }
     } catch (e) {
       if (e.code !== "not_a_table") throw e;
       rec.error = e.code;

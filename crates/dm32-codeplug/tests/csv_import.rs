@@ -41,12 +41,26 @@ fn h(s: &str) -> Vec<u8> {
         .collect()
 }
 
-fn base_image(base: &str) -> Image {
-    match base {
-        "blank" => Image::blank(),
-        "corpus" => Image::from_bytes(CORPUS),
-        "modes-corpus" => Image::from_bytes(MODES_CORPUS),
-        b => panic!("unknown base {b}"),
+/// A case's base: a file, or a patch over one (`{from, patch}`).
+fn base_image(base: &Value) -> Image {
+    match base.as_str() {
+        Some("blank") => Image::blank(),
+        Some("corpus") => Image::from_bytes(CORPUS),
+        Some("modes-corpus") => Image::from_bytes(MODES_CORPUS),
+        Some(b) => panic!("unknown base {b}"),
+        None => {
+            let mut img = base_image(&base["from"]);
+            apply(&mut img, &base["patch"]);
+            img
+        }
+    }
+}
+
+/// A patch (`[[offset, hex], ...]`) written over an image.
+fn apply(img: &mut Image, patch: &Value) {
+    for r in patch.as_array().expect("a patch") {
+        let (off, v) = (r[0].as_u64().unwrap() as usize, h(r[1].as_str().unwrap()));
+        img.bytes_mut()[off..off + v.len()].copy_from_slice(&v);
     }
 }
 
@@ -91,7 +105,7 @@ fn run_import(cp: &mut Codeplug, c: &Value) -> Result<Value, String> {
 /// The differences between the case and the crate, by what differs: result, validate, bytes, export.
 fn check(c: &Value) -> Vec<String> {
     let name = c["name"].as_str().unwrap();
-    let base = base_image(c["base"].as_str().unwrap());
+    let base = base_image(&c["base"]);
     let mut cp = decode(&base);
     let mut out = vec![];
     let r = run_import(&mut cp, c);
@@ -110,6 +124,17 @@ fn check(c: &Value) -> Vec<String> {
             "{name}: result\n  ours   {}\n  theirs {}",
             got, c["result"]
         ));
+    }
+    // later imports into the same model
+    for (k, step) in c["then"].as_array().into_iter().flatten().enumerate() {
+        match run_import(&mut cp, step) {
+            Ok(v) if canon(v.clone()) == canon(step["result"].clone()) => {}
+            r => out.push(format!(
+                "{name}: step {}: ours {r:?}, theirs {}",
+                k + 2,
+                step["result"]
+            )),
+        }
     }
     // the export of the model as the import left it
     for f in export_all(&cp) {
@@ -304,14 +329,22 @@ fn export_then_import_changes_nothing() {
             canon(c["result"].clone()),
             "{name}"
         );
-        let n = out.bytes().iter().zip(img).filter(|(a, b)| a != b).count();
-        let want = c["expect_patch"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|r| r[1].as_str().unwrap().len() / 2)
-            .sum::<usize>();
-        assert_eq!(n, want, "{name}: bytes changed");
+        let mut want = Image::from_bytes(img);
+        apply(&mut want, &c["expect_patch"]);
+        if out.bytes() != want.bytes() {
+            let bad: Vec<usize> = out
+                .bytes()
+                .iter()
+                .zip(want.bytes())
+                .enumerate()
+                .filter(|(_, (a, b))| a != b)
+                .map(|(i, _)| i)
+                .collect();
+            panic!(
+                "{name}: the image differs at offsets {:x?}",
+                &bad[..bad.len().min(12)]
+            );
+        }
     }
 }
 
@@ -423,4 +456,44 @@ fn a_dangling_reference_stays_a_number_when_a_record_takes_it() {
     // a removal of the configuration at 5 clears channel 27's reference only
     cp.remove_aprs(5).unwrap();
     assert_eq!((ch(&cp, 27), ch(&cp, 28)), (0, 2));
+}
+
+/// The same for a channel's system link (channelmodes.js `decodeModes` :143 keeps a system no record answers as a
+/// number; `standIn` :172 takes a control channel from an object only; `removeModes` :430 matches by identity;
+/// validate :479 reports a number as `mode_system_missing`). CSV import cannot reach it (no systems table); a system
+/// numbered by `assign_numbers` can.
+#[test]
+fn a_dangling_system_link_stays_a_number_when_a_system_takes_it() {
+    use dm32_codeplug::model::Table;
+    use dm32_codeplug::systems::System;
+    let mut cp = decode(&Image::from_bytes(MODES_CORPUS));
+    let n = cp
+        .channels
+        .iter()
+        .find(|e| e.channel.name == "T3 Chan")
+        .unwrap()
+        .channel
+        .number;
+    assert!(!cp.systems.iter().any(|s| s.number == 4));
+    cp.set_system(n, Some(4)).unwrap();
+    let missing = |cp: &Codeplug| {
+        validate(cp, &ValidateOpts::dm32_default())
+            .iter()
+            .any(|p| p.code == "mode_system_missing" && p.item == Some(n))
+    };
+    assert!(cp.channel(n).unwrap().system_dangling() && missing(&cp));
+    // a new T3 system, numbered by assign_numbers, takes 4: the link stays a number
+    let mut s = System::new(1, "LATE").expect("T3 is a known type");
+    s.number = 0;
+    cp.systems.push(s);
+    cp.assign_numbers();
+    assert!(cp.systems.iter().any(|s| s.number == 4 && s.name == "LATE"));
+    assert!(missing(&cp));
+    cp.renumber(Table::Systems, 4, 6).unwrap();
+    assert_eq!(cp.channel(n).unwrap().system(), Some(4));
+    cp.remove_system(6).unwrap();
+    assert!(
+        cp.channel(n).unwrap().kind().is_some(),
+        "a number is never removed"
+    );
 }

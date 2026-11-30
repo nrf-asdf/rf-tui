@@ -22,7 +22,8 @@
 //! reference to a number no record holds (a number as read) stays that number, as in JS. A channel's contact, RX
 //! list and APRS references remember being such a number (`Channel::dangling`), so a record that later takes the
 //! number does not take them: they are not remapped, cleared or resolved to it, as JS's numbers are not. Zone and
-//! list members and a tag's system do not carry that mark (see the Task 8 report).
+//! RX-list members carry the same mark per member (`Zone::dangling`, `RxList::dangling`), and a tag's system link
+//! its own (`ChannelEntry::system_dangling`).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -42,7 +43,7 @@ use crate::records::{
     ZONE_DATA, ZONE_LAYOUT, ZONE_RECORD, Zone, channel_offset, decode_aprs, decode_channel,
     decode_contact, decode_dtmf, decode_rx_list, decode_vfo, decode_zone, encode_aprs,
     encode_channel, encode_contact, encode_dtmf, encode_rx_list, encode_vfo, encode_zone,
-    same_aprs, zone_is_80,
+    member_dangling, same_aprs, zone_is_80,
 };
 use crate::systems::{
     self, Entries, FallbackRef, KindSettings, System, check_of, control_channel, fallback_out,
@@ -95,6 +96,8 @@ struct TagState {
     id: u8,
     /// JS `c.system`: a system by its number (1..=255), or a number no system holds (as read); `None` is JS null.
     system: Option<u8>,
+    /// JS `typeof c.system === "number"`: `system` is a number as read, not a system (it never follows one).
+    system_dangling: bool,
     /// JS `tagTx`.
     tx: bool,
     /// JS `baseOwn`: the record stands on its own (no stand-in).
@@ -159,6 +162,12 @@ impl ChannelEntry {
         self.tag.as_ref().and_then(|t| t.system)
     }
 
+    /// JS `typeof c.system === "number"`: the system link is a number as read, which no system answered when it was
+    /// read (or set), and which never follows a system that later takes the number.
+    pub fn system_dangling(&self) -> bool {
+        self.tag.as_ref().is_some_and(|t| t.system_dangling)
+    }
+
     /// JS `c.fallback`.
     pub fn fallback(&self) -> Option<FallbackRef> {
         self.tag.as_ref().and_then(|t| t.fallback)
@@ -201,6 +210,7 @@ impl ChannelEntry {
         let t = TagState {
             id,
             system,
+            system_dangling: false,
             tx: codec.default_tx() && tx,
             base_own: false,
             no_fallback: false,
@@ -417,6 +427,7 @@ pub fn decode(img: &Image) -> Codeplug {
             entry.tag = Some(TagState {
                 id,
                 system: tag.system.map(|s| s + 1),
+                system_dangling: false,
                 tx: tag.flags & TAG_TX != 0,
                 base_own: tag.flags & TAG_BASE_OWN != 0,
                 no_fallback: nf != 0 && tag.flags & nf != 0,
@@ -479,6 +490,27 @@ pub fn decode(img: &Image) -> Codeplug {
         &area,
         &channels.iter().map(|e| &e.channel).collect::<Vec<_>>(),
     );
+    // channelmodes.js `decodeModes`: a system no record answers stays a number
+    for t in channels.iter_mut().filter_map(|e| e.tag.as_mut()) {
+        t.system_dangling = t
+            .system
+            .is_some_and(|n| !modes.systems.iter().any(|s| s.number == n));
+    }
+    // model.js `decode`: a zone or list member no record answers stays a number
+    for z in &mut zones {
+        z.dangling = z
+            .channels
+            .iter()
+            .map(|&n| !channels.iter().any(|e| e.channel.number == n))
+            .collect();
+    }
+    for l in &mut rx_lists {
+        l.dangling = l
+            .members
+            .iter()
+            .map(|&n| !contacts.iter().any(|c| c.number == n))
+            .collect();
+    }
 
     Codeplug {
         general: decode_general(b),
@@ -755,7 +787,9 @@ fn stand_in(c: &mut Channel, t: &TagState, systems: &[System]) {
     }
     c.dmr = true;
     c.flags.rx_only = true;
+    // JS `typeof c.system === "object"`: a number as read has no control channel
     if kind_codec(t.id).is_some_and(|k| !k.own_freqs())
+        && !t.system_dangling
         && let Some((rx, tx)) = t.system.and_then(|s| control_channel(systems, s))
     {
         c.rx_hz = rx;
@@ -862,6 +896,7 @@ fn encode_numbered(cp: &Codeplug) -> Result<(Image, Vec<Option<u16>>), EncodeErr
                 slot: Some(slot as u8),
                 name: z.name.clone(),
                 channels,
+                dangling: Vec::new(),
             };
             b[off..off + ZONE_RECORD].copy_from_slice(&encode_zone(&want, &stored));
         }
@@ -930,6 +965,7 @@ fn encode_numbered(cp: &Codeplug) -> Result<(Image, Vec<Option<u16>>), EncodeErr
                 number: n,
                 name: l.name.clone(),
                 members,
+                dangling: Vec::new(),
             };
             b[off..off + LIST_SIZE].copy_from_slice(&encode_rx_list(&want, &stored));
             b[LIST_COUNTS + n as usize - 1] = want.members.len() as u8 + 1;
@@ -1217,6 +1253,22 @@ impl std::fmt::Display for EditError {
 
 impl std::error::Error for EditError {}
 
+/// `retain` over a member list and its parallel dangling marks: a member that is a number as read is always kept
+/// (model.js `remove` filters by identity, which a number never matches).
+fn retain_members(members: &mut Vec<u16>, marks: &mut Vec<bool>, keep: impl Fn(u16) -> bool) {
+    let mut m = Vec::with_capacity(members.len());
+    let mut d = Vec::with_capacity(members.len());
+    for (i, &n) in members.iter().enumerate() {
+        let loose = member_dangling(marks, i);
+        if loose || keep(n) {
+            m.push(n);
+            d.push(loose);
+        }
+    }
+    *members = m;
+    *marks = d;
+}
+
 /// The tables model.js `numberAll` numbers, in its order.
 const NUMBERED: [Table; 6] = [
     Table::Channels,
@@ -1336,7 +1388,10 @@ impl Codeplug {
     /// Link channel `n` (of a kind) to system number `system` (JS `c.system`; a number no system
     /// holds is kept as one). The record follows the system's control channel, as `syncModes` would.
     pub fn set_system(&mut self, n: u16, system: Option<u8>) -> Result<(), EditError> {
-        self.tag_mut(n)?.system = system;
+        let held = system.is_some_and(|s| self.systems.iter().any(|x| x.number == s));
+        let t = self.tag_mut(n)?;
+        t.system = system;
+        t.system_dangling = system.is_some() && !held;
         let i = self.chan_index(n)?;
         self.sync_stand_in(i);
         Ok(())
@@ -1359,7 +1414,7 @@ impl Codeplug {
         match t {
             Table::Channels => {
                 for z in &mut self.zones {
-                    z.channels.retain(|&c| !hit(c));
+                    retain_members(&mut z.channels, &mut z.dangling, |c| !hit(c));
                 }
                 let fb = |f: &mut Option<FallbackRef>| {
                     if let Some(FallbackRef::Channel(c)) = *f
@@ -1384,7 +1439,7 @@ impl Codeplug {
                     }
                 }
                 for l in &mut self.rx_lists {
-                    l.members.retain(|&c| !hit(c));
+                    retain_members(&mut l.members, &mut l.dangling, |c| !hit(c));
                 }
             }
             Table::RxLists => {
@@ -1404,7 +1459,7 @@ impl Codeplug {
             Table::Dtmf => {}
             Table::Systems => {
                 for e in &mut self.channels {
-                    if e.system().is_some_and(|s| hit(s as u16)) {
+                    if !e.system_dangling() && e.system().is_some_and(|s| hit(s as u16)) {
                         e.clear_kind(true);
                         e.channel.flags.rx_only = true;
                     }
@@ -1501,7 +1556,7 @@ impl Codeplug {
             })?;
         self.systems.remove(i);
         for e in &mut self.channels {
-            if e.system() == Some(n) {
+            if e.system() == Some(n) && !e.system_dangling() {
                 e.clear_kind(true);
                 e.channel.flags.rx_only = true;
             }
@@ -1626,6 +1681,35 @@ impl Codeplug {
                 out.insert(n);
             }
         }
+        // a zone or list member, or a channel's system, that is a number as read
+        let marked = |v: &[u16], m: &[bool]| -> Vec<u16> {
+            v.iter()
+                .enumerate()
+                .filter(|(i, _)| member_dangling(m, *i))
+                .map(|(_, &n)| n)
+                .collect()
+        };
+        match t {
+            Table::Channels => {
+                for z in &self.zones {
+                    out.extend(marked(&z.channels, &z.dangling));
+                }
+            }
+            Table::Contacts => {
+                for l in &self.rx_lists {
+                    out.extend(marked(&l.members, &l.dangling));
+                }
+            }
+            Table::Systems => {
+                for e in &self.channels {
+                    if let Some(s) = e.system().filter(|_| e.system_dangling()) {
+                        out.insert(s as u16);
+                    }
+                }
+            }
+            _ => {}
+        }
+        out.remove(&0);
         out
     }
 
@@ -1640,8 +1724,10 @@ impl Codeplug {
         match t {
             Table::Channels => {
                 for z in &mut self.zones {
-                    for c in &mut z.channels {
-                        if let Some(n) = to(*c) {
+                    for (i, c) in z.channels.iter_mut().enumerate() {
+                        if !member_dangling(&z.dangling, i)
+                            && let Some(n) = to(*c)
+                        {
                             *c = n;
                         }
                     }
@@ -1671,8 +1757,10 @@ impl Codeplug {
                     }
                 }
                 for l in &mut self.rx_lists {
-                    for c in &mut l.members {
-                        if let Some(n) = to(*c) {
+                    for (i, c) in l.members.iter_mut().enumerate() {
+                        if !member_dangling(&l.dangling, i)
+                            && let Some(n) = to(*c)
+                        {
                             *c = n;
                         }
                     }
@@ -1700,6 +1788,7 @@ impl Codeplug {
             Table::Systems => {
                 for e in &mut self.channels {
                     if let Some(t) = e.tag.as_mut()
+                        && !t.system_dangling
                         && let Some(s) = t.system
                         && let Some(n) = to(s as u16)
                     {

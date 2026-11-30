@@ -951,7 +951,11 @@ fn validate_modes(cp: &Codeplug, opts: &ValidateOpts, x: &Extras, newer: bool, s
         if let Some(want) = codec.system_type() {
             match e.system() {
                 None => ch(s, Level::Error, "system", "mode_no_system", json!({})),
-                Some(n) => match systems.iter().find(|sy| sy.number == n) {
+                Some(n) => match systems
+                    .iter()
+                    .find(|sy| sy.number == n)
+                    .filter(|_| !e.system_dangling())
+                {
                     None => ch(
                         s,
                         Level::Warning,

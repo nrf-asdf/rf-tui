@@ -226,6 +226,7 @@ fn build(case: &Value) -> (Codeplug, Extras) {
                     .iter()
                     .map(|n| n.as_u64().unwrap() as u16)
                     .collect(),
+                dangling: Vec::new(),
             }),
             "zone" => cp.zones.push(Zone {
                 slot: a[0]["slot"].as_u64().map(|s| s as u8),
@@ -236,6 +237,7 @@ fn build(case: &Value) -> (Codeplug, Extras) {
                     .iter()
                     .map(|n| n.as_u64().unwrap() as u16)
                     .collect(),
+                dangling: Vec::new(),
             }),
             "dtmf" => cp.dtmf_contacts.push(DtmfContact {
                 number: a[0]["number"].as_u64().unwrap() as u8,
@@ -262,11 +264,13 @@ fn build(case: &Value) -> (Codeplug, Extras) {
                             number: i as u8,
                             name: format!("P{i}"),
                             members: vec![],
+                            dangling: Vec::new(),
                         }),
                         "zones" => cp.zones.push(Zone {
                             slot: Some((i - 1) as u8),
                             name: format!("P{i}"),
                             channels: vec![1],
+                            dangling: Vec::new(),
                         }),
                         "dtmfContacts" => cp.dtmf_contacts.push(DtmfContact {
                             number: i as u8,

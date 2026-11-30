@@ -45,12 +45,15 @@ every kind's parameter columns, zones), and `corpus.json` the DTMF contacts and 
 carries. `codeplug/csv-values.json` (from `csv-import-cases.mjs`) holds JS `Number()` on the strings a CSV cell may
 hold, and csv.js `parse()` and `detect()` on texts that exercise the reader and the header map; `tests/csv.rs` and
 `tests/csv_import.rs` hold `csv::js_number`, `csv::parse` and `csv::detect` to it. `codeplug/csv-import-cases.json`
-(same generator) holds 59 import cases: a base (blank, corpus or modes corpus), the files given to the web app's
+(same generator) holds 66 import cases: a base (blank, corpus or modes corpus), the files given to the web app's
 `importTable` (one file, its table named or detected) or `importAll`, and what it did: the result (counts, problems
 with row, column, code, params and `skipped`, unknown headers) or `not_a_table`, the sha256 of each file `exportAll` writes for the model as the import left it, its `validate()` of the
 model after the import, the bytes its `encode` then wrote (a patch over the base), and the sha256 of each file `exportAll`
 writes for the image read back (with the text for most cases). They cover every table; good, unknown and ambiguous
-references, `#n`, blank and duplicate Numbers, a removed record whose number a kept one takes, unknown headers,
+references, `#n`, blank and duplicate Numbers, a removed record whose number a kept one takes,
+zone and RX-list members that name no record (a base built here through the web app's own `encode`: the corpus
+with zone member #500 and list member #900) through add, drop, renumber and a full export round trip, later imports
+into the same model (`then`), unknown headers,
 `;` and tab delimiters, BOM and none, quoting, every kind's columns, low-band FM, the web app's own tests
 (tests/ysf-deviation, tests/low-band-fm, tests/fm-squelch, generator/nxdn-scrambler case 2) and each corpus's own
 export imported back. `tests/csv_import.rs` replays them on the crate's model.

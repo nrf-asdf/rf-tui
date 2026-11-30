@@ -1147,6 +1147,9 @@ fn set_mode(e: &mut ChannelEntry, s: &str, systems: &[System]) -> Result<(), Bad
         set_rate(e, v == "nxdn96" || v == "nxdn 9600");
         return Ok(());
     }
+    // JS looks the word up on a plain object, so `constructor` (any case: the cell is lowered first) and `__proto__`
+    // find Object.prototype's and the web app throws a TypeError out of importTable (checked in Node at c33a716;
+    // `toString` lowers to `tostring` and is a bad_value there too). Here every unknown word is a bad_value.
     let Some(&(_, id)) = MODE_WORDS.iter().find(|(w, _)| *w == v) else {
         return Err(bad_value(trim(s), MODE_ALLOWED));
     };
@@ -1754,11 +1757,15 @@ pub fn import_table(
                         number: 0,
                         name: String::new(),
                         members: Vec::new(),
+                        dangling: Vec::new(),
                     },
                     |l, spec, s, bads| {
                         match spec.col {
                             Col::Name => l.name = as_name(s, 16, true)?,
-                            Col::Members => l.members = cx.contacts.find_refs(s, 32, bads),
+                            Col::Members => {
+                                l.members = cx.contacts.find_refs(s, 32, bads);
+                                l.dangling = Vec::new();
+                            }
                             c => unreachable!("not an rx list column: {c:?}"),
                         }
                         Ok(())
@@ -1896,11 +1903,15 @@ pub fn import_table(
                         slot: None,
                         name: String::new(),
                         channels: Vec::new(),
+                        dangling: Vec::new(),
                     },
                     |z, spec, s, bads| {
                         match spec.col {
                             Col::Name => z.name = as_name(s, 16, true)?,
-                            Col::Members => z.channels = cx.channels.find_refs(s, 80, bads),
+                            Col::Members => {
+                                z.channels = cx.channels.find_refs(s, 80, bads);
+                                z.dangling = Vec::new();
+                            }
                             c => unreachable!("not a zone column: {c:?}"),
                         }
                         Ok(())

@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use dm32_codeplug::image::Image;
 use dm32_codeplug::model::*;
 use dm32_codeplug::modes::Params;
-use dm32_codeplug::records::MAX_CHANNELS;
+use dm32_codeplug::records::{MAX_CHANNELS, member_dangling};
 use dm32_codeplug::systems::FallbackRef;
 use dm32_codeplug::tags::{Kind, parse_tag};
 use serde_json::Value;
@@ -658,7 +658,13 @@ fn resolve(cp: &Codeplug) -> BTreeMap<String, To> {
             format!("{}.rx_list", c.name),
             loose(d.rx_list, c.rx_list as u16, list(c.rx_list)),
         );
-        out.insert(format!("{}.system", c.name), system(e.system()));
+        out.insert(
+            format!("{}.system", c.name),
+            match e.system() {
+                Some(n) if e.system_dangling() => To::Dangling(n as u16),
+                s => system(s),
+            },
+        );
         out.insert(format!("{}.fallback", c.name), fb(e.fallback()));
         out.insert(
             format!("{}.tag", c.name),
@@ -670,12 +676,18 @@ fn resolve(cp: &Codeplug) -> BTreeMap<String, To> {
     }
     for (i, z) in cp.zones.iter().enumerate() {
         for (j, &n) in z.channels.iter().enumerate() {
-            out.insert(format!("zone {i}.{j}"), chan(n));
+            out.insert(
+                format!("zone {i}.{j}"),
+                loose(member_dangling(&z.dangling, j), n, chan(n)),
+            );
         }
     }
     for l in &cp.rx_lists {
         for (j, &n) in l.members.iter().enumerate() {
-            out.insert(format!("{}.{j}", l.name), contact(n));
+            out.insert(
+                format!("{}.{j}", l.name),
+                loose(member_dangling(&l.dangling, j), n, contact(n)),
+            );
         }
     }
     for s in &cp.systems {

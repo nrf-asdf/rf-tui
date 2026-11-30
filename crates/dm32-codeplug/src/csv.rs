@@ -5,7 +5,9 @@
 use crate::fields::mhz;
 use crate::model::{ChannelEntry, Codeplug};
 use crate::modes::Params;
-use crate::records::{CallType, MAX_APRS, MAX_CHANNELS, MAX_CONTACTS, MAX_DTMF, MAX_RX_LISTS};
+use crate::records::{
+    CallType, MAX_APRS, MAX_CHANNELS, MAX_CONTACTS, MAX_DTMF, MAX_RX_LISTS, member_dangling,
+};
 use crate::tags::Kind;
 
 mod import;
@@ -280,7 +282,11 @@ fn rx_lists(cp: &Codeplug) -> Vec<Vec<String>> {
         let members: Vec<String> = l
             .members
             .iter()
-            .map(|&m| ref_member(m as u32, MAX_CONTACTS, contact_pool(cp)))
+            .enumerate()
+            .map(|(i, &m)| {
+                loose_ref(member_dangling(&l.dangling, i), m as u32)
+                    .unwrap_or_else(|| ref_member(m as u32, MAX_CONTACTS, contact_pool(cp)))
+            })
             .collect();
         rows.push(vec![
             number_text(l.number as u16, MAX_RX_LISTS as u16),
@@ -310,7 +316,11 @@ fn zones(cp: &Codeplug) -> Vec<Vec<String>> {
         let members: Vec<String> = z
             .channels
             .iter()
-            .map(|&m| ref_member(m as u32, MAX_CHANNELS, channel_pool(cp)))
+            .enumerate()
+            .map(|(i, &m)| {
+                loose_ref(member_dangling(&z.dangling, i), m as u32)
+                    .unwrap_or_else(|| ref_member(m as u32, MAX_CHANNELS, channel_pool(cp)))
+            })
             .collect();
         rows.push(vec![z.name.clone(), members.join(SEP)]);
     }

@@ -10782,6 +10782,1113 @@
    }
   },
   {
+   "name": "dangling_member_takes_new_channel",
+   "desc": "a zone member #500 that names no channel; a channel 500 is added: the member stays a number (written 500, exported #500)",
+   "base": {
+    "from": "corpus",
+    "patch": [
+     [
+      32844,
+      "f401"
+     ],
+     [
+      710176,
+      "05"
+     ],
+     [
+      710326,
+      "8403"
+     ]
+    ]
+   },
+   "files": [
+    {
+     "name": "channels.csv",
+     "text": "Number,Name,Mode,RX Frequency (MHz),TX Frequency (MHz),Power,Timeout (s),Bandwidth (kHz),RX Tone,TX Tone,Squelch,Color Code,Timeslot,RX RAN,TX RAN,M17 CAN,M17 Destination,Accept Invalid CRC,YSF DT,Deviation,RX DG-ID,TX DG-ID,Destination,D-STAR URCALL,D-STAR RPT1,D-STAR RPT2,TX Contact,RX Group List,APRS,DMR ID,RX Only,NXDN Scrambler Key ID,NXDN Scrambler TX,All Skip,Zone Skip,VOX,Tone Burst,No Beep,No Eco,DMO,Roaming,Talker Alias TS1,Talker Alias TS2,Use Location,Latitude,Longitude,SFR,SFR A,SFR B\r\n1,Simplex 1,FM,146.520,146.520,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,APRS One,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n2,CTCSS Rpt,FM,147.000,147.600,2,0,12.5,88.5,88.5,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n3,DCS Normal,FM,147.025,147.625,Default,0,12.5,D023N,D023N,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n4,DCS Inverted,FM,147.050,147.650,Default,0,12.5,D023I,D023I,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n5,Wide 25k,FM,146.550,146.550,Default,0,25,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n6,RX Only,FM,162.550,162.550,Default,0,25,,,0,1,1,,,,,,,,,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n7,DMR TS1,DMR,438.100,431.500,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,TG91 World,World,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n8,DMR TS2,DMR,438.200,431.600,Default,0,12.5,,,0,3,2,,,,,,,,,,,,,,Test Private,Local Net,,9990003,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n9,Café 1,FM,145.600,145.600,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n10,SIXTEENCHARNAME!,FM,145.700,145.700,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n11,Pos Skip,FM,145.800,145.800,Default,60,12.5,,,5,1,1,,,,,,,,,,,,,,,,,,No,,,Yes,Yes,Yes,No,No,No,No,No,0,0,No,12.3456,65.4321,No,0,0\r\n12,Fill 12,FM,144.000,144.000,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n13,Fill 13,FM,144.025,144.025,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n14,Fill 14,FM,144.050,144.050,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n15,Fill 15,FM,144.075,144.075,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n16,Fill 16,FM,144.100,144.100,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n20,NXDN Live,NXDN 9600,440.000,440.000,Default,0,12.5,,,0,1,1,0,,,,,,,,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n21,YSF New,DMR,440.100,440.100,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n22,AM Live,AM,125.000,125.000,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n23,NXDN Scr RX,NXDN 9600 Scrambler,440.200,440.200,Default,0,12.5,,,0,1,1,0,,,,,,,,,,,,,,,,,Yes,,No,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n24,NXDN Scr TX,NXDN 9600 Scrambler,440.300,440.300,Default,0,12.5,,,0,1,1,0,,,,,,,,,,,,,,,,,Yes,,Yes,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n25,YSF Tx,YSF,440.400,440.400,Default,0,12.5,,,0,1,1,,,,,,V/D-1,Narrow,0,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n26,YSF Rx,YSF,440.500,440.500,Default,0,12.5,,,0,1,1,,,,,,V/D-1,Narrow,0,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n27,APRS Slot 3,FM,144.800,144.800,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,APRS Thr,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n28,APRS Empty 2,FM,144.810,144.810,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,#2,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n29,APRS Old Magic,FM,144.820,144.820,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,APRS Old,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n30,Unknown Kind 12,DMR,440.600,440.600,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n200,Bank One,FM,145.500,145.500,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n500,New500,FM,146.520,146.520,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,APRS One,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n"
+    }
+   ],
+   "all": false,
+   "table": "channels",
+   "result": {
+    "table": "channels",
+    "added": 1,
+    "updated": 28,
+    "removed": 0,
+    "problems": [
+     {
+      "row": 26,
+      "column": "APRS",
+      "code": "unknown_ref",
+      "params": {
+       "name": "#2"
+      },
+      "skipped": false
+     }
+    ],
+    "unknown": []
+   },
+   "model_export_sha256": {
+    "contacts.csv": "ef4a65f4a3d6e44b25d5f8a6c5671c5388247eb7028a2bbe900601ed78e42b9f",
+    "rx-group-lists.csv": "864d3d822a1c51879402e50713e0989213bbbb2dba37c8a449359df3fb41701c",
+    "dtmf-contacts.csv": "bc5dbd05a3c74a10f2da239bb35725e593b4c38dad4685a6e1e338d39869b8e9",
+    "aprs.csv": "8dc1e407c965a182e713bfdd385ca510009f6e890371f3041d0235fbd2412c1e",
+    "channels.csv": "aed60127583b57b582b55ed43cb037f9ef7d27eaa23fc5a542c6246519bab334",
+    "zones.csv": "bd0bfd81c8fcb6b037bcb62e3335e242a2a1ba8d42a2a67e708c1b1efc4b1d39"
+   },
+   "validate": [
+    {
+     "level": "warning",
+     "table": "channels",
+     "item": 28,
+     "field": "aprs",
+     "code": "dangling",
+     "params": {
+      "number": 2
+     },
+     "item_index": 24
+    },
+    {
+     "level": "warning",
+     "table": "channels",
+     "item": 24,
+     "field": "keyId",
+     "code": "nxdn_scrambler_key_missing",
+     "params": {},
+     "item_index": 20
+    }
+   ],
+   "expect_patch": [
+    [
+     57350,
+     "7c"
+    ],
+    [
+     57352,
+     "c1b04cf3"
+    ],
+    [
+     57484,
+     "ffffffffff"
+    ],
+    [
+     57490,
+     "ffffffffff"
+    ],
+    [
+     649694,
+     "08"
+    ],
+    [
+     656136,
+     "4e6577353030"
+    ],
+    [
+     656152,
+     "00206514002065140000000000000000"
+    ],
+    [
+     656172,
+     "0000000016000000010100000000000000000000"
+    ]
+   ],
+   "export_sha256": {
+    "contacts.csv": "ef4a65f4a3d6e44b25d5f8a6c5671c5388247eb7028a2bbe900601ed78e42b9f",
+    "rx-group-lists.csv": "864d3d822a1c51879402e50713e0989213bbbb2dba37c8a449359df3fb41701c",
+    "dtmf-contacts.csv": "bc5dbd05a3c74a10f2da239bb35725e593b4c38dad4685a6e1e338d39869b8e9",
+    "aprs.csv": "8dc1e407c965a182e713bfdd385ca510009f6e890371f3041d0235fbd2412c1e",
+    "channels.csv": "aed60127583b57b582b55ed43cb037f9ef7d27eaa23fc5a542c6246519bab334",
+    "zones.csv": "af56e9439e4fa2054563fc9097600e12fcfcda660597eb406ed3312d9a5d8d14"
+   },
+   "export": {
+    "contacts.csv": "﻿Number,Name,ID,Call Type,Timeslot\r\n1,TG91 World,91,Group,\r\n2,TG9 Local,9,Group,1\r\n3,Test Private,9990002,Private,\r\n4,All Call,16777215,All,\r\n5,TG530 NZ,530,Group,2\r\n6,TG5300,5300,Group,\r\n",
+    "rx-group-lists.csv": "﻿Number,Name,Contacts\r\n1,Local Net,TG9 Local|TG530 NZ|TG5300|#900\r\n2,World,TG91 World|TG530 NZ\r\n",
+    "dtmf-contacts.csv": "﻿Number,Name,Code\r\n",
+    "aprs.csv": "﻿Number,Name,SSID,Path 1,Path 2,Symbol Table,Symbol,Comment,TX Frequency (MHz),300 Baud,Fixed Position,Latitude,Longitude,QSY,Silent,Ambiguity\r\n1,APRS One,7,WIDE1-1,,/,>,fake,144.390,No,No,,,No,No,0\r\n3,APRS Thr,7,WIDE1-1,,/,>,fake,144.390,No,No,,,No,No,0\r\n4,APRS Old,7,WIDE1-1,,/,>,fake,144.390,Yes,No,,,No,No,2\r\n",
+    "channels.csv": "﻿Number,Name,Mode,RX Frequency (MHz),TX Frequency (MHz),Power,Timeout (s),Bandwidth (kHz),RX Tone,TX Tone,Squelch,Color Code,Timeslot,RX RAN,TX RAN,M17 CAN,M17 Destination,Accept Invalid CRC,YSF DT,Deviation,RX DG-ID,TX DG-ID,Destination,D-STAR URCALL,D-STAR RPT1,D-STAR RPT2,TX Contact,RX Group List,APRS,DMR ID,RX Only,NXDN Scrambler Key ID,NXDN Scrambler TX,All Skip,Zone Skip,VOX,Tone Burst,No Beep,No Eco,DMO,Roaming,Talker Alias TS1,Talker Alias TS2,Use Location,Latitude,Longitude,SFR,SFR A,SFR B\r\n1,Simplex 1,FM,146.520,146.520,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,APRS One,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n2,CTCSS Rpt,FM,147.000,147.600,2,0,12.5,88.5,88.5,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n3,DCS Normal,FM,147.025,147.625,Default,0,12.5,D023N,D023N,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n4,DCS Inverted,FM,147.050,147.650,Default,0,12.5,D023I,D023I,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n5,Wide 25k,FM,146.550,146.550,Default,0,25,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n6,RX Only,FM,162.550,162.550,Default,0,25,,,0,1,1,,,,,,,,,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n7,DMR TS1,DMR,438.100,431.500,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,TG91 World,World,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n8,DMR TS2,DMR,438.200,431.600,Default,0,12.5,,,0,3,2,,,,,,,,,,,,,,Test Private,Local Net,,9990003,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n9,Café 1,FM,145.600,145.600,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n10,SIXTEENCHARNAME!,FM,145.700,145.700,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n11,Pos Skip,FM,145.800,145.800,Default,60,12.5,,,5,1,1,,,,,,,,,,,,,,,,,,No,,,Yes,Yes,Yes,No,No,No,No,No,0,0,No,12.3456,65.4321,No,0,0\r\n12,Fill 12,FM,144.000,144.000,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n13,Fill 13,FM,144.025,144.025,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n14,Fill 14,FM,144.050,144.050,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n15,Fill 15,FM,144.075,144.075,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n16,Fill 16,FM,144.100,144.100,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n20,NXDN Live,NXDN 9600,440.000,440.000,Default,0,12.5,,,0,1,1,0,,,,,,,,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n21,YSF New,DMR,440.100,440.100,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n22,AM Live,AM,125.000,125.000,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n23,NXDN Scr RX,NXDN 9600 Scrambler,440.200,440.200,Default,0,12.5,,,0,1,1,0,,,,,,,,,,,,,,,,,Yes,,No,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n24,NXDN Scr TX,NXDN 9600 Scrambler,440.300,440.300,Default,0,12.5,,,0,1,1,0,,,,,,,,,,,,,,,,,Yes,,Yes,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n25,YSF Tx,YSF,440.400,440.400,Default,0,12.5,,,0,1,1,,,,,,V/D-1,Narrow,0,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n26,YSF Rx,YSF,440.500,440.500,Default,0,12.5,,,0,1,1,,,,,,V/D-1,Narrow,0,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n27,APRS Slot 3,FM,144.800,144.800,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,APRS Thr,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n28,APRS Empty 2,FM,144.810,144.810,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,#2,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n29,APRS Old Magic,FM,144.820,144.820,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,APRS Old,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n30,Unknown Kind 12,DMR,440.600,440.600,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n200,Bank One,FM,145.500,145.500,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n500,New500,FM,146.520,146.520,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,APRS One,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n",
+    "zones.csv": "﻿Name,Channels\r\nLocal FM,Simplex 1|CTCSS Rpt|DCS Normal|DCS Inverted|Wide 25k|RX Only|New500\r\nDigital,DMR TS1|DMR TS2|NXDN Live|YSF New|AM Live\r\nEverything,Simplex 1|CTCSS Rpt|DCS Normal|DCS Inverted|Wide 25k|RX Only|DMR TS1|DMR TS2|Café 1|SIXTEENCHARNAME!|Pos Skip|Fill 12|Fill 13|Fill 14|Fill 15|Fill 16|Bank One|NXDN Live|YSF New|AM Live\r\n"
+   }
+  },
+  {
+   "name": "dangling_add_then_drop_one_import",
+   "desc": "in one importAll, a channels file adds 500 and a second drops it: the zone keeps #500",
+   "base": {
+    "from": "corpus",
+    "patch": [
+     [
+      32844,
+      "f401"
+     ],
+     [
+      710176,
+      "05"
+     ],
+     [
+      710326,
+      "8403"
+     ]
+    ]
+   },
+   "files": [
+    {
+     "name": "a.csv",
+     "text": "Number,Name,Mode,RX Frequency (MHz),TX Frequency (MHz),Power,Timeout (s),Bandwidth (kHz),RX Tone,TX Tone,Squelch,Color Code,Timeslot,RX RAN,TX RAN,M17 CAN,M17 Destination,Accept Invalid CRC,YSF DT,Deviation,RX DG-ID,TX DG-ID,Destination,D-STAR URCALL,D-STAR RPT1,D-STAR RPT2,TX Contact,RX Group List,APRS,DMR ID,RX Only,NXDN Scrambler Key ID,NXDN Scrambler TX,All Skip,Zone Skip,VOX,Tone Burst,No Beep,No Eco,DMO,Roaming,Talker Alias TS1,Talker Alias TS2,Use Location,Latitude,Longitude,SFR,SFR A,SFR B\r\n1,Simplex 1,FM,146.520,146.520,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,APRS One,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n2,CTCSS Rpt,FM,147.000,147.600,2,0,12.5,88.5,88.5,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n3,DCS Normal,FM,147.025,147.625,Default,0,12.5,D023N,D023N,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n4,DCS Inverted,FM,147.050,147.650,Default,0,12.5,D023I,D023I,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n5,Wide 25k,FM,146.550,146.550,Default,0,25,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n6,RX Only,FM,162.550,162.550,Default,0,25,,,0,1,1,,,,,,,,,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n7,DMR TS1,DMR,438.100,431.500,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,TG91 World,World,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n8,DMR TS2,DMR,438.200,431.600,Default,0,12.5,,,0,3,2,,,,,,,,,,,,,,Test Private,Local Net,,9990003,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n9,Café 1,FM,145.600,145.600,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n10,SIXTEENCHARNAME!,FM,145.700,145.700,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n11,Pos Skip,FM,145.800,145.800,Default,60,12.5,,,5,1,1,,,,,,,,,,,,,,,,,,No,,,Yes,Yes,Yes,No,No,No,No,No,0,0,No,12.3456,65.4321,No,0,0\r\n12,Fill 12,FM,144.000,144.000,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n13,Fill 13,FM,144.025,144.025,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n14,Fill 14,FM,144.050,144.050,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n15,Fill 15,FM,144.075,144.075,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n16,Fill 16,FM,144.100,144.100,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n20,NXDN Live,NXDN 9600,440.000,440.000,Default,0,12.5,,,0,1,1,0,,,,,,,,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n21,YSF New,DMR,440.100,440.100,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n22,AM Live,AM,125.000,125.000,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n23,NXDN Scr RX,NXDN 9600 Scrambler,440.200,440.200,Default,0,12.5,,,0,1,1,0,,,,,,,,,,,,,,,,,Yes,,No,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n24,NXDN Scr TX,NXDN 9600 Scrambler,440.300,440.300,Default,0,12.5,,,0,1,1,0,,,,,,,,,,,,,,,,,Yes,,Yes,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n25,YSF Tx,YSF,440.400,440.400,Default,0,12.5,,,0,1,1,,,,,,V/D-1,Narrow,0,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n26,YSF Rx,YSF,440.500,440.500,Default,0,12.5,,,0,1,1,,,,,,V/D-1,Narrow,0,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n27,APRS Slot 3,FM,144.800,144.800,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,APRS Thr,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n28,APRS Empty 2,FM,144.810,144.810,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,#2,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n29,APRS Old Magic,FM,144.820,144.820,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,APRS Old,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n30,Unknown Kind 12,DMR,440.600,440.600,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n200,Bank One,FM,145.500,145.500,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n500,New500,FM,146.520,146.520,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,APRS One,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n"
+    },
+    {
+     "name": "b.csv",
+     "text": "﻿Number,Name,Mode,RX Frequency (MHz),TX Frequency (MHz),Power,Timeout (s),Bandwidth (kHz),RX Tone,TX Tone,Squelch,Color Code,Timeslot,RX RAN,TX RAN,M17 CAN,M17 Destination,Accept Invalid CRC,YSF DT,Deviation,RX DG-ID,TX DG-ID,Destination,D-STAR URCALL,D-STAR RPT1,D-STAR RPT2,TX Contact,RX Group List,APRS,DMR ID,RX Only,NXDN Scrambler Key ID,NXDN Scrambler TX,All Skip,Zone Skip,VOX,Tone Burst,No Beep,No Eco,DMO,Roaming,Talker Alias TS1,Talker Alias TS2,Use Location,Latitude,Longitude,SFR,SFR A,SFR B\r\n1,Simplex 1,FM,146.520,146.520,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,APRS One,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n2,CTCSS Rpt,FM,147.000,147.600,2,0,12.5,88.5,88.5,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n3,DCS Normal,FM,147.025,147.625,Default,0,12.5,D023N,D023N,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n4,DCS Inverted,FM,147.050,147.650,Default,0,12.5,D023I,D023I,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n5,Wide 25k,FM,146.550,146.550,Default,0,25,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n6,RX Only,FM,162.550,162.550,Default,0,25,,,0,1,1,,,,,,,,,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n7,DMR TS1,DMR,438.100,431.500,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,TG91 World,World,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n8,DMR TS2,DMR,438.200,431.600,Default,0,12.5,,,0,3,2,,,,,,,,,,,,,,Test Private,Local Net,,9990003,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n9,Café 1,FM,145.600,145.600,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n10,SIXTEENCHARNAME!,FM,145.700,145.700,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n11,Pos Skip,FM,145.800,145.800,Default,60,12.5,,,5,1,1,,,,,,,,,,,,,,,,,,No,,,Yes,Yes,Yes,No,No,No,No,No,0,0,No,12.3456,65.4321,No,0,0\r\n12,Fill 12,FM,144.000,144.000,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n13,Fill 13,FM,144.025,144.025,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n14,Fill 14,FM,144.050,144.050,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n15,Fill 15,FM,144.075,144.075,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n16,Fill 16,FM,144.100,144.100,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n20,NXDN Live,NXDN 9600,440.000,440.000,Default,0,12.5,,,0,1,1,0,,,,,,,,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n21,YSF New,DMR,440.100,440.100,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n22,AM Live,AM,125.000,125.000,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n23,NXDN Scr RX,NXDN 9600 Scrambler,440.200,440.200,Default,0,12.5,,,0,1,1,0,,,,,,,,,,,,,,,,,Yes,,No,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n24,NXDN Scr TX,NXDN 9600 Scrambler,440.300,440.300,Default,0,12.5,,,0,1,1,0,,,,,,,,,,,,,,,,,Yes,,Yes,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n25,YSF Tx,YSF,440.400,440.400,Default,0,12.5,,,0,1,1,,,,,,V/D-1,Narrow,0,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n26,YSF Rx,YSF,440.500,440.500,Default,0,12.5,,,0,1,1,,,,,,V/D-1,Narrow,0,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n27,APRS Slot 3,FM,144.800,144.800,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,APRS Thr,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n28,APRS Empty 2,FM,144.810,144.810,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,#2,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n29,APRS Old Magic,FM,144.820,144.820,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,APRS Old,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n30,Unknown Kind 12,DMR,440.600,440.600,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n200,Bank One,FM,145.500,145.500,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n"
+    }
+   ],
+   "all": true,
+   "table": null,
+   "result": {
+    "results": [
+     {
+      "name": "a.csv",
+      "table": "channels",
+      "added": 1,
+      "updated": 28,
+      "removed": 0,
+      "problems": [
+       {
+        "row": 26,
+        "column": "APRS",
+        "code": "unknown_ref",
+        "params": {
+         "name": "#2"
+        },
+        "skipped": false
+       }
+      ],
+      "unknown": []
+     },
+     {
+      "name": "b.csv",
+      "table": "channels",
+      "added": 0,
+      "updated": 28,
+      "removed": 1,
+      "problems": [
+       {
+        "row": 26,
+        "column": "APRS",
+        "code": "unknown_ref",
+        "params": {
+         "name": "#2"
+        },
+        "skipped": false
+       }
+      ],
+      "unknown": []
+     }
+    ],
+    "skipped": []
+   },
+   "model_export_sha256": {
+    "contacts.csv": "ef4a65f4a3d6e44b25d5f8a6c5671c5388247eb7028a2bbe900601ed78e42b9f",
+    "rx-group-lists.csv": "864d3d822a1c51879402e50713e0989213bbbb2dba37c8a449359df3fb41701c",
+    "dtmf-contacts.csv": "bc5dbd05a3c74a10f2da239bb35725e593b4c38dad4685a6e1e338d39869b8e9",
+    "aprs.csv": "8dc1e407c965a182e713bfdd385ca510009f6e890371f3041d0235fbd2412c1e",
+    "channels.csv": "86795ad9835f25de3fe21aa4dfafaceef5eed74fa24d8efee4719954342e48c2",
+    "zones.csv": "bd0bfd81c8fcb6b037bcb62e3335e242a2a1ba8d42a2a67e708c1b1efc4b1d39"
+   },
+   "validate": [
+    {
+     "level": "warning",
+     "table": "channels",
+     "item": 28,
+     "field": "aprs",
+     "code": "dangling",
+     "params": {
+      "number": 2
+     },
+     "item_index": 24
+    },
+    {
+     "level": "warning",
+     "table": "channels",
+     "item": 24,
+     "field": "keyId",
+     "code": "nxdn_scrambler_key_missing",
+     "params": {},
+     "item_index": 20
+    }
+   ],
+   "expect_patch": [
+    [
+     57350,
+     "7c"
+    ],
+    [
+     57352,
+     "c1b04cf3"
+    ],
+    [
+     57484,
+     "ffffffffff"
+    ],
+    [
+     57490,
+     "ffffffffff"
+    ]
+   ],
+   "export_sha256": {
+    "contacts.csv": "ef4a65f4a3d6e44b25d5f8a6c5671c5388247eb7028a2bbe900601ed78e42b9f",
+    "rx-group-lists.csv": "864d3d822a1c51879402e50713e0989213bbbb2dba37c8a449359df3fb41701c",
+    "dtmf-contacts.csv": "bc5dbd05a3c74a10f2da239bb35725e593b4c38dad4685a6e1e338d39869b8e9",
+    "aprs.csv": "8dc1e407c965a182e713bfdd385ca510009f6e890371f3041d0235fbd2412c1e",
+    "channels.csv": "86795ad9835f25de3fe21aa4dfafaceef5eed74fa24d8efee4719954342e48c2",
+    "zones.csv": "bd0bfd81c8fcb6b037bcb62e3335e242a2a1ba8d42a2a67e708c1b1efc4b1d39"
+   },
+   "export": {
+    "contacts.csv": "﻿Number,Name,ID,Call Type,Timeslot\r\n1,TG91 World,91,Group,\r\n2,TG9 Local,9,Group,1\r\n3,Test Private,9990002,Private,\r\n4,All Call,16777215,All,\r\n5,TG530 NZ,530,Group,2\r\n6,TG5300,5300,Group,\r\n",
+    "rx-group-lists.csv": "﻿Number,Name,Contacts\r\n1,Local Net,TG9 Local|TG530 NZ|TG5300|#900\r\n2,World,TG91 World|TG530 NZ\r\n",
+    "dtmf-contacts.csv": "﻿Number,Name,Code\r\n",
+    "aprs.csv": "﻿Number,Name,SSID,Path 1,Path 2,Symbol Table,Symbol,Comment,TX Frequency (MHz),300 Baud,Fixed Position,Latitude,Longitude,QSY,Silent,Ambiguity\r\n1,APRS One,7,WIDE1-1,,/,>,fake,144.390,No,No,,,No,No,0\r\n3,APRS Thr,7,WIDE1-1,,/,>,fake,144.390,No,No,,,No,No,0\r\n4,APRS Old,7,WIDE1-1,,/,>,fake,144.390,Yes,No,,,No,No,2\r\n",
+    "channels.csv": "﻿Number,Name,Mode,RX Frequency (MHz),TX Frequency (MHz),Power,Timeout (s),Bandwidth (kHz),RX Tone,TX Tone,Squelch,Color Code,Timeslot,RX RAN,TX RAN,M17 CAN,M17 Destination,Accept Invalid CRC,YSF DT,Deviation,RX DG-ID,TX DG-ID,Destination,D-STAR URCALL,D-STAR RPT1,D-STAR RPT2,TX Contact,RX Group List,APRS,DMR ID,RX Only,NXDN Scrambler Key ID,NXDN Scrambler TX,All Skip,Zone Skip,VOX,Tone Burst,No Beep,No Eco,DMO,Roaming,Talker Alias TS1,Talker Alias TS2,Use Location,Latitude,Longitude,SFR,SFR A,SFR B\r\n1,Simplex 1,FM,146.520,146.520,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,APRS One,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n2,CTCSS Rpt,FM,147.000,147.600,2,0,12.5,88.5,88.5,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n3,DCS Normal,FM,147.025,147.625,Default,0,12.5,D023N,D023N,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n4,DCS Inverted,FM,147.050,147.650,Default,0,12.5,D023I,D023I,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n5,Wide 25k,FM,146.550,146.550,Default,0,25,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n6,RX Only,FM,162.550,162.550,Default,0,25,,,0,1,1,,,,,,,,,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n7,DMR TS1,DMR,438.100,431.500,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,TG91 World,World,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n8,DMR TS2,DMR,438.200,431.600,Default,0,12.5,,,0,3,2,,,,,,,,,,,,,,Test Private,Local Net,,9990003,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n9,Café 1,FM,145.600,145.600,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n10,SIXTEENCHARNAME!,FM,145.700,145.700,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n11,Pos Skip,FM,145.800,145.800,Default,60,12.5,,,5,1,1,,,,,,,,,,,,,,,,,,No,,,Yes,Yes,Yes,No,No,No,No,No,0,0,No,12.3456,65.4321,No,0,0\r\n12,Fill 12,FM,144.000,144.000,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n13,Fill 13,FM,144.025,144.025,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n14,Fill 14,FM,144.050,144.050,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n15,Fill 15,FM,144.075,144.075,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n16,Fill 16,FM,144.100,144.100,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n20,NXDN Live,NXDN 9600,440.000,440.000,Default,0,12.5,,,0,1,1,0,,,,,,,,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n21,YSF New,DMR,440.100,440.100,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n22,AM Live,AM,125.000,125.000,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n23,NXDN Scr RX,NXDN 9600 Scrambler,440.200,440.200,Default,0,12.5,,,0,1,1,0,,,,,,,,,,,,,,,,,Yes,,No,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n24,NXDN Scr TX,NXDN 9600 Scrambler,440.300,440.300,Default,0,12.5,,,0,1,1,0,,,,,,,,,,,,,,,,,Yes,,Yes,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n25,YSF Tx,YSF,440.400,440.400,Default,0,12.5,,,0,1,1,,,,,,V/D-1,Narrow,0,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n26,YSF Rx,YSF,440.500,440.500,Default,0,12.5,,,0,1,1,,,,,,V/D-1,Narrow,0,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n27,APRS Slot 3,FM,144.800,144.800,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,APRS Thr,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n28,APRS Empty 2,FM,144.810,144.810,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,#2,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n29,APRS Old Magic,FM,144.820,144.820,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,APRS Old,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n30,Unknown Kind 12,DMR,440.600,440.600,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n200,Bank One,FM,145.500,145.500,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n",
+    "zones.csv": "﻿Name,Channels\r\nLocal FM,Simplex 1|CTCSS Rpt|DCS Normal|DCS Inverted|Wide 25k|RX Only|#500\r\nDigital,DMR TS1|DMR TS2|NXDN Live|YSF New|AM Live\r\nEverything,Simplex 1|CTCSS Rpt|DCS Normal|DCS Inverted|Wide 25k|RX Only|DMR TS1|DMR TS2|Café 1|SIXTEENCHARNAME!|Pos Skip|Fill 12|Fill 13|Fill 14|Fill 15|Fill 16|Bank One|NXDN Live|YSF New|AM Live\r\n"
+   }
+  },
+  {
+   "name": "dangling_add_then_drop",
+   "desc": "channel 500 added, then dropped by a second import: the zone keeps #500",
+   "base": {
+    "from": "corpus",
+    "patch": [
+     [
+      32844,
+      "f401"
+     ],
+     [
+      710176,
+      "05"
+     ],
+     [
+      710326,
+      "8403"
+     ]
+    ]
+   },
+   "files": [
+    {
+     "name": "channels.csv",
+     "text": "Number,Name,Mode,RX Frequency (MHz),TX Frequency (MHz),Power,Timeout (s),Bandwidth (kHz),RX Tone,TX Tone,Squelch,Color Code,Timeslot,RX RAN,TX RAN,M17 CAN,M17 Destination,Accept Invalid CRC,YSF DT,Deviation,RX DG-ID,TX DG-ID,Destination,D-STAR URCALL,D-STAR RPT1,D-STAR RPT2,TX Contact,RX Group List,APRS,DMR ID,RX Only,NXDN Scrambler Key ID,NXDN Scrambler TX,All Skip,Zone Skip,VOX,Tone Burst,No Beep,No Eco,DMO,Roaming,Talker Alias TS1,Talker Alias TS2,Use Location,Latitude,Longitude,SFR,SFR A,SFR B\r\n1,Simplex 1,FM,146.520,146.520,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,APRS One,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n2,CTCSS Rpt,FM,147.000,147.600,2,0,12.5,88.5,88.5,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n3,DCS Normal,FM,147.025,147.625,Default,0,12.5,D023N,D023N,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n4,DCS Inverted,FM,147.050,147.650,Default,0,12.5,D023I,D023I,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n5,Wide 25k,FM,146.550,146.550,Default,0,25,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n6,RX Only,FM,162.550,162.550,Default,0,25,,,0,1,1,,,,,,,,,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n7,DMR TS1,DMR,438.100,431.500,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,TG91 World,World,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n8,DMR TS2,DMR,438.200,431.600,Default,0,12.5,,,0,3,2,,,,,,,,,,,,,,Test Private,Local Net,,9990003,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n9,Café 1,FM,145.600,145.600,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n10,SIXTEENCHARNAME!,FM,145.700,145.700,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n11,Pos Skip,FM,145.800,145.800,Default,60,12.5,,,5,1,1,,,,,,,,,,,,,,,,,,No,,,Yes,Yes,Yes,No,No,No,No,No,0,0,No,12.3456,65.4321,No,0,0\r\n12,Fill 12,FM,144.000,144.000,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n13,Fill 13,FM,144.025,144.025,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n14,Fill 14,FM,144.050,144.050,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n15,Fill 15,FM,144.075,144.075,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n16,Fill 16,FM,144.100,144.100,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n20,NXDN Live,NXDN 9600,440.000,440.000,Default,0,12.5,,,0,1,1,0,,,,,,,,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n21,YSF New,DMR,440.100,440.100,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n22,AM Live,AM,125.000,125.000,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n23,NXDN Scr RX,NXDN 9600 Scrambler,440.200,440.200,Default,0,12.5,,,0,1,1,0,,,,,,,,,,,,,,,,,Yes,,No,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n24,NXDN Scr TX,NXDN 9600 Scrambler,440.300,440.300,Default,0,12.5,,,0,1,1,0,,,,,,,,,,,,,,,,,Yes,,Yes,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n25,YSF Tx,YSF,440.400,440.400,Default,0,12.5,,,0,1,1,,,,,,V/D-1,Narrow,0,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n26,YSF Rx,YSF,440.500,440.500,Default,0,12.5,,,0,1,1,,,,,,V/D-1,Narrow,0,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n27,APRS Slot 3,FM,144.800,144.800,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,APRS Thr,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n28,APRS Empty 2,FM,144.810,144.810,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,#2,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n29,APRS Old Magic,FM,144.820,144.820,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,APRS Old,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n30,Unknown Kind 12,DMR,440.600,440.600,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n200,Bank One,FM,145.500,145.500,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n500,New500,FM,146.520,146.520,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,APRS One,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n"
+    }
+   ],
+   "all": false,
+   "table": "channels",
+   "result": {
+    "table": "channels",
+    "added": 1,
+    "updated": 28,
+    "removed": 0,
+    "problems": [
+     {
+      "row": 26,
+      "column": "APRS",
+      "code": "unknown_ref",
+      "params": {
+       "name": "#2"
+      },
+      "skipped": false
+     }
+    ],
+    "unknown": []
+   },
+   "then": [
+    {
+     "files": [
+      {
+       "name": "channels.csv",
+       "text": "﻿Number,Name,Mode,RX Frequency (MHz),TX Frequency (MHz),Power,Timeout (s),Bandwidth (kHz),RX Tone,TX Tone,Squelch,Color Code,Timeslot,RX RAN,TX RAN,M17 CAN,M17 Destination,Accept Invalid CRC,YSF DT,Deviation,RX DG-ID,TX DG-ID,Destination,D-STAR URCALL,D-STAR RPT1,D-STAR RPT2,TX Contact,RX Group List,APRS,DMR ID,RX Only,NXDN Scrambler Key ID,NXDN Scrambler TX,All Skip,Zone Skip,VOX,Tone Burst,No Beep,No Eco,DMO,Roaming,Talker Alias TS1,Talker Alias TS2,Use Location,Latitude,Longitude,SFR,SFR A,SFR B\r\n1,Simplex 1,FM,146.520,146.520,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,APRS One,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n2,CTCSS Rpt,FM,147.000,147.600,2,0,12.5,88.5,88.5,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n3,DCS Normal,FM,147.025,147.625,Default,0,12.5,D023N,D023N,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n4,DCS Inverted,FM,147.050,147.650,Default,0,12.5,D023I,D023I,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n5,Wide 25k,FM,146.550,146.550,Default,0,25,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n6,RX Only,FM,162.550,162.550,Default,0,25,,,0,1,1,,,,,,,,,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n7,DMR TS1,DMR,438.100,431.500,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,TG91 World,World,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n8,DMR TS2,DMR,438.200,431.600,Default,0,12.5,,,0,3,2,,,,,,,,,,,,,,Test Private,Local Net,,9990003,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n9,Café 1,FM,145.600,145.600,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n10,SIXTEENCHARNAME!,FM,145.700,145.700,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n11,Pos Skip,FM,145.800,145.800,Default,60,12.5,,,5,1,1,,,,,,,,,,,,,,,,,,No,,,Yes,Yes,Yes,No,No,No,No,No,0,0,No,12.3456,65.4321,No,0,0\r\n12,Fill 12,FM,144.000,144.000,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n13,Fill 13,FM,144.025,144.025,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n14,Fill 14,FM,144.050,144.050,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n15,Fill 15,FM,144.075,144.075,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n16,Fill 16,FM,144.100,144.100,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n20,NXDN Live,NXDN 9600,440.000,440.000,Default,0,12.5,,,0,1,1,0,,,,,,,,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n21,YSF New,DMR,440.100,440.100,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n22,AM Live,AM,125.000,125.000,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n23,NXDN Scr RX,NXDN 9600 Scrambler,440.200,440.200,Default,0,12.5,,,0,1,1,0,,,,,,,,,,,,,,,,,Yes,,No,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n24,NXDN Scr TX,NXDN 9600 Scrambler,440.300,440.300,Default,0,12.5,,,0,1,1,0,,,,,,,,,,,,,,,,,Yes,,Yes,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n25,YSF Tx,YSF,440.400,440.400,Default,0,12.5,,,0,1,1,,,,,,V/D-1,Narrow,0,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n26,YSF Rx,YSF,440.500,440.500,Default,0,12.5,,,0,1,1,,,,,,V/D-1,Narrow,0,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n27,APRS Slot 3,FM,144.800,144.800,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,APRS Thr,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n28,APRS Empty 2,FM,144.810,144.810,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,#2,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n29,APRS Old Magic,FM,144.820,144.820,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,APRS Old,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n30,Unknown Kind 12,DMR,440.600,440.600,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n200,Bank One,FM,145.500,145.500,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n"
+      }
+     ],
+     "all": false,
+     "table": "channels",
+     "result": {
+      "table": "channels",
+      "added": 0,
+      "updated": 28,
+      "removed": 1,
+      "problems": [
+       {
+        "row": 26,
+        "column": "APRS",
+        "code": "unknown_ref",
+        "params": {
+         "name": "#2"
+        },
+        "skipped": false
+       }
+      ],
+      "unknown": []
+     }
+    }
+   ],
+   "model_export_sha256": {
+    "contacts.csv": "ef4a65f4a3d6e44b25d5f8a6c5671c5388247eb7028a2bbe900601ed78e42b9f",
+    "rx-group-lists.csv": "864d3d822a1c51879402e50713e0989213bbbb2dba37c8a449359df3fb41701c",
+    "dtmf-contacts.csv": "bc5dbd05a3c74a10f2da239bb35725e593b4c38dad4685a6e1e338d39869b8e9",
+    "aprs.csv": "8dc1e407c965a182e713bfdd385ca510009f6e890371f3041d0235fbd2412c1e",
+    "channels.csv": "86795ad9835f25de3fe21aa4dfafaceef5eed74fa24d8efee4719954342e48c2",
+    "zones.csv": "bd0bfd81c8fcb6b037bcb62e3335e242a2a1ba8d42a2a67e708c1b1efc4b1d39"
+   },
+   "validate": [
+    {
+     "level": "warning",
+     "table": "channels",
+     "item": 28,
+     "field": "aprs",
+     "code": "dangling",
+     "params": {
+      "number": 2
+     },
+     "item_index": 24
+    },
+    {
+     "level": "warning",
+     "table": "channels",
+     "item": 24,
+     "field": "keyId",
+     "code": "nxdn_scrambler_key_missing",
+     "params": {},
+     "item_index": 20
+    }
+   ],
+   "expect_patch": [
+    [
+     57350,
+     "7c"
+    ],
+    [
+     57352,
+     "c1b04cf3"
+    ],
+    [
+     57484,
+     "ffffffffff"
+    ],
+    [
+     57490,
+     "ffffffffff"
+    ]
+   ],
+   "export_sha256": {
+    "contacts.csv": "ef4a65f4a3d6e44b25d5f8a6c5671c5388247eb7028a2bbe900601ed78e42b9f",
+    "rx-group-lists.csv": "864d3d822a1c51879402e50713e0989213bbbb2dba37c8a449359df3fb41701c",
+    "dtmf-contacts.csv": "bc5dbd05a3c74a10f2da239bb35725e593b4c38dad4685a6e1e338d39869b8e9",
+    "aprs.csv": "8dc1e407c965a182e713bfdd385ca510009f6e890371f3041d0235fbd2412c1e",
+    "channels.csv": "86795ad9835f25de3fe21aa4dfafaceef5eed74fa24d8efee4719954342e48c2",
+    "zones.csv": "bd0bfd81c8fcb6b037bcb62e3335e242a2a1ba8d42a2a67e708c1b1efc4b1d39"
+   },
+   "export": {
+    "contacts.csv": "﻿Number,Name,ID,Call Type,Timeslot\r\n1,TG91 World,91,Group,\r\n2,TG9 Local,9,Group,1\r\n3,Test Private,9990002,Private,\r\n4,All Call,16777215,All,\r\n5,TG530 NZ,530,Group,2\r\n6,TG5300,5300,Group,\r\n",
+    "rx-group-lists.csv": "﻿Number,Name,Contacts\r\n1,Local Net,TG9 Local|TG530 NZ|TG5300|#900\r\n2,World,TG91 World|TG530 NZ\r\n",
+    "dtmf-contacts.csv": "﻿Number,Name,Code\r\n",
+    "aprs.csv": "﻿Number,Name,SSID,Path 1,Path 2,Symbol Table,Symbol,Comment,TX Frequency (MHz),300 Baud,Fixed Position,Latitude,Longitude,QSY,Silent,Ambiguity\r\n1,APRS One,7,WIDE1-1,,/,>,fake,144.390,No,No,,,No,No,0\r\n3,APRS Thr,7,WIDE1-1,,/,>,fake,144.390,No,No,,,No,No,0\r\n4,APRS Old,7,WIDE1-1,,/,>,fake,144.390,Yes,No,,,No,No,2\r\n",
+    "channels.csv": "﻿Number,Name,Mode,RX Frequency (MHz),TX Frequency (MHz),Power,Timeout (s),Bandwidth (kHz),RX Tone,TX Tone,Squelch,Color Code,Timeslot,RX RAN,TX RAN,M17 CAN,M17 Destination,Accept Invalid CRC,YSF DT,Deviation,RX DG-ID,TX DG-ID,Destination,D-STAR URCALL,D-STAR RPT1,D-STAR RPT2,TX Contact,RX Group List,APRS,DMR ID,RX Only,NXDN Scrambler Key ID,NXDN Scrambler TX,All Skip,Zone Skip,VOX,Tone Burst,No Beep,No Eco,DMO,Roaming,Talker Alias TS1,Talker Alias TS2,Use Location,Latitude,Longitude,SFR,SFR A,SFR B\r\n1,Simplex 1,FM,146.520,146.520,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,APRS One,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n2,CTCSS Rpt,FM,147.000,147.600,2,0,12.5,88.5,88.5,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n3,DCS Normal,FM,147.025,147.625,Default,0,12.5,D023N,D023N,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n4,DCS Inverted,FM,147.050,147.650,Default,0,12.5,D023I,D023I,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n5,Wide 25k,FM,146.550,146.550,Default,0,25,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n6,RX Only,FM,162.550,162.550,Default,0,25,,,0,1,1,,,,,,,,,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n7,DMR TS1,DMR,438.100,431.500,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,TG91 World,World,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n8,DMR TS2,DMR,438.200,431.600,Default,0,12.5,,,0,3,2,,,,,,,,,,,,,,Test Private,Local Net,,9990003,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n9,Café 1,FM,145.600,145.600,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n10,SIXTEENCHARNAME!,FM,145.700,145.700,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n11,Pos Skip,FM,145.800,145.800,Default,60,12.5,,,5,1,1,,,,,,,,,,,,,,,,,,No,,,Yes,Yes,Yes,No,No,No,No,No,0,0,No,12.3456,65.4321,No,0,0\r\n12,Fill 12,FM,144.000,144.000,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n13,Fill 13,FM,144.025,144.025,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n14,Fill 14,FM,144.050,144.050,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n15,Fill 15,FM,144.075,144.075,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n16,Fill 16,FM,144.100,144.100,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n20,NXDN Live,NXDN 9600,440.000,440.000,Default,0,12.5,,,0,1,1,0,,,,,,,,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n21,YSF New,DMR,440.100,440.100,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n22,AM Live,AM,125.000,125.000,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n23,NXDN Scr RX,NXDN 9600 Scrambler,440.200,440.200,Default,0,12.5,,,0,1,1,0,,,,,,,,,,,,,,,,,Yes,,No,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n24,NXDN Scr TX,NXDN 9600 Scrambler,440.300,440.300,Default,0,12.5,,,0,1,1,0,,,,,,,,,,,,,,,,,Yes,,Yes,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n25,YSF Tx,YSF,440.400,440.400,Default,0,12.5,,,0,1,1,,,,,,V/D-1,Narrow,0,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n26,YSF Rx,YSF,440.500,440.500,Default,0,12.5,,,0,1,1,,,,,,V/D-1,Narrow,0,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n27,APRS Slot 3,FM,144.800,144.800,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,APRS Thr,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n28,APRS Empty 2,FM,144.810,144.810,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,#2,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n29,APRS Old Magic,FM,144.820,144.820,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,APRS Old,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n30,Unknown Kind 12,DMR,440.600,440.600,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n200,Bank One,FM,145.500,145.500,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n",
+    "zones.csv": "﻿Name,Channels\r\nLocal FM,Simplex 1|CTCSS Rpt|DCS Normal|DCS Inverted|Wide 25k|RX Only|#500\r\nDigital,DMR TS1|DMR TS2|NXDN Live|YSF New|AM Live\r\nEverything,Simplex 1|CTCSS Rpt|DCS Normal|DCS Inverted|Wide 25k|RX Only|DMR TS1|DMR TS2|Café 1|SIXTEENCHARNAME!|Pos Skip|Fill 12|Fill 13|Fill 14|Fill 15|Fill 16|Bank One|NXDN Live|YSF New|AM Live\r\n"
+   }
+  },
+  {
+   "name": "dangling_add_then_renumber",
+   "desc": "channel 500 added, then renumbered to 501: the zone member stays 500",
+   "base": {
+    "from": "corpus",
+    "patch": [
+     [
+      32844,
+      "f401"
+     ],
+     [
+      710176,
+      "05"
+     ],
+     [
+      710326,
+      "8403"
+     ]
+    ]
+   },
+   "files": [
+    {
+     "name": "channels.csv",
+     "text": "Number,Name,Mode,RX Frequency (MHz),TX Frequency (MHz),Power,Timeout (s),Bandwidth (kHz),RX Tone,TX Tone,Squelch,Color Code,Timeslot,RX RAN,TX RAN,M17 CAN,M17 Destination,Accept Invalid CRC,YSF DT,Deviation,RX DG-ID,TX DG-ID,Destination,D-STAR URCALL,D-STAR RPT1,D-STAR RPT2,TX Contact,RX Group List,APRS,DMR ID,RX Only,NXDN Scrambler Key ID,NXDN Scrambler TX,All Skip,Zone Skip,VOX,Tone Burst,No Beep,No Eco,DMO,Roaming,Talker Alias TS1,Talker Alias TS2,Use Location,Latitude,Longitude,SFR,SFR A,SFR B\r\n1,Simplex 1,FM,146.520,146.520,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,APRS One,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n2,CTCSS Rpt,FM,147.000,147.600,2,0,12.5,88.5,88.5,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n3,DCS Normal,FM,147.025,147.625,Default,0,12.5,D023N,D023N,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n4,DCS Inverted,FM,147.050,147.650,Default,0,12.5,D023I,D023I,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n5,Wide 25k,FM,146.550,146.550,Default,0,25,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n6,RX Only,FM,162.550,162.550,Default,0,25,,,0,1,1,,,,,,,,,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n7,DMR TS1,DMR,438.100,431.500,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,TG91 World,World,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n8,DMR TS2,DMR,438.200,431.600,Default,0,12.5,,,0,3,2,,,,,,,,,,,,,,Test Private,Local Net,,9990003,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n9,Café 1,FM,145.600,145.600,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n10,SIXTEENCHARNAME!,FM,145.700,145.700,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n11,Pos Skip,FM,145.800,145.800,Default,60,12.5,,,5,1,1,,,,,,,,,,,,,,,,,,No,,,Yes,Yes,Yes,No,No,No,No,No,0,0,No,12.3456,65.4321,No,0,0\r\n12,Fill 12,FM,144.000,144.000,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n13,Fill 13,FM,144.025,144.025,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n14,Fill 14,FM,144.050,144.050,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n15,Fill 15,FM,144.075,144.075,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n16,Fill 16,FM,144.100,144.100,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n20,NXDN Live,NXDN 9600,440.000,440.000,Default,0,12.5,,,0,1,1,0,,,,,,,,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n21,YSF New,DMR,440.100,440.100,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n22,AM Live,AM,125.000,125.000,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n23,NXDN Scr RX,NXDN 9600 Scrambler,440.200,440.200,Default,0,12.5,,,0,1,1,0,,,,,,,,,,,,,,,,,Yes,,No,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n24,NXDN Scr TX,NXDN 9600 Scrambler,440.300,440.300,Default,0,12.5,,,0,1,1,0,,,,,,,,,,,,,,,,,Yes,,Yes,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n25,YSF Tx,YSF,440.400,440.400,Default,0,12.5,,,0,1,1,,,,,,V/D-1,Narrow,0,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n26,YSF Rx,YSF,440.500,440.500,Default,0,12.5,,,0,1,1,,,,,,V/D-1,Narrow,0,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n27,APRS Slot 3,FM,144.800,144.800,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,APRS Thr,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n28,APRS Empty 2,FM,144.810,144.810,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,#2,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n29,APRS Old Magic,FM,144.820,144.820,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,APRS Old,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n30,Unknown Kind 12,DMR,440.600,440.600,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n200,Bank One,FM,145.500,145.500,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n500,New500,FM,146.520,146.520,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,APRS One,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n"
+    }
+   ],
+   "all": false,
+   "table": "channels",
+   "result": {
+    "table": "channels",
+    "added": 1,
+    "updated": 28,
+    "removed": 0,
+    "problems": [
+     {
+      "row": 26,
+      "column": "APRS",
+      "code": "unknown_ref",
+      "params": {
+       "name": "#2"
+      },
+      "skipped": false
+     }
+    ],
+    "unknown": []
+   },
+   "then": [
+    {
+     "files": [
+      {
+       "name": "channels.csv",
+       "text": "Number,Name,Mode,RX Frequency (MHz),TX Frequency (MHz),Power,Timeout (s),Bandwidth (kHz),RX Tone,TX Tone,Squelch,Color Code,Timeslot,RX RAN,TX RAN,M17 CAN,M17 Destination,Accept Invalid CRC,YSF DT,Deviation,RX DG-ID,TX DG-ID,Destination,D-STAR URCALL,D-STAR RPT1,D-STAR RPT2,TX Contact,RX Group List,APRS,DMR ID,RX Only,NXDN Scrambler Key ID,NXDN Scrambler TX,All Skip,Zone Skip,VOX,Tone Burst,No Beep,No Eco,DMO,Roaming,Talker Alias TS1,Talker Alias TS2,Use Location,Latitude,Longitude,SFR,SFR A,SFR B\r\n1,Simplex 1,FM,146.520,146.520,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,APRS One,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n2,CTCSS Rpt,FM,147.000,147.600,2,0,12.5,88.5,88.5,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n3,DCS Normal,FM,147.025,147.625,Default,0,12.5,D023N,D023N,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n4,DCS Inverted,FM,147.050,147.650,Default,0,12.5,D023I,D023I,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n5,Wide 25k,FM,146.550,146.550,Default,0,25,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n6,RX Only,FM,162.550,162.550,Default,0,25,,,0,1,1,,,,,,,,,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n7,DMR TS1,DMR,438.100,431.500,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,TG91 World,World,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n8,DMR TS2,DMR,438.200,431.600,Default,0,12.5,,,0,3,2,,,,,,,,,,,,,,Test Private,Local Net,,9990003,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n9,Café 1,FM,145.600,145.600,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n10,SIXTEENCHARNAME!,FM,145.700,145.700,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n11,Pos Skip,FM,145.800,145.800,Default,60,12.5,,,5,1,1,,,,,,,,,,,,,,,,,,No,,,Yes,Yes,Yes,No,No,No,No,No,0,0,No,12.3456,65.4321,No,0,0\r\n12,Fill 12,FM,144.000,144.000,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n13,Fill 13,FM,144.025,144.025,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n14,Fill 14,FM,144.050,144.050,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n15,Fill 15,FM,144.075,144.075,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n16,Fill 16,FM,144.100,144.100,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n20,NXDN Live,NXDN 9600,440.000,440.000,Default,0,12.5,,,0,1,1,0,,,,,,,,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n21,YSF New,DMR,440.100,440.100,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n22,AM Live,AM,125.000,125.000,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n23,NXDN Scr RX,NXDN 9600 Scrambler,440.200,440.200,Default,0,12.5,,,0,1,1,0,,,,,,,,,,,,,,,,,Yes,,No,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n24,NXDN Scr TX,NXDN 9600 Scrambler,440.300,440.300,Default,0,12.5,,,0,1,1,0,,,,,,,,,,,,,,,,,Yes,,Yes,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n25,YSF Tx,YSF,440.400,440.400,Default,0,12.5,,,0,1,1,,,,,,V/D-1,Narrow,0,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n26,YSF Rx,YSF,440.500,440.500,Default,0,12.5,,,0,1,1,,,,,,V/D-1,Narrow,0,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n27,APRS Slot 3,FM,144.800,144.800,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,APRS Thr,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n28,APRS Empty 2,FM,144.810,144.810,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,#2,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n29,APRS Old Magic,FM,144.820,144.820,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,APRS Old,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n30,Unknown Kind 12,DMR,440.600,440.600,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n200,Bank One,FM,145.500,145.500,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n501,New500,FM,146.520,146.520,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,APRS One,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n"
+      }
+     ],
+     "all": false,
+     "table": "channels",
+     "result": {
+      "table": "channels",
+      "added": 0,
+      "updated": 29,
+      "removed": 0,
+      "problems": [
+       {
+        "row": 26,
+        "column": "APRS",
+        "code": "unknown_ref",
+        "params": {
+         "name": "#2"
+        },
+        "skipped": false
+       }
+      ],
+      "unknown": []
+     }
+    }
+   ],
+   "model_export_sha256": {
+    "contacts.csv": "ef4a65f4a3d6e44b25d5f8a6c5671c5388247eb7028a2bbe900601ed78e42b9f",
+    "rx-group-lists.csv": "864d3d822a1c51879402e50713e0989213bbbb2dba37c8a449359df3fb41701c",
+    "dtmf-contacts.csv": "bc5dbd05a3c74a10f2da239bb35725e593b4c38dad4685a6e1e338d39869b8e9",
+    "aprs.csv": "8dc1e407c965a182e713bfdd385ca510009f6e890371f3041d0235fbd2412c1e",
+    "channels.csv": "fe0bc5b5b4afdd2c6f23b6d8a1c4971ea1153897e907fb3ba6cfaca9d010f314",
+    "zones.csv": "bd0bfd81c8fcb6b037bcb62e3335e242a2a1ba8d42a2a67e708c1b1efc4b1d39"
+   },
+   "validate": [
+    {
+     "level": "warning",
+     "table": "channels",
+     "item": 28,
+     "field": "aprs",
+     "code": "dangling",
+     "params": {
+      "number": 2
+     },
+     "item_index": 24
+    },
+    {
+     "level": "warning",
+     "table": "channels",
+     "item": 24,
+     "field": "keyId",
+     "code": "nxdn_scrambler_key_missing",
+     "params": {},
+     "item_index": 20
+    }
+   ],
+   "expect_patch": [
+    [
+     57350,
+     "7c"
+    ],
+    [
+     57352,
+     "c1b04cf3"
+    ],
+    [
+     57484,
+     "ffffffffff"
+    ],
+    [
+     57490,
+     "ffffffffff"
+    ],
+    [
+     649694,
+     "10"
+    ],
+    [
+     656192,
+     "4e6577353030"
+    ],
+    [
+     656208,
+     "00206514002065140000000000000000"
+    ],
+    [
+     656228,
+     "0000000016000000010100000000000000000000"
+    ]
+   ],
+   "export_sha256": {
+    "contacts.csv": "ef4a65f4a3d6e44b25d5f8a6c5671c5388247eb7028a2bbe900601ed78e42b9f",
+    "rx-group-lists.csv": "864d3d822a1c51879402e50713e0989213bbbb2dba37c8a449359df3fb41701c",
+    "dtmf-contacts.csv": "bc5dbd05a3c74a10f2da239bb35725e593b4c38dad4685a6e1e338d39869b8e9",
+    "aprs.csv": "8dc1e407c965a182e713bfdd385ca510009f6e890371f3041d0235fbd2412c1e",
+    "channels.csv": "fe0bc5b5b4afdd2c6f23b6d8a1c4971ea1153897e907fb3ba6cfaca9d010f314",
+    "zones.csv": "bd0bfd81c8fcb6b037bcb62e3335e242a2a1ba8d42a2a67e708c1b1efc4b1d39"
+   },
+   "export": {
+    "contacts.csv": "﻿Number,Name,ID,Call Type,Timeslot\r\n1,TG91 World,91,Group,\r\n2,TG9 Local,9,Group,1\r\n3,Test Private,9990002,Private,\r\n4,All Call,16777215,All,\r\n5,TG530 NZ,530,Group,2\r\n6,TG5300,5300,Group,\r\n",
+    "rx-group-lists.csv": "﻿Number,Name,Contacts\r\n1,Local Net,TG9 Local|TG530 NZ|TG5300|#900\r\n2,World,TG91 World|TG530 NZ\r\n",
+    "dtmf-contacts.csv": "﻿Number,Name,Code\r\n",
+    "aprs.csv": "﻿Number,Name,SSID,Path 1,Path 2,Symbol Table,Symbol,Comment,TX Frequency (MHz),300 Baud,Fixed Position,Latitude,Longitude,QSY,Silent,Ambiguity\r\n1,APRS One,7,WIDE1-1,,/,>,fake,144.390,No,No,,,No,No,0\r\n3,APRS Thr,7,WIDE1-1,,/,>,fake,144.390,No,No,,,No,No,0\r\n4,APRS Old,7,WIDE1-1,,/,>,fake,144.390,Yes,No,,,No,No,2\r\n",
+    "channels.csv": "﻿Number,Name,Mode,RX Frequency (MHz),TX Frequency (MHz),Power,Timeout (s),Bandwidth (kHz),RX Tone,TX Tone,Squelch,Color Code,Timeslot,RX RAN,TX RAN,M17 CAN,M17 Destination,Accept Invalid CRC,YSF DT,Deviation,RX DG-ID,TX DG-ID,Destination,D-STAR URCALL,D-STAR RPT1,D-STAR RPT2,TX Contact,RX Group List,APRS,DMR ID,RX Only,NXDN Scrambler Key ID,NXDN Scrambler TX,All Skip,Zone Skip,VOX,Tone Burst,No Beep,No Eco,DMO,Roaming,Talker Alias TS1,Talker Alias TS2,Use Location,Latitude,Longitude,SFR,SFR A,SFR B\r\n1,Simplex 1,FM,146.520,146.520,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,APRS One,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n2,CTCSS Rpt,FM,147.000,147.600,2,0,12.5,88.5,88.5,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n3,DCS Normal,FM,147.025,147.625,Default,0,12.5,D023N,D023N,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n4,DCS Inverted,FM,147.050,147.650,Default,0,12.5,D023I,D023I,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n5,Wide 25k,FM,146.550,146.550,Default,0,25,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n6,RX Only,FM,162.550,162.550,Default,0,25,,,0,1,1,,,,,,,,,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n7,DMR TS1,DMR,438.100,431.500,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,TG91 World,World,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n8,DMR TS2,DMR,438.200,431.600,Default,0,12.5,,,0,3,2,,,,,,,,,,,,,,Test Private,Local Net,,9990003,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n9,Café 1,FM,145.600,145.600,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n10,SIXTEENCHARNAME!,FM,145.700,145.700,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n11,Pos Skip,FM,145.800,145.800,Default,60,12.5,,,5,1,1,,,,,,,,,,,,,,,,,,No,,,Yes,Yes,Yes,No,No,No,No,No,0,0,No,12.3456,65.4321,No,0,0\r\n12,Fill 12,FM,144.000,144.000,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n13,Fill 13,FM,144.025,144.025,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n14,Fill 14,FM,144.050,144.050,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n15,Fill 15,FM,144.075,144.075,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n16,Fill 16,FM,144.100,144.100,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n20,NXDN Live,NXDN 9600,440.000,440.000,Default,0,12.5,,,0,1,1,0,,,,,,,,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n21,YSF New,DMR,440.100,440.100,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n22,AM Live,AM,125.000,125.000,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n23,NXDN Scr RX,NXDN 9600 Scrambler,440.200,440.200,Default,0,12.5,,,0,1,1,0,,,,,,,,,,,,,,,,,Yes,,No,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n24,NXDN Scr TX,NXDN 9600 Scrambler,440.300,440.300,Default,0,12.5,,,0,1,1,0,,,,,,,,,,,,,,,,,Yes,,Yes,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n25,YSF Tx,YSF,440.400,440.400,Default,0,12.5,,,0,1,1,,,,,,V/D-1,Narrow,0,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n26,YSF Rx,YSF,440.500,440.500,Default,0,12.5,,,0,1,1,,,,,,V/D-1,Narrow,0,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n27,APRS Slot 3,FM,144.800,144.800,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,APRS Thr,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n28,APRS Empty 2,FM,144.810,144.810,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,#2,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n29,APRS Old Magic,FM,144.820,144.820,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,APRS Old,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n30,Unknown Kind 12,DMR,440.600,440.600,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n200,Bank One,FM,145.500,145.500,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n501,New500,FM,146.520,146.520,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,APRS One,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n",
+    "zones.csv": "﻿Name,Channels\r\nLocal FM,Simplex 1|CTCSS Rpt|DCS Normal|DCS Inverted|Wide 25k|RX Only|#500\r\nDigital,DMR TS1|DMR TS2|NXDN Live|YSF New|AM Live\r\nEverything,Simplex 1|CTCSS Rpt|DCS Normal|DCS Inverted|Wide 25k|RX Only|DMR TS1|DMR TS2|Café 1|SIXTEENCHARNAME!|Pos Skip|Fill 12|Fill 13|Fill 14|Fill 15|Fill 16|Bank One|NXDN Live|YSF New|AM Live\r\n"
+   }
+  },
+  {
+   "name": "dangling_contact_add_then_remove",
+   "desc": "contact 900 added, then dropped: the RX list keeps #900",
+   "base": {
+    "from": "corpus",
+    "patch": [
+     [
+      32844,
+      "f401"
+     ],
+     [
+      710176,
+      "05"
+     ],
+     [
+      710326,
+      "8403"
+     ]
+    ]
+   },
+   "files": [
+    {
+     "name": "contacts.csv",
+     "text": "Number,Name,ID,Call Type,Timeslot\r\n1,TG91 World,91,Group,\r\n2,TG9 Local,9,Group,1\r\n3,Test Private,9990002,Private,\r\n4,All Call,16777215,All,\r\n5,TG530 NZ,530,Group,2\r\n6,TG5300,5300,Group,\r\n900,New900,12345,Group,\r\n"
+    }
+   ],
+   "all": false,
+   "table": "contacts",
+   "result": {
+    "table": "contacts",
+    "added": 1,
+    "updated": 6,
+    "removed": 0,
+    "problems": [],
+    "unknown": []
+   },
+   "then": [
+    {
+     "files": [
+      {
+       "name": "contacts.csv",
+       "text": "﻿Number,Name,ID,Call Type,Timeslot\r\n1,TG91 World,91,Group,\r\n2,TG9 Local,9,Group,1\r\n3,Test Private,9990002,Private,\r\n4,All Call,16777215,All,\r\n5,TG530 NZ,530,Group,2\r\n6,TG5300,5300,Group,\r\n"
+      }
+     ],
+     "all": false,
+     "table": "contacts",
+     "result": {
+      "table": "contacts",
+      "added": 0,
+      "updated": 6,
+      "removed": 1,
+      "problems": [],
+      "unknown": []
+     }
+    }
+   ],
+   "model_export_sha256": {
+    "contacts.csv": "ef4a65f4a3d6e44b25d5f8a6c5671c5388247eb7028a2bbe900601ed78e42b9f",
+    "rx-group-lists.csv": "864d3d822a1c51879402e50713e0989213bbbb2dba37c8a449359df3fb41701c",
+    "dtmf-contacts.csv": "bc5dbd05a3c74a10f2da239bb35725e593b4c38dad4685a6e1e338d39869b8e9",
+    "aprs.csv": "8dc1e407c965a182e713bfdd385ca510009f6e890371f3041d0235fbd2412c1e",
+    "channels.csv": "86795ad9835f25de3fe21aa4dfafaceef5eed74fa24d8efee4719954342e48c2",
+    "zones.csv": "bd0bfd81c8fcb6b037bcb62e3335e242a2a1ba8d42a2a67e708c1b1efc4b1d39"
+   },
+   "validate": [
+    {
+     "level": "warning",
+     "table": "channels",
+     "item": 28,
+     "field": "aprs",
+     "code": "dangling",
+     "params": {
+      "number": 2
+     },
+     "item_index": 24
+    },
+    {
+     "level": "warning",
+     "table": "channels",
+     "item": 24,
+     "field": "keyId",
+     "code": "nxdn_scrambler_key_missing",
+     "params": {},
+     "item_index": 20
+    },
+    {
+     "level": "warning",
+     "table": "channels",
+     "item": 30,
+     "field": "mode",
+     "code": "mode_kind_unknown",
+     "params": {
+      "kind": 12
+     },
+     "item_index": 26
+    }
+   ],
+   "expect_patch": [],
+   "export_sha256": {
+    "contacts.csv": "ef4a65f4a3d6e44b25d5f8a6c5671c5388247eb7028a2bbe900601ed78e42b9f",
+    "rx-group-lists.csv": "864d3d822a1c51879402e50713e0989213bbbb2dba37c8a449359df3fb41701c",
+    "dtmf-contacts.csv": "bc5dbd05a3c74a10f2da239bb35725e593b4c38dad4685a6e1e338d39869b8e9",
+    "aprs.csv": "8dc1e407c965a182e713bfdd385ca510009f6e890371f3041d0235fbd2412c1e",
+    "channels.csv": "86795ad9835f25de3fe21aa4dfafaceef5eed74fa24d8efee4719954342e48c2",
+    "zones.csv": "bd0bfd81c8fcb6b037bcb62e3335e242a2a1ba8d42a2a67e708c1b1efc4b1d39"
+   },
+   "export": {
+    "contacts.csv": "﻿Number,Name,ID,Call Type,Timeslot\r\n1,TG91 World,91,Group,\r\n2,TG9 Local,9,Group,1\r\n3,Test Private,9990002,Private,\r\n4,All Call,16777215,All,\r\n5,TG530 NZ,530,Group,2\r\n6,TG5300,5300,Group,\r\n",
+    "rx-group-lists.csv": "﻿Number,Name,Contacts\r\n1,Local Net,TG9 Local|TG530 NZ|TG5300|#900\r\n2,World,TG91 World|TG530 NZ\r\n",
+    "dtmf-contacts.csv": "﻿Number,Name,Code\r\n",
+    "aprs.csv": "﻿Number,Name,SSID,Path 1,Path 2,Symbol Table,Symbol,Comment,TX Frequency (MHz),300 Baud,Fixed Position,Latitude,Longitude,QSY,Silent,Ambiguity\r\n1,APRS One,7,WIDE1-1,,/,>,fake,144.390,No,No,,,No,No,0\r\n3,APRS Thr,7,WIDE1-1,,/,>,fake,144.390,No,No,,,No,No,0\r\n4,APRS Old,7,WIDE1-1,,/,>,fake,144.390,Yes,No,,,No,No,2\r\n",
+    "channels.csv": "﻿Number,Name,Mode,RX Frequency (MHz),TX Frequency (MHz),Power,Timeout (s),Bandwidth (kHz),RX Tone,TX Tone,Squelch,Color Code,Timeslot,RX RAN,TX RAN,M17 CAN,M17 Destination,Accept Invalid CRC,YSF DT,Deviation,RX DG-ID,TX DG-ID,Destination,D-STAR URCALL,D-STAR RPT1,D-STAR RPT2,TX Contact,RX Group List,APRS,DMR ID,RX Only,NXDN Scrambler Key ID,NXDN Scrambler TX,All Skip,Zone Skip,VOX,Tone Burst,No Beep,No Eco,DMO,Roaming,Talker Alias TS1,Talker Alias TS2,Use Location,Latitude,Longitude,SFR,SFR A,SFR B\r\n1,Simplex 1,FM,146.520,146.520,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,APRS One,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n2,CTCSS Rpt,FM,147.000,147.600,2,0,12.5,88.5,88.5,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n3,DCS Normal,FM,147.025,147.625,Default,0,12.5,D023N,D023N,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n4,DCS Inverted,FM,147.050,147.650,Default,0,12.5,D023I,D023I,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n5,Wide 25k,FM,146.550,146.550,Default,0,25,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n6,RX Only,FM,162.550,162.550,Default,0,25,,,0,1,1,,,,,,,,,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n7,DMR TS1,DMR,438.100,431.500,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,TG91 World,World,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n8,DMR TS2,DMR,438.200,431.600,Default,0,12.5,,,0,3,2,,,,,,,,,,,,,,Test Private,Local Net,,9990003,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n9,Café 1,FM,145.600,145.600,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n10,SIXTEENCHARNAME!,FM,145.700,145.700,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n11,Pos Skip,FM,145.800,145.800,Default,60,12.5,,,5,1,1,,,,,,,,,,,,,,,,,,No,,,Yes,Yes,Yes,No,No,No,No,No,0,0,No,12.3456,65.4321,No,0,0\r\n12,Fill 12,FM,144.000,144.000,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n13,Fill 13,FM,144.025,144.025,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n14,Fill 14,FM,144.050,144.050,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n15,Fill 15,FM,144.075,144.075,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n16,Fill 16,FM,144.100,144.100,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n20,NXDN Live,NXDN 9600,440.000,440.000,Default,0,12.5,,,0,1,1,0,,,,,,,,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n21,YSF New,DMR,440.100,440.100,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n22,AM Live,AM,125.000,125.000,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n23,NXDN Scr RX,NXDN 9600 Scrambler,440.200,440.200,Default,0,12.5,,,0,1,1,0,,,,,,,,,,,,,,,,,Yes,,No,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n24,NXDN Scr TX,NXDN 9600 Scrambler,440.300,440.300,Default,0,12.5,,,0,1,1,0,,,,,,,,,,,,,,,,,Yes,,Yes,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n25,YSF Tx,YSF,440.400,440.400,Default,0,12.5,,,0,1,1,,,,,,V/D-1,Narrow,0,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n26,YSF Rx,YSF,440.500,440.500,Default,0,12.5,,,0,1,1,,,,,,V/D-1,Narrow,0,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n27,APRS Slot 3,FM,144.800,144.800,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,APRS Thr,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n28,APRS Empty 2,FM,144.810,144.810,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,#2,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n29,APRS Old Magic,FM,144.820,144.820,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,APRS Old,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n30,Unknown Kind 12,DMR,440.600,440.600,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n200,Bank One,FM,145.500,145.500,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n",
+    "zones.csv": "﻿Name,Channels\r\nLocal FM,Simplex 1|CTCSS Rpt|DCS Normal|DCS Inverted|Wide 25k|RX Only|#500\r\nDigital,DMR TS1|DMR TS2|NXDN Live|YSF New|AM Live\r\nEverything,Simplex 1|CTCSS Rpt|DCS Normal|DCS Inverted|Wide 25k|RX Only|DMR TS1|DMR TS2|Café 1|SIXTEENCHARNAME!|Pos Skip|Fill 12|Fill 13|Fill 14|Fill 15|Fill 16|Bank One|NXDN Live|YSF New|AM Live\r\n"
+   }
+  },
+  {
+   "name": "dangling_web_export_round_trip",
+   "desc": "the image's own six-file export imported back: no change",
+   "base": {
+    "from": "corpus",
+    "patch": [
+     [
+      32844,
+      "f401"
+     ],
+     [
+      710176,
+      "05"
+     ],
+     [
+      710326,
+      "8403"
+     ]
+    ]
+   },
+   "files": [
+    {
+     "name": "contacts.csv",
+     "text": "﻿Number,Name,ID,Call Type,Timeslot\r\n1,TG91 World,91,Group,\r\n2,TG9 Local,9,Group,1\r\n3,Test Private,9990002,Private,\r\n4,All Call,16777215,All,\r\n5,TG530 NZ,530,Group,2\r\n6,TG5300,5300,Group,\r\n"
+    },
+    {
+     "name": "rx-group-lists.csv",
+     "text": "﻿Number,Name,Contacts\r\n1,Local Net,TG9 Local|TG530 NZ|TG5300|#900\r\n2,World,TG91 World|TG530 NZ\r\n"
+    },
+    {
+     "name": "dtmf-contacts.csv",
+     "text": "﻿Number,Name,Code\r\n"
+    },
+    {
+     "name": "aprs.csv",
+     "text": "﻿Number,Name,SSID,Path 1,Path 2,Symbol Table,Symbol,Comment,TX Frequency (MHz),300 Baud,Fixed Position,Latitude,Longitude,QSY,Silent,Ambiguity\r\n1,APRS One,7,WIDE1-1,,/,>,fake,144.390,No,No,,,No,No,0\r\n3,APRS Thr,7,WIDE1-1,,/,>,fake,144.390,No,No,,,No,No,0\r\n4,APRS Old,7,WIDE1-1,,/,>,fake,144.390,Yes,No,,,No,No,2\r\n"
+    },
+    {
+     "name": "channels.csv",
+     "text": "﻿Number,Name,Mode,RX Frequency (MHz),TX Frequency (MHz),Power,Timeout (s),Bandwidth (kHz),RX Tone,TX Tone,Squelch,Color Code,Timeslot,RX RAN,TX RAN,M17 CAN,M17 Destination,Accept Invalid CRC,YSF DT,Deviation,RX DG-ID,TX DG-ID,Destination,D-STAR URCALL,D-STAR RPT1,D-STAR RPT2,TX Contact,RX Group List,APRS,DMR ID,RX Only,NXDN Scrambler Key ID,NXDN Scrambler TX,All Skip,Zone Skip,VOX,Tone Burst,No Beep,No Eco,DMO,Roaming,Talker Alias TS1,Talker Alias TS2,Use Location,Latitude,Longitude,SFR,SFR A,SFR B\r\n1,Simplex 1,FM,146.520,146.520,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,APRS One,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n2,CTCSS Rpt,FM,147.000,147.600,2,0,12.5,88.5,88.5,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n3,DCS Normal,FM,147.025,147.625,Default,0,12.5,D023N,D023N,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n4,DCS Inverted,FM,147.050,147.650,Default,0,12.5,D023I,D023I,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n5,Wide 25k,FM,146.550,146.550,Default,0,25,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n6,RX Only,FM,162.550,162.550,Default,0,25,,,0,1,1,,,,,,,,,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n7,DMR TS1,DMR,438.100,431.500,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,TG91 World,World,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n8,DMR TS2,DMR,438.200,431.600,Default,0,12.5,,,0,3,2,,,,,,,,,,,,,,Test Private,Local Net,,9990003,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n9,Café 1,FM,145.600,145.600,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n10,SIXTEENCHARNAME!,FM,145.700,145.700,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n11,Pos Skip,FM,145.800,145.800,Default,60,12.5,,,5,1,1,,,,,,,,,,,,,,,,,,No,,,Yes,Yes,Yes,No,No,No,No,No,0,0,No,12.3456,65.4321,No,0,0\r\n12,Fill 12,FM,144.000,144.000,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n13,Fill 13,FM,144.025,144.025,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n14,Fill 14,FM,144.050,144.050,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n15,Fill 15,FM,144.075,144.075,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n16,Fill 16,FM,144.100,144.100,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n20,NXDN Live,NXDN 9600,440.000,440.000,Default,0,12.5,,,0,1,1,0,,,,,,,,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n21,YSF New,DMR,440.100,440.100,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n22,AM Live,AM,125.000,125.000,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n23,NXDN Scr RX,NXDN 9600 Scrambler,440.200,440.200,Default,0,12.5,,,0,1,1,0,,,,,,,,,,,,,,,,,Yes,,No,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n24,NXDN Scr TX,NXDN 9600 Scrambler,440.300,440.300,Default,0,12.5,,,0,1,1,0,,,,,,,,,,,,,,,,,Yes,,Yes,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n25,YSF Tx,YSF,440.400,440.400,Default,0,12.5,,,0,1,1,,,,,,V/D-1,Narrow,0,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n26,YSF Rx,YSF,440.500,440.500,Default,0,12.5,,,0,1,1,,,,,,V/D-1,Narrow,0,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n27,APRS Slot 3,FM,144.800,144.800,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,APRS Thr,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n28,APRS Empty 2,FM,144.810,144.810,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,#2,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n29,APRS Old Magic,FM,144.820,144.820,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,APRS Old,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n30,Unknown Kind 12,DMR,440.600,440.600,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n200,Bank One,FM,145.500,145.500,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n"
+    },
+    {
+     "name": "zones.csv",
+     "text": "﻿Name,Channels\r\nLocal FM,Simplex 1|CTCSS Rpt|DCS Normal|DCS Inverted|Wide 25k|RX Only|#500\r\nDigital,DMR TS1|DMR TS2|NXDN Live|YSF New|AM Live\r\nEverything,Simplex 1|CTCSS Rpt|DCS Normal|DCS Inverted|Wide 25k|RX Only|DMR TS1|DMR TS2|Café 1|SIXTEENCHARNAME!|Pos Skip|Fill 12|Fill 13|Fill 14|Fill 15|Fill 16|Bank One|NXDN Live|YSF New|AM Live\r\n"
+    }
+   ],
+   "all": true,
+   "table": null,
+   "result": {
+    "results": [
+     {
+      "name": "contacts.csv",
+      "table": "contacts",
+      "added": 0,
+      "updated": 6,
+      "removed": 0,
+      "problems": [],
+      "unknown": []
+     },
+     {
+      "name": "rx-group-lists.csv",
+      "table": "rxLists",
+      "added": 0,
+      "updated": 2,
+      "removed": 0,
+      "problems": [
+       {
+        "row": 2,
+        "column": "Contacts",
+        "code": "unknown_ref",
+        "params": {
+         "name": "#900"
+        }
+       }
+      ],
+      "unknown": []
+     },
+     {
+      "name": "dtmf-contacts.csv",
+      "table": "dtmfContacts",
+      "added": 0,
+      "updated": 0,
+      "removed": 0,
+      "problems": [],
+      "unknown": []
+     },
+     {
+      "name": "aprs.csv",
+      "table": "aprs",
+      "added": 0,
+      "updated": 3,
+      "removed": 0,
+      "problems": [],
+      "unknown": []
+     },
+     {
+      "name": "channels.csv",
+      "table": "channels",
+      "added": 0,
+      "updated": 28,
+      "removed": 0,
+      "problems": [
+       {
+        "row": 26,
+        "column": "APRS",
+        "code": "unknown_ref",
+        "params": {
+         "name": "#2"
+        },
+        "skipped": false
+       }
+      ],
+      "unknown": []
+     },
+     {
+      "name": "zones.csv",
+      "table": "zones",
+      "added": 0,
+      "updated": 3,
+      "removed": 0,
+      "problems": [
+       {
+        "row": 2,
+        "column": "Channels",
+        "code": "unknown_ref",
+        "params": {
+         "name": "#500"
+        }
+       }
+      ],
+      "unknown": []
+     }
+    ],
+    "skipped": []
+   },
+   "model_export_sha256": {
+    "contacts.csv": "ef4a65f4a3d6e44b25d5f8a6c5671c5388247eb7028a2bbe900601ed78e42b9f",
+    "rx-group-lists.csv": "ad4018c70212033692fa470c5d2233d1c3166ec63603e42c59cfe701838fcab8",
+    "dtmf-contacts.csv": "bc5dbd05a3c74a10f2da239bb35725e593b4c38dad4685a6e1e338d39869b8e9",
+    "aprs.csv": "8dc1e407c965a182e713bfdd385ca510009f6e890371f3041d0235fbd2412c1e",
+    "channels.csv": "86795ad9835f25de3fe21aa4dfafaceef5eed74fa24d8efee4719954342e48c2",
+    "zones.csv": "2ed64fd5a1a61b5dd3eab96d89d7cac5dee2e2764a84a828d29f39438b5b6eb7"
+   },
+   "validate": [
+    {
+     "level": "warning",
+     "table": "channels",
+     "item": 28,
+     "field": "aprs",
+     "code": "dangling",
+     "params": {
+      "number": 2
+     },
+     "item_index": 24
+    },
+    {
+     "level": "warning",
+     "table": "channels",
+     "item": 24,
+     "field": "keyId",
+     "code": "nxdn_scrambler_key_missing",
+     "params": {},
+     "item_index": 20
+    }
+   ],
+   "expect_patch": [
+    [
+     32844,
+     "0000"
+    ],
+    [
+     57350,
+     "7c"
+    ],
+    [
+     57352,
+     "c1b04cf3"
+    ],
+    [
+     57484,
+     "ffffffffff"
+    ],
+    [
+     57490,
+     "ffffffffff"
+    ],
+    [
+     710176,
+     "04"
+    ],
+    [
+     710326,
+     "0000"
+    ]
+   ],
+   "export_sha256": {
+    "contacts.csv": "ef4a65f4a3d6e44b25d5f8a6c5671c5388247eb7028a2bbe900601ed78e42b9f",
+    "rx-group-lists.csv": "ad4018c70212033692fa470c5d2233d1c3166ec63603e42c59cfe701838fcab8",
+    "dtmf-contacts.csv": "bc5dbd05a3c74a10f2da239bb35725e593b4c38dad4685a6e1e338d39869b8e9",
+    "aprs.csv": "8dc1e407c965a182e713bfdd385ca510009f6e890371f3041d0235fbd2412c1e",
+    "channels.csv": "86795ad9835f25de3fe21aa4dfafaceef5eed74fa24d8efee4719954342e48c2",
+    "zones.csv": "2ed64fd5a1a61b5dd3eab96d89d7cac5dee2e2764a84a828d29f39438b5b6eb7"
+   },
+   "export": {
+    "contacts.csv": "﻿Number,Name,ID,Call Type,Timeslot\r\n1,TG91 World,91,Group,\r\n2,TG9 Local,9,Group,1\r\n3,Test Private,9990002,Private,\r\n4,All Call,16777215,All,\r\n5,TG530 NZ,530,Group,2\r\n6,TG5300,5300,Group,\r\n",
+    "rx-group-lists.csv": "﻿Number,Name,Contacts\r\n1,Local Net,TG9 Local|TG530 NZ|TG5300\r\n2,World,TG91 World|TG530 NZ\r\n",
+    "dtmf-contacts.csv": "﻿Number,Name,Code\r\n",
+    "aprs.csv": "﻿Number,Name,SSID,Path 1,Path 2,Symbol Table,Symbol,Comment,TX Frequency (MHz),300 Baud,Fixed Position,Latitude,Longitude,QSY,Silent,Ambiguity\r\n1,APRS One,7,WIDE1-1,,/,>,fake,144.390,No,No,,,No,No,0\r\n3,APRS Thr,7,WIDE1-1,,/,>,fake,144.390,No,No,,,No,No,0\r\n4,APRS Old,7,WIDE1-1,,/,>,fake,144.390,Yes,No,,,No,No,2\r\n",
+    "channels.csv": "﻿Number,Name,Mode,RX Frequency (MHz),TX Frequency (MHz),Power,Timeout (s),Bandwidth (kHz),RX Tone,TX Tone,Squelch,Color Code,Timeslot,RX RAN,TX RAN,M17 CAN,M17 Destination,Accept Invalid CRC,YSF DT,Deviation,RX DG-ID,TX DG-ID,Destination,D-STAR URCALL,D-STAR RPT1,D-STAR RPT2,TX Contact,RX Group List,APRS,DMR ID,RX Only,NXDN Scrambler Key ID,NXDN Scrambler TX,All Skip,Zone Skip,VOX,Tone Burst,No Beep,No Eco,DMO,Roaming,Talker Alias TS1,Talker Alias TS2,Use Location,Latitude,Longitude,SFR,SFR A,SFR B\r\n1,Simplex 1,FM,146.520,146.520,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,APRS One,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n2,CTCSS Rpt,FM,147.000,147.600,2,0,12.5,88.5,88.5,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n3,DCS Normal,FM,147.025,147.625,Default,0,12.5,D023N,D023N,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n4,DCS Inverted,FM,147.050,147.650,Default,0,12.5,D023I,D023I,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n5,Wide 25k,FM,146.550,146.550,Default,0,25,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n6,RX Only,FM,162.550,162.550,Default,0,25,,,0,1,1,,,,,,,,,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n7,DMR TS1,DMR,438.100,431.500,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,TG91 World,World,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n8,DMR TS2,DMR,438.200,431.600,Default,0,12.5,,,0,3,2,,,,,,,,,,,,,,Test Private,Local Net,,9990003,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n9,Café 1,FM,145.600,145.600,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n10,SIXTEENCHARNAME!,FM,145.700,145.700,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n11,Pos Skip,FM,145.800,145.800,Default,60,12.5,,,5,1,1,,,,,,,,,,,,,,,,,,No,,,Yes,Yes,Yes,No,No,No,No,No,0,0,No,12.3456,65.4321,No,0,0\r\n12,Fill 12,FM,144.000,144.000,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n13,Fill 13,FM,144.025,144.025,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n14,Fill 14,FM,144.050,144.050,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n15,Fill 15,FM,144.075,144.075,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n16,Fill 16,FM,144.100,144.100,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n20,NXDN Live,NXDN 9600,440.000,440.000,Default,0,12.5,,,0,1,1,0,,,,,,,,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n21,YSF New,DMR,440.100,440.100,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n22,AM Live,AM,125.000,125.000,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n23,NXDN Scr RX,NXDN 9600 Scrambler,440.200,440.200,Default,0,12.5,,,0,1,1,0,,,,,,,,,,,,,,,,,Yes,,No,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n24,NXDN Scr TX,NXDN 9600 Scrambler,440.300,440.300,Default,0,12.5,,,0,1,1,0,,,,,,,,,,,,,,,,,Yes,,Yes,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n25,YSF Tx,YSF,440.400,440.400,Default,0,12.5,,,0,1,1,,,,,,V/D-1,Narrow,0,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n26,YSF Rx,YSF,440.500,440.500,Default,0,12.5,,,0,1,1,,,,,,V/D-1,Narrow,0,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n27,APRS Slot 3,FM,144.800,144.800,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,APRS Thr,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n28,APRS Empty 2,FM,144.810,144.810,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,#2,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n29,APRS Old Magic,FM,144.820,144.820,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,APRS Old,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n30,Unknown Kind 12,DMR,440.600,440.600,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n200,Bank One,FM,145.500,145.500,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n",
+    "zones.csv": "﻿Name,Channels\r\nLocal FM,Simplex 1|CTCSS Rpt|DCS Normal|DCS Inverted|Wide 25k|RX Only\r\nDigital,DMR TS1|DMR TS2|NXDN Live|YSF New|AM Live\r\nEverything,Simplex 1|CTCSS Rpt|DCS Normal|DCS Inverted|Wide 25k|RX Only|DMR TS1|DMR TS2|Café 1|SIXTEENCHARNAME!|Pos Skip|Fill 12|Fill 13|Fill 14|Fill 15|Fill 16|Bank One|NXDN Live|YSF New|AM Live\r\n"
+   }
+  },
+  {
+   "name": "dangling_web_export_plus_row",
+   "desc": "the image's own export with channel 500 added",
+   "base": {
+    "from": "corpus",
+    "patch": [
+     [
+      32844,
+      "f401"
+     ],
+     [
+      710176,
+      "05"
+     ],
+     [
+      710326,
+      "8403"
+     ]
+    ]
+   },
+   "files": [
+    {
+     "name": "contacts.csv",
+     "text": "﻿Number,Name,ID,Call Type,Timeslot\r\n1,TG91 World,91,Group,\r\n2,TG9 Local,9,Group,1\r\n3,Test Private,9990002,Private,\r\n4,All Call,16777215,All,\r\n5,TG530 NZ,530,Group,2\r\n6,TG5300,5300,Group,\r\n"
+    },
+    {
+     "name": "rx-group-lists.csv",
+     "text": "﻿Number,Name,Contacts\r\n1,Local Net,TG9 Local|TG530 NZ|TG5300|#900\r\n2,World,TG91 World|TG530 NZ\r\n"
+    },
+    {
+     "name": "dtmf-contacts.csv",
+     "text": "﻿Number,Name,Code\r\n"
+    },
+    {
+     "name": "aprs.csv",
+     "text": "﻿Number,Name,SSID,Path 1,Path 2,Symbol Table,Symbol,Comment,TX Frequency (MHz),300 Baud,Fixed Position,Latitude,Longitude,QSY,Silent,Ambiguity\r\n1,APRS One,7,WIDE1-1,,/,>,fake,144.390,No,No,,,No,No,0\r\n3,APRS Thr,7,WIDE1-1,,/,>,fake,144.390,No,No,,,No,No,0\r\n4,APRS Old,7,WIDE1-1,,/,>,fake,144.390,Yes,No,,,No,No,2\r\n"
+    },
+    {
+     "name": "channels.csv",
+     "text": "Number,Name,Mode,RX Frequency (MHz),TX Frequency (MHz),Power,Timeout (s),Bandwidth (kHz),RX Tone,TX Tone,Squelch,Color Code,Timeslot,RX RAN,TX RAN,M17 CAN,M17 Destination,Accept Invalid CRC,YSF DT,Deviation,RX DG-ID,TX DG-ID,Destination,D-STAR URCALL,D-STAR RPT1,D-STAR RPT2,TX Contact,RX Group List,APRS,DMR ID,RX Only,NXDN Scrambler Key ID,NXDN Scrambler TX,All Skip,Zone Skip,VOX,Tone Burst,No Beep,No Eco,DMO,Roaming,Talker Alias TS1,Talker Alias TS2,Use Location,Latitude,Longitude,SFR,SFR A,SFR B\r\n1,Simplex 1,FM,146.520,146.520,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,APRS One,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n2,CTCSS Rpt,FM,147.000,147.600,2,0,12.5,88.5,88.5,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n3,DCS Normal,FM,147.025,147.625,Default,0,12.5,D023N,D023N,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n4,DCS Inverted,FM,147.050,147.650,Default,0,12.5,D023I,D023I,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n5,Wide 25k,FM,146.550,146.550,Default,0,25,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n6,RX Only,FM,162.550,162.550,Default,0,25,,,0,1,1,,,,,,,,,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n7,DMR TS1,DMR,438.100,431.500,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,TG91 World,World,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n8,DMR TS2,DMR,438.200,431.600,Default,0,12.5,,,0,3,2,,,,,,,,,,,,,,Test Private,Local Net,,9990003,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n9,Café 1,FM,145.600,145.600,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n10,SIXTEENCHARNAME!,FM,145.700,145.700,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n11,Pos Skip,FM,145.800,145.800,Default,60,12.5,,,5,1,1,,,,,,,,,,,,,,,,,,No,,,Yes,Yes,Yes,No,No,No,No,No,0,0,No,12.3456,65.4321,No,0,0\r\n12,Fill 12,FM,144.000,144.000,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n13,Fill 13,FM,144.025,144.025,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n14,Fill 14,FM,144.050,144.050,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n15,Fill 15,FM,144.075,144.075,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n16,Fill 16,FM,144.100,144.100,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n20,NXDN Live,NXDN 9600,440.000,440.000,Default,0,12.5,,,0,1,1,0,,,,,,,,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n21,YSF New,DMR,440.100,440.100,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n22,AM Live,AM,125.000,125.000,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n23,NXDN Scr RX,NXDN 9600 Scrambler,440.200,440.200,Default,0,12.5,,,0,1,1,0,,,,,,,,,,,,,,,,,Yes,,No,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n24,NXDN Scr TX,NXDN 9600 Scrambler,440.300,440.300,Default,0,12.5,,,0,1,1,0,,,,,,,,,,,,,,,,,Yes,,Yes,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n25,YSF Tx,YSF,440.400,440.400,Default,0,12.5,,,0,1,1,,,,,,V/D-1,Narrow,0,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n26,YSF Rx,YSF,440.500,440.500,Default,0,12.5,,,0,1,1,,,,,,V/D-1,Narrow,0,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n27,APRS Slot 3,FM,144.800,144.800,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,APRS Thr,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n28,APRS Empty 2,FM,144.810,144.810,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,#2,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n29,APRS Old Magic,FM,144.820,144.820,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,APRS Old,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n30,Unknown Kind 12,DMR,440.600,440.600,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n200,Bank One,FM,145.500,145.500,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n500,New500,FM,146.520,146.520,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,APRS One,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n"
+    },
+    {
+     "name": "zones.csv",
+     "text": "﻿Name,Channels\r\nLocal FM,Simplex 1|CTCSS Rpt|DCS Normal|DCS Inverted|Wide 25k|RX Only|#500\r\nDigital,DMR TS1|DMR TS2|NXDN Live|YSF New|AM Live\r\nEverything,Simplex 1|CTCSS Rpt|DCS Normal|DCS Inverted|Wide 25k|RX Only|DMR TS1|DMR TS2|Café 1|SIXTEENCHARNAME!|Pos Skip|Fill 12|Fill 13|Fill 14|Fill 15|Fill 16|Bank One|NXDN Live|YSF New|AM Live\r\n"
+    }
+   ],
+   "all": true,
+   "table": null,
+   "result": {
+    "results": [
+     {
+      "name": "contacts.csv",
+      "table": "contacts",
+      "added": 0,
+      "updated": 6,
+      "removed": 0,
+      "problems": [],
+      "unknown": []
+     },
+     {
+      "name": "rx-group-lists.csv",
+      "table": "rxLists",
+      "added": 0,
+      "updated": 2,
+      "removed": 0,
+      "problems": [
+       {
+        "row": 2,
+        "column": "Contacts",
+        "code": "unknown_ref",
+        "params": {
+         "name": "#900"
+        }
+       }
+      ],
+      "unknown": []
+     },
+     {
+      "name": "dtmf-contacts.csv",
+      "table": "dtmfContacts",
+      "added": 0,
+      "updated": 0,
+      "removed": 0,
+      "problems": [],
+      "unknown": []
+     },
+     {
+      "name": "aprs.csv",
+      "table": "aprs",
+      "added": 0,
+      "updated": 3,
+      "removed": 0,
+      "problems": [],
+      "unknown": []
+     },
+     {
+      "name": "channels.csv",
+      "table": "channels",
+      "added": 1,
+      "updated": 28,
+      "removed": 0,
+      "problems": [
+       {
+        "row": 26,
+        "column": "APRS",
+        "code": "unknown_ref",
+        "params": {
+         "name": "#2"
+        },
+        "skipped": false
+       }
+      ],
+      "unknown": []
+     },
+     {
+      "name": "zones.csv",
+      "table": "zones",
+      "added": 0,
+      "updated": 3,
+      "removed": 0,
+      "problems": [],
+      "unknown": []
+     }
+    ],
+    "skipped": []
+   },
+   "model_export_sha256": {
+    "contacts.csv": "ef4a65f4a3d6e44b25d5f8a6c5671c5388247eb7028a2bbe900601ed78e42b9f",
+    "rx-group-lists.csv": "ad4018c70212033692fa470c5d2233d1c3166ec63603e42c59cfe701838fcab8",
+    "dtmf-contacts.csv": "bc5dbd05a3c74a10f2da239bb35725e593b4c38dad4685a6e1e338d39869b8e9",
+    "aprs.csv": "8dc1e407c965a182e713bfdd385ca510009f6e890371f3041d0235fbd2412c1e",
+    "channels.csv": "aed60127583b57b582b55ed43cb037f9ef7d27eaa23fc5a542c6246519bab334",
+    "zones.csv": "af56e9439e4fa2054563fc9097600e12fcfcda660597eb406ed3312d9a5d8d14"
+   },
+   "validate": [
+    {
+     "level": "warning",
+     "table": "channels",
+     "item": 28,
+     "field": "aprs",
+     "code": "dangling",
+     "params": {
+      "number": 2
+     },
+     "item_index": 24
+    },
+    {
+     "level": "warning",
+     "table": "channels",
+     "item": 24,
+     "field": "keyId",
+     "code": "nxdn_scrambler_key_missing",
+     "params": {},
+     "item_index": 20
+    }
+   ],
+   "expect_patch": [
+    [
+     57350,
+     "7c"
+    ],
+    [
+     57352,
+     "c1b04cf3"
+    ],
+    [
+     57484,
+     "ffffffffff"
+    ],
+    [
+     57490,
+     "ffffffffff"
+    ],
+    [
+     649694,
+     "08"
+    ],
+    [
+     656136,
+     "4e6577353030"
+    ],
+    [
+     656152,
+     "00206514002065140000000000000000"
+    ],
+    [
+     656172,
+     "0000000016000000010100000000000000000000"
+    ],
+    [
+     710176,
+     "04"
+    ],
+    [
+     710326,
+     "0000"
+    ]
+   ],
+   "export_sha256": {
+    "contacts.csv": "ef4a65f4a3d6e44b25d5f8a6c5671c5388247eb7028a2bbe900601ed78e42b9f",
+    "rx-group-lists.csv": "ad4018c70212033692fa470c5d2233d1c3166ec63603e42c59cfe701838fcab8",
+    "dtmf-contacts.csv": "bc5dbd05a3c74a10f2da239bb35725e593b4c38dad4685a6e1e338d39869b8e9",
+    "aprs.csv": "8dc1e407c965a182e713bfdd385ca510009f6e890371f3041d0235fbd2412c1e",
+    "channels.csv": "aed60127583b57b582b55ed43cb037f9ef7d27eaa23fc5a542c6246519bab334",
+    "zones.csv": "af56e9439e4fa2054563fc9097600e12fcfcda660597eb406ed3312d9a5d8d14"
+   },
+   "export": {
+    "contacts.csv": "﻿Number,Name,ID,Call Type,Timeslot\r\n1,TG91 World,91,Group,\r\n2,TG9 Local,9,Group,1\r\n3,Test Private,9990002,Private,\r\n4,All Call,16777215,All,\r\n5,TG530 NZ,530,Group,2\r\n6,TG5300,5300,Group,\r\n",
+    "rx-group-lists.csv": "﻿Number,Name,Contacts\r\n1,Local Net,TG9 Local|TG530 NZ|TG5300\r\n2,World,TG91 World|TG530 NZ\r\n",
+    "dtmf-contacts.csv": "﻿Number,Name,Code\r\n",
+    "aprs.csv": "﻿Number,Name,SSID,Path 1,Path 2,Symbol Table,Symbol,Comment,TX Frequency (MHz),300 Baud,Fixed Position,Latitude,Longitude,QSY,Silent,Ambiguity\r\n1,APRS One,7,WIDE1-1,,/,>,fake,144.390,No,No,,,No,No,0\r\n3,APRS Thr,7,WIDE1-1,,/,>,fake,144.390,No,No,,,No,No,0\r\n4,APRS Old,7,WIDE1-1,,/,>,fake,144.390,Yes,No,,,No,No,2\r\n",
+    "channels.csv": "﻿Number,Name,Mode,RX Frequency (MHz),TX Frequency (MHz),Power,Timeout (s),Bandwidth (kHz),RX Tone,TX Tone,Squelch,Color Code,Timeslot,RX RAN,TX RAN,M17 CAN,M17 Destination,Accept Invalid CRC,YSF DT,Deviation,RX DG-ID,TX DG-ID,Destination,D-STAR URCALL,D-STAR RPT1,D-STAR RPT2,TX Contact,RX Group List,APRS,DMR ID,RX Only,NXDN Scrambler Key ID,NXDN Scrambler TX,All Skip,Zone Skip,VOX,Tone Burst,No Beep,No Eco,DMO,Roaming,Talker Alias TS1,Talker Alias TS2,Use Location,Latitude,Longitude,SFR,SFR A,SFR B\r\n1,Simplex 1,FM,146.520,146.520,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,APRS One,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n2,CTCSS Rpt,FM,147.000,147.600,2,0,12.5,88.5,88.5,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n3,DCS Normal,FM,147.025,147.625,Default,0,12.5,D023N,D023N,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n4,DCS Inverted,FM,147.050,147.650,Default,0,12.5,D023I,D023I,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n5,Wide 25k,FM,146.550,146.550,Default,0,25,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n6,RX Only,FM,162.550,162.550,Default,0,25,,,0,1,1,,,,,,,,,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n7,DMR TS1,DMR,438.100,431.500,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,TG91 World,World,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n8,DMR TS2,DMR,438.200,431.600,Default,0,12.5,,,0,3,2,,,,,,,,,,,,,,Test Private,Local Net,,9990003,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n9,Café 1,FM,145.600,145.600,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n10,SIXTEENCHARNAME!,FM,145.700,145.700,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n11,Pos Skip,FM,145.800,145.800,Default,60,12.5,,,5,1,1,,,,,,,,,,,,,,,,,,No,,,Yes,Yes,Yes,No,No,No,No,No,0,0,No,12.3456,65.4321,No,0,0\r\n12,Fill 12,FM,144.000,144.000,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n13,Fill 13,FM,144.025,144.025,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n14,Fill 14,FM,144.050,144.050,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n15,Fill 15,FM,144.075,144.075,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n16,Fill 16,FM,144.100,144.100,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n20,NXDN Live,NXDN 9600,440.000,440.000,Default,0,12.5,,,0,1,1,0,,,,,,,,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n21,YSF New,DMR,440.100,440.100,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n22,AM Live,AM,125.000,125.000,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n23,NXDN Scr RX,NXDN 9600 Scrambler,440.200,440.200,Default,0,12.5,,,0,1,1,0,,,,,,,,,,,,,,,,,Yes,,No,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n24,NXDN Scr TX,NXDN 9600 Scrambler,440.300,440.300,Default,0,12.5,,,0,1,1,0,,,,,,,,,,,,,,,,,Yes,,Yes,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n25,YSF Tx,YSF,440.400,440.400,Default,0,12.5,,,0,1,1,,,,,,V/D-1,Narrow,0,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n26,YSF Rx,YSF,440.500,440.500,Default,0,12.5,,,0,1,1,,,,,,V/D-1,Narrow,0,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n27,APRS Slot 3,FM,144.800,144.800,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,APRS Thr,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n28,APRS Empty 2,FM,144.810,144.810,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,#2,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n29,APRS Old Magic,FM,144.820,144.820,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,APRS Old,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n30,Unknown Kind 12,DMR,440.600,440.600,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,Yes,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n200,Bank One,FM,145.500,145.500,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n500,New500,FM,146.520,146.520,Default,0,12.5,,,0,1,1,,,,,,,,,,,,,,,,APRS One,,No,,,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0\r\n",
+    "zones.csv": "﻿Name,Channels\r\nLocal FM,Simplex 1|CTCSS Rpt|DCS Normal|DCS Inverted|Wide 25k|RX Only|New500\r\nDigital,DMR TS1|DMR TS2|NXDN Live|YSF New|AM Live\r\nEverything,Simplex 1|CTCSS Rpt|DCS Normal|DCS Inverted|Wide 25k|RX Only|DMR TS1|DMR TS2|Café 1|SIXTEENCHARNAME!|Pos Skip|Fill 12|Fill 13|Fill 14|Fill 15|Fill 16|Bank One|NXDN Live|YSF New|AM Live\r\n"
+   }
+  },
+  {
    "name": "webtest_ysf_deviation_wide",
    "desc": "tests/ysf-deviation: DN, Wide, DG-ID 0/7 into a blank codeplug",
    "base": "blank",

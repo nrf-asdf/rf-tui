@@ -198,7 +198,9 @@ pub struct Channel {
 /// A channel's references that are numbers as read, not records (model.js `linkRefs` leaves a number no record holds
 /// as that number). Such a reference is written as its number, reads `#n` in a CSV export and is reported `dangling`
 /// by validate even after a record takes that number; it never follows a record (renumber, `assign_numbers`) and a
-/// removal never clears it. Setting the reference (CSV import) makes it a record's again.
+/// removal never clears it. Setting the reference (CSV import) makes it a record's again. Zone and RX-list members
+/// carry the same mark per member (`Zone::dangling`, `RxList::dangling`; model.js `find` in `decode`, `remove`'s
+/// identity filter), and a channel's system link carries it on its tag (channelmodes.js `decodeModes` `find`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Dangling {
     pub contact: bool,
@@ -472,6 +474,10 @@ pub struct Zone {
     pub slot: Option<u8>,
     pub name: String,
     pub channels: Vec<u16>,
+    /// Parallel to `channels`: the members that are numbers as read, naming no channel (see [`Dangling`]). A
+    /// missing entry is false. Not serialised.
+    #[serde(skip)]
+    pub dangling: Vec<bool>,
 }
 
 /// Channels per zone record: 80 when the layout byte at `ZONE_LAYOUT` is <= 0x04, else 16.
@@ -494,6 +500,7 @@ pub fn decode_zone(slot: u8, rec: &[u8], eighty: bool) -> Option<Zone> {
         slot: Some(slot),
         name: name_decode(&rec[0..16]),
         channels,
+        dangling: Vec::new(),
     })
 }
 
@@ -594,6 +601,15 @@ pub struct RxList {
     pub number: u8,
     pub name: String,
     pub members: Vec<u16>,
+    /// Parallel to `members`: the members that are numbers as read, naming no contact (see [`Dangling`]). A
+    /// missing entry is false. Not serialised.
+    #[serde(skip)]
+    pub dangling: Vec<bool>,
+}
+
+/// Whether member `i` of a list whose dangling marks are `marks` is a number as read.
+pub fn member_dangling(marks: &[bool], i: usize) -> bool {
+    marks.get(i).copied().unwrap_or(false)
 }
 
 /// `count_byte` is the byte at `LIST_COUNTS + number - 1`: 0 and 0xFF mean unused; otherwise
@@ -611,6 +627,7 @@ pub fn decode_rx_list(number: u8, count_byte: u8, rec: &[u8; LIST_SIZE]) -> Opti
         number,
         name: name_decode(&rec[0..16]),
         members,
+        dangling: Vec::new(),
     })
 }
 
