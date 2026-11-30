@@ -65,6 +65,14 @@ fn rd(area: u8, addr: u32, len: u16) -> Vec<u8> {
     dm32_proto::cps::read_request(area, addr, len).to_vec()
 }
 
+/// A GET_VIEW frame whose section byte or CRC forms a hazard pair (offset 6 on: past the seq), with a harmless seq.
+fn get_view_section_hazard() -> Vec<u8> {
+    (0..=255u8)
+        .flat_map(|seq| (0..=255u8).map(move |s| encode(0x09, seq, &[s]).unwrap()))
+        .find(|f| dm32_proto::cps::stream_hazard(f).is_some_and(|(at, _)| at >= 6))
+        .expect("some section and seq make a hazard in the section or CRC bytes")
+}
+
 fn storage_read(len: u16) -> Vec<u8> {
     let mut p = vec![1];
     p.extend_from_slice(&0x1000u32.to_le_bytes());
@@ -106,6 +114,20 @@ fn guard_allowlist_table() {
         ("STORAGE read 0", storage_read(0), false),
         ("STORAGE claim", dbg(0x0F, &[2, 1, 2, 3, 4]), false),
         ("STORAGE info padded", dbg(0x0F, &[0, 0]), false),
+        ("GET_VIEW cps", dbg(0x09, &[27]), true),
+        ("GET_VIEW storage", dbg(0x09, &[9]), true),
+        ("GET_VIEW no section", dbg(0x09, &[]), false),
+        ("GET_VIEW two bytes", dbg(0x09, &[27, 0]), false),
+        (
+            "GET_VIEW seq 0x58 (58 01 = X 1)",
+            encode(0x09, 0x58, &[27]).unwrap(),
+            false,
+        ),
+        (
+            "GET_VIEW section 0x43 + CRC",
+            get_view_section_hazard(),
+            false,
+        ),
         ("KEY", dbg(0x04, &[]), false),
         ("CPS_FAST", dbg(0x1C, &[]), false),
         ("R 1 4096", rd(1, 0x700000, 4096), true),

@@ -71,6 +71,9 @@ use std::time::{Duration, Instant};
 
 const PSEARCH: &[u8] = b"PSEARCH";
 const CMD_VERSION: u8 = 0x02;
+/// GET_VIEW (debuglink_proto.h `DL_CMD_GET_VIEW`; debuglink.c `cmd_get_view` :432-452): renders one view section
+/// as text, a pure read.
+const CMD_GET_VIEW: u8 = 0x09;
 const CMD_INFO_CHIP: u8 = 0x0B;
 const CMD_READ_MEM: u8 = 0x0C;
 const CMD_STORAGE: u8 = 0x0F;
@@ -95,6 +98,9 @@ fn debug_frame_allowed(b: &[u8]) -> bool {
     let len_ok = |l: &[u8]| (1..=READ_MAX).contains(&u16::from_le_bytes([l[0], l[1]]));
     match b[2] {
         CMD_VERSION | CMD_INFO_CHIP => p.is_empty(),
+        // one section byte; and, as the frame carries a caller-chosen seq and section, never a frame the CPS shim
+        // could re-read as a write or reboot past its first byte (seq 0x58 then `01`, section 0x43 then CRC `06`, ...)
+        CMD_GET_VIEW => p.len() == 1 && cps::stream_hazard(b).is_none(),
         CMD_READ_MEM => p.len() == 6 && len_ok(&p[4..6]),
         CMD_STORAGE => match p.first() {
             Some(0) => p.len() == 1,

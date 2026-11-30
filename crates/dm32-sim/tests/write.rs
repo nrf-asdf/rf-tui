@@ -10,7 +10,7 @@ use dm32_proto::guard::{GuardError, ReadOnlyGuard, WriteGuard};
 use dm32_proto::testutil::TestGates;
 use dm32_proto::transport::Transport;
 use dm32_sim::journal::crc32;
-use dm32_sim::{JournalStep, PowerCut, SimConfig, SimHandle, SimRadio};
+use dm32_sim::{JournalStep, PowerCut, SimConfig, SimHandle, SimRadio, VfoSettings};
 
 const BASE: u32 = 0x70_0000;
 const HOTSPOT: [u8; 6] = [0x75, 0x27, 0x43, 0x00, 0x75, 0x27];
@@ -24,7 +24,8 @@ fn drain(r: &mut impl Transport) -> Vec<u8> {
     let mut out = Vec::new();
     let mut buf = [0u8; 4096];
     loop {
-        let n = r.read(&mut buf, Duration::from_millis(10)).unwrap();
+        // no wait: an empty read with a timeout lets that much virtual time pass (see `quiet_reads_count`)
+        let n = r.read(&mut buf, Duration::ZERO).unwrap();
         if n == 0 {
             return out;
         }
@@ -590,6 +591,42 @@ fn vfo_record(mhz_bcd: u32) -> Vec<u8> {
     r
 }
 
+/// A full record a CPS might write: a named DMR channel at 145.200 MHz with fields the VFO does not keep.
+fn rich_vfo_record() -> Vec<u8> {
+    let mut r = vfo_record(0x1452_0000);
+    r[..4].copy_from_slice(b"CHAN");
+    r[0x18] = 1; // DMR
+    r[0x19] = 2; // power byte 2
+    r[0x1B] = 4; // TOT 60 s
+    r[0x26] = 0x80 | 0x40; // DMR ID present, no beep
+    r[0x27..0x2A].copy_from_slice(&[0x12, 0x34, 0x56]); // DMR ID
+    r[0x2B] = 3; // listen list
+    r[0x2C] = 7; // colour code
+    r[0x2E..0x30].copy_from_slice(&0x1234u16.to_le_bytes()); // contact
+    r[0x30] = 0x0A; // talker alias bits
+    r[0x31] = 0x40; // TS2
+    r[0x37] = 5; // squelch
+    r
+}
+
+/// The record the firmware shows after taking `rich_vfo_record()` into its settings, worked out by hand from
+/// cps_openfw.c :110-129 and codeplug.c :753-807 (not with the sim's encoder).
+fn rich_vfo_reencoded() -> Vec<u8> {
+    let mut r = rich_vfo_record();
+    r[..16].copy_from_slice(b"VFO A\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF");
+    // power byte 2 -> level (1 * 4 + 4) / 9 = 0 -> byte (0 * 9 + 2) / 4 + 1 = 1 (5 levels)
+    r[0x19] = 1;
+    r[0x1B] = 0; // TOT
+    r[0x20..0x24].copy_from_slice(&[0xFF; 4]); // tones 0 read as none, written as FFFF
+    r[0x26] = 0; // ID and no-beep cleared
+    r[0x27..0x2A].copy_from_slice(&[0x00, 0x16, 0x00]); // no DMR ID
+    r[0x2B] = 0;
+    r[0x2E..0x30].copy_from_slice(&[0, 0]);
+    r[0x30] = 0;
+    r[0x37] = 0;
+    r
+}
+
 #[test]
 fn committing_sector_7000_gives_the_vfo_the_stored_record() {
     let (mut r, h) = fw();
@@ -601,12 +638,58 @@ fn committing_sector_7000_gives_the_vfo_the_stored_record() {
     assert_eq!(&ask(&mut r, &read_request(2, 0x7590, 56))[3..], &live[..]);
     // X 1 / X 3 of the sector, untouched: the stored record differs from the live one and decodes
     assert_eq!(write_sector(&mut r, 0x7000, &[]), [0x58, 0x03]);
-    assert_eq!(h.live_vfo().unwrap(), stored);
     assert_eq!(h.vfo_settings_writes(), 1);
-    assert_eq!(&ask(&mut r, &read_request(2, 0x7590, 56))[3..], &stored[..]);
-    // again: now equal, nothing happens
-    write_sector(&mut r, 0x7000, &[]);
+    let after = h.live_vfo().unwrap();
+    assert_ne!(after, live);
+    assert_eq!(&after[..5], b"VFO A", "re-encoded from the settings");
+    assert_eq!(&after[0x10..0x18], &stored[0x10..0x18]);
+    assert_eq!(&ask(&mut r, &read_request(2, 0x7590, 56))[3..], &after[..]);
+}
+
+#[test]
+fn vfo_read_back_is_the_reencoded_record() {
+    let (mut r, h) = fw();
+    let written = rich_vfo_record();
+    assert_eq!(write_sector(&mut r, 0x7590, &written), [0x58, 0x03]);
     assert_eq!(h.vfo_settings_writes(), 1);
+    // the flash holds what was written; R shows the record rebuilt from the settings
+    assert_eq!(&h.image()[0x7590..0x7590 + 56], &written[..]);
+    let back = ask(&mut r, &read_request(2, 0x7590, 56));
+    assert_eq!(&back[3..], &rich_vfo_reencoded()[..]);
+    assert_ne!(&back[3..], &written[..]);
+    // writing back what was read is "unchanged": no side effect
+    assert_eq!(write_sector(&mut r, 0x7590, &back[3..]), [0x58, 0x03]);
+    assert_eq!(h.vfo_settings_writes(), 1);
+    assert_eq!(
+        &ask(&mut r, &read_request(2, 0x7590, 56))[3..],
+        &rich_vfo_reencoded()[..]
+    );
+}
+
+#[test]
+fn vfo_from_settings_config() {
+    let mut c = SimConfig::firmware_dm32();
+    c.vfo_overlay = None;
+    c.vfo_settings = Some(VfoSettings {
+        rx_hz: 446_006_250,
+        tx_hz: 0,
+        mode: 0,
+        bw_25k: false,
+        rx_tone: Default::default(),
+        tx_tone: Default::default(),
+        power: 0xFF,
+        color_code: 1,
+        timeslot: 1,
+    });
+    let mut r = SimRadio::new(c);
+    let back = ask(&mut r, &read_request(2, 0x7590, 56));
+    let rec = &back[3..];
+    assert_eq!(&rec[..5], b"VFO A");
+    // 446.00625 MHz = 44600625 tens of Hz, BCD, little-endian; TX the same as RX
+    assert_eq!(&rec[0x10..0x14], &[0x25, 0x06, 0x60, 0x44]);
+    assert_eq!(&rec[0x14..0x18], &[0x25, 0x06, 0x60, 0x44]);
+    assert_eq!((rec[0x18], rec[0x19], rec[0x2C]), (0, 0, 1));
+    assert_eq!(&rec[0x27..0x2A], &[0x00, 0x16, 0x00]);
 }
 
 #[test]
@@ -805,4 +888,112 @@ fn stall_after_seven_bytes_commits_zeros() {
     g.commit().unwrap();
     assert_eq!(&h.image()[0x9_B000..0x9_B400], &[0u8; 1024][..]);
     assert_eq!(h.cps_stats().junk, 1 + 1024);
+}
+
+// --- review fixes: compare failure, quiet reads, GET_VIEW through the guard, the held buffer ---
+
+/// storage.c :505-508: `same()` fails after the target's program, so the done byte is never set and X 3 answers
+/// `2D`; the header is still pending, and the next boot's replay copies J1 over the target.
+#[test]
+fn compare_failure_refuses_then_replay_makes_it_new() {
+    let mut c = SimConfig::firmware_dm32();
+    c.faults.fail_compare = Some(1);
+    let mut r = SimRadio::new(c);
+    let h = r.handle();
+    let new = vec![0x5A; 4096];
+    assert_eq!(write_sector(&mut r, 0x3000, &new), [0x2D]);
+    assert_eq!(h.commits(), 0);
+    assert_eq!(h.storage_stats().sector_writes, 0);
+    let f = h.flash();
+    assert_eq!(f[0x71_9000 + 16], 0xFF, "done byte still pending");
+    assert_eq!(f[0x70_3FFF], 0xFF, "the target is one byte short");
+    assert_eq!(h.pending(), None);
+    h.boot();
+    assert_eq!(sector(&h.flash(), 0x70_3000), &new[..]);
+    assert_eq!(h.storage_stats().replays, 1);
+    assert_eq!(h.flash()[0x71_9000 + 16], 0);
+}
+
+/// An empty read lets its timeout pass on the radio too: a retry path quiet for more than 10 s has lost the sector.
+#[test]
+fn quiet_reads_count_toward_the_session() {
+    let (mut r, h) = fw();
+    let mut buf = [0u8; 8];
+    assert_eq!(ask(&mut r, &x1(0x3000)), [0x58, 0x01]);
+    assert_eq!(r.read(&mut buf, Duration::from_secs(9)).unwrap(), 0);
+    assert_eq!(h.pending(), Some(0x70_3000));
+    assert_eq!(r.read(&mut buf, Duration::from_secs(2)).unwrap(), 0);
+    assert_eq!(h.pending(), None, "11 s of quiet ended the session");
+    assert_eq!(ask(&mut r, &x_commit()), [0x2D]);
+    // and a short request is taken at the stall while the host waits in read
+    let (mut r, _) = fw_manual();
+    r.write_all(&[0x52, 0x01]).unwrap();
+    assert_eq!(r.read(&mut buf, Duration::from_millis(49)).unwrap(), 0);
+    assert_eq!(r.read(&mut buf, Duration::from_millis(1)).unwrap(), 1);
+    assert_eq!(buf[0], 0x2D);
+}
+
+#[test]
+fn every_view_section_names_itself() {
+    let (mut r, _) = fw();
+    let names = [
+        (0u8, "core"),
+        (9, "storage"),
+        (27, "cps"),
+        (28, "board"),
+        (40, "nxdn_trunk"),
+    ];
+    for (s, name) in names {
+        let (_, t) = view(&mut r, s);
+        assert_eq!(t.lines().next(), Some(format!("section={name}").as_str()));
+    }
+    let (_, t) = view(&mut r, 9);
+    for k in [
+        "settings.load",
+        "settings.lang",
+        "storage.job_busy",
+        "storage.sector_skips",
+        "codeplug.foreign",
+        "codeplug.evidence",
+        "zone.edits",
+    ] {
+        key(&t, k);
+    }
+    // the firmware's order: settings, then storage, then codeplug, then zone
+    let at = |k: &str| t.find(&format!("\n{k}=")).unwrap();
+    assert!(at("settings.ref_trim") < at("storage.job_busy"));
+    assert!(at("storage.claim_pending") < at("codeplug.source"));
+    assert!(at("codeplug.evidence") < at("zone.edits"));
+}
+
+/// Task 10 reads `cps.commits` and `storage.sector_skips` through a guarded port.
+#[test]
+fn counters_through_the_guard() {
+    let (r, _) = fw();
+    let mut g = guard(r, &[(0x37A1, 6)]);
+    g.prepare(0x3000).unwrap();
+    g.merge(0x37A1, &HOTSPOT).unwrap();
+    g.commit().unwrap();
+    g.prepare(0x3000).unwrap();
+    g.commit().unwrap();
+    let mut get = |s: u8| {
+        let reply = ask(&mut g, &encode(0x09, 5, &[s]).unwrap());
+        let mut d = Decoder::new();
+        d.feed(&reply);
+        String::from_utf8(d.next_frame().unwrap().unwrap().payload[6..].to_vec()).unwrap()
+    };
+    assert_eq!(key(&get(27), "cps.commits"), "2");
+    let t = get(9);
+    assert_eq!(key(&t, "storage.sector_skips"), "1");
+    assert_eq!(key(&t, "storage.sector_writes"), "1");
+}
+
+#[test]
+fn held_buffer_refuses_x1() {
+    let mut c = SimConfig::firmware_dm32();
+    c.buffer_held = true;
+    let mut r = SimRadio::new(c);
+    let h = r.handle();
+    assert_eq!(ask(&mut r, &x1(0x3000)), [0x2D]);
+    assert_eq!(h.pending(), None);
 }

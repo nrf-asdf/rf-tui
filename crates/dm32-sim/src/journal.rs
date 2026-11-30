@@ -151,6 +151,7 @@ impl Storage<'_> {
         data: &[u8],
         journaled: &mut u32,
         cut: Option<PowerCut>,
+        fail_compare: Option<u32>,
     ) -> Outcome {
         assert_eq!(data.len(), SECTOR as usize);
         if !self.target_ok(addr) {
@@ -163,6 +164,8 @@ impl Storage<'_> {
         }
         *journaled += 1;
         let cut = cut.filter(|c| c.nth_sector == *journaled).map(|c| c.step);
+        // the fault: the target programmed one byte short (its last byte left erased), so the compare fails
+        let short = fail_compare == Some(*journaled);
         let crc = crc32(0, data);
         let j0 = self.map.journal_addr;
         let j1 = j0 + SECTOR;
@@ -212,13 +215,17 @@ impl Storage<'_> {
                     self.ok(ok)
                 }
                 JournalStep::ProgramTarget => {
-                    let ok = self.flash.program_part(
-                        addr,
-                        data,
-                        if dying { data.len() / 2 } else { data.len() },
-                    );
+                    let n = if dying {
+                        data.len() / 2
+                    } else if short {
+                        data.len() - 1
+                    } else {
+                        data.len()
+                    };
+                    let ok = self.flash.program_part(addr, data, n);
                     self.ok(ok)
                 }
+                // storage.c :507 `same()`: a mismatch fails the write before the done byte
                 JournalStep::CompareTarget => !dying && self.same(addr, data),
                 JournalStep::ProgramDone => {
                     if dying {

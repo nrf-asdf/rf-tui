@@ -6,6 +6,7 @@
 use crate::flash::{CHANNEL_SIZE, EE_IMAGE_SIZE, EE_VFO_A, SECTOR, overlaps};
 use crate::journal::{Outcome, Region, Storage, crc32};
 use crate::radio::Sim;
+use crate::vfo::{self, VfoSettings};
 
 /// `CPS_REQUEST_MAX` (cps_openfw.h :16): the request buffer.
 pub const CPS_REQUEST_MAX: usize = 2048;
@@ -164,27 +165,6 @@ fn kv_check(sector: &[u8]) -> KvState {
     }
 }
 
-/// `freq` (codeplug.c :226-241): a valid BCD frequency word.
-fn freq_ok(p: &[u8]) -> bool {
-    let w = le32(p);
-    let top = w >> 28;
-    let bcd = |w: u32, digits: u32| -> Option<u32> {
-        let mut v = 0u32;
-        for i in (0..digits).rev() {
-            let d = (w >> (4 * i)) & 0xF;
-            if d > 9 {
-                return None;
-            }
-            v = v * 10 + d;
-        }
-        Some(v)
-    };
-    if top >= 0xA {
-        return top <= 0xB && bcd(w & 0x0FFF_FFFF, 7).is_some();
-    }
-    bcd(w, 8).is_some_and(|v| v != 0)
-}
-
 impl Sim {
     // --- storage glue ---
 
@@ -215,12 +195,13 @@ impl Sim {
         }
         let map = self.cfg.flash_map.clone().expect("ready means a map");
         let cut = self.cfg.faults.power_cut;
+        let fail_compare = self.cfg.faults.fail_compare;
         let mut st = Storage {
             flash: &mut self.flash,
             map: &map,
             stats: &mut self.storage,
         };
-        st.sector_write(addr, data, &mut self.journaled, cut)
+        st.sector_write(addr, data, &mut self.journaled, cut, fail_compare)
     }
 
     /// `area_addr` (codeplug_kv.c :20-30).
@@ -308,8 +289,25 @@ impl Sim {
     }
 
     /// The live VFO overlaid on `data` read from physical `addr` (`read_flash` :250-267, `overlay_vfo` :144-152).
+    /// `vfo_record` (:132-141): the VFO A record as the radio shows it, the settings' VFO (`vfo_from_settings`
+    /// :110-129) encoded over the stored bytes (`codeplug_openfw_encode`, so vendor bytes stay). `None` without a
+    /// VFO. A config's fixed `vfo_overlay` record stands in for it until a side effect sets the settings.
+    pub(crate) fn vfo_record(&self) -> Option<Vec<u8>> {
+        let v = self.vfo_addr()?;
+        match &self.vfo {
+            Some(s) => {
+                let ch = s.channel()?;
+                let mut rec = self.flash.read(v, CHANNEL_SIZE as usize)?.to_vec();
+                vfo::encode(&ch, &mut rec);
+                Some(rec)
+            }
+            None => self.vfo_fixed.clone(),
+        }
+    }
+
+    /// The live VFO overlaid on `data` read from physical `addr` (`read_flash` :250-267, `overlay_vfo` :144-152).
     pub(crate) fn overlay_vfo(&self, addr: u64, data: &mut [u8]) {
-        let (Some(v), Some(rec)) = (self.vfo_addr(), &self.live_vfo) else {
+        let (Some(v), Some(rec)) = (self.vfo_addr(), self.vfo_record()) else {
             return;
         };
         let v = u64::from(v);
@@ -321,9 +319,9 @@ impl Sim {
         }
     }
 
-    /// `cps_openfw_vfo_written` (:165-189): a committed sector whose VFO A record differs from the live VFO (and
-    /// decodes) gives the VFO its settings. The live record is then the written one (the sim keeps the record, not the
-    /// decoded settings).
+    /// `cps_openfw_vfo_written` (:165-189): a committed sector whose VFO A record differs from the live record and
+    /// decodes gives the VFO its settings (:177-188). The record read back afterwards is the one re-encoded from them,
+    /// not the one written.
     fn vfo_written(&mut self, addr: u32, data: &[u8]) {
         let Some(v) = self.vfo_addr() else {
             return;
@@ -334,12 +332,14 @@ impl Sim {
         }
         let o = (v - addr) as usize;
         let rec = &data[o..o + CHANNEL_SIZE as usize];
-        if self.live_vfo.as_deref() == Some(rec)
-            || !(freq_ok(&rec[0x10..]) && freq_ok(&rec[0x14..]))
-        {
-            return; // unchanged (written back as read), or not a valid record
+        if self.vfo_record().as_deref() == Some(rec) {
+            return; // unchanged (written back as read)
         }
-        self.live_vfo = Some(rec.to_vec());
+        let Some(ch) = vfo::decode(rec) else {
+            return; // not a valid record
+        };
+        self.vfo = Some(VfoSettings::from_channel(&ch));
+        self.vfo_fixed = None;
         self.vfo_settings_writes += 1;
     }
 
@@ -399,8 +399,13 @@ impl Sim {
                     self.refuse();
                     return;
                 };
-                // :418-423 the shared buffer (always free in the sim: nothing else takes it) and the sector's bytes
-                let Some(bytes) = self.flash.read(addr, SECTOR as usize).map(<[u8]>::to_vec) else {
+                // :418-423 the shared buffer (`buffer_held`: someone else has it) and the sector's bytes
+                let bytes = if self.cfg.buffer_held {
+                    None
+                } else {
+                    self.flash.read(addr, SECTOR as usize).map(<[u8]>::to_vec)
+                };
+                let Some(bytes) = bytes else {
                     self.drop_sector();
                     self.refuse();
                     return;

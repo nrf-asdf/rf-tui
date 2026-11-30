@@ -21,6 +21,7 @@ use crate::flash::{Flash, FlashMap};
 use crate::image::synthetic_image;
 use crate::journal::{PowerCut, Storage, StorageStats};
 use crate::shim::{CPS_STALL_MS, CpsStats, Engine};
+use crate::vfo::VfoSettings;
 
 const SPI_LEN: usize = 0x100_0000;
 const PROGMEM_LEN: usize = 0x10_0000;
@@ -74,14 +75,19 @@ pub struct Faults {
     pub late_byte_after_x: Option<(u32, u8)>,
     /// The line stalls for `CPS_STALL_MS` after this many bytes of the nth X frame.
     pub stall_in_x: Option<(u32, usize)>,
+    /// The nth journaled rewrite programs its target short (the last byte left erased), so `same()` fails at the
+    /// compare (storage.c :507): the done byte stays `FF`, `X 3` answers `2D`, and the next boot replays the sector.
+    pub fail_compare: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
 pub struct SimConfig {
     /// The VERSION text after the status byte.
     pub version_text: String,
-    /// Answer debug-link frames. `false` is a radio reached only through the CPS shim: a debug frame is refused
-    /// with `-` like any other unknown first byte, so identify finds no VERSION and falls back to `R 9`.
+    /// Answer debug-link frames. `false` is a radio reached only through the CPS shim, so identify finds no VERSION
+    /// and falls back to `R 9`. In the JS-fake profile a debug frame is then refused with `-` like any other unknown
+    /// first byte. In the firmware profile it is fed to the shim like any bytes: `A5 5A` and every byte no request
+    /// starts with are junk (dropped unanswered), and a request-starting byte inside the frame is parsed as one.
     pub debug_link: bool,
     pub uid: [u32; 3],
     /// `true`: the 30-byte INFO_CHIP with the family byte; `false`: the JS fake's 28-byte form.
@@ -100,9 +106,12 @@ pub struct SimConfig {
     pub area2: bool,
     /// Answer READ_MEM and STORAGE READ.
     pub read_mem: bool,
-    /// The live VFO record (56 bytes), overlaid on reads of EEPROM `0x7590`. `None`: no live VFO (the
-    /// settings' VFO frequency is 0), so nothing is overlaid. A commit can change it (the VFO side effect).
+    /// A fixed live VFO record (56 bytes), overlaid on reads of EEPROM `0x7590` as the firmware's `vfo_record()`
+    /// would give it. It stands until a commit's VFO side effect stores settings; from then the record is
+    /// re-encoded from those settings (vfo.rs). `None` with no `vfo_settings`: no live VFO.
     pub vfo_overlay: Option<Vec<u8>>,
+    /// The settings' VFO, from which the live record is encoded (takes precedence over `vfo_overlay`).
+    pub vfo_settings: Option<VfoSettings>,
     pub faults: Faults,
     /// Run the firmware's CPS shim (`shim.rs`) instead of the JS fake's one-reply-per-write answers.
     pub firmware_cps: bool,
@@ -116,6 +125,9 @@ pub struct SimConfig {
     /// advances by `CPS_STALL_MS` after the write, and the shim ticks, so a short request is taken at the stall as the
     /// firmware takes it. With `false`, the clock moves only through [`SimHandle::advance`].
     pub auto_clock: bool,
+    /// The storage's shared sector buffer is held by someone else (an on-radio codeplug edit, the fast CPS):
+    /// `storage_buffer_acquire()` gives NULL, so `X 1` is refused (cps_openfw.c :418-423).
+    pub buffer_held: bool,
 }
 
 impl SimConfig {
@@ -146,12 +158,14 @@ impl SimConfig {
             area2: false,
             read_mem: false,
             vfo_overlay: None,
+            vfo_settings: None,
             faults: Faults::default(),
             firmware_cps: false,
             flash_map: None,
             programming_locked: false,
             codeplug_foreign: false,
             auto_clock: true,
+            buffer_held: false,
         }
     }
 
@@ -221,7 +235,8 @@ pub(crate) struct Sim {
     pub(crate) powered: bool,
     pub(crate) eng: Engine,
     pub(crate) storage: StorageStats,
-    pub(crate) live_vfo: Option<Vec<u8>>,
+    pub(crate) vfo_fixed: Option<Vec<u8>>,
+    pub(crate) vfo: Option<VfoSettings>,
     pub(crate) journaled: u32,
     pub(crate) reboots: Vec<bool>,
     pub(crate) reloads: u32,
@@ -312,7 +327,8 @@ impl Sim {
             data: std::mem::take(&mut cfg.spi),
             write_floor,
         };
-        let live_vfo = cfg.vfo_overlay.clone();
+        let vfo_fixed = cfg.vfo_overlay.clone();
+        let vfo = cfg.vfo_settings;
         Self {
             cfg,
             flash,
@@ -323,7 +339,8 @@ impl Sim {
             powered: true,
             eng: Engine::new(),
             storage: StorageStats::default(),
-            live_vfo,
+            vfo_fixed,
+            vfo,
             journaled: 0,
             reboots: Vec::new(),
             reloads: 0,
@@ -567,6 +584,51 @@ impl Sim {
     }
 }
 
+/// GET_VIEW's section names (debuglink_view.c :601-606), `DL_VIEW_COUNT` of them.
+const VIEW_NAMES: [&str; 41] = [
+    "core",
+    "channel",
+    "dmr",
+    "dmr_call",
+    "dmr_stats",
+    "hotspot",
+    "link",
+    "features",
+    "dmr_data",
+    "storage",
+    "dmr_ext",
+    "dmr_data_stats",
+    "roam",
+    "aprs",
+    "aprs_set",
+    "dmr_ip",
+    "net",
+    "snmp",
+    "usrp",
+    "sfr",
+    "tasks",
+    "crash",
+    "watchdog",
+    "reset",
+    "air",
+    "net_svc",
+    "net_link",
+    "cps",
+    "board",
+    "audio",
+    "t3",
+    "t3_svc",
+    "t3_roam",
+    "voice_cap",
+    "t3_msg",
+    "t3_ra",
+    "p25",
+    "p25_trunk",
+    "nxdn",
+    "ysf",
+    "nxdn_trunk",
+];
+
 /// The sim is not a serial port: a `WriteGuard` built for tests may drive it.
 impl dm32_proto::guard::TestTransport for SimRadio {}
 
@@ -594,7 +656,17 @@ impl Sim {
         Ok(())
     }
 
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+    fn read(&mut self, buf: &mut [u8], timeout: Duration) -> io::Result<usize> {
+        if self.out.is_empty() && self.cfg.firmware_cps && self.powered {
+            // The host waits out `timeout` in quiet: on the radio that time passes too (toward the 3 ms gap, the
+            // 50 ms stall and the 10 s session). Each empty read counts as its whole timeout, as a blocking port's.
+            let ms = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX);
+            self.now_ms = self.now_ms.wrapping_add(ms);
+            self.reply.clear();
+            self.cps_feed(&[]);
+            let reply = std::mem::take(&mut self.reply);
+            self.out.extend(reply);
+        }
         if self.out.is_empty() && self.io_dead() {
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
@@ -612,19 +684,31 @@ impl Sim {
     /// then the section's text. Only the sections the sim models: `storage` (9) and `cps` (27); others are an empty
     /// section with their name.
     fn get_view(&self, cmd: u8, seq: u8, p: &[u8]) -> Vec<u8> {
-        const COUNT: u8 = 41; // DL_VIEW_COUNT (debuglink.h :20-63)
+        const COUNT: u8 = VIEW_NAMES.len() as u8; // DL_VIEW_COUNT (debuglink.h :20-63)
         const STORAGE: u8 = 9;
         const CPS: u8 = 27;
         let section = p.first().copied().unwrap_or(0);
         if section >= COUNT {
             return frame(cmd | 0x80, seq, &[2]); // DL_ST_BAD_ARG
         }
-        let mut t = String::new();
+        // debuglink_view.c :601-606 the names, :618 the first line of every section
+        let mut t = format!("section={}\n", VIEW_NAMES[usize::from(section)]);
         match section {
             STORAGE => {
-                t.push_str("section=storage\n");
-                // debuglink_view.c :511-519, the storage and codeplug keys the sim keeps
+                // debuglink_view.c :462-529, in its order. The settings keys the sim does not model carry a fresh
+                // radio's plausible values (marked below); the storage and cps counters are the model's.
                 let st = &self.storage;
+                t.push_str(
+                    "settings.load=loaded\nsettings.dirty=0\nsettings.seq=1\n\
+                     settings.saves=0\nsettings.erases=0\nsettings.failures=0\n\
+                     settings.sector=0\nsettings.slot=0\nsettings.skipped=0\n\
+                     settings.auto_lock_s=0\nsettings.long_press_ms=800\nsettings.repeat_ms=150\nsettings.mic_gain=0\n\
+                     settings.theme=0\nsettings.ui_flags=0\nsettings.updown_home=0\nsettings.low_batt_pct=10\n\
+                     settings.auto_off_min=0\nsettings.privacy_type=0\nsettings.privacy_active=0\n\
+                     settings.audio_flags=0\nsettings.lang=en\n\
+                     settings.ref_trim=0\nsettings.zone_scan_dwell_25ms=0\nref_trim=-\n\
+                     storage.job_busy=0\n",
+                );
                 let rg = self.region();
                 t.push_str(&format!(
                     "storage.sector_writes={}\nstorage.sector_skips={}\n",
@@ -652,12 +736,16 @@ impl Sim {
                     "codeplug.source=open-firmware\ncodeplug.serial={}\n",
                     self.reloads
                 ));
+                t.push_str(&format!(
+                    "codeplug.foreign={}\ncodeplug.accepted=0\ncodeplug.evidence=0,0\n",
+                    u8::from(self.cfg.codeplug_foreign)
+                ));
+                t.push_str("zone.edits=0\nzone.edit_last=0\n");
             }
             CPS => {
                 // debuglink_view.c :535-550
                 let c = &self.eng.stats;
                 let ee = self.cfg.flash_map.as_ref().map_or(0, |m| m.openfw_eeprom);
-                t.push_str("section=cps\n");
                 t.push_str(&format!("cps.built=1\ncps.openfw_eeprom=0x{ee:x}\n"));
                 t.push_str(&format!(
                     "cps.requests={}\ncps.reads={}\ncps.commits={}\n",
@@ -675,7 +763,7 @@ impl Sim {
                 ));
                 t.push_str(&format!("cps.reboots_ignored={}\n", c.reboots_ignored));
             }
-            _ => t.push_str("section=\n"),
+            _ => {} // sections the sim does not model: the name line only
         }
         let mut b = vec![0];
         b.extend_from_slice(&self.now_ms.to_le_bytes());
@@ -694,8 +782,8 @@ impl Transport for SimRadio {
         lock(&self.sim).write_all(bytes)
     }
 
-    fn read(&mut self, buf: &mut [u8], _timeout: Duration) -> io::Result<usize> {
-        lock(&self.sim).read(buf)
+    fn read(&mut self, buf: &mut [u8], timeout: Duration) -> io::Result<usize> {
+        lock(&self.sim).read(buf, timeout)
     }
 }
 
@@ -761,7 +849,7 @@ impl SimHandle {
 
     /// The live VFO record.
     pub fn live_vfo(&self) -> Option<Vec<u8>> {
-        self.sim().live_vfo.clone()
+        self.sim().vfo_record()
     }
 
     /// Every request the shim handled, as it assembled it from the stream, over the sim's life.
