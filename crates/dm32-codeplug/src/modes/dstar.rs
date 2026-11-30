@@ -1,6 +1,6 @@
 //! mode_dstar.js: kind 9. Three 8-byte space-padded calls: URCALL, RPT1, RPT2.
 use super::bytes::{grow, is_js_space};
-use super::{KindCodec, Params, Problem};
+use super::{KindCodec, Params, ParamsMismatch, Problem};
 use crate::records::Channel;
 
 const CALL_LEN: usize = 8;
@@ -114,9 +114,9 @@ impl KindCodec for Dstar {
             rpt2: read_call(b, 2),
         }
     }
-    fn encode(&self, p: &Params, prev: Option<&[u8]>) -> Vec<u8> {
+    fn encode(&self, p: &Params, prev: Option<&[u8]>) -> Result<Vec<u8>, ParamsMismatch> {
         let Params::Dstar { ur, rpt1, rpt2 } = p else {
-            return self.encode(&self.new_params(), prev);
+            return Err(ParamsMismatch::new(9, p));
         };
         let calls = [
             route_call(Key::Ur, ur),
@@ -124,7 +124,7 @@ impl KindCodec for Dstar {
             route_call(Key::Rpt2, rpt2),
         ];
         if prev.is_none_or(|p| p.is_empty()) && calls.iter().all(|c| c.is_empty()) {
-            return grow(prev, 0);
+            return Ok(grow(prev, 0));
         }
         let mut v = grow(prev, 3 * CALL_LEN);
         for (i, call) in calls.iter().enumerate() {
@@ -135,7 +135,7 @@ impl KindCodec for Dstar {
                 v[i * CALL_LEN + j] = if c == 0 { 0x20 } else { c as u8 };
             }
         }
-        v
+        Ok(v)
     }
     fn validate(&self, _ch: &Channel, p: &Params, out: &mut Vec<Problem>) {
         let Params::Dstar { ur, rpt1, rpt2 } = p else {

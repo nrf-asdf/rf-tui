@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::bytes::{grow, put16, u8, u16};
-use super::{KindCodec, Params, Problem};
+use super::{KindCodec, Params, ParamsMismatch, Problem};
 use crate::records::Channel;
 
 pub const RAN_MAX: u8 = 63;
@@ -106,7 +106,7 @@ impl KindCodec for Nxdn {
             key_id: c.key_id,
         }
     }
-    fn encode(&self, p: &Params, prev: Option<&[u8]>) -> Vec<u8> {
+    fn encode(&self, p: &Params, prev: Option<&[u8]>) -> Result<Vec<u8>, ParamsMismatch> {
         match p {
             Params::Nxdn {
                 rate9600,
@@ -115,7 +115,7 @@ impl KindCodec for Nxdn {
                 tx_ran,
                 aes,
                 key_id,
-            } => encode_conv(
+            } => Ok(encode_conv(
                 &Conv {
                     rate9600: *rate9600,
                     squelch: *squelch,
@@ -125,8 +125,8 @@ impl KindCodec for Nxdn {
                     key_id: *key_id,
                 },
                 prev,
-            ),
-            _ => self.encode(&self.new_params(), prev),
+            )),
+            other => Err(ParamsMismatch::new(4, other)),
         }
     }
     fn validate(&self, ch: &Channel, _p: &Params, out: &mut Vec<Problem>) {
@@ -167,7 +167,7 @@ impl KindCodec for NxdnScrambler {
             key_id,
         }
     }
-    fn encode(&self, p: &Params, prev: Option<&[u8]>) -> Vec<u8> {
+    fn encode(&self, p: &Params, prev: Option<&[u8]>) -> Result<Vec<u8>, ParamsMismatch> {
         let Params::NxdnS {
             rate9600,
             squelch,
@@ -176,7 +176,7 @@ impl KindCodec for NxdnScrambler {
             key_id,
         } = p
         else {
-            return self.encode(&self.new_params(), prev);
+            return Err(ParamsMismatch::new(8, p));
         };
         // encodeConv with p.aes undefined: clear
         let mut v = encode_conv(
@@ -196,7 +196,7 @@ impl KindCodec for NxdnScrambler {
         if v.len() > 5 {
             v[5] &= !3;
         }
-        v
+        Ok(v)
     }
     fn validate(&self, ch: &Channel, _p: &Params, out: &mut Vec<Problem>) {
         validate_nxdn(ch, out);

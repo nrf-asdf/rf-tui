@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::bytes::{grow, pack_call, u8, unpack_call};
-use super::{KindCodec, Params, Problem};
+use super::{KindCodec, Params, ParamsMismatch, Problem};
 use crate::records::Channel;
 
 pub const DGID_MAX: u8 = 127;
@@ -58,7 +58,7 @@ impl KindCodec for Ysf {
             },
         }
     }
-    fn encode(&self, p: &Params, prev: Option<&[u8]>) -> Vec<u8> {
+    fn encode(&self, p: &Params, prev: Option<&[u8]>) -> Result<Vec<u8>, ParamsMismatch> {
         let Params::Ysf {
             dt,
             narrow,
@@ -67,7 +67,7 @@ impl KindCodec for Ysf {
             dest,
         } = p
         else {
-            return self.encode(&self.new_params(), prev);
+            return Err(ParamsMismatch::new(6, p));
         };
         let mut v = grow(prev, 13);
         let rx = if *rx_dgid <= DGID_MAX { *rx_dgid } else { 0 };
@@ -80,7 +80,7 @@ impl KindCodec for Ysf {
         };
         let d = if dest.is_empty() { DEST_ALL } else { dest };
         pack_call(&mut v, 3, CALLSIGN_LEN, d);
-        v
+        Ok(v)
     }
     fn validate(&self, _ch: &Channel, p: &Params, out: &mut Vec<Problem>) {
         if let Params::Ysf { dest, .. } = p

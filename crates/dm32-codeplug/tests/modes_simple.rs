@@ -40,7 +40,7 @@ impl Side for Mode {
     }
     fn encode(&self, v: &Value, prev: Option<&[u8]>) -> Option<Vec<u8>> {
         let p: Params = serde_json::from_value(v.clone()).unwrap();
-        Some(self.0.encode(&p, prev))
+        Some(self.0.encode(&p, prev).unwrap())
     }
 }
 
@@ -149,7 +149,7 @@ fn registry_matches_the_web_app() {
             "{name}"
         );
         assert_eq!(
-            hex(&c.encode(&c.new_params(), None)),
+            hex(&c.encode(&c.new_params(), None).unwrap()),
             row["new_params_encoded_hex"].as_str().unwrap(),
             "{name}"
         );
@@ -194,6 +194,32 @@ fn validate_ports_the_kind_checks() {
             .map(|p| (p.level, p.field, p.code))
             .collect::<Vec<_>>()
     };
+    // NXDN: a DMR ID override above the unit range warns, at the range's edge it does not
+    let nxdn = |id: u32, kind: u8, v: Value| {
+        let mut rec = dm32_codeplug::records::blank_channel();
+        let f = dm32_codeplug::fields::freq_encode(146_520_000);
+        rec[0x10..0x14].copy_from_slice(&f);
+        rec[0x14..0x18].copy_from_slice(&f);
+        let mut c = dm32_codeplug::records::decode_channel(1, &rec).unwrap();
+        c.dmr_id_override = Some(id);
+        let p: Params = serde_json::from_value(v).unwrap();
+        let mut out = Vec::new();
+        kind_codec(kind).unwrap().validate(&c, &p, &mut out);
+        out
+    };
+    let n4 = json!({"kind":"nxdn","rate9600":true,"squelch":0,"rx_ran":0,"tx_ran":1,"aes":false,"key_id":0});
+    let n8 =
+        json!({"kind":"nxdn_s","rate9600":true,"squelch":0,"rx_ran":0,"tx_ran":1,"key_id":null});
+    for (k, v) in [(4u8, n4), (8, n8)] {
+        let got = nxdn(65520, k, v.clone());
+        assert_eq!(got.len(), 1);
+        assert_eq!(
+            (got[0].level, got[0].field, got[0].code),
+            (Level::Warn, "dmrId", "nxdn_unit_range")
+        );
+        assert_eq!(got[0].extra, vec![("max", 65519)]);
+        assert!(nxdn(65519, k, v).is_empty());
+    }
     let w = Level::Warn;
     let e = Level::Error;
     assert_eq!(
@@ -229,4 +255,29 @@ fn validate_ports_the_kind_checks() {
         )
         .is_empty()
     );
+}
+
+#[test]
+fn mismatched_params_are_an_error_never_bytes() {
+    let all: Vec<Params> = [4u8, 5, 6, 7, 8, 9]
+        .iter()
+        .map(|&id| kind_codec(id).unwrap().new_params())
+        .collect();
+    for id in [4u8, 5, 6, 7, 8, 9] {
+        let c = kind_codec(id).unwrap();
+        for p in &all {
+            let r = c.encode(p, Some(&[1, 2, 3]));
+            if *p == c.new_params() {
+                assert!(r.is_ok(), "kind {id} refuses its own params");
+            } else {
+                let e = r.expect_err("a foreign variant must not encode");
+                assert_eq!(e.kind, id);
+                assert_eq!(e.got, p.name());
+                assert_eq!(
+                    e.to_string(),
+                    format!("kind {id} cannot encode {} parameters", p.name())
+                );
+            }
+        }
+    }
 }

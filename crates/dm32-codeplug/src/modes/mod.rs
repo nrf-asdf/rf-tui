@@ -96,7 +96,51 @@ impl Problem {
     }
 }
 
-/// One kind's module (JS `*Kind`). `encode` over a mismatched `Params` variant encodes `new_params()`.
+/// `encode` was handed another kind's parameters.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParamsMismatch {
+    /// The kind id of the codec that refused.
+    pub kind: u8,
+    /// The variant it was given (its serde tag).
+    pub got: &'static str,
+}
+
+impl ParamsMismatch {
+    pub fn new(kind: u8, got: &Params) -> Self {
+        Self {
+            kind,
+            got: got.name(),
+        }
+    }
+}
+
+impl std::fmt::Display for ParamsMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "kind {} cannot encode {} parameters",
+            self.kind, self.got
+        )
+    }
+}
+
+impl std::error::Error for ParamsMismatch {}
+
+impl Params {
+    /// The variant's serde tag.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Params::Am {} => "am",
+            Params::M17 { .. } => "m17",
+            Params::Dstar { .. } => "dstar",
+            Params::Ysf { .. } => "ysf",
+            Params::Nxdn { .. } => "nxdn",
+            Params::NxdnS { .. } => "nxdn_s",
+        }
+    }
+}
+
+/// One kind's module (JS `*Kind`). `encode` of a `Params` variant that is not this kind's is an `Err`, never bytes.
 pub trait KindCodec: Sync {
     fn id(&self) -> u8;
     /// The kind has its own RX/TX frequencies (JS `ownFreqs`).
@@ -106,7 +150,7 @@ pub trait KindCodec: Sync {
     fn new_params(&self) -> Params;
     fn decode(&self, b: &[u8]) -> Params;
     /// The block bytes, written over `prev` (bytes no field covers are kept).
-    fn encode(&self, p: &Params, prev: Option<&[u8]>) -> Vec<u8>;
+    fn encode(&self, p: &Params, prev: Option<&[u8]>) -> Result<Vec<u8>, ParamsMismatch>;
     fn validate(&self, ch: &Channel, p: &Params, out: &mut Vec<Problem>);
 }
 
