@@ -3,6 +3,8 @@
 pub mod app;
 pub mod cli;
 pub mod compat;
+pub mod codeplug_cmd;
 pub mod dump;
+pub mod safe_write;
 pub mod sim;
 pub mod ui;

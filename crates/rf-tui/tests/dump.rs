@@ -3,10 +3,8 @@ use std::path::{Path, PathBuf};
 use dm32_proto::cps::CpsTiming;
 use dm32_proto::transport::Transport;
 use dm32_sim::{SimConfig, SimRadio};
-use rf_tui::dump::{
-    CommitOps, DumpRange, commit_no_replace, commit_with, failure_message, run_dump_ops,
-    run_dump_with,
-};
+use rf_tui::dump::{DumpRange, run_dump_ops, run_dump_with};
+use rf_tui::safe_write::{CommitOps, commit_no_replace, commit_with, failure_message};
 use sha2::{Digest, Sha256};
 
 fn scratch(name: &str) -> PathBuf {
