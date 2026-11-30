@@ -169,10 +169,10 @@ impl Transport for ReplayTransport {
     }
 }
 
-/// The tests' stand-in for the gate module's proof (see `guard::GatesPassed`). Feature `test-util` only, which only
-/// dev-dependencies enable: shipped code cannot name it.
+/// The test token for `guard::WriteGuard::new_for_test`. Feature `test-util` only. It is not a write permit's proof
+/// (`guard::GatesPassed`): with it, a guard takes only a `guard::TestTransport`, never a serial port.
 pub struct TestGates;
 
-#[allow(unsafe_code)]
-// SAFETY: radio safety, not memory safety: a test token, for tests against scripted transports and the sim.
-unsafe impl crate::guard::GatesPassed for TestGates {}
+impl crate::guard::TestTransport for ScriptedTransport {}
+impl crate::guard::TestTransport for NoisyTransport {}
+impl crate::guard::TestTransport for ReplayTransport {}

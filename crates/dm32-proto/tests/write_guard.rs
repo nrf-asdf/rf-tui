@@ -4,7 +4,7 @@
 use dm32_proto::cps::{self, ProtoError, close_c5, expect_echo, x_commit, x_merge, x_prepare};
 use dm32_proto::debuglink::encode;
 use dm32_proto::guard::{
-    GuardError, MIN_WRITE_GAP, ReadOnlyGuard, WriteGuard, WritePermit, allowed, stream_hazard,
+    GuardError, MIN_WRITE_GAP, ReadOnlyGuard, TestTransport, WriteGuard, allowed, stream_hazard,
 };
 use dm32_proto::testutil::{ScriptedTransport, TestGates};
 use dm32_proto::transport::Transport;
@@ -34,6 +34,8 @@ impl Shared {
     }
 }
 
+impl TestTransport for Shared {}
+
 impl Transport for Shared {
     fn write_all(&mut self, bytes: &[u8]) -> std::io::Result<()> {
         self.0.borrow_mut().write_all(bytes)
@@ -45,12 +47,8 @@ impl Transport for Shared {
 
 const PHYS: u32 = 0x700000;
 
-fn permit() -> WritePermit {
-    WritePermit::new(TestGates)
-}
-
 fn guard(t: &Shared, ranges: &[(u32, u32)]) -> WriteGuard<Shared> {
-    WriteGuard::new(ReadOnlyGuard::new(t.clone()), permit(), ranges)
+    WriteGuard::new_for_test(ReadOnlyGuard::new(t.clone()), TestGates, ranges)
         .expect("ranges accepted")
         .with_reply_timeout(Duration::from_millis(30))
 }
@@ -175,16 +173,16 @@ fn new_refuses_ranges_outside_policy() {
     ];
     for (name, r) in refused {
         let t = Shared::new();
-        let e = WriteGuard::new(ReadOnlyGuard::new(t.clone()), permit(), &[*r]);
+        let e = WriteGuard::new_for_test(ReadOnlyGuard::new(t.clone()), TestGates, &[*r]);
         assert!(e.is_err(), "{name} accepted");
         assert!(t.written().is_empty());
     }
     // one bad range spoils the lot
     let t = Shared::new();
     assert!(
-        WriteGuard::new(
+        WriteGuard::new_for_test(
             ReadOnlyGuard::new(t),
-            permit(),
+            TestGates,
             &[(0x8000, 0x10), (0x604B, 1)]
         )
         .is_err()
@@ -199,7 +197,7 @@ fn new_refuses_ranges_outside_policy() {
         (0xAEE50, 0x10), // the last bytes of the last region
     ];
     for r in ok {
-        WriteGuard::new(ReadOnlyGuard::new(Shared::new()), permit(), &[r])
+        WriteGuard::new_for_test(ReadOnlyGuard::new(Shared::new()), TestGates, &[r])
             .unwrap_or_else(|e| panic!("{r:X?}: {e}"));
     }
 }
@@ -221,8 +219,8 @@ fn keep_out_and_editor_regions_come_from_dm32_codeplug() {
         } else {
             (b - 1, 1)
         };
-        WriteGuard::new(ReadOnlyGuard::new(t.clone()), permit(), &[(a, 1), r]).unwrap();
-        assert!(WriteGuard::new(ReadOnlyGuard::new(t), permit(), &[(b, 1)]).is_err());
+        WriteGuard::new_for_test(ReadOnlyGuard::new(t.clone()), TestGates, &[(a, 1), r]).unwrap();
+        assert!(WriteGuard::new_for_test(ReadOnlyGuard::new(t), TestGates, &[(b, 1)]).is_err());
     }
 }
 
@@ -366,10 +364,9 @@ fn a_wrong_or_late_byte_fails_the_step() {
         })
     ));
     assert_eq!(g.pending(), None);
-    // a stray noise byte ahead of a right echo: not skipped, a failure
+    // a stray noise byte arriving with the reply, ahead of a right echo: not skipped, a failure
     let t = Shared::new();
-    t.on(&x_prepare((0x8000 + PHYS) >> 12), &[0x58, 0x01]);
-    t.noise(&[0xFC]);
+    t.on(&x_prepare((0x8000 + PHYS) >> 12), &[0xFC, 0x58, 0x01]);
     let mut g = guard(&t, &[(0x8000, 0x10)]);
     assert!(g.prepare(0x8000).is_err());
     assert_eq!(g.pending(), None);
@@ -567,7 +564,7 @@ fn merge_data_that_could_parse_as_a_command_is_refused() {
 
 #[test]
 fn a_merge_whose_header_could_parse_as_a_command_is_refused() {
-    // image 0x5803 + 0x800000 = 00 70 58 03: a lost first byte leaves `58 03` (commit) at the front
+    // image 0x5803 + 0x700000 = 00 70 58 03: a lost first byte leaves `58 03` (commit) at the front
     let t = Shared::new();
     t.on(&x_prepare((0x5000 + PHYS) >> 12), &[0x58, 0x01]);
     let mut g = guard(&t, &[(0x5800, 0x10)]);
@@ -608,7 +605,7 @@ fn every_frame_keeps_the_minimum_gap_including_the_first_after_read_only() {
     script_sector(&t, 0x8000, &[(0x8000, &data)]);
     let mut ro = ReadOnlyGuard::new(t.clone());
     ro.write_all(b"PSEARCH").unwrap();
-    let mut g = WriteGuard::new(ro, permit(), &[(0x8000, 0x10)])
+    let mut g = WriteGuard::new_for_test(ro, TestGates, &[(0x8000, 0x10)])
         .unwrap()
         .with_reply_timeout(Duration::from_millis(30));
     g.prepare(0x8000).unwrap();
@@ -626,12 +623,107 @@ fn every_frame_keeps_the_minimum_gap_including_the_first_after_read_only() {
 
 #[test]
 fn a_refused_frame_does_not_restart_the_gap() {
-    // only frames that reach the port count
+    // Only frames that reach the port restamp the gap. Were a refused one to restamp it, the second PSEARCH would
+    // wait MIN_WRITE_GAP after the refusals, at least 500 + 120 ms after the first.
     let t = Shared::new();
     let mut g = guard(&t, &[(0x8000, 0x10)]);
-    let _ = g.prepare(0x9000);
-    let _ = g.write_all(&[0x43, 0x06, 0x00]);
-    assert!(t.written().is_empty());
+    g.write_all(b"PSEARCH").unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(g.prepare(0x9000).is_err());
+    assert!(g.write_all(&[0x43, 0x06, 0x00]).is_err());
+    g.write_all(b"PSEARCH").unwrap();
+    let w = t.write_times();
+    assert_eq!(w.len(), 2);
+    let gap = w[1].duration_since(w[0]);
+    assert!(
+        gap < Duration::from_millis(600),
+        "gap {gap:?}: a refused frame restarted it"
+    );
+}
+
+#[test]
+fn a_late_echo_is_cleared_before_the_next_step() {
+    // link.js clears the input before every X; so does the guard, so a late byte of the step before is not read as
+    // this step's reply
+    let t = Shared::new();
+    let data = [0x11u8; 4];
+    script_sector(&t, 0x8000, &[(0x8000, &data)]);
+    let mut g = guard(&t, &[(0x8000, 0x10)]);
+    g.prepare(0x8000).unwrap();
+    t.noise(&[0x58, 0x01]); // a duplicate X 1 echo, late
+    g.merge(0x8000, &data).unwrap();
+    t.noise(&[0x2D]); // a late refusal byte
+    assert_eq!(g.commit().unwrap(), 0x8000);
+}
+
+#[test]
+fn merge_frame_takes_a_chunker_frame_with_every_merge_check() {
+    let t = Shared::new();
+    let data = [0x33u8; 8];
+    script_sector(&t, 0x8000, &[(0x8010, &data)]);
+    let mut g = guard(&t, &[(0x8010, 8)]);
+    g.prepare(0x8000).unwrap();
+    let frames = cps::merge_frames(0x8010, &data).unwrap();
+    assert_eq!(frames.len(), 1);
+    g.merge_frame(&frames[0]).unwrap();
+    // the same checks as merge: outside the range
+    let outside = cps::merge_frames(0x8000, &[0; 4]).unwrap();
+    assert!(matches!(
+        g.merge_frame(&outside[0]),
+        Err(GuardError::MergeOutsideRanges { .. })
+    ));
+    // not an X 2
+    for bad in [&x_commit()[..], &[0x58, 0x02, 0, 0x70, 0x80, 0x10, 0, 9, 0]] {
+        assert!(matches!(
+            g.merge_frame(bad),
+            Err(GuardError::NotAMergeFrame)
+        ));
+    }
+    assert_eq!(t.written().len(), 2);
+}
+
+#[test]
+fn chunked_runs_pass_the_guard_frame_by_frame() {
+    // pre-flight accepts => every frame passes the guard's send-time checks, through a real WriteGuard
+    use dm32_codeplug::fields::freq_encode;
+    let mut freq = Vec::new();
+    for _ in 0..3 {
+        freq.extend_from_slice(&freq_encode(430_643_750)); // 75 43 06 43
+        freq.extend_from_slice(&[0x58, 0x03, 0x58, 0x01, 0x43]);
+    }
+    let cases: Vec<(u32, Vec<u8>)> = vec![
+        (
+            0x8058,
+            (0..300u32)
+                .map(|i| if i == 0 { 0x03 } else { i as u8 })
+                .collect(),
+        ),
+        (0x8100, freq),
+    ];
+    for (addr, data) in cases {
+        cps::preflight(&[(addr, &data)]).unwrap();
+        let frames = cps::merge_frames(addr, &data).unwrap();
+        assert!(
+            frames.len() > 1,
+            "0x{addr:X}: a hazard should have split the run"
+        );
+        let t = Shared::new();
+        t.on(&x_prepare((0x8000 + PHYS) >> 12), &[0x58, 0x01]);
+        for f in &frames {
+            t.on(f, &[0x58, 0x02]);
+        }
+        let mut g = guard(&t, &[(addr, data.len() as u32)]);
+        g.prepare(0x8000).unwrap();
+        for f in &frames {
+            g.merge_frame(f)
+                .unwrap_or_else(|e| panic!("0x{addr:X}: {e}"));
+        }
+        let sent: Vec<u8> = t.written()[1..]
+            .iter()
+            .flat_map(|f| f[8..].to_vec())
+            .collect();
+        assert_eq!(sent, data);
+    }
 }
 
 // --- ReadOnlyGuard is untouched and still refuses every X ---

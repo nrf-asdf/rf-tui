@@ -314,3 +314,173 @@ pub fn expect_echo(request: &[u8], reply: &[u8]) -> Result<(), ProtoError> {
         })
     }
 }
+
+// --- The byte-stream hazard, and X 2 framing that avoids it ---
+
+/// Byte pairs that, read by the shim as the start of a request, could write or reboot (see `guard`'s module docs).
+const HAZARDS: [([u8; 2], &str); 4] = [
+    ([0x58, 0x01], "X 1 (prepare a sector)"),
+    ([0x58, 0x02], "X 2 (merge into the pending sector)"),
+    ([0x58, 0x03], "X 3 (commit the pending sector)"),
+    ([0x43, 0x06], "C 6 (save and reboot)"),
+];
+
+fn is_hazard(a: u8, b: u8) -> bool {
+    HAZARDS.iter().any(|(p, _)| p == &[a, b])
+}
+
+/// The first place in `frame`, past its own first byte, where a shim that lost the frame's start or stalled inside
+/// it would read a request that can write or reboot: `(offset, what it would be)`. `None` when there is none.
+pub fn stream_hazard(frame: &[u8]) -> Option<(usize, &'static str)> {
+    frame.windows(2).enumerate().skip(1).find_map(|(i, w)| {
+        HAZARDS
+            .iter()
+            .find(|(p, _)| w == p)
+            .map(|&(_, what)| (i, what))
+    })
+}
+
+/// No `X 2` framing of the run at image address `run` keeps every frame clear of a hazard: a frame has to start at
+/// image address `addr`, and that address's own bytes (or the run's) form one.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "the run at 0x{run:05X} cannot be sent: an X 2 frame would have to start at 0x{addr:05X}, and its header would hold \
+     a byte pair the radio could read as a write or reboot command"
+)]
+pub struct HazardError {
+    pub run: u32,
+    pub addr: u32,
+}
+
+/// The `X 2` frames that write `data` at image address `image_addr`: at most [`X_MERGE_MAX`] bytes each, together
+/// carrying `data` exactly once and in order, and none of them ([`stream_hazard`]) holding a hazard past its first
+/// byte, header included.
+///
+/// When the web app's framing (1024-byte chunks from the run's start, link.js `cpsWriteParts`) is already clean, it
+/// is returned unchanged, so the wire matches JS byte for byte. Otherwise the frames depart from JS on the wire only
+/// (the bytes reaching flash are the same; the controller's ruling for stage 4): a hazard pair inside the data is
+/// split between its two bytes, and boundaries are chosen so that no header (address, length, and the junction with
+/// the first data byte) forms one either. Among framings with the fewest frames, one whose frames do not end on a
+/// lone `58` or `43` is preferred: such a byte, held after a cut, is handled as `X 0` (drops the pending sector, fails
+/// safe) or `C 0` (arms nothing we send, as no frame holds `43 06`).
+///
+/// The only failure is a frame that must start at an address whose low 16 bits are `5801`, `5802`, `5803` or
+/// `4306` (the run starts there, or a hazard pair in the data forces a split there).
+pub fn merge_frames(image_addr: u32, data: &[u8]) -> Result<Vec<Vec<u8>>, HazardError> {
+    let n = data.len();
+    let phys = |i: usize| -> Option<u32> {
+        u32::try_from(u64::from(image_addr) + u64::from(DM32_FLASH_BASE) + i as u64).ok()
+    };
+    let frame = |i: usize, len: usize| -> Vec<u8> {
+        x_merge(phys(i).expect("checked"), &data[i..i + len]).expect("len <= X_MERGE_MAX")
+    };
+    let js: Option<Vec<Vec<u8>>> = (0..n)
+        .step_by(X_MERGE_MAX)
+        .map(|i| {
+            phys(i + X_MERGE_MAX.min(n - i))?;
+            let f = frame(i, X_MERGE_MAX.min(n - i));
+            stream_hazard(&f).is_none().then_some(f)
+        })
+        .collect();
+    if let Some(frames) = js {
+        return Ok(frames);
+    }
+
+    // first hazard pair (data[j], data[j + 1]) at or after i, else n
+    let mut next_bad = vec![n; n + 1];
+    for j in (0..n.saturating_sub(1)).rev() {
+        next_bad[j] = if is_hazard(data[j], data[j + 1]) {
+            j
+        } else {
+            next_bad[j + 1]
+        };
+    }
+    let max_len = |i: usize| X_MERGE_MAX.min(n - i).min(next_bad[i] - i + 1);
+    // the header and its junction with the first data byte: `58 02 a3 a2 a1 a0 l1 l0 d0`. The address pairs depend
+    // on the start only; the rest on the length too.
+    let addr_ok = |i: usize| -> Option<[u8; 4]> {
+        let a = phys(i)?.to_be_bytes();
+        let clean = !is_hazard(0x02, a[0]) && (0..3).all(|k| !is_hazard(a[k], a[k + 1]));
+        clean.then_some(a)
+    };
+    let len_ok = |a: [u8; 4], i: usize, len: usize| -> bool {
+        let l = (len as u16).to_be_bytes();
+        phys(i + len).is_some()
+            && !is_hazard(a[3], l[0])
+            && !is_hazard(l[0], l[1])
+            && !is_hazard(l[1], data[i])
+    };
+    const FRAME: u32 = 1 << 8;
+    let lone = |b: u8| u32::from(b == 0x58 || b == 0x43);
+    // cost[i]: frames * FRAME + lone-ending frames, for data[i..]; choice[i]: the first frame's length
+    let mut cost = vec![u32::MAX; n + 1];
+    let mut choice = vec![0usize; n + 1];
+    cost[n] = 0;
+    for i in (0..n).rev() {
+        let Some(a) = addr_ok(i) else {
+            continue;
+        };
+        for len in (1..=max_len(i)).rev() {
+            if cost[i + len] == u32::MAX || !len_ok(a, i, len) {
+                continue;
+            }
+            let c = cost[i + len] + FRAME + lone(data[i + len - 1]);
+            if c < cost[i] {
+                cost[i] = c;
+                choice[i] = len;
+            }
+        }
+    }
+    if cost[0] == u32::MAX {
+        // name the farthest start a clean framing reaches
+        let mut reach = vec![false; n + 1];
+        reach[0] = true;
+        let mut far = 0;
+        for i in 0..n {
+            if !reach[i] {
+                continue;
+            }
+            far = i;
+            let Some(a) = addr_ok(i) else {
+                continue;
+            };
+            for len in 1..=max_len(i) {
+                if len_ok(a, i, len) {
+                    reach[i + len] = true;
+                }
+            }
+        }
+        return Err(HazardError {
+            run: image_addr,
+            addr: image_addr.wrapping_add(far as u32),
+        });
+    }
+    let mut frames = Vec::new();
+    let mut i = 0;
+    while i < n {
+        frames.push(frame(i, choice[i]));
+        i += choice[i];
+    }
+    Ok(frames)
+}
+
+/// Every run of a plan can be framed ([`merge_frames`]): checked before the backup and the confirmation, so a plan
+/// the writer could not send whole is refused with nothing sent. `runs` are `(image address, bytes)`.
+pub fn preflight(runs: &[(u32, &[u8])]) -> Result<(), HazardError> {
+    runs.iter()
+        .try_for_each(|&(a, d)| merge_frames(a, d).map(drop))
+}
+
+/// An `X 2` frame's physical address and data, if `frame` is exactly one well-formed `X 2`.
+pub fn parse_merge(frame: &[u8]) -> Option<(u32, &[u8])> {
+    if frame.len() < 8 || frame[..2] != [0x58, 0x02] {
+        return None;
+    }
+    let len = usize::from(u16::from_be_bytes([frame[6], frame[7]]));
+    (frame.len() == 8 + len).then(|| {
+        (
+            u32::from_be_bytes([frame[2], frame[3], frame[4], frame[5]]),
+            &frame[8..],
+        )
+    })
+}

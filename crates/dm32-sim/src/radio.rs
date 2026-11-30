@@ -369,6 +369,9 @@ impl SimRadio {
     }
 }
 
+/// The sim is not a serial port: a `WriteGuard` built for tests may drive it.
+impl dm32_proto::guard::TestTransport for SimRadio {}
+
 impl Transport for SimRadio {
     fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
         if self.io_dead() {

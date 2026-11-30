@@ -31,20 +31,39 @@
 //!   acknowledged no-ops, other `X` subcommands drop the pending sector (fail safe), other `C` commands and `D` only
 //!   answer.
 //!
-//! A pending partial request never joins our next frame: [`MIN_WRITE_GAP`] (120 ms) outlasts the shim's 50 ms stall,
-//! so whatever is held is handled on its own first. A hazard therefore has to lie inside one frame, and
-//! [`stream_hazard`] refuses every frame the `WriteGuard` sends (headers, `X 2` data, reads and debug-link frames
-//! alike) that holds `58 01`, `58 02`, `58 03` or `43 06` anywhere past its first byte. On the two corpora in
-//! `conformance/codeplug` no editor-region byte pair matches an `X` pattern or `43 06`, so a JS-identical plan is
-//! refused only for data like that, and the refusal names the offset.
+//! A byte held from a cut frame (a request still short of its header) cannot combine with our next frame into a
+//! hazard. Byte 0 of every frame we send is `58` (X), `43` (C 5), `52` (R), `50` (PSEARCH, junk to the shim) or `A5`
+//! (debug link, junk), so a held byte plus our byte 0 forms a harmless sub-command: `X 0x58/0x43/0x52/0x50/0xA5`
+//! (drop the pending sector and refuse), `C 0x58/0x43/0x52/0xA5` (answer only) or `C 0x50` (`C P`, taken as
+//! gap-terminated text). Either way the shim then parses on from inside our frame, past byte 0, where
+//! [`stream_hazard`] keeps it clean. Normally the byte is not even held that long: the shim handles a short request
+//! after its 50 ms stall (on its tick, or when our next bytes arrive; cps_feed), and [`MIN_WRITE_GAP`] is 120 ms. A
+//! hazard therefore has to lie inside one frame, and [`stream_hazard`] refuses every frame the `WriteGuard` sends
+//! (headers, `X 2` data, reads and debug-link frames alike) that holds `58 01`, `58 02`, `58 03` or `43 06` anywhere
+//! past its first byte.
 //!
-//! What stays with the other layers: the firmware's `writable()` never prepares the radio's own areas, a cut `X 2`
-//! that the shim acknowledges having merged only part of passes its echo and is caught by read-back verify, and
-//! sector commits are journalled, so a reboot leaves each sector old or new.
+//! Real codeplug data does hold those pairs (a 6.25 kHz UHF frequency `75 43 06 4x`, BCD IDs with `4306` or `5801`,
+//! key bytes; and headers, whose address and length bytes vary). So the send-time refusal is never the only check:
+//! [`cps::merge_frames`] frames every run so that no frame holds a hazard (splitting a pair in the data between two
+//! frames, and choosing boundaries whose headers are clean too), and [`cps::preflight`] runs it over the whole plan
+//! before the backup and the confirmation, so a plan that cannot be framed is refused with nothing sent. The frames
+//! match the web app's wherever its framing is already clean; elsewhere they differ on the wire only.
+//!
+//! What stays with the other layers:
+//!
+//! - The firmware's `writable()` never prepares the radio's own areas.
+//! - A cut `X 2` that the shim acknowledges having merged only part of passes its echo, and read-back verify
+//!   catches it. (With the cut inside the 8-byte header, `len > req_len - 8u` underflows at cps_openfw.c:437 and the
+//!   shim merges cleared zeros over our own range, then acknowledges.)
+//! - A lost or cut byte of an `X 1` leaves the shim preparing a different sector (a cut last byte is read as the
+//!   buffer's cleared `00`), yet the echo is still `58 01`. That is harmless only because the shim drops every `X 2`
+//!   byte outside its pending sector (cps_openfw.c:442), so our merges land nowhere and the commit rewrites that sector
+//!   unchanged. Verify then fails on our run.
+//! - Sector commits are journalled, so a reboot leaves each sector old or new.
 
 use crate::cps::{self, NAK, ProtoError, X_MERGE_MAX};
 use crate::crc::crc16_ccitt_false;
-use crate::transport::Transport;
+use crate::transport::{Transport, drain_bounded};
 use dm32_codeplug::image::{DM32_PHYS_BASE, EDITOR_REGIONS, KEEP_OUT};
 use std::fmt;
 use std::io;
@@ -164,24 +183,7 @@ pub const CPS_SESSION: Duration = Duration::from_secs(10);
 /// How long a typed step waits for its echo by default (link.js: `Math.max(3000, this.timeout)`).
 pub const REPLY_TIMEOUT: Duration = Duration::from_millis(3000);
 
-/// Byte pairs that, read by the shim as the start of a request, could write or reboot (see the module docs).
-const HAZARDS: [([u8; 2], &str); 4] = [
-    ([0x58, 0x01], "X 1 (prepare a sector)"),
-    ([0x58, 0x02], "X 2 (merge into the pending sector)"),
-    ([0x58, 0x03], "X 3 (commit the pending sector)"),
-    ([0x43, 0x06], "C 6 (save and reboot)"),
-];
-
-/// The first place in `frame`, past its own first byte, where a shim that lost the frame's start or stalled inside
-/// it would read a request that can write or reboot: `(offset, what it would be)`. `None` when there is none.
-pub fn stream_hazard(frame: &[u8]) -> Option<(usize, &'static str)> {
-    frame.windows(2).enumerate().skip(1).find_map(|(i, w)| {
-        HAZARDS
-            .iter()
-            .find(|(p, _)| w == p)
-            .map(|&(_, what)| (i, what))
-    })
-}
+pub use crate::cps::stream_hazard;
 
 /// The proof a [`WritePermit`] is minted from: a value of a type that implements this exists only once every write
 /// gate has passed.
@@ -191,8 +193,9 @@ pub fn stream_hazard(frame: &[u8]) -> Option<(usize, &'static str)> {
 /// Not memory safety: radio safety. Implement it only for a private type that the gate module constructs after all
 /// eight gates of the stage 4 plan passed (encode_checked, identify, STORAGE INFO, UID re-read and fresh read,
 /// settings-area merge, plan, backup saved, typed confirmation), and nowhere else. The one implementor that ships
-/// lives in `crates/rf-tui/src/gates.rs`; `testutil::TestGates` (feature `test-util`) is the tests' stand-in.
-/// See [`WritePermit`] for why this is an `unsafe trait`.
+/// lives in `crates/rf-tui/src/gates.rs`, and nothing else implements it, tests included: tests build their guard
+/// with [`WriteGuard::new_for_test`], which takes no permit and no serial port. See [`WritePermit`] for why this is an
+/// `unsafe trait`.
 #[allow(unsafe_code)] // declaring it, which is the point; implementing it is what the lints fence
 pub unsafe trait GatesPassed {}
 
@@ -210,16 +213,19 @@ pub unsafe trait GatesPassed {}
 ///    takes an `unsafe impl`, which no reviewer reads past.
 /// 2. **The lints make that `unsafe impl` impossible almost everywhere.** `dm32-codeplug` and `dm32-sim`
 ///    `#![forbid(unsafe_code)]`; `dm32-proto`, `rf-tui`'s library and its binary `#![deny(unsafe_code)]`, allowed
-///    back in only by file (`safe_write.rs` for its OS calls, this file to declare the trait, `testutil.rs` for the
-///    test token, and `gates.rs`).
+///    back in only by file (`safe_write.rs` for its OS calls, this file to declare the trait, and `gates.rs`).
 /// 3. **Inside `rf-tui`, privacy does the rest**: the implementing type is private to `gates.rs`, so no other
 ///    module can construct it, and so no other module can mint a permit.
-/// 4. **The test token stays out of shipped code**: `TestGates` exists only with the `test-util` feature, which only
-///    dev-dependencies enable; CI's `cargo check -p rf-tui --release` builds without it, so a `src/` use fails
-///    there.
-/// 5. **`tests/permit_callers.rs` scans every crate's source** and fails if `WritePermit::new`, an implementation of
-///    `GatesPassed`, `TestGates`, or an `allow(unsafe_code)` turns up outside the files named above, or if one of
-///    the lint attributes is removed.
+/// 4. **Tests cannot reach a real port.** dev-dependencies (and so `test-util`) apply to `tests/`, `examples/` and
+///    `benches/` too, so the tests' way in is not a permit at all: [`WriteGuard::new_for_test`] takes the test token
+///    `TestGates` (feature `test-util` only; CI's `cargo check -p rf-tui --release` builds without it) and only a
+///    transport implementing [`TestTransport`], which `SerialTransport` does not and, by the orphan rule, no crate
+///    but this one could make it.
+/// 5. **`tests/permit_callers.rs` scans every `.rs` file of every crate** (`src`, `tests`, `examples`, `benches`,
+///    `build.rs`) and fails if `WritePermit::new`, an implementation of `GatesPassed`, or an `allow(unsafe_code)`
+///    turns up outside the files named above, if `TestGates` is named in `src/` outside this crate, if a file outside
+///    `src/` names `TestGates` together with `open_readonly`, `serial::` or `SerialTransport`, or if one of the lint
+///    attributes is removed.
 ///
 /// A sealed trait cannot do this (its implementor would have to live in this crate, which cannot see the gates),
 /// and a private field alone protects only within one crate.
@@ -241,6 +247,21 @@ impl fmt::Debug for WritePermit {
         f.write_str("WritePermit")
     }
 }
+
+/// A transport that is not a serial port: the only kind [`WriteGuard::new_for_test`] takes. Implemented by
+/// `testutil`'s scripted transports and by the sim's radio; test files implement it for their own wrappers.
+///
+/// It cannot be sealed (the sim, downstream of this crate, implements it), but the one type that matters is safe by
+/// construction: `SerialTransport` is defined in this crate, so the orphan rule lets no other crate implement this
+/// trait for it, and this crate does not. A wrapper around an open port can only hold the `ReadOnlyGuard` that
+/// `open_readonly` returns (there is no way to unwrap it), and that guard refuses every write before it reaches the
+/// wire.
+///
+/// ```compile_fail
+/// fn takes<T: dm32_proto::guard::TestTransport>() {}
+/// takes::<dm32_proto::serial::SerialTransport>();
+/// ```
+pub trait TestTransport: Transport {}
 
 /// One typed write step, by image address (the wire carries image address + `DM32_PHYS_BASE`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -294,6 +315,8 @@ pub enum GuardError {
         offset: usize,
         pattern: &'static str,
     },
+    #[error("not one well-formed X 2 frame")]
+    NotAMergeFrame,
     #[error("{step}: no answer")]
     NoAnswer { step: Step },
     #[error("{step}: {source}")]
@@ -372,6 +395,24 @@ impl<T: Transport> WriteGuard<T> {
         ranges: &[(u32, u32)],
     ) -> Result<Self, GuardError> {
         drop(permit);
+        Self::build(port, ranges)
+    }
+
+    /// The tests' way in: no permit, the test token, and only a [`TestTransport`] (never a serial port), with the
+    /// same range checks and the same guard. Feature `test-util` only.
+    #[cfg(feature = "test-util")]
+    pub fn new_for_test(
+        port: ReadOnlyGuard<T>,
+        _token: crate::testutil::TestGates,
+        ranges: &[(u32, u32)],
+    ) -> Result<Self, GuardError>
+    where
+        T: TestTransport,
+    {
+        Self::build(port, ranges)
+    }
+
+    fn build(port: ReadOnlyGuard<T>, ranges: &[(u32, u32)]) -> Result<Self, GuardError> {
         for &(addr, len) in ranges {
             check_range(addr, len)?;
         }
@@ -472,6 +513,15 @@ impl<T: Transport> WriteGuard<T> {
         r
     }
 
+    /// `X 2` of one frame from [`cps::merge_frames`], with every check of [`merge`](Self::merge).
+    pub fn merge_frame(&mut self, frame: &[u8]) -> Result<(), GuardError> {
+        let (phys, data) = cps::parse_merge(frame).ok_or(GuardError::NotAMergeFrame)?;
+        let addr = phys
+            .checked_sub(DM32_PHYS_BASE)
+            .ok_or(GuardError::NotAMergeFrame)?;
+        self.merge(addr, data)
+    }
+
     /// `X 3`: commit the pending sector. Returns its image address.
     pub fn commit(&mut self) -> Result<u32, GuardError> {
         self.expire();
@@ -507,6 +557,14 @@ impl<T: Transport> WriteGuard<T> {
         let want = cps::expected_echo(frame)
             .map_err(|source| GuardError::Proto { step, source })?
             .len();
+        // clear the input first, as link.js does before every X: a late echo of the step before is never read as
+        // this step's reply. Bounded, so a line that never goes quiet cannot hold the write.
+        drain_bounded(
+            &mut self.inner,
+            Duration::from_millis(20),
+            Duration::from_millis(100),
+        )
+        .map_err(|source| GuardError::Io { step, source })?;
         self.send_frame(frame)
             .map_err(|source| GuardError::Io { step, source })?;
         let got = self
