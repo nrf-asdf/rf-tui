@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Regenerate (or --check) the conformance goldens from the web app's own modules:
-# traces/fakecps-dm32.json (FakeCpsRadio) and codeplug/ (the codeplug corpus).
+# traces/fakecps-dm32.json (FakeCpsRadio), traces/write-fakecps.json (its CPS writer) and codeplug/ (the codeplug corpus).
 set -euo pipefail
 . "$(dirname "$0")/lib.sh"
 trace="$here/traces/fakecps-dm32.json"
@@ -12,7 +12,7 @@ trap 'rm -rf "$work"' EXIT
 stage_js "$work/js"
 
 # Everything regen.mjs writes, relative to conformance/
-goldens="traces/fakecps-dm32.json codeplug"
+goldens="traces/fakecps-dm32.json traces/write-fakecps.json codeplug"
 
 if [ "${1:-}" = "--check" ]; then
 	node "$here/regen.mjs" "$work/js" "$work/out" "$want"

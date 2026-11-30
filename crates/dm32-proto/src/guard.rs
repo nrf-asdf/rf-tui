@@ -54,7 +54,9 @@
 //! - The firmware's `writable()` never prepares the radio's own areas.
 //! - A cut `X 2` that the shim acknowledges having merged only part of passes its echo, and read-back verify
 //!   catches it. (With the cut inside the 8-byte header, `len > req_len - 8u` underflows at cps_openfw.c:437 and the
-//!   shim merges cleared zeros over our own range, then acknowledges.)
+//!   shim merges `req[6] << 8` cleared zeros over our own range, then acknowledges. [`cps::merge_frames`] caps a
+//!   frame at 255 data bytes, so `req[6]` is `00` and such a cut merges nothing; [`WriteGuard::merge`] itself still
+//!   takes up to 1024.)
 //! - A lost or cut byte of an `X 1` leaves the shim preparing a different sector (a cut last byte is read as the
 //!   buffer's cleared `00`), yet the echo is still `58 01`. That is harmless only because the shim drops every `X 2`
 //!   byte outside its pending sector (cps_openfw.c:442), so our merges land nowhere and the commit rewrites that sector

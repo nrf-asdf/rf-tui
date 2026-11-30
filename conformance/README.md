@@ -6,6 +6,14 @@
 - `dm32-sim` must reproduce each `rx` for its `tx` (`crates/dm32-sim/tests/conformance.rs`).
 - Our clients must send exactly the recorded requests (`crates/dm32-proto/tests/conformance_client.rs`).
 
+`traces/write-fakecps.json` (from `write-trace.mjs`) records the web app's own CPS writer (`CpsSerial.writeSector`,
+`verify`, `finish`) against the same fake, for three plans: every request with its reply, and the sha256 of each
+touched sector afterwards. `crates/rf-tui/tests/write_sim.rs` runs the Rust writer against the sim from the same
+image and requires the same `X` and `C` frames byte for byte where every run is at most 255 bytes and hazard-free,
+and the same sectors (the flash effect) for every plan, including runs over 255 bytes, which the Rust chunker sends
+in 255-byte frames where the web app sends 1024. The verify reads differ by design (per run in the web app, per whole
+sector here); only their place, after the last `X 3` and before `C 5`, is compared.
+
 Never edit the trace by hand. If the sim disagrees, fix the sim; a deliberate divergence belongs only in
 `SimConfig::firmware_dm32()`.
 

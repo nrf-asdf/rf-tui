@@ -12,3 +12,4 @@ pub mod dump;
 pub mod safe_write;
 pub mod sim;
 pub mod ui;
+pub mod write;

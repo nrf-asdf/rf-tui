@@ -1,0 +1,443 @@
+//! The sector writer and its read-back verify: a plan's runs sent through a [`WriteGuard`], one sector at a time, then
+//! every written byte read back, and only then `C 5`.
+//!
+//! A port of the web app's CPS write (transport.js `cpsWrite`, `writeSector`, `verify`, `finish`; link.js
+//! `cpsWriteParts`, `cpsClose`), with the guard's stricter replies (an exact echo, never "any two bytes") and the
+//! stage 4 framing ([`cps::merge_frames`]: at most 255 data bytes an `X 2`, no stream hazard in any frame).
+//!
+//! # One sector
+//!
+//! `X 1` (prepare the sector), the `X 2` frames of every run in it in address order, `X 3` (commit). The radio keeps
+//! nothing until `X 3`, and journals the commit, so after any fault every sector is wholly old or wholly new.
+//!
+//! # The retry (transport.js `writeSector` :328-344)
+//!
+//! A sector that fails is tried once more, as the web app does: after 1500 ms when the radio did not answer, 200 ms
+//! when it refused (or, ours only, answered with something other than the exact echo), then the input is drained (JS
+//! `this.stream.clear()`) and the whole sector is sent again from `X 1`. The second failure is final. Nothing else is
+//! retried: a frame the guard refuses to send, or an I/O error, fails at once.
+//!
+//! After a lost `X 1` or `X 2` reply the radio still holds the sector pending (the guard, not knowing, assumes it does
+//! not). The retry's `X 1` is then refused with `2D`, and that refusal drops the pending sector (cps_openfw.c
+//! :413-417). The web app does exactly this and stops there: its second `cpsWriteParts` returns false at `X 1` and it
+//! throws `write_refused` (it has no third try). So do we: the write fails with [`FailClass::Refused`] naming the
+//! sector, the radio and the guard both hold nothing pending, and a re-run (a fresh read and plan) converges. After a
+//! lost `X 3` reply the commit happened (or the radio lost power before it); with nothing pending the retry's `X 1` is
+//! taken and the sector is rewritten whole, so that case converges within the same write.
+//!
+//! # Verify (transport.js `verify` :373-386)
+//!
+//! After the last sector, every sector written is read back whole (`R 1`, 4096 bytes at the sector's start: a
+//! sector-aligned read request holds no stream hazard) and every byte of every run compared, except the VFO pair
+//! 0x7590..0x7600, which a read shows live, as the web app ignores it. Verify is the only defence against an `X 2`
+//! whose tail a stalled line dropped while the radio still echoed `58 02`, so it is never skipped: [`verify`] is the
+//! only way to the [`Verified`] token, and [`close`] (`C 5`) takes one. On a mismatch `C 5` is not sent, as in the
+//! web app (editor/app.js `writeChosen`: write, verify, finish), and the radio's session simply times out.
+
+use dm32_codeplug::plan::{Run, SECTOR, VFOS, sectors};
+use dm32_proto::cps::{self, CpsReader, CpsTiming, DM32_FLASH_BASE, PreflightError, ProtoError};
+use dm32_proto::guard::{GuardError, Step, WriteGuard};
+use dm32_proto::transport::{Transport, drain_bounded};
+use std::fmt;
+use std::time::Duration;
+
+/// The wait before the retry when the radio did not answer (transport.js :335).
+pub const RETRY_WAIT_NO_ANSWER: Duration = Duration::from_millis(1500);
+/// The wait before the retry when the radio refused (transport.js :335).
+pub const RETRY_WAIT_REFUSED: Duration = Duration::from_millis(200);
+
+/// Where a write has got to, given after each sector is committed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Progress {
+    /// The sector just committed (image address).
+    pub sector: u32,
+    pub sectors_done: usize,
+    pub sectors_total: usize,
+    pub bytes_done: usize,
+    pub bytes_total: usize,
+}
+
+/// What a write sent.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WriteReport {
+    /// The sectors committed, in order (image addresses).
+    pub sectors: Vec<u32>,
+    /// `X 2` frames sent, retries included.
+    pub frames: usize,
+    /// Run bytes written (each once, as the plan has them).
+    pub bytes: usize,
+    /// Sectors that needed their one retry.
+    pub retries: usize,
+}
+
+/// Why a sector failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailClass {
+    /// The radio answered `2D` (JS `write_refused`).
+    Refused,
+    /// Nothing came back in time (JS `write_no_answer`).
+    NoAnswer,
+    /// A reply came that is not the exact echo (the web app would have taken any two bytes).
+    EchoMismatch,
+    /// A frame would hold a byte-stream hazard: refused before it was sent (`HazardError`, the guard's
+    /// `StreamHazard`).
+    Hazard,
+    /// The guard refused locally (a range outside the approved plan, a run crossing a sector, runs out of order):
+    /// a caller bug, nothing sent for it.
+    Guard,
+    /// The port failed.
+    Io,
+}
+
+impl fmt::Display for FailClass {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            FailClass::Refused => "the radio refused",
+            FailClass::NoAnswer => "the radio did not answer",
+            FailClass::EchoMismatch => "the radio's reply was not the expected echo",
+            FailClass::Hazard => "a frame could not be sent safely",
+            FailClass::Guard => "the write guard refused",
+            FailClass::Io => "the serial port failed",
+        })
+    }
+}
+
+/// A write that stopped. Sectors before `sector` are committed (new); `sector` and every later one are each wholly
+/// old or wholly new (the radio journals every commit); nothing has been verified.
+#[derive(Debug)]
+pub struct WriteError {
+    pub class: FailClass,
+    /// The sector that failed (image address).
+    pub sector: u32,
+    /// The last sector committed and answered, if any (image address).
+    pub last_committed: Option<u32>,
+    /// The step that failed, when one was sent.
+    pub step: Option<Step>,
+    /// The guard's or the chunker's own words.
+    pub detail: String,
+}
+
+impl fmt::Display for WriteError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "writing sector 0x{:05X} failed: {} ({})",
+            self.sector, self.class, self.detail
+        )?;
+        match self.last_committed {
+            Some(s) => write!(f, "; the last sector committed is 0x{s:05X}")?,
+            None => f.write_str("; no sector was committed")?,
+        }
+        f.write_str(
+            ". Each sector on the radio is wholly old or wholly new; read the radio again and write again",
+        )
+    }
+}
+
+impl std::error::Error for WriteError {}
+
+/// What went wrong in a verify.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VerifyFailure {
+    /// The byte at `addr` reads back different from the one written.
+    Mismatch,
+    /// The sector holding `addr` could not be read back.
+    Unreadable(String),
+}
+
+/// A verify that failed, at image address `addr`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifyError {
+    pub addr: u32,
+    pub failure: VerifyFailure,
+}
+
+impl fmt::Display for VerifyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let addr = self.addr;
+        match &self.failure {
+            VerifyFailure::Mismatch => write!(
+                f,
+                "the radio does not match what was written at 0x{addr:05X}; write it again"
+            ),
+            VerifyFailure::Unreadable(e) => write!(
+                f,
+                "the radio could not be read back at 0x{addr:05X} ({e}); the write is unverified, write it again"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for VerifyError {}
+
+/// Proof that [`verify`] passed: the one thing [`close`] takes, so `C 5` cannot be sent before a verify succeeds.
+#[derive(Debug)]
+#[must_use = "C 5 is sent only with a Verified, by close()"]
+pub struct Verified {
+    _sealed: (),
+}
+
+/// The waits a write makes between a failed sector and its retry. The default sleeps; tests pass a function that
+/// moves the sim's clock instead, so a test never really waits 1.5 s.
+pub struct Pacing<'a> {
+    pub delay: Box<dyn FnMut(Duration) + 'a>,
+}
+
+impl Default for Pacing<'_> {
+    fn default() -> Self {
+        Self {
+            delay: Box::new(std::thread::sleep),
+        }
+    }
+}
+
+/// [`write_runs_with`] with real waits.
+pub fn write_runs<T: Transport>(
+    guard: &mut WriteGuard<T>,
+    runs: &[Run],
+    progress: impl FnMut(Progress),
+) -> Result<WriteReport, WriteError> {
+    write_runs_with(guard, runs, progress, &mut Pacing::default())
+}
+
+/// The sectors of `runs` (in address order, each run inside one sector), each with the `X 2` frames of its runs.
+type SectorFrames = Vec<(u32, Vec<Vec<u8>>, usize)>;
+
+/// Frame the whole plan before anything is sent: a plan that cannot be sent whole is refused with nothing sent.
+fn frame_plan(runs: &[Run]) -> Result<SectorFrames, WriteError> {
+    let early = |sector: u32, class: FailClass, detail: String| WriteError {
+        class,
+        sector,
+        last_committed: None,
+        step: None,
+        detail,
+    };
+    let pairs: Vec<(u32, &[u8])> = runs.iter().map(|r| (r.addr, &r.bytes[..])).collect();
+    if let Err(e) = cps::preflight(&pairs) {
+        let (addr, class) = match &e {
+            PreflightError::CrossesSector { addr, .. } => (*addr, FailClass::Guard),
+            PreflightError::Hazard(h) => (h.run, FailClass::Hazard),
+        };
+        return Err(early(addr - addr % SECTOR, class, e.to_string()));
+    }
+    let mut out: SectorFrames = Vec::new();
+    let mut last_end = 0u32;
+    for r in runs {
+        let sector = r.addr - r.addr % SECTOR;
+        if r.bytes.is_empty() || (!out.is_empty() && r.addr < last_end) {
+            return Err(early(
+                sector,
+                FailClass::Guard,
+                format!(
+                    "the run at 0x{:05X} is empty or out of address order; a planner bug",
+                    r.addr
+                ),
+            ));
+        }
+        last_end = r.end();
+        let frames = cps::merge_frames(r.addr, &r.bytes)
+            .map_err(|e| early(sector, FailClass::Hazard, e.to_string()))?;
+        match out.last_mut() {
+            Some((s, f, n)) if *s == sector => {
+                f.extend(frames);
+                *n += r.bytes.len();
+            }
+            _ => out.push((sector, frames, r.bytes.len())),
+        }
+    }
+    Ok(out)
+}
+
+fn classify(e: &GuardError) -> (FailClass, Option<Step>) {
+    match e {
+        GuardError::NoAnswer { step } => (FailClass::NoAnswer, Some(*step)),
+        GuardError::Proto {
+            step,
+            source: ProtoError::Refused { .. },
+        } => (FailClass::Refused, Some(*step)),
+        GuardError::Proto {
+            step,
+            source: ProtoError::EchoMismatch { .. },
+        } => (FailClass::EchoMismatch, Some(*step)),
+        GuardError::Proto { step, .. } => (FailClass::Guard, Some(*step)),
+        GuardError::Io { step, .. } => (FailClass::Io, Some(*step)),
+        GuardError::StreamHazard { .. } => (FailClass::Hazard, None),
+        _ => (FailClass::Guard, None),
+    }
+}
+
+/// One sector: `X 1`, its frames, `X 3`. Counts the frames it sent.
+fn send_sector<T: Transport>(
+    guard: &mut WriteGuard<T>,
+    sector: u32,
+    frames: &[Vec<u8>],
+    sent: &mut usize,
+) -> Result<(), GuardError> {
+    guard.prepare(sector)?;
+    for f in frames {
+        *sent += 1;
+        guard.merge_frame(f)?;
+    }
+    guard.commit()?;
+    Ok(())
+}
+
+/// Write `runs` (the plan: address order, each inside one 4 KB sector) sector by sector in ascending order, with the
+/// web app's one retry per sector. Does not verify and does not close: see [`verify`] and [`close`], or
+/// [`write_verify_close`] for all three.
+pub fn write_runs_with<T: Transport>(
+    guard: &mut WriteGuard<T>,
+    runs: &[Run],
+    mut progress: impl FnMut(Progress),
+    pacing: &mut Pacing<'_>,
+) -> Result<WriteReport, WriteError> {
+    let plan = frame_plan(runs)?;
+    let bytes_total: usize = plan.iter().map(|(_, _, n)| n).sum();
+    let mut report = WriteReport::default();
+    for (i, (sector, frames, n)) in plan.iter().enumerate() {
+        let fail = |e: &GuardError, report: &WriteReport| {
+            let (class, step) = classify(e);
+            WriteError {
+                class,
+                sector: *sector,
+                last_committed: report.sectors.last().copied(),
+                step,
+                detail: e.to_string(),
+            }
+        };
+        if let Err(first) = send_sector(guard, *sector, frames, &mut report.frames) {
+            let (class, _) = classify(&first);
+            let wait = match class {
+                FailClass::NoAnswer => RETRY_WAIT_NO_ANSWER,
+                FailClass::Refused | FailClass::EchoMismatch => RETRY_WAIT_REFUSED,
+                _ => return Err(fail(&first, &report)),
+            };
+            report.retries += 1;
+            (pacing.delay)(wait);
+            // a late or stray byte of the failed attempt is never read as the retry's reply (JS: stream.clear())
+            drain_bounded(guard, Duration::from_millis(20), Duration::from_millis(100)).map_err(
+                |e| WriteError {
+                    class: FailClass::Io,
+                    sector: *sector,
+                    last_committed: report.sectors.last().copied(),
+                    step: None,
+                    detail: e.to_string(),
+                },
+            )?;
+            send_sector(guard, *sector, frames, &mut report.frames)
+                .map_err(|e| fail(&e, &report))?;
+        }
+        report.sectors.push(*sector);
+        report.bytes += n;
+        progress(Progress {
+            sector: *sector,
+            sectors_done: i + 1,
+            sectors_total: plan.len(),
+            bytes_done: report.bytes,
+            bytes_total,
+        });
+    }
+    Ok(report)
+}
+
+/// [`verify_with`] with the reader's default timing.
+pub fn verify<T: Transport>(
+    guard: &mut WriteGuard<T>,
+    runs: &[Run],
+) -> Result<Verified, VerifyError> {
+    verify_with(guard, runs, CpsTiming::default())
+}
+
+/// Read back every sector `runs` touch, whole (`R 1`, 4096 bytes), and compare every run byte for byte, ignoring the
+/// VFO pair 0x7590..0x7600 as the web app does. The first difference is the error.
+pub fn verify_with<T: Transport>(
+    guard: &mut WriteGuard<T>,
+    runs: &[Run],
+    timing: CpsTiming,
+) -> Result<Verified, VerifyError> {
+    let mut reader = CpsReader::new(guard, timing);
+    for sector in sectors(runs) {
+        let got = reader
+            .read_range(
+                1,
+                DM32_FLASH_BASE + sector,
+                SECTOR,
+                SECTOR as u16,
+                &mut |_, _| {},
+            )
+            .map_err(|e| VerifyError {
+                addr: sector,
+                failure: VerifyFailure::Unreadable(e.to_string()),
+            })?;
+        if got.len() != SECTOR as usize {
+            return Err(VerifyError {
+                addr: sector + got.len() as u32,
+                failure: VerifyFailure::Unreadable("the read-back came short".into()),
+            });
+        }
+        for r in runs.iter().filter(|r| r.addr - r.addr % SECTOR == sector) {
+            for (i, &want) in r.bytes.iter().enumerate() {
+                let a = r.addr + i as u32;
+                if (VFOS.0..VFOS.1).contains(&(a as usize)) {
+                    continue;
+                }
+                if got[(a - sector) as usize] != want {
+                    return Err(VerifyError {
+                        addr: a,
+                        failure: VerifyFailure::Mismatch,
+                    });
+                }
+            }
+        }
+    }
+    Ok(Verified { _sealed: () })
+}
+
+/// `C 5`: end the session; the radio re-reads its codeplug. Only after a verify passed.
+pub fn close<T: Transport>(
+    guard: &mut WriteGuard<T>,
+    verified: Verified,
+) -> Result<(), GuardError> {
+    drop(verified);
+    guard.close()
+}
+
+/// Why [`write_verify_close`] stopped.
+#[derive(Debug)]
+pub enum WriteFailure {
+    Write(WriteError),
+    Verify(VerifyError),
+    /// Written and verified; the closing `C 5` was not answered as expected. The radio holds the new codeplug and
+    /// re-reads it at its next session end or restart.
+    Close(GuardError),
+}
+
+impl fmt::Display for WriteFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            WriteFailure::Write(e) => e.fmt(f),
+            WriteFailure::Verify(e) => e.fmt(f),
+            WriteFailure::Close(e) => write!(
+                f,
+                "written and verified, but closing the session failed ({e}); restart the radio to load the new codeplug"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for WriteFailure {}
+
+/// The whole write: [`write_runs_with`], then [`verify_with`], then [`close`]. Success only once verify has passed;
+/// `C 5` is never sent after a failed write or a failed verify.
+pub fn write_verify_close<T: Transport>(
+    guard: &mut WriteGuard<T>,
+    runs: &[Run],
+    progress: impl FnMut(Progress),
+    pacing: &mut Pacing<'_>,
+    read_timing: CpsTiming,
+) -> Result<WriteReport, WriteFailure> {
+    let report = write_runs_with(guard, runs, progress, pacing).map_err(WriteFailure::Write)?;
+    let ok = verify_with(guard, runs, read_timing).map_err(WriteFailure::Verify)?;
+    close(guard, ok).map_err(WriteFailure::Close)?;
+    Ok(report)
+}

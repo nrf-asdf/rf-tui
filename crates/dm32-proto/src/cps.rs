@@ -235,6 +235,13 @@ impl<'t> CpsReader<'t> {
 pub const NAK: u8 = 0x2D;
 /// The most data one `X 2` carries (link.js chunks at 1024; the shim's request buffer is 2048 with the header).
 pub const X_MERGE_MAX: usize = 1024;
+/// The most data one `X 2` frame from [`merge_frames`] carries (the controller's stage 4 ruling; the web app sends up
+/// to 1024). At most 255 the length's high byte is always `00`, so an `X 2` a stall cuts to 7 bytes or fewer merges
+/// nothing: the firmware's underflow (cps_openfw.c :437, `len > req_len - 8u` with `req_len < 8`) takes the length
+/// from `req[6]` and the cleared `req[7]`, and that is `00 00`. Above 255 the same cut merges up to `req[6] << 8`
+/// cleared zeros over our range and acknowledges. Cuts at 8 bytes or more are clipped to what came, as before; verify
+/// catches every short merge.
+pub const MERGE_FRAME_MAX: usize = 255;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ProtoError {
@@ -367,13 +374,15 @@ pub fn frame_start_ok(image_addr: u32) -> bool {
     })
 }
 
-/// The `X 2` frames that write `data` at image address `image_addr`: at most [`X_MERGE_MAX`] bytes each, together
-/// carrying `data` exactly once and in order, and none of them ([`stream_hazard`]) holding a hazard past its first
-/// byte, header included.
+/// The `X 2` frames that write `data` at image address `image_addr`: at most [`MERGE_FRAME_MAX`] (255) bytes each,
+/// together carrying `data` exactly once and in order, and none of them ([`stream_hazard`]) holding a hazard past its
+/// first byte, header included.
 ///
-/// When the web app's framing (1024-byte chunks from the run's start, link.js `cpsWriteParts`) is already clean, it
-/// is returned unchanged, so the wire matches JS byte for byte. Otherwise the frames depart from JS on the wire only
-/// (the bytes reaching flash are the same; the controller's ruling for stage 4): a hazard pair inside the data is
+/// When 255-byte chunks from the run's start are already clean, they are returned unchanged. For a run of at most
+/// 255 bytes that is one frame, byte for byte the web app's (link.js `cpsWriteParts` chunks at 1024 from the run's
+/// start). A longer run departs from the web app on the wire only (the controller's ruling for stage 4: the bytes
+/// reaching flash are the same): the 255-byte cap keeps every length's high byte `00`, which closes the firmware's
+/// `X 2` underflow-zeros path ([`MERGE_FRAME_MAX`]). Where a chunk is not clean, a hazard pair inside the data is
 /// split between its two bytes, and boundaries are chosen so that no header (address, length, and the junction with
 /// the first data byte) forms one either. Among framings with the fewest frames, one whose frames do not end on a
 /// lone `58` or `43` is preferred: such a byte, held after a cut, is handled as `X 0` (drops the pending sector, fails
@@ -391,17 +400,18 @@ pub fn merge_frames(image_addr: u32, data: &[u8]) -> Result<Vec<Vec<u8>>, Hazard
         u32::try_from(u64::from(image_addr) + u64::from(DM32_FLASH_BASE) + i as u64).ok()
     };
     let frame = |i: usize, len: usize| -> Vec<u8> {
-        x_merge(phys(i).expect("checked"), &data[i..i + len]).expect("len <= X_MERGE_MAX")
+        x_merge(phys(i).expect("checked"), &data[i..i + len])
+            .expect("len <= MERGE_FRAME_MAX < X_MERGE_MAX")
     };
-    let js: Option<Vec<Vec<u8>>> = (0..n)
-        .step_by(X_MERGE_MAX)
+    let plain: Option<Vec<Vec<u8>>> = (0..n)
+        .step_by(MERGE_FRAME_MAX)
         .map(|i| {
-            phys(i + X_MERGE_MAX.min(n - i))?;
-            let f = frame(i, X_MERGE_MAX.min(n - i));
+            phys(i + MERGE_FRAME_MAX.min(n - i))?;
+            let f = frame(i, MERGE_FRAME_MAX.min(n - i));
             stream_hazard(&f).is_none().then_some(f)
         })
         .collect();
-    if let Some(frames) = js {
+    if let Some(frames) = plain {
         return Ok(frames);
     }
 
@@ -414,7 +424,7 @@ pub fn merge_frames(image_addr: u32, data: &[u8]) -> Result<Vec<Vec<u8>>, Hazard
             next_bad[j + 1]
         };
     }
-    let max_len = |i: usize| X_MERGE_MAX.min(n - i).min(next_bad[i] - i + 1);
+    let max_len = |i: usize| MERGE_FRAME_MAX.min(n - i).min(next_bad[i] - i + 1);
     // the header and its junction with the first data byte: `58 02 a3 a2 a1 a0 l1 l0 d0`. The address pairs depend
     // on the start only; the rest on the length too.
     let addr_ok = |i: usize| -> Option<[u8; 4]> {

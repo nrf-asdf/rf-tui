@@ -1,5 +1,7 @@
 // Writes the conformance goldens from the web app's own modules, under <out dir>:
 //   traces/fakecps-dm32.json   every byte exchanged with its FakeCpsRadio
+//   traces/write-fakecps.json  the web app's CPS writer (writeSector, verify, finish) against the same fake, see
+//                              write-trace.mjs
 //   codeplug/                  the codeplug corpus (image, decoded JSON, edits, CSV exports), see codeplug.mjs, and
 //                              model-cases.json (the model conformance cases), see model-cases.mjs
 //                              and mode-vectors.json (the channel-kind codec vectors), see mode-vectors.mjs
@@ -93,6 +95,9 @@ const trace = {
 };
 mkdirSync(join(outDir, "traces"), { recursive: true });
 writeFileSync(join(outDir, "traces", "fakecps-dm32.json"), JSON.stringify(trace, null, 1) + "\n");
+
+const { writeWriteTrace } = await import("./write-trace.mjs");
+await writeWriteTrace(load, outDir, commit, image);
 
 const { writeCorpus } = await import("./codeplug.mjs");
 await writeCorpus(load, join(outDir, "codeplug"), commit);

@@ -1,22 +1,25 @@
 //! `cps::merge_frames` and `cps::preflight`: X 2 framing with no byte-stream hazard in any frame, headers included,
-//! that carries each run's bytes exactly, and matches the web app's framing wherever that is already clean.
+//! that carries each run's bytes exactly, at most 255 data bytes a frame (the controller's stage 4 ruling), and matches
+//! the web app's framing wherever a run is at most 255 bytes and its framing is already clean.
 
 use dm32_codeplug::fields::{bcd_id_encode, freq_encode};
 use dm32_proto::cps::{
-    HazardError, PreflightError, X_MERGE_MAX, frame_start_ok, merge_frames, parse_merge, preflight,
-    stream_hazard, x_merge,
+    HazardError, MERGE_FRAME_MAX, PreflightError, X_MERGE_MAX, frame_start_ok, merge_frames,
+    parse_merge, preflight, stream_hazard, x_merge,
 };
 
 const PHYS: u32 = 0x700000;
 
-/// Every frame clean, at most 1024 bytes, contiguous from `addr`, together exactly `data`.
+/// Every frame clean, at most 255 bytes (so its length's high byte is 0), contiguous from `addr`, together exactly
+/// `data`.
 fn check(addr: u32, data: &[u8], frames: &[Vec<u8>]) {
     let mut at = addr + PHYS;
     let mut got = Vec::new();
     for f in frames {
         assert_eq!(stream_hazard(f), None, "0x{addr:X}: frame {f:02X?}");
         let (a, d) = parse_merge(f).expect("a well-formed X 2");
-        assert!(!d.is_empty() && d.len() <= X_MERGE_MAX);
+        assert!(!d.is_empty() && d.len() <= MERGE_FRAME_MAX);
+        assert_eq!(f[6], 0, "0x{addr:X}: length high byte");
         assert_eq!(a, at, "0x{addr:X}: frames not contiguous");
         at += d.len() as u32;
         got.extend_from_slice(d);
@@ -29,6 +32,14 @@ fn js(addr: u32, data: &[u8]) -> Vec<Vec<u8>> {
     data.chunks(X_MERGE_MAX)
         .enumerate()
         .map(|(i, c)| x_merge(addr + PHYS + (i * X_MERGE_MAX) as u32, c).unwrap())
+        .collect()
+}
+
+/// Clean 255-byte chunks from the run's start: what `merge_frames` returns when no hazard forces a split.
+fn chunks255(addr: u32, data: &[u8]) -> Vec<Vec<u8>> {
+    data.chunks(MERGE_FRAME_MAX)
+        .enumerate()
+        .map(|(i, c)| x_merge(addr + PHYS + (i * MERGE_FRAME_MAX) as u32, c).unwrap())
         .collect()
 }
 
@@ -47,11 +58,15 @@ fn clean_runs_frame_exactly_as_the_web_app() {
     for addr in [0x8010, 0x80, 0x9B000] {
         assert_eq!(frames(addr, &hotspot), js(addr, &hotspot));
     }
-    // a whole clean sector: four 1024-byte frames
+    // a clean run of exactly 255 bytes is still one frame, as JS sends it
+    let d = vec![0x11; 255];
+    assert_eq!(frames(0x8000, &d), js(0x8000, &d));
+    // a whole clean sector: 17 frames of at most 255 bytes, where JS sends four of 1024 (the flash effect is the same)
     let sector = vec![0xFF; 4096];
     let f = frames(0x8000, &sector);
-    assert_eq!(f, js(0x8000, &sector));
-    assert_eq!(f.len(), 4);
+    assert_eq!(f, chunks255(0x8000, &sector));
+    assert_eq!(f.len(), 17);
+    assert_ne!(f, js(0x8000, &sector));
     assert_eq!(merge_frames(0x8000, &[]).unwrap(), Vec::<Vec<u8>>::new());
 }
 
@@ -76,6 +91,26 @@ fn the_reviewers_two_refused_frames_now_frame_clean() {
         &[0x58, 0x02, 0x00, 0x70, 0x80, 0x58, 0x01, 0x2C]
     );
     frames(0x8058, &data);
+}
+
+/// The 255-byte cap: a frame's length high byte is always 0, so an `X 2` cut to 7 bytes by a stall (cps_openfw.c
+/// :437 underflow: the length is read from `req[6]` and the cleared `req[7]`) merges 0 bytes, never a run of zeros.
+#[test]
+fn the_255_byte_cap_keeps_every_length_high_byte_zero() {
+    for (addr, len) in [
+        (0x8000u32, 4096usize),
+        (0x9B000, 1024),
+        (0x8010, 256),
+        (0x21000, 0x1A0),
+    ] {
+        let d: Vec<u8> = (0..len).map(|i| (i * 7) as u8).collect();
+        for f in frames(addr, &d) {
+            assert_eq!(f[6], 0, "0x{addr:X}+{len}");
+            assert!(f.len() - 8 <= MERGE_FRAME_MAX);
+        }
+    }
+    assert_eq!(MERGE_FRAME_MAX, 255);
+    const { assert!(MERGE_FRAME_MAX < X_MERGE_MAX) };
 }
 
 #[test]
@@ -195,16 +230,17 @@ fn a_pair_is_split_between_its_bytes_and_lone_58_or_43_endings_avoided() {
         0x43,
         "the split falls inside the pair"
     );
-    // 1100 bytes of 58 with `58 03` at 40: three frames are needed; the first must end on the forced 58, the last
-    // ends the run, and the one free boundary is put on the only byte that is not a lone 58 or 43
+    // 1100 bytes of 58 with `58 03` at 40: the first frame must end on the forced 58 (41 bytes), and the other 1059
+    // need five frames of at most 255; of their boundaries, one is put on the only byte that is not a lone 58 or 43
     let mut d = vec![0x58u8; 1100];
     d[41] = 0x03;
     d[500] = 0x00;
     let f = frames(0x8000, &d);
-    assert_eq!(f.len(), 3);
-    assert_eq!(*f[1].last().unwrap(), 0x00);
-    let d = vec![0x58u8; 2000]; // 58 58 .. holds no hazard pair: JS's frames, unchanged
-    assert_eq!(frames(0x8000, &d), js(0x8000, &d));
+    assert_eq!(f.len(), 6);
+    assert_eq!(parse_merge(&f[0]).unwrap().1.len(), 41);
+    assert_eq!(f.iter().filter(|f| *f.last().unwrap() == 0x00).count(), 1);
+    let d = vec![0x58u8; 2000]; // 58 58 .. holds no hazard pair: plain 255-byte chunks
+    assert_eq!(frames(0x8000, &d), chunks255(0x8000, &d));
 }
 
 /// xorshift64*: deterministic, no dependency.
