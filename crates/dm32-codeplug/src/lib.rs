@@ -2,4 +2,6 @@
 
 pub mod fields;
 pub mod image;
+pub mod kv;
 pub mod records;
+pub mod tags;
