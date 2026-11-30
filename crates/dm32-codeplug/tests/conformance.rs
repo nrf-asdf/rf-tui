@@ -72,6 +72,8 @@ fn new_channel(number: u16, name: &str, rx_hz: u32, tx_hz: u32) -> ChannelEntry 
         dmr: false,
         power: 0,
         tot_15s: 0,
+        tot_s: None,
+        dangling: Default::default(),
         rx_tone: Tone::None,
         tx_tone: Tone::None,
         color_code: 1,

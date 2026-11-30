@@ -317,5 +317,312 @@
    "s": "9007199254740993",
    "n": 9007199254740992
   }
+ ],
+ "parse": [
+  {
+   "text": "a,b,c\r\n1,2,3\r\n",
+   "rows": [
+    [
+     "a",
+     "b",
+     "c"
+    ],
+    [
+     "1",
+     "2",
+     "3"
+    ]
+   ]
+  },
+  {
+   "text": "﻿a;b\n1;2",
+   "rows": [
+    [
+     "a",
+     "b"
+    ],
+    [
+     "1",
+     "2"
+    ]
+   ]
+  },
+  {
+   "text": "a\tb\n1\t2\n",
+   "rows": [
+    [
+     "a",
+     "b"
+    ],
+    [
+     "1",
+     "2"
+    ]
+   ]
+  },
+  {
+   "text": "\"x,y\";z\n1;2",
+   "rows": [
+    [
+     "x,y",
+     "z"
+    ],
+    [
+     "1",
+     "2"
+    ]
+   ]
+  },
+  {
+   "text": "a,b\n\n\n1,2\n\n",
+   "rows": [
+    [
+     "a",
+     "b"
+    ],
+    [
+     "1",
+     "2"
+    ]
+   ]
+  },
+  {
+   "text": "a\n\"\"\n",
+   "rows": [
+    [
+     "a"
+    ],
+    [
+     ""
+    ]
+   ]
+  },
+  {
+   "text": "a,b\n,\n",
+   "rows": [
+    [
+     "a",
+     "b"
+    ],
+    [
+     "",
+     ""
+    ]
+   ]
+  },
+  {
+   "text": "a,\"b\"\"c\",\"d\ne\"\r\n",
+   "rows": [
+    [
+     "a",
+     "b\"c",
+     "d\ne"
+    ]
+   ]
+  },
+  {
+   "text": "a\"b,c\n",
+   "rows": [
+    [
+     "a\"b",
+     "c"
+    ]
+   ]
+  },
+  {
+   "text": "\"ab\"cd\"e\",f\n",
+   "rows": [
+    [
+     "abcd\"e\"",
+     "f"
+    ]
+   ]
+  },
+  {
+   "text": "\"\"\"\",x\n",
+   "rows": [
+    [
+     "\"",
+     "x"
+    ]
+   ]
+  },
+  {
+   "text": "a,b\r1,2\r",
+   "rows": [
+    [
+     "a",
+     "b"
+    ],
+    [
+     "1",
+     "2"
+    ]
+   ]
+  },
+  {
+   "text": "a,b",
+   "rows": [
+    [
+     "a",
+     "b"
+    ]
+   ]
+  },
+  {
+   "text": "\"unterminated,x\n1,2",
+   "rows": [
+    [
+     "unterminated,x\n1,2"
+    ]
+   ]
+  },
+  {
+   "text": "  ,  \n x , y \n",
+   "rows": [
+    [
+     "  ",
+     "  "
+    ],
+    [
+     " x ",
+     " y "
+    ]
+   ]
+  },
+  {
+   "text": "﻿﻿a,b\n",
+   "rows": [
+    [
+     "﻿a",
+     "b"
+    ]
+   ]
+  },
+  {
+   "text": "",
+   "rows": []
+  },
+  {
+   "text": "\n\n",
+   "rows": []
+  },
+  {
+   "text": ";a,b\n",
+   "rows": [
+    [
+     "",
+     "a,b"
+    ]
+   ]
+  },
+  {
+   "text": "\"a;b\",c;d\n",
+   "rows": [
+    [
+     "a;b",
+     "c;d"
+    ]
+   ]
+  },
+  {
+   "text": "a b,c\n",
+   "rows": [
+    [
+     "a b",
+     "c"
+    ]
+   ]
+  }
+ ],
+ "detect": [
+  {
+   "text": "Number,Name,ID,Call Type,Timeslot",
+   "table": "contacts"
+  },
+  {
+   "text": "Name,Channels",
+   "table": "zones"
+  },
+  {
+   "text": "Name",
+   "table": "aprs"
+  },
+  {
+   "text": "Name,Code",
+   "table": "dtmfContacts"
+  },
+  {
+   "text": "Name,Contacts",
+   "table": "rxLists"
+  },
+  {
+   "text": "Name,RX Frequency",
+   "table": "channels"
+  },
+  {
+   "text": "Name,Type,TG",
+   "table": "contacts"
+  },
+  {
+   "text": "Contact Name;DMR ID",
+   "table": "contacts"
+  },
+  {
+   "text": "Name,Members",
+   "table": "rxLists"
+  },
+  {
+   "text": "Zone,Channel Members",
+   "table": "zones"
+  },
+  {
+   "text": "Foo,Bar",
+   "table": null
+  },
+  {
+   "text": "",
+   "table": null
+  },
+  {
+   "text": "Name,ID,Code",
+   "table": "contacts"
+  },
+  {
+   "text": "name (the label),rx frequency [mhz]",
+   "table": "channels"
+  },
+  {
+   "text": "NAME,rx",
+   "table": "channels"
+  },
+  {
+   "text": "Name,RX,Channels",
+   "table": "channels"
+  },
+  {
+   "text": "Name,Contacts,Channels",
+   "table": "rxLists"
+  },
+  {
+   "text": "#,Name,DTMF",
+   "table": "dtmfContacts"
+  },
+  {
+   "text": "Name,Name,ID",
+   "table": "contacts"
+  },
+  {
+   "text": "Name,SSID,Path 1",
+   "table": "aprs"
+  },
+  {
+   "text": "Channel,RX Freq,Type",
+   "table": "channels"
+  },
+  {
+   "text": "Name\t RX Frequency (MHz) ",
+   "table": "channels"
+  }
  ]
 }

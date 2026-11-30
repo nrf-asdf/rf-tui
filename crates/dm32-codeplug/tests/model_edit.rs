@@ -527,7 +527,10 @@ fn encode_in_place_writes_the_zone_and_key_slots_back() {
     assert_eq!(cp.keyring.keys[0].slot, None);
     cp.encode_in_place().unwrap();
     assert_eq!(cp.keyring.keys[0].slot, Some(0));
-    assert_eq!(cp.zones.iter().map(|z| z.slot).collect::<Vec<_>>(), [0, 1]);
+    assert_eq!(
+        cp.zones.iter().map(|z| z.slot).collect::<Vec<_>>(),
+        [Some(0), Some(1)]
+    );
 }
 
 // --- assign_numbers ---
@@ -612,6 +615,8 @@ fn resolve(cp: &Codeplug) -> BTreeMap<String, To> {
         Some(FallbackRef::Channel(n)) => chan(n),
         Some(FallbackRef::Number(n)) => To::Dangling(n),
     };
+    // a reference that is a number as read stays that number, whatever record later takes it (JS keeps a number)
+    let loose = |on: bool, n: u16, to: To| if on && n != 0 { To::Dangling(n) } else { to };
     let aprs = |n: u8| match n {
         0 => To::None,
         n => cp
@@ -623,16 +628,36 @@ fn resolve(cp: &Codeplug) -> BTreeMap<String, To> {
     let mut out = BTreeMap::new();
     for (i, v) in cp.vfo().iter().enumerate() {
         if let Some(c) = v {
-            out.insert(format!("vfo{i}.contact"), contact(c.tx_contact));
-            out.insert(format!("vfo{i}.rx_list"), list(c.rx_list));
-            out.insert(format!("vfo{i}.aprs"), aprs(c.aprs));
+            let d = c.dangling;
+            out.insert(
+                format!("vfo{i}.contact"),
+                loose(d.contact, c.tx_contact, contact(c.tx_contact)),
+            );
+            out.insert(
+                format!("vfo{i}.rx_list"),
+                loose(d.rx_list, c.rx_list as u16, list(c.rx_list)),
+            );
+            out.insert(
+                format!("vfo{i}.aprs"),
+                loose(d.aprs, c.aprs as u16, aprs(c.aprs)),
+            );
         }
     }
     for e in &cp.channels {
         let c = &e.channel;
-        out.insert(format!("{}.aprs", c.name), aprs(c.aprs));
-        out.insert(format!("{}.contact", c.name), contact(c.tx_contact));
-        out.insert(format!("{}.rx_list", c.name), list(c.rx_list));
+        let d = c.dangling;
+        out.insert(
+            format!("{}.aprs", c.name),
+            loose(d.aprs, c.aprs as u16, aprs(c.aprs)),
+        );
+        out.insert(
+            format!("{}.contact", c.name),
+            loose(d.contact, c.tx_contact, contact(c.tx_contact)),
+        );
+        out.insert(
+            format!("{}.rx_list", c.name),
+            loose(d.rx_list, c.rx_list as u16, list(c.rx_list)),
+        );
         out.insert(format!("{}.system", c.name), system(e.system()));
         out.insert(format!("{}.fallback", c.name), fb(e.fallback()));
         out.insert(
@@ -745,11 +770,9 @@ fn every_reference_follows_its_record_through_any_renumbering() {
                     continue;
                 };
                 match rng.next() % 8 {
-                    // unnumber, then (sometimes later) assign_numbers. Not for APRS: the corpus holds a dangling APRS
-                    // reference (#2), and the lowest free number assign_numbers gives an unnumbered configuration is 2,
-                    // which then aliases it (JS's saved bytes alias it too; its live model does not). That is the
-                    // documented limit of number references (Task 6 concern 1, Task 8 carry-over (a)).
-                    0 if t != Table::Systems && t != Table::Aprs => {
+                    // unnumber, then (sometimes later) assign_numbers. The corpus holds a dangling APRS reference (#2),
+                    // and assign_numbers gives an unnumbered configuration 2: the reference stays a number, as in JS
+                    0 if t != Table::Systems => {
                         cp.unnumber(t, from).unwrap();
                     }
                     1 => cp.assign_numbers(),

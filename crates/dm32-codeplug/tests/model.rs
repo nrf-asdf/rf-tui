@@ -129,7 +129,7 @@ fn decode_reads_the_records() {
     let zones: Vec<(u8, &str, &[u16])> = cp
         .zones
         .iter()
-        .map(|z| (z.slot, z.name.as_str(), z.channels.as_slice()))
+        .map(|z| (z.slot.unwrap(), z.name.as_str(), z.channels.as_slice()))
         .collect();
     assert_eq!(zones, [(0, "ZA", &[1, 2][..]), (1, "ZB", &[4, 5, 130][..])]);
     let contacts: Vec<(u16, &str, u32)> = cp
@@ -264,7 +264,7 @@ fn sparse_zones_packed() {
     let slots: Vec<(u8, &str)> = again
         .zones
         .iter()
-        .map(|z| (z.slot, z.name.as_str()))
+        .map(|z| (z.slot.unwrap(), z.name.as_str()))
         .collect();
     assert_eq!(slots, [(0, "ZA"), (1, "ZB")]);
     // and the table the web app writes

@@ -196,7 +196,7 @@ fn zone_80_and_16_layout_decode() {
     assert_eq!(
         z,
         Zone {
-            slot: 3,
+            slot: Some(3),
             name: "Local".into(),
             channels: vec![1, 2, 300]
         }
@@ -214,7 +214,7 @@ fn zone_80_and_16_layout_decode() {
     assert!(zone_is_80(0x04) && !zone_is_80(0x05));
     // encode: always the 80-channel layout, zeros after the last
     let z = Zone {
-        slot: 0,
+        slot: Some(0),
         name: "Local".into(),
         channels: vec![1, 2, 300],
     };

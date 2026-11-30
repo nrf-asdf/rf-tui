@@ -19,7 +19,10 @@
 //! Editing (the methods on [`Codeplug`] under "editing"): references are numbers here, where the web
 //! app holds the referenced objects, so `renumber` and `assign_numbers` remap every reference a JS
 //! object reference would follow, and `remove_*` clear them as `remove()` / `removeModes` do. A
-//! reference to a number no record holds (a number as read) stays that number, as in JS.
+//! reference to a number no record holds (a number as read) stays that number, as in JS. A channel's contact, RX
+//! list and APRS references remember being such a number (`Channel::dangling`), so a record that later takes the
+//! number does not take them: they are not remapped, cleared or resolved to it, as JS's numbers are not. Zone and
+//! list members and a tag's system do not carry that mark (see the Task 8 report).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -34,11 +37,12 @@ use crate::kv::{
 use crate::modes::{FieldsMismatch, Params, ParamsMismatch, kind_codec};
 use crate::records::{
     APRS_BASE, APRS_SIZE, AprsConfig, CH_SIZE, CONTACT_SIZE, CONTACTS, Channel, Contact,
-    DTMF_CONTACTS, DTMF_SIZE, DtmfContact, LIST_COUNTS, LIST_SIZE, LISTS, MAX_APRS, MAX_CHANNELS,
-    MAX_CONTACTS, MAX_DTMF, MAX_RX_LISTS, MAX_ZONES, RxList, VFO, ZONE_BITMAP, ZONE_DATA,
-    ZONE_LAYOUT, ZONE_RECORD, Zone, channel_offset, decode_aprs, decode_channel, decode_contact,
-    decode_dtmf, decode_rx_list, decode_vfo, decode_zone, encode_aprs, encode_channel,
-    encode_contact, encode_dtmf, encode_rx_list, encode_vfo, encode_zone, same_aprs, zone_is_80,
+    DTMF_CONTACTS, DTMF_SIZE, Dangling, DtmfContact, LIST_COUNTS, LIST_SIZE, LISTS, MAX_APRS,
+    MAX_CHANNELS, MAX_CONTACTS, MAX_DTMF, MAX_RX_LISTS, MAX_ZONES, RxList, VFO, ZONE_BITMAP,
+    ZONE_DATA, ZONE_LAYOUT, ZONE_RECORD, Zone, channel_offset, decode_aprs, decode_channel,
+    decode_contact, decode_dtmf, decode_rx_list, decode_vfo, decode_zone, encode_aprs,
+    encode_channel, encode_contact, encode_dtmf, encode_rx_list, encode_vfo, encode_zone,
+    same_aprs, zone_is_80,
 };
 use crate::systems::{
     self, Entries, FallbackRef, KindSettings, System, check_of, control_channel, fallback_out,
@@ -169,6 +173,56 @@ impl ChannelEntry {
         }
         self.kind = None;
         self.channel.dmr = dmr;
+    }
+
+    /// channelmodes.js `setKind(m, c, 0, mode)` on a channel that need not be in a model (CSV import's working copy).
+    pub(crate) fn js_set_plain(&mut self, dmr: bool) {
+        self.clear_kind(dmr);
+    }
+
+    /// channelmodes.js `setKind(m, c, kind)` (`kind` known, not 0) on a channel that need not be in a model: a kind
+    /// the channel already has changes nothing; else the old kind's fields go, the module's new parameters come, it
+    /// transmits when the module does by default and the channel did, T3 and P25T link the first system of their
+    /// type in `systems`, and the record becomes the safe stand-in.
+    pub(crate) fn js_set_kind(&mut self, id: u8, systems: &[System]) -> Result<(), EditError> {
+        let codec = kind_codec(id).ok_or(EditError::UnknownKind(id))?;
+        if self.kind_id() == Some(id) {
+            return Ok(());
+        }
+        let system = codec
+            .system_type()
+            .and_then(|ty| systems.iter().find(|s| s.type_id == ty).map(|s| s.number));
+        let tx = match self.tag.as_ref() {
+            Some(t) => t.tx,
+            None => !self.channel.flags.rx_only,
+        };
+        self.clear_kind(true);
+        self.kind = Some(Kind::from_id(id));
+        let t = TagState {
+            id,
+            system,
+            tx: codec.default_tx() && tx,
+            base_own: false,
+            no_fallback: false,
+            fallback: None,
+            params: Some(codec.new_params()),
+            raw: None,
+        };
+        stand_in(&mut self.channel, &t, systems);
+        self.tag = Some(t);
+        Ok(())
+    }
+
+    /// JS `c.tagTx = tx` on a channel of a kind (nothing on a plain one).
+    pub(crate) fn set_tag_tx(&mut self, tx: bool) {
+        if let Some(t) = self.tag.as_mut() {
+            t.tx = tx;
+        }
+    }
+
+    /// The kind's parameters, to edit in place (`None` for a plain channel or an unknown kind).
+    pub(crate) fn params_mut(&mut self) -> Option<&mut Params> {
+        self.tag.as_mut().and_then(|t| t.params.as_mut())
     }
 }
 
@@ -389,7 +443,19 @@ pub fn decode(img: &Image) -> Codeplug {
             t.fallback = fb;
         }
     }
-    let vfo = VFO.map(|a| decode_vfo(&arr(b, a)));
+    let mut vfo = VFO.map(|a| decode_vfo(&arr(b, a)));
+    // model.js `linkRefs`: a reference no record answers stays a number
+    for c in channels
+        .iter_mut()
+        .map(|e| &mut e.channel)
+        .chain(vfo.iter_mut().flatten())
+    {
+        c.dangling = Dangling {
+            contact: c.tx_contact != 0 && !contacts.iter().any(|k| k.number == c.tx_contact),
+            rx_list: c.rx_list != 0 && !rx_lists.iter().any(|l| l.number == c.rx_list),
+            aprs: c.aprs != 0 && !aprs.iter().any(|a| a.number == c.aprs),
+        };
+    }
 
     let eighty = zone_is_80(b[ZONE_LAYOUT]);
     let stride = 16 + 2 * if eighty { 80 } else { 16 };
@@ -468,7 +534,7 @@ fn same_channel(a: &Channel, b: &Channel) -> bool {
         && a.tx_hz == b.tx_hz
         && a.dmr == b.dmr
         && a.power == b.power
-        && a.tot_15s == b.tot_15s
+        && a.tot_seconds() == b.tot_seconds()
         && a.rx_tone == b.rx_tone
         && a.tx_tone == b.tx_tone
         && a.flags == b.flags
@@ -670,7 +736,7 @@ impl Codeplug {
         self.assign_numbers();
         self.sync_modes();
         for (slot, z) in self.zones.iter_mut().take(MAX_ZONES).enumerate() {
-            z.slot = slot as u8;
+            z.slot = Some(slot as u8);
         }
         let (img, slots) = encode_numbered(self)?;
         for (k, s) in self.keyring.keys.iter_mut().zip(slots) {
@@ -793,7 +859,7 @@ fn encode_numbered(cp: &Codeplug) -> Result<(Image, Vec<Option<u16>>), EncodeErr
         };
         if !same {
             let want = Zone {
-                slot: slot as u8,
+                slot: Some(slot as u8),
                 name: z.name.clone(),
                 channels,
             };
@@ -1234,36 +1300,12 @@ impl Codeplug {
             return self.set_plain(n, true);
         };
         let id = kind.id();
-        let codec = kind_codec(id).ok_or(EditError::UnknownKind(id))?;
+        kind_codec(id).ok_or(EditError::UnknownKind(id))?;
         let i = self.chan_index(n)?;
-        let system = codec.system_type().and_then(|ty| {
-            self.systems
-                .iter()
-                .find(|s| s.type_id == ty)
-                .map(|s| s.number)
-        });
-        let e = &mut self.channels[i];
-        if e.kind_id() == Some(id) {
-            return Ok(());
-        }
-        let tx = match e.tag.as_ref() {
-            Some(t) => t.tx,
-            None => !e.channel.flags.rx_only,
-        };
-        e.clear_kind(true);
-        e.kind = Some(Kind::from_id(id));
-        e.tag = Some(TagState {
-            id,
-            system,
-            tx: codec.default_tx() && tx,
-            base_own: false,
-            no_fallback: false,
-            fallback: None,
-            params: Some(codec.new_params()),
-            raw: None,
-        });
-        self.sync_stand_in(i);
-        Ok(())
+        let systems = std::mem::take(&mut self.systems);
+        let r = self.channels[i].js_set_kind(id, &systems);
+        self.systems = systems;
+        r
     }
 
     /// channelmodes.js `setKind(m, c, 0, mode)`: plain, DMR or FM. A channel that had a kind keeps
@@ -1306,6 +1348,71 @@ impl Codeplug {
         Ok(())
     }
 
+    /// model.js `remove()`'s reference clearing, for the records of table `t` whose numbers are in `gone`: every
+    /// reference to one of them is cleared (a list or zone member leaves its list) as JS clears the references to
+    /// the removed objects. The records themselves are not touched.
+    pub(crate) fn clear_refs(&mut self, t: Table, gone: &HashSet<u16>) {
+        if gone.is_empty() {
+            return;
+        }
+        let hit = |n: u16| n != 0 && gone.contains(&n);
+        match t {
+            Table::Channels => {
+                for z in &mut self.zones {
+                    z.channels.retain(|&c| !hit(c));
+                }
+                let fb = |f: &mut Option<FallbackRef>| {
+                    if let Some(FallbackRef::Channel(c)) = *f
+                        && hit(c)
+                    {
+                        *f = None;
+                    }
+                };
+                for e in &mut self.channels {
+                    if let Some(t) = e.tag.as_mut() {
+                        fb(&mut t.fallback);
+                    }
+                }
+                for s in &mut self.systems {
+                    fb(&mut s.fallback);
+                }
+            }
+            Table::Contacts => {
+                for c in self.records_mut() {
+                    if !c.dangling.contact && hit(c.tx_contact) {
+                        c.tx_contact = 0;
+                    }
+                }
+                for l in &mut self.rx_lists {
+                    l.members.retain(|&c| !hit(c));
+                }
+            }
+            Table::RxLists => {
+                for c in self.records_mut() {
+                    if !c.dangling.rx_list && hit(c.rx_list as u16) {
+                        c.rx_list = 0;
+                    }
+                }
+            }
+            Table::Aprs => {
+                for c in self.records_mut() {
+                    if !c.dangling.aprs && hit(c.aprs as u16) {
+                        c.aprs = 0;
+                    }
+                }
+            }
+            Table::Dtmf => {}
+            Table::Systems => {
+                for e in &mut self.channels {
+                    if e.system().is_some_and(|s| hit(s as u16)) {
+                        e.clear_kind(true);
+                        e.channel.flags.rx_only = true;
+                    }
+                }
+            }
+        }
+    }
+
     /// model.js `remove(m, "channels", [c])`: the channel leaves the zones, and every fallback to it
     /// (a channel's or a system's) goes (channelmodes.js `removeModes`).
     ///
@@ -1315,24 +1422,8 @@ impl Codeplug {
     pub fn remove_channel(&mut self, n: u16) -> Result<(), EditError> {
         let i = self.chan_index(n)?;
         self.channels.remove(i);
-        if self.channels.iter().any(|e| e.channel.number == n) {
-            return Ok(());
-        }
-        for z in &mut self.zones {
-            z.channels.retain(|&c| c != n);
-        }
-        let gone = |f: &mut Option<FallbackRef>| {
-            if *f == Some(FallbackRef::Channel(n)) {
-                *f = None;
-            }
-        };
-        for e in &mut self.channels {
-            if let Some(t) = e.tag.as_mut() {
-                gone(&mut t.fallback);
-            }
-        }
-        for s in &mut self.systems {
-            gone(&mut s.fallback);
+        if !self.channels.iter().any(|e| e.channel.number == n) {
+            self.clear_refs(Table::Channels, &HashSet::from([n]));
         }
         Ok(())
     }
@@ -1342,16 +1433,8 @@ impl Codeplug {
     pub fn remove_contact(&mut self, n: u16) -> Result<(), EditError> {
         let i = self.contact_index(n)?;
         self.contacts.remove(i);
-        if self.contacts.iter().any(|c| c.number == n) {
-            return Ok(());
-        }
-        for c in self.records_mut() {
-            if c.tx_contact == n {
-                c.tx_contact = 0;
-            }
-        }
-        for l in &mut self.rx_lists {
-            l.members.retain(|&c| c != n);
+        if !self.contacts.iter().any(|c| c.number == n) {
+            self.clear_refs(Table::Contacts, &HashSet::from([n]));
         }
         Ok(())
     }
@@ -1367,13 +1450,8 @@ impl Codeplug {
                 number: n as u16,
             })?;
         self.rx_lists.remove(i);
-        if self.rx_lists.iter().any(|l| l.number == n) {
-            return Ok(());
-        }
-        for c in self.records_mut() {
-            if c.rx_list == n {
-                c.rx_list = 0;
-            }
+        if !self.rx_lists.iter().any(|l| l.number == n) {
+            self.clear_refs(Table::RxLists, &HashSet::from([n as u16]));
         }
         Ok(())
     }
@@ -1390,11 +1468,7 @@ impl Codeplug {
             })?;
         self.aprs.remove(i);
         if !self.aprs.iter().any(|a| a.number == n) {
-            for c in self.records_mut() {
-                if c.aprs == n {
-                    c.aprs = 0;
-                }
-            }
+            self.clear_refs(Table::Aprs, &HashSet::from([n as u16]));
         }
         Ok(())
     }
@@ -1535,13 +1609,30 @@ impl Codeplug {
                 }
             }
         }
+        // a channel's reference that is a number as read, even where a record now holds that number
+        for c in self
+            .channels
+            .iter()
+            .map(|e| &e.channel)
+            .chain(self.vfo.iter().flatten())
+        {
+            let (on, n) = match t {
+                Table::Contacts => (c.dangling.contact, c.tx_contact),
+                Table::RxLists => (c.dangling.rx_list, c.rx_list as u16),
+                Table::Aprs => (c.dangling.aprs, c.aprs as u16),
+                _ => (false, 0),
+            };
+            if on && n != 0 {
+                out.insert(n);
+            }
+        }
         out
     }
 
     /// Every reference to a record of table `t` that holds an old number of `map` now holds the new
     /// one (0: the record has none, JS `refNumber` of an unnumbered record). These are exactly the
     /// references the web app holds as objects.
-    fn remap(&mut self, t: Table, map: &HashMap<u16, u16>) {
+    pub(crate) fn remap(&mut self, t: Table, map: &HashMap<u16, u16>) {
         if map.is_empty() {
             return;
         }
@@ -1573,7 +1664,9 @@ impl Codeplug {
             }
             Table::Contacts => {
                 for c in self.records_mut() {
-                    if let Some(n) = to(c.tx_contact) {
+                    if !c.dangling.contact
+                        && let Some(n) = to(c.tx_contact)
+                    {
                         c.tx_contact = n;
                     }
                 }
@@ -1587,7 +1680,9 @@ impl Codeplug {
             }
             Table::RxLists => {
                 for c in self.records_mut() {
-                    if let Some(n) = to(c.rx_list as u16) {
+                    if !c.dangling.rx_list
+                        && let Some(n) = to(c.rx_list as u16)
+                    {
                         c.rx_list = n as u8;
                     }
                 }
@@ -1595,7 +1690,9 @@ impl Codeplug {
             Table::Dtmf => {}
             Table::Aprs => {
                 for c in self.records_mut() {
-                    if let Some(n) = to(c.aprs as u16) {
+                    if !c.dangling.aprs
+                        && let Some(n) = to(c.aprs as u16)
+                    {
                         c.aprs = n as u8;
                     }
                 }

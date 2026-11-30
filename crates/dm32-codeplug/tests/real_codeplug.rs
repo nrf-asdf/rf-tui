@@ -308,6 +308,64 @@ fn real_codeplug_matches_the_web_apps_decoder() {
     };
     let bytes = std::fs::read(&file).expect("read DM32_CODEPLUG_FILE");
     check(&bytes, &js_dir);
+    check_csv_round_trip(&bytes, &js_dir);
+}
+
+/// The image's own CSV export imported into its own decode: a no-op. The save path's encoder must then write what
+/// the web app's `encode(decode(image))` writes (encoded.bin), and validate must still equal the web app's
+/// (validate.json). (Not run on the corpus: its live tag of an unknown kind exports as DMR, which the web app's own
+/// import then makes plain; csv-import-cases.json `rt_corpus` holds that.) Prints counts and codes only.
+fn check_csv_round_trip(bytes: &[u8], js_dir: &Path) {
+    use dm32_codeplug::csv::import_all;
+    let img = Image::from_bytes(bytes);
+    let mut cp = decode(&img);
+    let files: Vec<(String, String)> = export_all(&cp)
+        .into_iter()
+        .map(|f| {
+            (
+                f.name.to_string(),
+                String::from_utf8(f.bytes).expect("UTF-8"),
+            )
+        })
+        .collect();
+    let r = import_all(&mut cp, &files);
+    let mut codes = std::collections::BTreeMap::new();
+    for x in &r.results {
+        for p in &x.result.problems {
+            *codes.entry(p.code.clone()).or_insert(0) += 1;
+        }
+    }
+    eprintln!(
+        "CSV round trip: {} files, {} skipped, added {}, updated {}, removed {}, problems {codes:?}",
+        r.results.len(),
+        r.skipped.len(),
+        r.results.iter().map(|x| x.result.added).sum::<usize>(),
+        r.results.iter().map(|x| x.result.updated).sum::<usize>(),
+        r.results.iter().map(|x| x.result.removed).sum::<usize>(),
+    );
+    assert!(r.skipped.is_empty(), "a file of its own export was skipped");
+    assert_eq!(
+        r.results
+            .iter()
+            .map(|x| x.result.added + x.result.removed)
+            .sum::<usize>(),
+        0,
+        "the round trip added or removed records"
+    );
+    check_validate(&cp, bytes, js_dir);
+    let js_encoded =
+        std::fs::read(js_dir.join("encoded.bin")).expect("read encoded.bin from the JS dir");
+    let out = cp.encode_in_place().expect("encode after the round trip");
+    let found: Vec<String> = out
+        .bytes()
+        .iter()
+        .zip(&js_encoded)
+        .enumerate()
+        .filter(|(_, (a, b))| a != b)
+        .map(|(i, _)| format!("offset {i:#x}"))
+        .collect();
+    report("CSV round trip, then encode, vs the JS encoded.bin", found);
+    eprintln!("CSV round trip OK: the image is unchanged");
 }
 
 const CORPUS: &[u8] = include_bytes!("../../../conformance/codeplug/corpus.bin");

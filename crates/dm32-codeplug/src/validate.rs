@@ -658,7 +658,9 @@ pub fn validate_with(cp: &Codeplug, opts: &ValidateOpts, x: &Extras) -> Vec<Prob
             );
         }
         // a reference to a record the model does not hold stays a number (JS `typeof c[k] === "number"`)
-        if c.tx_contact != 0 && !cp.contacts.iter().any(|k| k.number == c.tx_contact) {
+        if c.tx_contact != 0
+            && (c.dangling.contact || !cp.contacts.iter().any(|k| k.number == c.tx_contact))
+        {
             ch(
                 &mut s,
                 Level::Warning,
@@ -667,7 +669,9 @@ pub fn validate_with(cp: &Codeplug, opts: &ValidateOpts, x: &Extras) -> Vec<Prob
                 json!({"number": c.tx_contact}),
             );
         }
-        if c.rx_list != 0 && !cp.rx_lists.iter().any(|l| l.number == c.rx_list) {
+        if c.rx_list != 0
+            && (c.dangling.rx_list || !cp.rx_lists.iter().any(|l| l.number == c.rx_list))
+        {
             ch(
                 &mut s,
                 Level::Warning,
@@ -676,7 +680,7 @@ pub fn validate_with(cp: &Codeplug, opts: &ValidateOpts, x: &Extras) -> Vec<Prob
                 json!({"number": c.rx_list}),
             );
         }
-        if c.aprs != 0 && !cp.aprs.iter().any(|a| a.number == c.aprs) {
+        if c.aprs != 0 && (c.dangling.aprs || !cp.aprs.iter().any(|a| a.number == c.aprs)) {
             ch(
                 &mut s,
                 Level::Warning,
@@ -706,7 +710,7 @@ pub fn validate_with(cp: &Codeplug, opts: &ValidateOpts, x: &Extras) -> Vec<Prob
 
     for (i, z) in cp.zones.iter().enumerate() {
         let it = Some(Item {
-            number: Some(u16::from(z.slot)),
+            number: z.slot.map(u16::from),
             index: i,
         });
         if z.name.is_empty() {
@@ -997,7 +1001,7 @@ fn validate_modes(cp: &Codeplug, opts: &ValidateOpts, x: &Extras, newer: bool, s
             ch(s, Level::Warning, "keyId", "nxdn_scrambler_key_missing", json!({}));
         }
         if let Some(p) = e.params() {
-            let contact = (e.channel.tx_contact != 0)
+            let contact = (e.channel.tx_contact != 0 && !e.channel.dangling.contact)
                 .then(|| {
                     cp.contacts
                         .iter()

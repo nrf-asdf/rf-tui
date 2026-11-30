@@ -8,6 +8,12 @@ use crate::modes::Params;
 use crate::records::{CallType, MAX_APRS, MAX_CHANNELS, MAX_CONTACTS, MAX_DTMF, MAX_RX_LISTS};
 use crate::tags::Kind;
 
+mod import;
+pub use import::{
+    CsvTable, ImportAll, ImportError, ImportProblem, ImportResult, NamedResult, ORDER, detect,
+    import_all, import_table, parse, parse_freq, parse_tone,
+};
+
 /// One exported file.
 pub struct CsvFile {
     pub name: &'static str,
@@ -285,6 +291,11 @@ fn rx_lists(cp: &Codeplug) -> Vec<Vec<String>> {
     rows
 }
 
+/// csv.js `refText` of a reference that is a number (JS `typeof x === "number"`): `#n`.
+fn loose_ref(dangling: bool, n: u32) -> Option<String> {
+    (dangling && n != 0).then(|| format!("#{n}"))
+}
+
 /// A list member: like [`ref_by_number`], but member 0 is a dangling `#0` as JS `find` leaves it.
 fn ref_member<'a>(n: u32, max: u16, pool: impl Iterator<Item = (u32, &'a str)> + Clone) -> String {
     if n == 0 {
@@ -548,7 +559,7 @@ fn channels(cp: &Codeplug) -> Vec<Vec<String>> {
             mhz(c.rx_hz),
             mhz(c.tx_hz),
             power_text(c.power),
-            (c.tot_15s as u32 * 15).to_string(),
+            c.tot_seconds().to_string(),
             if f.wide_25k { "25" } else { "12.5" }.to_string(),
             c.rx_tone.to_string(),
             c.tx_tone.to_string(),
@@ -572,9 +583,14 @@ fn channels(cp: &Codeplug) -> Vec<Vec<String>> {
             ur,
             rpt1,
             rpt2,
-            ref_by_number(c.tx_contact as u32, MAX_CONTACTS, contact_pool(cp)),
-            ref_by_number(c.rx_list as u32, MAX_RX_LISTS as u16, rx_list_pool(cp)),
-            ref_by_number(c.aprs as u32, MAX_APRS as u16, aprs_pool(cp)),
+            loose_ref(c.dangling.contact, c.tx_contact as u32).unwrap_or_else(|| {
+                ref_by_number(c.tx_contact as u32, MAX_CONTACTS, contact_pool(cp))
+            }),
+            loose_ref(c.dangling.rx_list, c.rx_list as u32).unwrap_or_else(|| {
+                ref_by_number(c.rx_list as u32, MAX_RX_LISTS as u16, rx_list_pool(cp))
+            }),
+            loose_ref(c.dangling.aprs, c.aprs as u32)
+                .unwrap_or_else(|| ref_by_number(c.aprs as u32, MAX_APRS as u16, aprs_pool(cp))),
             c.dmr_id_override.map(|v| v.to_string()).unwrap_or_default(),
             yes_no(rx_only(e)),
             key_id,

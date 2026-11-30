@@ -228,7 +228,7 @@ fn build(case: &Value) -> (Codeplug, Extras) {
                     .collect(),
             }),
             "zone" => cp.zones.push(Zone {
-                slot: a[0]["slot"].as_u64().unwrap() as u8,
+                slot: a[0]["slot"].as_u64().map(|s| s as u8),
                 name: a[0]["name"].as_str().unwrap().to_string(),
                 channels: a[0]["channels"]
                     .as_array()
@@ -264,7 +264,7 @@ fn build(case: &Value) -> (Codeplug, Extras) {
                             members: vec![],
                         }),
                         "zones" => cp.zones.push(Zone {
-                            slot: (i - 1) as u8,
+                            slot: Some((i - 1) as u8),
                             name: format!("P{i}"),
                             channels: vec![1],
                         }),

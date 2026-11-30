@@ -168,6 +168,11 @@ pub struct Channel {
     pub power: u8,
     /// Time-out timer in 15 s steps (JS `tot` is this x 15).
     pub tot_15s: u8,
+    /// JS `tot` when it was set (by CSV import) to seconds that are not `tot_15s * 15`; the record stores
+    /// `ceil(tot / 15)`, which `tot_15s` holds. `None` for a decoded channel. Not serialised; see
+    /// [`Channel::tot_seconds`].
+    #[serde(skip)]
+    pub tot_s: Option<u16>,
     pub rx_tone: Tone,
     pub tx_tone: Tone,
     pub color_code: u8,
@@ -184,6 +189,76 @@ pub struct Channel {
     pub dmr_id_override: Option<u32>,
     /// DMR channels only.
     pub privacy: Option<Privacy>,
+    /// Which references hold a number as read that named no record (JS keeps those as numbers, not objects). Not
+    /// serialised; see [`Dangling`].
+    #[serde(skip)]
+    pub dangling: Dangling,
+}
+
+/// A channel's references that are numbers as read, not records (model.js `linkRefs` leaves a number no record holds
+/// as that number). Such a reference is written as its number, reads `#n` in a CSV export and is reported `dangling`
+/// by validate even after a record takes that number; it never follows a record (renumber, `assign_numbers`) and a
+/// removal never clears it. Setting the reference (CSV import) makes it a record's again.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Dangling {
+    pub contact: bool,
+    pub rx_list: bool,
+    pub aprs: bool,
+}
+
+impl Channel {
+    /// JS `c.tot`, in seconds: `tot_s` while it still rounds up to `tot_15s`, else `tot_15s * 15`.
+    pub fn tot_seconds(&self) -> u32 {
+        match self.tot_s {
+            Some(s) if (s as u32).div_ceil(15) == self.tot_15s as u32 => s as u32,
+            _ => self.tot_15s as u32 * 15,
+        }
+    }
+
+    /// model.js `newChannel()`: FM on 446.00625 MHz, colour code 1, time slot 1, everything else off, no number.
+    pub fn new_js() -> Channel {
+        let mut r = blank_channel();
+        let hz = freq_encode(446_006_250);
+        r[0x10..0x14].copy_from_slice(&hz);
+        r[0x14..0x18].copy_from_slice(&hz);
+        let mut c = decode_record(0, &r, true).expect("a blank channel decodes");
+        c.name = String::new();
+        c.dmr = false;
+        c.power = 0;
+        c.tot_15s = 0;
+        c.rx_tone = Tone::None;
+        c.tx_tone = Tone::None;
+        c.color_code = 1;
+        c.ts2 = false;
+        c.rx_list = 0;
+        c.tx_contact = 0;
+        c.aprs = 0;
+        c.squelch = 0;
+        c.flags = ChannelFlags {
+            no_beep: false,
+            no_eco: false,
+            use_location: false,
+            dmo: false,
+            sfr: false,
+            roam: false,
+            vox: false,
+            zone_skip: false,
+            all_skip: false,
+            rx_only: false,
+            wide_25k: false,
+            tone_burst: false,
+            accept_bad_crc: false,
+            talker_alias_ts1: 0,
+            talker_alias_ts2: 0,
+            sfr_a: 0,
+            sfr_b: 0,
+        };
+        c.lat = 0.0;
+        c.lon = 0.0;
+        c.dmr_id_override = None;
+        c.privacy = None;
+        c
+    }
 }
 
 /// A fresh record for an erased or broken slot (records.js blankChannel).
@@ -236,6 +311,7 @@ fn decode_record(number: u16, r: &[u8; CH_SIZE], memory: bool) -> Option<Channel
         dmr,
         power: r[0x19],
         tot_15s: r[0x1B],
+        tot_s: None,
         rx_tone: tone_decode(u16le(r, 0x20)),
         tx_tone: tone_decode(u16le(r, 0x22)),
         color_code: r[0x2C] & 0x0F,
@@ -278,6 +354,7 @@ fn decode_record(number: u16, r: &[u8; CH_SIZE], memory: bool) -> Option<Channel
             Some(kind) if memory && dmr => Some(Privacy { kind, key: r[0x36] }),
             _ => None,
         },
+        dangling: Dangling::default(),
     })
 }
 
@@ -391,7 +468,8 @@ fn encode_record(c: &Channel, stored: &[u8; CH_SIZE], memory: bool) -> [u8; CH_S
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Zone {
-    pub slot: u8,
+    /// The slot the zone was read from or last written at (JS `z.slot`); `None` for a zone not yet written.
+    pub slot: Option<u8>,
     pub name: String,
     pub channels: Vec<u16>,
 }
@@ -413,7 +491,7 @@ pub fn decode_zone(slot: u8, rec: &[u8], eighty: bool) -> Option<Zone> {
         .take_while(|&n| n != 0)
         .collect();
     Some(Zone {
-        slot,
+        slot: Some(slot),
         name: name_decode(&rec[0..16]),
         channels,
     })

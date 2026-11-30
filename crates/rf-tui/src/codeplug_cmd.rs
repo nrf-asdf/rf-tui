@@ -454,7 +454,7 @@ fn show_text(cp: &Codeplug, what: What, out: &mut dyn Write) {
                 .iter()
                 .map(|z| {
                     vec![
-                        z.slot.to_string(),
+                        z.slot.map(|s| s.to_string()).unwrap_or_default(),
                         z.name.clone(),
                         z.channels.len().to_string(),
                         z.channels
