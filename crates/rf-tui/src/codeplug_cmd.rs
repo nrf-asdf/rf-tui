@@ -100,44 +100,72 @@ pub enum Source {
     },
 }
 
-/// Classifies a file by length, as editor/files.js does, and returns the codeplug image plus a
-/// warning when the file cannot hold everything.
+/// The USB network `codeplug.bin` (editor/files.js `TFTP_SIZE`).
+const TFTP_SIZE: usize = 0xAEE60;
+
+/// Classifies a file by length, as editor/files.js `openFile` does, and returns the codeplug image plus a
+/// warning (several are joined with `; `). Never refuses a file that has a recognised length: a file with no
+/// codeplug records in it only draws the warning.
 ///
-/// - exactly 16 MiB: a data-flash dump, so the window `0x700000..+CODEPLUG_SPAN`;
+/// - exactly 16 MiB: a data-flash dump, so the window `0x700000..+CODEPLUG_SPAN`. The web app keeps the window
+///   up to the end of its DMR ID database when that lies past the span; this is cut at the span, which holds
+///   every table `codeplug` reads;
 /// - exactly 64 KiB: an EEPROM-only dump, padded with 0xFF;
-/// - `CODEPLUG_SPAN` or larger: the image as is;
+/// - `TFTP_SIZE` (0xAEE60, the USB network `codeplug.bin`) or larger: the image, padded with 0xFF up to
+///   `CODEPLUG_SPAN` if shorter, as is otherwise;
 /// - anything else: an error.
 pub fn classify_file(bytes: &[u8]) -> Result<(Image, Option<String>), String> {
     let base = DM32_PHYS_BASE as usize;
-    match bytes.len() {
+    let mut warns: Vec<String> = Vec::new();
+    let img = match bytes.len() {
         FLASH_16MIB => {
             let img = Image::from_bytes(&bytes[base..base + CODEPLUG_SPAN]);
-            let warn = (!has_codeplug_evidence(&img)).then(|| {
-                "the 0x700000 window holds no codeplug records (empty codeplug, blank flash, or a \
-                 stock-firmware dump?)"
-                    .to_string()
-            });
-            Ok((img, warn))
+            if !has_codeplug_evidence(&img) {
+                warns.push(
+                    "the 0x700000 window holds no codeplug records (empty codeplug, blank flash, or a \
+                     stock-firmware dump?)"
+                        .to_string(),
+                );
+            }
+            img
         }
-        EEPROM_64KIB => Ok((
-            Image::from_bytes(bytes),
-            Some(
+        EEPROM_64KIB => {
+            warns.push(
                 "64 KiB EEPROM-only file: banks 1-7 (channels 129-1024), contacts and RX lists are \
                  not in it, so they show as empty"
                     .into(),
-            ),
-        )),
-        n if n >= CODEPLUG_SPAN => Ok((Image::from_bytes(bytes), None)),
-        n => Err(format!(
-            "unrecognised codeplug file: {n} bytes; expected at least {CODEPLUG_SPAN} (0x{CODEPLUG_SPAN:X}), \
-             exactly {FLASH_16MIB} (a 16 MiB flash dump) or exactly {EEPROM_64KIB} (an EEPROM dump)"
-        )),
-    }
+            );
+            let img = Image::from_bytes(bytes);
+            if !has_codeplug_evidence(&img) {
+                warns.push(NO_RECORDS.to_string());
+            }
+            img
+        }
+        n if n >= TFTP_SIZE => {
+            let img = Image::from_bytes(bytes);
+            if !has_codeplug_evidence(&img) {
+                warns.push(NO_RECORDS.to_string());
+            }
+            img
+        }
+        n => {
+            return Err(format!(
+                "unrecognised codeplug file: {n} bytes; expected at least {TFTP_SIZE} (0x{TFTP_SIZE:X}), \
+                 exactly {FLASH_16MIB} (a 16 MiB flash dump) or exactly {EEPROM_64KIB} (an EEPROM dump)"
+            ));
+        }
+    };
+    Ok((img, (!warns.is_empty()).then(|| warns.join("; "))))
 }
+
+const NO_RECORDS: &str =
+    "the file holds no codeplug records (empty codeplug, or not a codeplug image?)";
+const NO_RECORDS_READ: &str = "the image read from the radio holds no codeplug records (an empty codeplug, or the radio is \
+     running stock firmware?)";
 
 /// Whether the window holds any open-firmware records (a light version of detect.js
 /// `openfwEvidence`: any decoded channel, zone, contact or list, or a callsign with a DMR ID).
-fn has_codeplug_evidence(img: &Image) -> bool {
+pub fn has_codeplug_evidence(img: &Image) -> bool {
     let cp = decode(img);
     !(cp.channels.is_empty()
         && cp.zones.is_empty()
@@ -186,8 +214,8 @@ fn read_regions(
     Ok(image)
 }
 
-/// `codeplug read`: exit 0 on success, 3 on any failure. On a read failure nothing is kept:
-/// `<out>.partial` is removed and `out` is never created.
+/// `codeplug read`: exit 0 on success, 3 on any failure. The radio is read into memory first; on a read
+/// failure nothing was ever written (neither `out` nor `<out>.partial` is created).
 pub fn run_read_with(
     open: impl FnOnce(&str) -> Result<Box<dyn Transport>, OpenError>,
     port: &str,
@@ -211,19 +239,27 @@ pub fn run_read_with(
             return EXIT_FAIL;
         }
     };
+    // The image is held in memory, so the partial is created only once the read has succeeded: a Ctrl-C (or a
+    // crash) during the 13 s read leaves nothing behind to block the retry.
+    let image = match read_regions(&mut *t, timing, err) {
+        Ok(i) => i,
+        Err(f) => {
+            let _ = writeln!(
+                err,
+                "codeplug read failed at 0x{:06X}: {}; nothing was saved",
+                f.at, f.what
+            );
+            return EXIT_FAIL;
+        }
+    };
+    if !has_codeplug_evidence(&Image::from_bytes(&image)) {
+        let _ = writeln!(err, "warning: {NO_RECORDS_READ}");
+    }
     let mut file = match create_partial(&partial) {
         Ok(f) => f,
         Err(e) => {
             let _ = writeln!(err, "cannot create {}: {e}", partial.display());
             return EXIT_FAIL;
-        }
-    };
-    let image = match read_regions(&mut *t, timing, err) {
-        Ok(i) => i,
-        Err(f) => {
-            // A sparse image is worse than none: drop the partial so a retry is possible.
-            let detail = format!(" at 0x{:06X}: {}", f.at, f.what);
-            return abandon(file, &partial, &detail, err);
         }
     };
     if let Err(e) = file.write_all(&image) {
@@ -296,7 +332,13 @@ fn load(src: Source, err: &mut dyn Write) -> Result<Codeplug, i32> {
                 EXIT_FAIL
             })?;
             match read_regions(&mut *t, timing, err) {
-                Ok(b) => Image::from_bytes(&b),
+                Ok(b) => {
+                    let img = Image::from_bytes(&b);
+                    if !has_codeplug_evidence(&img) {
+                        let _ = writeln!(err, "warning: {NO_RECORDS_READ}");
+                    }
+                    img
+                }
                 Err(f) => {
                     let _ = writeln!(
                         err,
@@ -315,7 +357,7 @@ fn kv_condition(s: AreaState) -> &'static str {
     match s {
         AreaState::Valid => "valid",
         AreaState::Empty => "empty",
-        AreaState::Bad => "bad CRC (not decoded)",
+        AreaState::Bad => "bad (not a valid RFKV area; not decoded)",
         AreaState::Newer => "newer (not decoded)",
     }
 }

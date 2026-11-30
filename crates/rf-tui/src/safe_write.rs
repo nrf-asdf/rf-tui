@@ -242,7 +242,7 @@ pub fn finalize(
         if e.kind() == io::ErrorKind::AlreadyExists && !is_dump {
             let _ = writeln!(
                 err,
-                "{noun} complete, but {} now exists and was not overwritten; the complete image is in {}",
+                "{noun} complete, but {} now exists and was not overwritten; the complete image is in {}; rename it yourself or delete it",
                 out.display(),
                 partial.display()
             );

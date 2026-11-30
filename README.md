@@ -24,7 +24,7 @@ TUI, `q` or Ctrl-C quits, `Esc` goes back, `r` refreshes the port list.
 All commands are read-only: the guard in `dm32-proto` refuses to send anything but
 identification and read requests, so these commands cannot change the radio.
 
-### Exit codes (`identify`, `info`, `dump`)
+### Exit codes (`identify`, `info`, `dump`, `codeplug`)
 
 | code | meaning |
 |------|---------|
@@ -32,7 +32,7 @@ identification and read requests, so these commands cannot change the radio.
 | 2 | the radio gave no answer (also clap usage errors, such as bad flags) |
 | 3 | the port could not be opened, or an I/O, debug-link or dump error occurred |
 
-`dump` only ever exits 0 or 3. After a successful commit, a leftover `.partial` that could not be removed is reported as a warning.
+`dump` and `codeplug` only ever exit 0 or 3.
 
 ### `info`
 
@@ -68,6 +68,7 @@ stderr. `--range` is `eeprom` (default, `0x700000:0x10000`), `openfw` (`0x700000
 - If `FILE` exists at commit time, it is left untouched, `.partial` is kept with the full
   dump, and the exit code is 3. If the move fails for any other reason you get
   `dump complete but could not commit atomically; rename FILE.partial to FILE yourself`, exit 3.
+- After a successful commit, a leftover `.partial` that could not be removed is reported as a warning.
 
 ### `codeplug`
 
@@ -76,32 +77,37 @@ Read-only codeplug access (exit 0 ok, 3 any failure).
 - `codeplug read` reads the editor's regions (about 176 KB, roughly 17 s) at physical
   `0x700000` plus offset, one request chain per region, and writes a 0x120000-byte image with
   everything else `0xFF`. It uses the same writer as `dump`: never overwrites, writes
-  `FILE.partial` (0600) then commits without replacing. If a read fails, `FILE` is never
-  created, `FILE.partial` is removed (a half-read image would be worse than none; a retry
-  is about 17 s) and the message is `codeplug read failed at 0xADDR: ...; nothing was saved`. The same
-  applies if writing the image fails. If `FILE.partial` cannot be removed, the message says it
+  `FILE.partial` (0600) then commits without replacing. The whole image is read into memory
+  first and `FILE.partial` is created only after that succeeded, so a failed read, or Ctrl-C
+  during it, leaves no file behind to block the retry (about 17 s): the message is
+  `codeplug read failed at 0xADDR: ...; nothing was saved`. The same applies, with
+  `FILE.partial` removed again, if writing the image fails. If the image holds no codeplug
+  records (an empty codeplug, or the radio runs stock firmware) it is still written, with a warning. If `FILE.partial` cannot be removed, the message says it
   is incomplete and to delete it. Once the whole image has been
   written, `FILE.partial` is complete and correct, and three failures keep it, each saying so
   and exiting 3: the sync fails (`codeplug read complete but could not sync FILE.partial: ...;
-  the complete image is in FILE.partial - check the disk, then rename it yourself`), `FILE`
+  the complete image is in FILE.partial — check the disk, then rename it yourself`), `FILE`
   appeared meanwhile (`codeplug read complete, but FILE now exists and was not overwritten; the
-  complete image is in FILE.partial`), or the commit fails (`codeplug read complete but could
+  complete image is in FILE.partial; rename it yourself or delete it`), or the commit fails (`codeplug read complete but could
   not commit atomically; rename FILE.partial to FILE yourself`). If the commit succeeds but
   the leftover `FILE.partial` cannot be removed, a warning names it. It prints the sha256 and runs no identify.
 - `codeplug show` lists `--what channels` (default), `zones`, `contacts`, `rx-lists` or
   `general` from the radio (`--port`, read in memory, nothing saved) or a file (`--file`).
   Channel columns: `Number Name Mode RX MHz TX MHz Tones/CC TS Contact`. The first line states
-  the settings area: `valid`, `empty`, `bad CRC (not decoded)` or `newer (not decoded)`.
+  the settings area: `valid`, `empty`, `bad (not a valid RFKV area; not decoded)` or `newer (not decoded)`.
   `--json` prints the whole decoded model (the settings-area line then goes to stderr).
 - `codeplug export-csv --out DIR` writes `contacts.csv`, `rx-group-lists.csv`, `zones.csv` and
   `channels.csv` (the web app's format). It creates `DIR`, and refuses before writing anything
   if any of the four files already exists.
 
-`--file` is classified by length: 0x120000 bytes or more is a codeplug image as is; exactly
-16 MiB is a flash dump (the window at `0x700000`, with a warning if it holds no
-open-firmware records); exactly 64 KiB is an EEPROM dump, padded
-with `0xFF` and reported with a warning that banks 1-7, contacts and RX lists are missing;
-any other length is an error.
+`--file` is classified by length, as the web app's editor does: 0xAEE60 bytes (the USB network
+`codeplug.bin`) or more is a codeplug image, padded with `0xFF` to 0x120000 if shorter; exactly
+16 MiB is a flash dump (the window `0x700000`+0x120000; the web app keeps it up to the end of
+its DMR ID database, this is cut at 0x120000, which holds every table shown here); exactly
+64 KiB is an EEPROM dump, padded with `0xFF` and reported with a warning that banks 1-7,
+contacts and RX lists are missing; any other length is an error. Every file, and every image read
+with `--port`, is also checked for open-firmware codeplug records; if there are none (an empty
+codeplug, or stock firmware) a warning says so, and the command carries on.
 
 ### Read-only vs read & write
 

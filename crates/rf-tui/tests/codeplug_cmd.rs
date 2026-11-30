@@ -2,6 +2,9 @@ use std::path::{Path, PathBuf};
 
 use dm32_codeplug::csv::export_all;
 use dm32_codeplug::image::{CODEPLUG_SPAN, DM32_PHYS_BASE, EDITOR_REGIONS, Image};
+
+/// The USB network `codeplug.bin` (editor/files.js TFTP_SIZE).
+const TFTP_SIZE: usize = 0xAEE60;
 use dm32_codeplug::kv::AreaState;
 use dm32_codeplug::model::decode;
 use dm32_proto::cps::CpsTiming;
@@ -236,7 +239,9 @@ fn show_reports_rfkv_conditions() {
     let hdr = img[0xE005] as usize;
     img[0xE000 + hdr] ^= 0xFF;
     assert_eq!(decode(&Image::from_bytes(&img)).kv.state, AreaState::Bad);
-    assert!(general(&img, "kvbad").contains("settings area: bad CRC"));
+    assert!(
+        general(&img, "kvbad").contains("settings area: bad (not a valid RFKV area; not decoded)")
+    );
     // Our magic with a later version.
     let mut img = CORPUS.to_vec();
     img[0xE004] = 2;
@@ -277,9 +282,70 @@ fn file_classify_16mib_and_64kib() {
     big.extend_from_slice(&[0x55; 0x1000]);
     assert_eq!(classify_file(&big).unwrap().0.bytes().len(), big.len());
     // Anything else: an error.
-    for n in [0usize, 1000, 0x10001, CODEPLUG_SPAN - 1] {
+    for n in [0usize, 1000, 0x10001, TFTP_SIZE - 1] {
         assert!(classify_file(&vec![0; n]).is_err(), "len {n}");
     }
+}
+
+#[test]
+fn tftp_codeplug_bin_is_padded_like_the_web_app() {
+    // editor/files.js: any file of at least TFTP_SIZE (0xAEE60) is an image, padded with 0xFF to the span.
+    for n in [TFTP_SIZE, CODEPLUG_SPAN - 1] {
+        let (img, warn) = classify_file(&CORPUS[..n]).unwrap();
+        assert_eq!(img.bytes().len(), CODEPLUG_SPAN, "len {n}");
+        assert_eq!(&img.bytes()[..n], &CORPUS[..n]);
+        assert!(img.bytes()[n..].iter().all(|&b| b == 0xFF));
+        assert!(warn.is_none(), "{warn:?}");
+    }
+}
+
+#[test]
+fn every_file_is_checked_for_codeplug_evidence_and_never_refused() {
+    // an image-sized file with nothing in it, a stock-firmware-looking dump, and an EEPROM-only blank
+    for (len, name) in [
+        (CODEPLUG_SPAN, "image"),
+        (TFTP_SIZE, "tftp"),
+        (0x10000, "eeprom"),
+    ] {
+        let (img, warn) = classify_file(&vec![0xFF; len]).unwrap();
+        assert_eq!(img.bytes().len(), CODEPLUG_SPAN, "{name}");
+        let w = warn.unwrap_or_else(|| panic!("{name}: no warning"));
+        assert!(w.contains("no codeplug records"), "{name}: {w}");
+    }
+    // and through the command, the exit code is still 0
+    let p = corpus_file("blankimage", &vec![0xFF; CODEPLUG_SPAN]);
+    let (code, _, err) = show(Source::File(p), What::Channels, false);
+    assert_eq!(code, 0, "{err}");
+    assert!(err.contains("no codeplug records"), "{err}");
+}
+
+/// A radio whose codeplug area is erased (the sim's default area 1 is synthetic noise, not erased flash).
+fn blank_radio() -> SimConfig {
+    SimConfig::firmware_dm32().with_codeplug(&vec![0xFF; CODEPLUG_SPAN])
+}
+
+#[test]
+fn read_and_show_port_warn_when_the_image_has_no_codeplug() {
+    // a radio whose codeplug area is blank: the image is still written, exit 0, with a stock-firmware hint
+    let f = scratch("readblank").join("cp.bin");
+    let (code, _, err) = read(blank_radio(), &f);
+    assert_eq!(code, 0, "{err}");
+    assert!(f.exists());
+    assert!(err.contains("no codeplug records"), "{err}");
+    assert!(err.contains("stock firmware"), "{err}");
+    let (o, mut e) = (&mut Vec::new(), Vec::new());
+    let src = Source::Port {
+        open: Box::new(|_| Ok(Box::new(SimRadio::new(blank_radio())) as Box<dyn Transport>)),
+        port: "fake".into(),
+        timing: CpsTiming::fast(),
+    };
+    assert_eq!(run_show_with(src, What::General, false, o, &mut e), 0);
+    assert!(String::from_utf8(e).unwrap().contains("stock firmware"));
+    // with a codeplug: no warning
+    let f = scratch("readfull").join("cp.bin");
+    let (code, _, err) = read(SimConfig::firmware_dm32().with_codeplug(CORPUS), &f);
+    assert_eq!(code, 0, "{err}");
+    assert!(!err.contains("no codeplug records"), "{err}");
 }
 
 #[test]
@@ -403,6 +469,11 @@ fn out_appearing_during_read_keeps_complete_partial() {
     assert!(err.contains("codeplug read complete, but"), "{err}");
     assert!(err.contains("now exists and was not overwritten"), "{err}");
     assert!(err.contains("the complete image is in"), "{err}");
+    assert!(
+        err.trim_end()
+            .ends_with("; rename it yourself or delete it"),
+        "{err}"
+    );
     assert!(!err.contains("bytes kept"), "{err}");
     assert_eq!(
         std::fs::metadata(partial(&f)).unwrap().len() as usize,
@@ -462,4 +533,52 @@ fn leftover_partial_after_commit_warns() {
     assert!(f.exists());
     assert!(err.contains("leftover"), "{err}");
     assert!(err.contains("cp.bin.partial"), "{err}");
+}
+
+/// Fails the test if `<out>.partial` exists whenever the link is used.
+struct NoPartialYet {
+    inner: SimRadio,
+    partial: PathBuf,
+    used: std::rc::Rc<std::cell::Cell<usize>>,
+}
+
+impl Transport for NoPartialYet {
+    fn write_all(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        assert!(
+            !self.partial.exists(),
+            "the partial exists while the radio is being read: a Ctrl-C now would block the retry"
+        );
+        self.used.set(self.used.get() + 1);
+        self.inner.write_all(bytes)
+    }
+    fn read(&mut self, buf: &mut [u8], t: std::time::Duration) -> std::io::Result<usize> {
+        self.inner.read(buf, t)
+    }
+}
+
+#[test]
+fn partial_is_created_only_after_the_read_succeeded() {
+    let f = scratch("readlate").join("cp.bin");
+    let used = std::rc::Rc::new(std::cell::Cell::new(0));
+    let (spy_partial, spy_used) = (partial(&f), used.clone());
+    let (mut o, mut e) = (Vec::new(), Vec::new());
+    let cfg = SimConfig::firmware_dm32().with_codeplug(CORPUS);
+    let code = run_read_with(
+        move |_| {
+            Ok(Box::new(NoPartialYet {
+                inner: SimRadio::new(cfg),
+                partial: spy_partial,
+                used: spy_used,
+            }) as Box<dyn Transport>)
+        },
+        "fake",
+        &f,
+        CpsTiming::fast(),
+        &CommitOps::real(),
+        &mut o,
+        &mut e,
+    );
+    assert_eq!(code, 0, "{}", String::from_utf8_lossy(&e));
+    assert!(used.get() > 0, "the spy saw no traffic");
+    assert!(f.exists() && !partial(&f).exists());
 }
