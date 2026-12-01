@@ -375,6 +375,69 @@ pattern, and the pass does not depend on it.
 
 The same table is in `rf-tui test --help`. The fence is left blocking when the test ends, as after `live`.
 
+### Live control and on-air tests: the operator's rules
+
+**The operator rule.** The licensed operator is in charge. Nothing transmits unless they type `transmit` at a terminal
+(stdin and stdout both terminals) after reading the plan; there is no `--yes`, no environment variable, no plan hash
+and no scripted form. Be honest about what that is: it guards against accidents (a script, a pipe, a pasted
+command, an agent running commands), **not against a determined caller**, who can run anything under a
+pseudo-terminal. The rule is that only the operator runs a test, when they direct it.
+
+**Pick the port by its USB ID, never by a remembered path.** `rf-tui ports` lists every serial port with its
+`VID:PID` and marks the programming cable (the CH340, `1a86:7523`) `[cable]`, first in the list (`--json`:
+`"likely_cable": true`). Use the path it shows on this plug-in: a device path such as `/dev/cu.usbserial-…` can
+change when the cable is moved to another socket or another hub.
+
+**Run on-air tests from your own terminal.** `test parrot` and `live probe-refused-ptt` refuse (exit 3, nothing
+sent, the port not even opened) when stdin or stdout is not a terminal. Do not run them through a script, a pipe or
+another program; read the plan they print, then type the word yourself.
+
+**Which commands touch the fence.** `live status`, `live watch` and `live tx-fence status` only read: they never set
+or clear the fence. The first control command (`channel`, `zone`, `vfo`, `mode`, `power`, `key`) sets it to block
+every transmission and confirms it in the radio's view before its first request, and every control request after
+that goes out only while the fence is confirmed blocking.
+
+**The fence stays blocking when a command ends**, after `live` and after `test`. The radio will not transmit, its
+own PTT included, until you clear it: `rf-tui live tx-fence status --port P` shows it; `rf-tui live tx-fence off
+--port P`, typed in your own terminal (you type `transmit`), lifts it; or power-cycle the radio (the fence is in RAM
+only, so a restart clears it).
+
+**What a kill, a power loss or a pulled cable leaves behind.** Ctrl-C, SIGTERM and SIGHUP go through the same
+release / re-block path as a normal end. What the program cannot catch:
+
+- During a `live` control command: the fence was set before the first request, so the radio is left blocking. Nothing
+  to undo but the fence itself (above).
+- During an on-air test, after the fence was lifted (SIGKILL, the computer losing power, the cable pulled): nothing
+  more is sent. If PTT was down, the radio's own PTT time-out (the hold + 300 ms) ends the keying, and a DMR over can
+  stay on air up to ~1.8 s after that. The fence is left **open on the test frequency only** (`tx-fence status`
+  shows `open on 1 frequencies only`) until the radio is power-cycled or a later `live` control command blocks it
+  again. The test exits 8 (fence state unknown) when it is still running to say so.
+- The radio losing power or restarting: the fence is cleared (RAM), so the radio can transmit by hand again; a
+  running `live` command sees the restart (the fence off, or the radio's clock gone back) and sets the fence again
+  before its next request, or stops with exit 8.
+
+**How long a test can be on air (the on-air bound).** Per key-up: PTT is held for `--seconds` (2-8, default 3), the
+radio's own PTT time-out is that plus 300 ms, and after release a DMR over can stay on air up to ~1.8 s more (the
+firmware's tail: up to 4 superframes plus 5 bursts, 1.74 s). So the default parrot test is on air at most about
+3.3 + 1.8 = 5.1 s, and the longest (8 s) about 10.1 s. The plan printed before the question states the bound for
+that run. Each test keys up exactly once, at the lowest power.
+
+**Exit codes at a glance** (the full tables are above, and in `--help`):
+
+| code | `live` | `test` (and `live probe-refused-ptt`) |
+|------|--------|--------|
+| 0 | done, seen in the view | pass |
+| 2 | usage, or `tx-fence off` without a terminal | (usage) |
+| 3 | refused, nothing sent | refused, nothing transmitted (also: not a terminal) |
+| 5 | `tx-fence off`: wrong word | wrong word, nothing transmitted |
+| 6 | sent, the view does not show it | |
+| 8 | the fence could not be confirmed blocking: check `tx-fence status`, or power-cycle | the same |
+| 9 | | fail: transmitted, no valid echo |
+| 10 | | an error after the fence was lifted: released, re-blocked and confirmed (each step printed) |
+
+The real-radio rungs (read-only probe; control without TX; the refused key-up; the parrot) and these failure modes
+are rehearsed end to end against the simulated radio in `crates/rf-tui/tests/live_e2e.rs`.
+
 ### Read-only vs read & write
 
 `identify` reports `read & write` only when this build knows the firmware well enough to
