@@ -1,4 +1,4 @@
-//! The plain-terminal commands: `ports`, `identify`, `info`, `dump`, `codeplug`, `live`, `test`.
+//! The plain-terminal commands: `ports`, `identify`, `info`, `dump`, `codeplug`, `live`, `test`, `iddb`.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -44,6 +44,9 @@ pub enum Command {
     /// terminal. That guards against accidents, not against a determined caller.
     #[command(subcommand, after_help = crate::test_cmd::TEST_EXIT_CODES)]
     Test(TestCmd),
+    /// The DMR ID database: build one from RadioID's user.csv (offline), show, look up, write it to the radio.
+    #[command(subcommand)]
+    Iddb(crate::iddb_cmd::IddbCmd),
 }
 
 const CODEPLUG_EXIT_CODES: &str = "\
@@ -115,6 +118,7 @@ pub fn run(cmd: Command) -> i32 {
         Command::Codeplug(c) => codeplug_cmd::run(c, &mut out, &mut err),
         Command::Live(c) => crate::live_cmd::run(c, &mut out, &mut err),
         Command::Test(c) => crate::test_cmd::run(c, &mut out, &mut err),
+        Command::Iddb(c) => crate::iddb_cmd::run(c, &mut out, &mut err),
     }
 }
 

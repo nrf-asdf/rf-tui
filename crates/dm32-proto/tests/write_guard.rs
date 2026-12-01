@@ -857,3 +857,278 @@ fn read_only_guard_refuses_every_x() {
         assert!(t.written().is_empty());
     }
 }
+
+// --- The DMR ID database session (stage 5b): whole pages of the two database areas, nothing else ---
+
+use dm32_proto::guard::{IDDB_AREA1_PHYS, IDDB_AREA2_PHYS_START, IDDB_OPENFW_END_MAX, IddbArea};
+
+const OPENFW_END: u32 = 0xF00000;
+
+fn iddb_guard(t: &Shared, openfw_end_phys: u32) -> WriteGuard<Shared> {
+    WriteGuard::new_iddb_for_test(
+        ReadOnlyGuard::new(t.clone()),
+        TestGates,
+        IddbArea { openfw_end_phys },
+    )
+    .expect("database area accepted")
+    .with_reply_timeout(Duration::from_millis(30))
+}
+
+/// The bounds, as literal physical addresses (dmr_iddb.c:23-24 with board.c's openfw_flash 0x720000 and openfw_end
+/// 0xF00000), independent of the constants they are derived from.
+#[test]
+fn iddb_area_bounds_are_the_radio_readers() {
+    assert_eq!(IDDB_AREA1_PHYS, 0x750000..0x790000);
+    assert_eq!(IDDB_AREA2_PHYS_START, 0x7D8000);
+    assert_eq!(IDDB_OPENFW_END_MAX, 0xF00000);
+}
+
+#[test]
+fn guard_admits_database_pages_only() {
+    // image addresses (physical - 0x700000): both ends of area 1, and of area 2 up to openfw_end
+    for page in [0x50000u32, 0x8F000, 0xD8000, 0x7FF000] {
+        let t = Shared::new();
+        let data = [0x5Au8; 16];
+        script_sector(&t, page, &[(page, &data), (page + 0xFF0, &data)]);
+        let mut g = iddb_guard(&t, OPENFW_END);
+        g.prepare(page)
+            .unwrap_or_else(|e| panic!("0x{page:X}: {e}"));
+        g.merge(page, &data).unwrap();
+        g.merge(page + 0xFF0, &data).unwrap();
+        assert_eq!(g.commit().unwrap(), page);
+        g.close().unwrap();
+        let w = t.written();
+        assert_eq!(w.len(), 5, "0x{page:X}");
+        assert_eq!(w[0], x_prepare((page + PHYS) >> 12));
+        assert_eq!(w[1], x_merge(page + PHYS, &data).unwrap());
+    }
+    // a lower openfw_end (a radio reporting less room) moves the top down with it
+    let t = Shared::new();
+    script_sector(&t, 0x6FF000, &[]);
+    let mut g = iddb_guard(&t, 0xE00000);
+    g.prepare(0x6FF000).unwrap();
+    g.commit().unwrap();
+}
+
+#[test]
+fn guard_refuses_outside_database_pages() {
+    // image addresses; physical = image + 0x700000
+    let outside: &[(&str, u32)] = &[
+        ("0x700000 codeplug EEPROM image", 0x0),
+        ("0x706000 settings block (KEEP_OUT)", 0x6000),
+        ("0x710000 calibration copy", 0x10000),
+        ("0x711000 settings ring", 0x11000),
+        ("0x718000 settings ring, last sector", 0x18000),
+        ("0x719000 journal", 0x19000),
+        ("0x71A000 journal, second sector", 0x1A000),
+        ("0x71B000 satellite", 0x1B000),
+        ("0x71E000 stub write test", 0x1E000),
+        ("0x720000 flash image, editor region", 0x20000),
+        ("0x74F000 just below area 1", 0x4F000),
+        ("0x790000 just past area 1", 0x90000),
+        ("0x79B000 flash image, editor region", 0x9B000),
+        ("0x7AF000 voice prompt area", 0xAF000),
+        ("0x7D7000 just below area 2", 0xD7000),
+        ("0xF00000 native codeplug", 0x800000),
+        ("0xFFF000 native codeplug, last", 0x8FF000),
+        ("0x1000000 past the chip", 0x900000),
+    ];
+    for &(what, sector) in outside {
+        let t = Shared::new();
+        let mut g = iddb_guard(&t, OPENFW_END);
+        assert!(
+            matches!(g.prepare(sector), Err(GuardError::SectorNotApproved { .. })),
+            "{what}"
+        );
+        assert!(t.written().is_empty(), "{what} reached the port");
+        assert_eq!(g.pending(), None, "{what}");
+    }
+    // openfw_end is where the database stops: with 0xE00000, the page at 0xE00000 is outside
+    let t = Shared::new();
+    let mut g = iddb_guard(&t, 0xE00000);
+    assert!(matches!(
+        g.prepare(0x700000),
+        Err(GuardError::SectorNotApproved { .. })
+    ));
+    assert!(t.written().is_empty());
+}
+
+#[test]
+fn a_merge_straddling_an_area_edge_or_openfw_end_is_refused() {
+    // area 1's last page, a merge that runs on into 0x790000
+    let t = Shared::new();
+    t.on(&x_prepare((0x8F000 + PHYS) >> 12), &[0x58, 0x01]);
+    let mut g = iddb_guard(&t, OPENFW_END);
+    g.prepare(0x8F000).unwrap();
+    assert!(matches!(
+        g.merge(0x8FFF0, &[0x11; 32]),
+        Err(GuardError::MergeOutsideRanges { .. })
+    ));
+    // a merge outside the pending page, though inside the area
+    assert!(matches!(
+        g.merge(0x8E000, &[0x11; 16]),
+        Err(GuardError::MergeOutsidePendingSector { .. })
+    ));
+    assert_eq!(t.written().len(), 1);
+    // the last page below openfw_end, a merge running past it
+    let t = Shared::new();
+    t.on(&x_prepare((0x6FF000 + PHYS) >> 12), &[0x58, 0x01]);
+    let mut g = iddb_guard(&t, 0xE00000);
+    g.prepare(0x6FF000).unwrap();
+    assert!(matches!(
+        g.merge(0x6FFFF0, &[0x11; 32]),
+        Err(GuardError::MergeOutsideRanges { .. })
+    ));
+    assert_eq!(t.written().len(), 1);
+}
+
+#[test]
+fn an_implausible_openfw_end_is_refused() {
+    for end in [
+        0u32,
+        0x7D8000,  // area 2 empty
+        0x7D7000,  // below area 2's start
+        0x7D8800,  // not page aligned
+        0xEFF800,  // a page straddling openfw_end
+        0xF01000,  // past this board's openfw_end, into the native codeplug
+        0x1000000, // past the chip
+        u32::MAX,
+    ] {
+        let t = Shared::new();
+        let r = WriteGuard::new_iddb_for_test(
+            ReadOnlyGuard::new(t.clone()),
+            TestGates,
+            IddbArea {
+                openfw_end_phys: end,
+            },
+        );
+        assert!(
+            matches!(r, Err(GuardError::BadOpenfwEnd { openfw_end_phys }) if openfw_end_phys == end),
+            "0x{end:X}"
+        );
+        assert!(t.written().is_empty());
+    }
+    // the smallest that is accepted: one page of area 2
+    let t = Shared::new();
+    script_sector(&t, 0xD8000, &[]);
+    let mut g = iddb_guard(&t, 0x7D9000);
+    g.prepare(0xD8000).unwrap();
+    g.commit().unwrap();
+    assert!(matches!(
+        g.prepare(0xD9000),
+        Err(GuardError::SectorNotApproved { .. })
+    ));
+}
+
+#[test]
+fn iddb_guard_raw_path_still_takes_reads_only() {
+    let t = Shared::new();
+    let mut g = iddb_guard(&t, OPENFW_END);
+    for bytes in [
+        x_prepare(0x750).to_vec(),
+        x_merge(0x750000, &[1]).unwrap(),
+        x_commit().to_vec(),
+        close_c5().to_vec(),
+        vec![0x43, 0x06, 0x00],
+    ] {
+        assert_eq!(
+            g.write_all(&bytes).unwrap_err().kind(),
+            ErrorKind::PermissionDenied,
+            "{bytes:02X?}"
+        );
+    }
+    assert!(t.written().is_empty());
+    // a debug frame waits until no page is pending, as in a codeplug session
+    script_sector(&t, 0x50000, &[]);
+    g.prepare(0x50000).unwrap();
+    assert_eq!(
+        g.write_all(&encode(0x02, 1, &[]).unwrap())
+            .unwrap_err()
+            .kind(),
+        ErrorKind::PermissionDenied
+    );
+}
+
+/// No `X 1` the database session can send holds a stream hazard: sector numbers 0x750..0x790 and 0x7D8..0xF00 are
+/// `00 0s ss`, never `58 0n` or `43 06` past byte 0.
+#[test]
+fn every_database_x1_is_hazard_free() {
+    for s in (0x750u32..0x790).chain(0x7D8..0xF00) {
+        let f = x_prepare(s);
+        assert_eq!(stream_hazard(&f), None, "sector 0x{s:X}");
+    }
+}
+
+/// Database pages whose physical addresses hold a hazard pair in their low 16 bits (0x765801, 0x7E4306), with data
+/// full of hazard pairs: the chunker's frames pass the database guard frame by frame and carry the page exactly, and
+/// a frame starting on the hazard address itself is refused unsent.
+#[test]
+fn database_pages_with_hazard_addresses_frame_and_pass_the_guard() {
+    // hazard pairs at the page's start and end and around the hazard addresses (sparse: every split is a frame, and
+    // every frame waits out MIN_WRITE_GAP)
+    let mut data = vec![0x11u8; 4096];
+    let pairs = [0x58u8, 0x01, 0x43, 0x06, 0x58, 0x02, 0x58, 0x03];
+    for at in [0usize, 0x2F0, 0x7F0, 0x800, 0x810, 0xFF8] {
+        data[at..at + 8].copy_from_slice(&pairs);
+    }
+    for (page, hazard_at) in [(0x65000u32, 0x65801u32), (0xE4000, 0xE4306)] {
+        // no data pair may end on a hazard address (the frame would have to start there): see the test below
+        let mut data = data.clone();
+        for low in [0x5801u32, 0x5802, 0x5803, 0x4306] {
+            let o = (low & 0xFFF) as usize;
+            if page & 0xF000 == low & 0xF000 {
+                data[o - 1] = 0x11;
+            }
+        }
+        cps::preflight(&[(page, &data)]).unwrap_or_else(|e| panic!("0x{page:X}: {e}"));
+        let frames = cps::merge_frames(page, &data).unwrap();
+        let t = Shared::new();
+        t.on(&x_prepare((page + PHYS) >> 12), &[0x58, 0x01]);
+        for f in &frames {
+            assert_eq!(stream_hazard(f), None);
+            t.on(f, &[0x58, 0x02]);
+        }
+        let mut g = iddb_guard(&t, OPENFW_END);
+        g.prepare(page).unwrap();
+        for f in &frames {
+            g.merge_frame(f)
+                .unwrap_or_else(|e| panic!("0x{page:X}: {e}"));
+        }
+        let sent: Vec<u8> = t.written()[1..]
+            .iter()
+            .flat_map(|f| f[8..].to_vec())
+            .collect();
+        assert_eq!(sent, data, "0x{page:X}");
+        let n = t.written().len();
+        assert!(matches!(
+            g.merge(hazard_at, &[0]),
+            Err(GuardError::StreamHazard { .. })
+        ));
+        assert_eq!(t.written().len(), n, "0x{hazard_at:X} reached the port");
+    }
+}
+
+/// What the framing cannot do, recorded for the database planner: a hazard pair in the data whose second byte falls on
+/// a hazard address (physical low 16 bits 5801, 5802, 5803, 4306) has to be split there, and no frame can start there.
+/// Such a page is refused by preflight with nothing sent.
+#[test]
+fn a_data_hazard_ending_on_a_hazard_address_cannot_be_framed() {
+    let mut data = vec![0x11u8; 4096];
+    data[0x800] = 0x58;
+    data[0x801] = 0x01; // physical 0x765800, 0x765801
+    let e = cps::preflight(&[(0x65000, &data)]).unwrap_err();
+    assert!(e.to_string().contains("0x65801"), "{e}");
+}
+
+/// The codeplug guard is unchanged: the database pages are not editor regions, so `new` still refuses them.
+#[test]
+fn the_codeplug_guard_still_refuses_database_pages() {
+    for (addr, len) in [(0x50000u32, 16u32), (0xD8000, 16), (0x7FF000, 16)] {
+        let t = Shared::new();
+        let r = WriteGuard::new_for_test(ReadOnlyGuard::new(t), TestGates, &[(addr, len)]);
+        assert!(
+            matches!(r, Err(GuardError::OutsideEditorRegions { .. })),
+            "0x{addr:X}"
+        );
+    }
+}

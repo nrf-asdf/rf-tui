@@ -3,6 +3,11 @@ mod common;
 use common::reply;
 use dm32_proto::chip::{ChipFamily, parse_info_chip};
 use dm32_proto::debuglink::{Status, encode};
+use dm32_proto::guard::{ReadOnlyGuard, allowed, stream_hazard};
+use dm32_proto::iddb::{
+    CMD_CODEPLUG, CMD_IDDB, InfoError, Lookup, LookupError, codeplug_info, iddb_lookup, parse_info,
+    parse_lookup,
+};
 use dm32_proto::memory::ReadError;
 use dm32_proto::session::{DebugLink, LinkError};
 use dm32_proto::storage::Region;
@@ -293,4 +298,230 @@ fn storage_read_echo_mismatch() {
             got: 0x0071_1004
         }
     ));
+}
+
+// --- IDDB (debuglink.md 3.23): format u8, records u32, found u8, text up to 48 characters ---
+
+fn iddb_body(format: u8, records: u32, found: bool, text: &str) -> Vec<u8> {
+    let mut b = vec![0, format];
+    b.extend_from_slice(&records.to_le_bytes());
+    b.push(u8::from(found));
+    b.extend_from_slice(text.as_bytes());
+    b
+}
+
+#[test]
+fn iddb_lookup_frame_and_parse() {
+    assert_eq!(CMD_IDDB, 0x1F);
+    let id = 3_106_041u32; // synthetic
+    let req = encode(0x1F, 0x41, &id.to_le_bytes()).unwrap();
+    assert_eq!(&req[..6], &[0xA5, 0x5A, 0x1F, 0x41, 0x04, 0x00]);
+    assert_eq!(&req[6..10], &id.to_le_bytes());
+    assert!(allowed(&req), "IDDB is on the read-only allowlist");
+
+    let mut t = ScriptedTransport::new();
+    t.realtime();
+    t.on(
+        &req,
+        &reply(
+            0x9F,
+            0x41,
+            &iddb_body(b'C', 318_916, true, "N0CALL Test Town"),
+        ),
+    );
+    // through the read-only guard, as every port is opened
+    let mut ro = ReadOnlyGuard::new(t);
+    let l = iddb_lookup(&mut DebugLink::new(&mut ro, T), id).unwrap();
+    assert_eq!(
+        l,
+        Lookup {
+            format: b'C',
+            records: 318_916,
+            found: true,
+            text: "N0CALL Test Town".into()
+        }
+    );
+}
+
+#[test]
+fn iddb_parse_not_found_and_no_database() {
+    let l = parse_lookup(&iddb_body(b'C', 12, false, "")[1..]).unwrap();
+    assert_eq!(
+        (l.format, l.records, l.found, l.text.as_str()),
+        (b'C', 12, false, "")
+    );
+    let none = parse_lookup(&iddb_body(0, 0, false, "")[1..]).unwrap();
+    assert_eq!((none.format, none.records, none.found), (0, 0, false));
+    // 48 characters is the most the radio sends
+    let max = "A".repeat(48);
+    assert_eq!(
+        parse_lookup(&iddb_body(b'N', 1, true, &max)[1..])
+            .unwrap()
+            .text,
+        max
+    );
+}
+
+#[test]
+fn iddb_parse_refuses_malformed_replies() {
+    let ok = iddb_body(b'C', 1, true, "AB");
+    assert_eq!(parse_lookup(&ok[1..6]), Err(ParseError::Short));
+    assert_eq!(
+        parse_lookup(&iddb_body(b'C', 1, true, &"A".repeat(49))[1..]),
+        Err(ParseError::Long)
+    );
+    let mut bad = ok[1..].to_vec();
+    bad[6] = 0xC3;
+    assert_eq!(parse_lookup(&bad), Err(ParseError::NotAscii));
+    // found is 0 or 1; not found carries no text
+    let mut two = ok[1..].to_vec();
+    two[5] = 2;
+    assert_eq!(parse_lookup(&two), Err(ParseError::Short));
+    assert_eq!(
+        parse_lookup(&iddb_body(b'C', 1, false, "AB")[1..]),
+        Err(ParseError::Long)
+    );
+}
+
+#[test]
+fn iddb_allowlist_takes_exactly_a_u32_id() {
+    for p in [&[][..], &[1, 2, 3], &[1, 2, 3, 4, 5]] {
+        assert!(!allowed(&encode(0x1F, 0x41, p).unwrap()), "{p:02X?}");
+    }
+    assert!(allowed(&encode(0x1F, 0x41, &[1, 2, 3, 4]).unwrap()));
+}
+
+/// An ID whose own bytes hold a hazard pair (low 16 bits 0x0158: `58 01`) cannot be asked safely with any seq: the
+/// allowlist refuses its frame and the lookup fails before anything is written.
+#[test]
+fn iddb_lookup_of_a_hazard_id_sends_nothing() {
+    let id = 0x0031_0158u32;
+    for seq in 0..=255u8 {
+        assert!(!allowed(&encode(0x1F, seq, &id.to_le_bytes()).unwrap()));
+    }
+    let mut t = ScriptedTransport::new();
+    let e = iddb_lookup(&mut DebugLink::new(&mut t, T), id).unwrap_err();
+    assert!(
+        matches!(e, LookupError::StreamHazard { id: i, .. } if i == id),
+        "{e}"
+    );
+    assert!(t.written().is_empty());
+}
+
+/// When only the CRC of the next seq makes a hazard, the lookup moves on to a seq whose frame is clean.
+#[test]
+fn iddb_lookup_skips_a_seq_whose_crc_is_a_hazard() {
+    let id = (1_000_000u32..)
+        .find(|id| {
+            let f = encode(0x1F, 0x41, &id.to_le_bytes()).unwrap();
+            stream_hazard(&f[..10]).is_none() && stream_hazard(&f).is_some()
+        })
+        .unwrap();
+    let mut t = ScriptedTransport::new();
+    t.realtime();
+    let mut seq = 0x42u8;
+    let req = loop {
+        let f = encode(0x1F, seq, &id.to_le_bytes()).unwrap();
+        if stream_hazard(&f).is_none() {
+            break f;
+        }
+        seq += 1;
+    };
+    t.on(&req, &reply(0x9F, seq, &iddb_body(b'C', 1, false, "")));
+    let mut ro = ReadOnlyGuard::new(t);
+    let l = iddb_lookup(&mut DebugLink::new(&mut ro, T), id).unwrap();
+    assert!(!l.found);
+}
+
+// --- CODEPLUG op 0 INFO (debuglink.md 3.20, cps-fast.md 3.1): the radio's openfw_end ---
+
+/// The reply after the status byte, as cps_fast.c `op_info` builds it for a DM-32 (no staging area).
+fn info_body(end_off: u32, eeprom: u32) -> Vec<u8> {
+    let mut b = vec![1, 2];
+    b.extend_from_slice(&4096u16.to_le_bytes());
+    b.extend_from_slice(&[16, 61]);
+    b.extend_from_slice(&1000u16.to_le_bytes());
+    for v in [0x1_0000u32, 0x2_0000, end_off, eeprom] {
+        b.extend_from_slice(&v.to_le_bytes());
+    }
+    b.extend_from_slice(&0u16.to_le_bytes());
+    b
+}
+
+#[test]
+fn codeplug_info_frame_parse_and_openfw_end() {
+    assert_eq!(CMD_CODEPLUG, 0x1C);
+    let req = encode(0x1C, 0x41, &[0]).unwrap();
+    assert!(stream_hazard(&req).is_none());
+    assert!(allowed(&req), "CODEPLUG INFO is on the read-only allowlist");
+    let mut t = ScriptedTransport::new();
+    t.realtime();
+    let mut body = vec![0];
+    body.extend(info_body(0x80_0000, 0x70_0000));
+    t.on(&req, &reply(0x9C, 0x41, &body));
+    let mut ro = ReadOnlyGuard::new(t);
+    let i = codeplug_info(&mut DebugLink::new(&mut ro, T)).unwrap();
+    assert_eq!(i.openfw_eeprom, 0x70_0000);
+    assert_eq!(i.openfw_end_phys(), 0xF0_0000);
+    assert_eq!(
+        i.flash_offset, 0x2_0000,
+        "openfw_flash - openfw_eeprom, bytes 12..16"
+    );
+    assert!(i.flash_writable);
+}
+
+#[test]
+fn codeplug_info_allowlist_takes_only_op_0() {
+    for p in [&[][..], &[1], &[3, 0], &[0, 0], &[6], &[9], &[7]] {
+        assert!(!allowed(&encode(0x1C, 0x41, p).unwrap()), "{p:02X?}");
+    }
+    // seq 0x58 then the length's `01`: X 1 past the first byte. Never on the allowlist, whatever the command
+    assert!(!allowed(&encode(0x1C, 0x58, &[0]).unwrap()));
+}
+
+#[test]
+fn codeplug_info_parse_refuses_what_it_does_not_know() {
+    assert!(matches!(
+        parse_info(&info_body(0x80_0000, 0x70_0000)[..25]),
+        Err(InfoError::Malformed(_))
+    ));
+    let mut v2 = info_body(0x80_0000, 0x70_0000);
+    v2[0] = 2;
+    assert!(matches!(parse_info(&v2), Err(InfoError::Malformed(_))));
+    let mut block = info_body(0x80_0000, 0x70_0000);
+    block[3] = 0x20; // 8192
+    assert!(matches!(parse_info(&block), Err(InfoError::Malformed(_))));
+    // an end that overflows the address space
+    assert!(matches!(
+        parse_info(&info_body(0xFFFF_0000, 0x70_0000)),
+        Err(InfoError::Malformed(_))
+    ));
+}
+
+/// A radio built without the fast protocol answers status 4: INFO unavailable, said as such.
+#[test]
+fn codeplug_info_unavailable() {
+    let req = encode(0x1C, 0x41, &[0]).unwrap();
+    let mut t = ScriptedTransport::new();
+    t.realtime();
+    t.on(&req, &reply(0x9C, 0x41, &[4]));
+    let mut ro = ReadOnlyGuard::new(t);
+    let e = codeplug_info(&mut DebugLink::new(&mut ro, T)).unwrap_err();
+    assert!(matches!(e, InfoError::Read(_)), "{e}");
+}
+
+/// The seq is chosen as for IDDB: the next one whose frame holds no hazard.
+#[test]
+fn codeplug_info_skips_a_hazard_seq() {
+    // seq 0x58 is followed by the length's low byte 01: `58 01`
+    let mut t = ScriptedTransport::new();
+    t.realtime();
+    let req = encode(0x1C, 0x59, &[0]).unwrap();
+    assert!(stream_hazard(&req).is_none());
+    let mut body = vec![0];
+    body.extend(info_body(0x80_0000, 0x70_0000));
+    t.on(&req, &reply(0x9C, 0x59, &body));
+    let mut ro = ReadOnlyGuard::new(t);
+    let i = codeplug_info(&mut DebugLink::new(&mut ro, T).with_seq(0x58)).unwrap();
+    assert_eq!(i.openfw_end_phys(), 0xF0_0000);
 }

@@ -80,3 +80,34 @@ values.
 checkout and `?v=` stripping as `regen.sh`, shared in `lib.sh`) and writes `decoded.json` and the six CSVs to an
 empty `OUTDIR` outside the repo. `crates/dm32-codeplug/tests/real_codeplug.rs` then holds the Rust crate to them
 when `DM32_CODEPLUG_FILE` and `DM32_CODEPLUG_JS_DIR` are set. Failures name paths and offsets, never values.
+
+## DMR ID database (format C)
+
+The oracle is the RadioFoundry firmware tree at UPSTREAM.lock's `[radiofoundry]` commit (`DM32_FIRMWARE_DIR`,
+default `~/Projects/github.com/donttellmeimcute/DM32-nxdn-p25/build/current`; `require_pinned_firmware` in
+`lib.sh` checks the commit and that the two Python tools are unmodified):
+
+- `iddb-js.sh --clean|--digest` stages the tree's `site/static/js` **from the pinned commit** (`git archive`, never
+  the working tree; `stage_firmware_js`) and runs `iddb-js.mjs` on it: the web editor's `iddb.js` `clean` of each
+  text, or the digest of its own encoder's pages (`write(..., { format: "C", fresh: true })`).
+- `iddb-oracle.py TREE [--digest]` (`python3 -I`, the tools imported by path) runs `tools/iddb_write.py`
+  (`encode_c`) and `tools/iddb_read.py` on a JSON record list: the blocks (hex, by image address), `clean` of each
+  text and the records read back; `--digest` gives sha256s for sets too large to commit.
+- `iddb-synthetic.py SET` makes the record sets: `synthetic` (5,000 records, skewed names and towns for one- and
+  two-byte dictionary codes, unicode, duplicate and out-of-range IDs, gaps of one to four LEB128 bytes), `unicode`,
+  `edges`, `dictmax` (a dictionary that stops at 16,512 entries) and `crossing` (dictionary strings past database
+  offset 0x40000). The last two are mirrored by rule in the test; only digests are committed. SYNTHETIC ONLY: never
+  RadioID data, which names real people.
+
+Texts are cleaned as `iddb.js` does (the controller's ruling: ø → o, ß → ss, ł → l); `encode_c` is then given those
+cleaned texts (its own `clean` leaves them unchanged), so its bytes are the reference. For `crossing` the reference
+is `iddb.js`'s encoder, because `encode_c` writes a section that runs past offset 0x40000 linearly into image
+0x90000.. instead of area 2.
+
+    conformance/iddb-regen.sh           # rewrite crates/dm32-codeplug/tests/fixtures/iddb/
+    conformance/iddb-regen.sh --check   # fail if the committed vectors differ (exit 3: no pinned tree/python3/node)
+
+`crates/dm32-codeplug/tests/iddb.rs` holds `dm32_codeplug::iddb` to the vectors; `oracle_live_matches_vectors` runs
+`iddb-regen.sh --check` and skips with a message on exit 3. `radioid_csv_matches_oracle` runs only with
+`DM32_RADIOID_CSV` set to a RadioID `user.csv` kept outside the repo: it pipes the whole list to both oracles
+(`iddb.js`'s encoder on the raw texts, `encode_c` on the cleaned ones), compares digests and prints counts only.

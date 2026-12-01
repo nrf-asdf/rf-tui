@@ -79,6 +79,9 @@ pub struct Faults {
     /// Every listed nth X is refused (`2D`) and its pending sector dropped (with `refuse_x`: a retry can be refused
     /// too).
     pub refuse_xs: Vec<u32>,
+    /// The next this many `X 1` requests are each refused (`2D`) with any pending sector dropped, as the firmware's
+    /// failure paths do (the storage buffer held by another user, say); the count runs down as they are refused.
+    pub refuse_next_x1: u32,
     /// Bytes queued before the nth X's reply (`2D` noise, say).
     pub noise_before_x: Option<(u32, Vec<u8>)>,
     /// A late byte queued right after the nth X's reply.
@@ -138,6 +141,9 @@ pub struct SimConfig {
     /// The storage's shared sector buffer is held by someone else (an on-radio codeplug edit, the fast CPS):
     /// `storage_buffer_acquire()` gives NULL, so `X 1` is refused (cps_openfw.c :418-423).
     pub buffer_held: bool,
+    /// `CONFIG_CPS_FAST`: the debug link's CODEPLUG command (0x1C) answers; without it, status 4 (debuglink.c:893-898).
+    /// The sim models its INFO operation only (cps_fast.c:303-320).
+    pub cps_fast: bool,
 }
 
 impl SimConfig {
@@ -175,6 +181,8 @@ impl SimConfig {
             codeplug_foreign: false,
             auto_clock: true,
             buffer_held: false,
+            // fakecps.js has no CODEPLUG command: the JS-fake profile answers it status 1 like any unknown command
+            cps_fast: false,
         }
     }
 
@@ -205,6 +213,8 @@ impl SimConfig {
         c.read_mem = true;
         c.firmware_cps = true;
         c.flash_map = Some(FlashMap::dm32());
+        // config/features.mk:157: CPS_OPENFW with DEBUGLINK builds CPS_FAST
+        c.cps_fast = true;
         c
     }
 
@@ -275,6 +285,9 @@ pub(crate) struct Sim {
     /// The last write was a debug frame on the real-time clock: an empty read then brings the clock up to real
     /// time first ([`Sim::catch_up`]), so the host's idle time before a request's drain is not lost.
     debug_clock: bool,
+    /// The DMR ID database reader's RAM cache (dmr_iddb.c:40-59 `db`): the header as read when last checked, and the
+    /// `codeplug_serial()` it was read at (the sim's `reloads`). `None`: not checked since the start.
+    iddb_header: Option<(u32, Vec<u8>)>,
 }
 
 /// The modes a VERSION text's `features=` says the build runs, by `radio_mode_t` (FM, DMR, P25, NXDN, YSF, M17;
@@ -335,6 +348,15 @@ fn parse_request(b: &[u8]) -> Option<(u8, u8, Vec<u8>)> {
     None
 }
 
+/// The DMR ID database reader's `rd` (dmr_iddb.c:61-64) at an image address: `flash_base()` (:35-38) is the map's
+/// `openfw_flash`, else board.mk's `CODEPLUG_OPENFW_FLASH_BASE` (:18-22), 0x720000 on the DM-32 either way, so the
+/// physical address is image + 0x700000. A read the flash refuses gives nothing (it fails whole).
+fn iddb_read(flash: &Flash, img: u32, n: usize) -> Vec<u8> {
+    img.checked_add(CODEPLUG_BASE)
+        .and_then(|a| flash.read(a, n))
+        .map_or(Vec::new(), <[u8]>::to_vec)
+}
+
 fn le32(b: &[u8]) -> u32 {
     u32::from_le_bytes([b[0], b[1], b[2], b[3]])
 }
@@ -390,6 +412,7 @@ impl Sim {
             live: None,
             last_sync: None,
             debug_clock: false,
+            iddb_header: None,
         }
     }
 
@@ -440,6 +463,7 @@ impl Sim {
     pub(crate) fn boot(&mut self) {
         self.powered = true;
         self.eng.init();
+        self.iddb_header = None; // RAM: the reader checks the header again at its first use
         self.storage = StorageStats::default();
         if self.storage_ready() {
             let map = self.cfg.flash_map.clone().expect("ready means a map");
@@ -573,6 +597,8 @@ impl Sim {
                 }
             }
             0x09 if self.cfg.firmware_cps => self.get_view(cmd, seq, &p),
+            0x1C if self.cfg.firmware_cps => frame(cmd | 0x80, seq, &self.codeplug_cmd(&p)),
+            0x1F if self.cfg.firmware_cps => frame(cmd | 0x80, seq, &self.iddb_cmd(&p)),
             // the live commands (build/current debuglink.c:379-414, :464-612; live.rs)
             0x06 if self.cfg.firmware_cps => {
                 let now = self.now_ms();
@@ -609,6 +635,118 @@ impl Sim {
                 None => format!("{l}\n"),
             })
             .collect()
+    }
+
+    /// CODEPLUG (debuglink.c:893-898, cps_fast.c `cps_fast_cmd` :603-659): the reply payload, status first. INFO only;
+    /// the other operations (SUMS .. ABORT) are not modelled and answer status 4, as a build without the protocol does,
+    /// so a host falls back to the CPS.
+    fn codeplug_cmd(&self, p: &[u8]) -> Vec<u8> {
+        const OK: u8 = 0;
+        const BAD_ARG: u8 = 2;
+        const UNAVAILABLE: u8 = 4;
+        const REFUSED: u8 = 7;
+        if !self.cfg.cps_fast {
+            return vec![UNAVAILABLE]; // debuglink.c:896-897
+        }
+        if self.cfg.programming_locked {
+            // cps_fast.c:605-616 CONFIG_STARTUP_PIN: refused unless programming is allowed (a PIN_READ, op 10, needs
+            // the read PIN, which the sim does not model: refused too)
+            return vec![REFUSED];
+        }
+        let Some(op) = p.first() else {
+            return vec![BAD_ARG]; // :618-620
+        };
+        let Some(m) = &self.cfg.flash_map else {
+            return vec![UNAVAILABLE]; // :621-623 `map() == NULL`
+        };
+        match op {
+            0 => {
+                // `op_info` (:303-320); `stage_cap()` (:191-195) is 0: board.c :249-265 gives the DM-32 no staging area
+                let cap: u16 = 0;
+                let flags = u8::from(cap != 0) | if self.storage_ready() { 2 } else { 0 };
+                let mut b = vec![OK, 1, flags]; // CPSF_VERSION (cps_fast.h)
+                b.extend_from_slice(&4096u16.to_le_bytes()); // CPSF_BLOCK
+                b.extend_from_slice(&[16, 61]); // CPSF_SUMS_MAX, CPSF_DATA_MAX
+                b.extend_from_slice(&1000u16.to_le_bytes()); // CPSF_READ_MAX
+                for v in [
+                    0x1_0000, // CPSF_EE_SIZE
+                    m.openfw_flash - m.openfw_eeprom,
+                    m.openfw_end - m.openfw_eeprom,
+                    m.openfw_eeprom,
+                ] {
+                    b.extend_from_slice(&u32::to_le_bytes(v));
+                }
+                b.extend_from_slice(&cap.to_le_bytes());
+                b
+            }
+            1..=9 => vec![UNAVAILABLE], // not modelled (see above)
+            _ => vec![BAD_ARG], // :656-657 (op 10 without CONFIG_STARTUP_PIN's lock is not modelled either)
+        }
+    }
+
+    /// IDDB (debuglink.c:819-821, :877-878; debuglink_iddb.c `debuglink_cmd_iddb` :14-35): the reply payload, status
+    /// first. The reader is dmr_iddb.c, through `dm32_codeplug::iddb` (`decode_in`, `lookup`), which mirrors it.
+    ///
+    /// Its cache, as the firmware keeps it: `dmr_iddb_count()` (:398-404) reads the header again only when it has not
+    /// been checked since the start or `codeplug_serial()` has moved (a CPS session that committed a sector, at its
+    /// end: cps_openfw.c:98-106 `codeplug_written`, codeplug.c:576-583). Until then the header's fields are the ones
+    /// read then, while the records, index and dictionary are read from the flash at each lookup (:294-352,
+    /// :462-493).
+    fn iddb_cmd(&mut self, p: &[u8]) -> Vec<u8> {
+        const OK: u8 = 0;
+        const BAD_ARG: u8 = 2;
+        const REFUSED: u8 = 7;
+        if self.cfg.programming_locked {
+            return vec![REFUSED]; // debuglink.c:818-821 CONFIG_STARTUP_PIN, the lock closed
+        }
+        if p.len() != 4 {
+            return vec![BAD_ARG]; // debuglink_iddb.c:17-20
+        }
+        let (format, count, text) = self.iddb_reader(le32(p));
+        let mut b = vec![OK, format];
+        b.extend_from_slice(&count.to_le_bytes());
+        b.push(u8::from(text.is_some()));
+        b.extend_from_slice(text.unwrap_or_default().as_bytes());
+        b
+    }
+
+    /// The firmware's reader (`dmr_iddb_format`, `dmr_iddb_count`, `dmr_iddb_lookup`) for `id`, through its header
+    /// cache: what the IDDB command answers, and what a received DMR call shows (radio_sm.c `find_name_text`
+    /// :1950-1966, which asks `dmr_iddb_lookup` for an ID no contact names). Format 0 and count 0: no database.
+    fn iddb_reader(&mut self, id: u32) -> (u8, u32, Option<String>) {
+        use dm32_codeplug::iddb::{AREA1, decode_in};
+        /// format C's header (dmr_iddb.c:111 `C_HEADER`), which covers format N's 12 (:27).
+        const HEADER: usize = 32;
+        let serial = self.reloads;
+        if self.iddb_header.as_ref().is_none_or(|(s, _)| *s != serial) {
+            let h = iddb_read(&self.flash, AREA1, HEADER);
+            self.iddb_header = Some((serial, h));
+        }
+        let header = &self.iddb_header.as_ref().expect("set above").1;
+        // `room_end()` (:68-75): the map's openfw_end, cut to the chip
+        let end = self
+            .cfg
+            .flash_map
+            .as_ref()
+            .map_or(self.flash.size(), |m| m.openfw_end.min(self.flash.size()));
+        let flash = &self.flash;
+        let read = |img: u32, n: usize| -> Vec<u8> {
+            if img == AREA1 && n == HEADER {
+                header.clone() // the header as cached; no lookup reads these 32 bytes as one read
+            } else {
+                iddb_read(flash, img, n)
+            }
+        };
+        let (format, count, text) = match decode_in(read, end) {
+            // a header read that failed: no database (:363-366)
+            Err(_) => (0, 0, None),
+            Ok(d) => (
+                d.format().map_or(0, |c| c as u8), // `dmr_iddb_format` (:406-409)
+                d.count(),
+                d.lookup(id),
+            ),
+        };
+        (format, count, text)
     }
 
     fn progmem_slice(&self, addr: u32, len: usize) -> Option<&[u8]> {
@@ -980,6 +1118,13 @@ impl SimHandle {
     /// Every reboot `C 6` asked for after a `C 0` (`true`: save first), over the sim's life.
     pub fn reboots(&self) -> Vec<bool> {
         self.sim().reboots.clone()
+    }
+
+    /// A DMR call from `id` heard now: the database's format letter (0: no database), its record count and the text
+    /// the radio shows for `id`, read through the reader's header cache exactly as the IDDB command's answer is
+    /// (radio_sm.c :1966 `dmr_iddb_lookup`). Sends nothing and changes nothing but that cache, as on the radio.
+    pub fn heard(&self, id: u32) -> (u8, u32, Option<String>) {
+        self.sim().iddb_reader(id)
     }
 
     /// Codeplug reloads: a session end (`C 5` or the timeout) after a commit, over the sim's life.

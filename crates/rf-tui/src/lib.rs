@@ -5,6 +5,7 @@
 #![deny(unsafe_code)]
 
 pub mod app;
+pub mod awake;
 pub mod cli;
 pub mod codeplug_cmd;
 pub mod compat;
@@ -12,6 +13,7 @@ pub mod confirm;
 pub mod control;
 pub mod dump;
 pub mod gates;
+pub mod iddb_cmd;
 pub mod live_cmd;
 pub mod onair;
 pub mod parrot;

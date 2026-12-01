@@ -68,6 +68,7 @@ use crate::cps::X_MERGE_MAX;
 use crate::cps::{self, MERGE_FRAME_MAX, NAK, ProtoError};
 use crate::crc::crc16_ccitt_false;
 use crate::transport::{Transport, drain_bounded};
+use dm32_codeplug::iddb::{AREA1, AREA1_SIZE, AREA2, DM32_OPENFW_END};
 use dm32_codeplug::image::{DM32_PHYS_BASE, EDITOR_REGIONS, KEEP_OUT};
 use std::fmt;
 use std::io;
@@ -81,6 +82,11 @@ const CMD_GET_VIEW: u8 = 0x09;
 const CMD_INFO_CHIP: u8 = 0x0B;
 const CMD_READ_MEM: u8 = 0x0C;
 const CMD_STORAGE: u8 = 0x0F;
+/// IDDB (debuglink_proto.h `DL_CMD_IDDB`; debuglink_iddb.c): looks one DMR ID up in the database, a pure read.
+const CMD_IDDB: u8 = crate::iddb::CMD_IDDB;
+/// CODEPLUG (debuglink_proto.h `DL_CMD_CODEPLUG`; cps_fast.c): the fast protocol. Op 0 (INFO, no arguments) only, a
+/// pure read (`op_info`); every other operation (BEGIN, BLOCK, DATA, COMMIT, ...) can write and is refused.
+const CMD_CODEPLUG: u8 = crate::iddb::CMD_CODEPLUG;
 const READ_MAX: u16 = 1000;
 const CPS_LEN_MAX: u16 = 32768;
 
@@ -97,6 +103,10 @@ fn debug_frame_allowed(b: &[u8]) -> bool {
         // could re-read as a write or reboot past its first byte (seq 0x58 then `01`, section 0x43 then CRC `06`, ...)
         CMD_GET_VIEW => p.len() == 1 && cps::stream_hazard(b).is_none(),
         CMD_READ_MEM => p.len() == 6 && len_ok(&p[4..6]),
+        // a u32 DMR ID; the ID is the caller's, so as for GET_VIEW never a frame with a hazard past its first byte
+        CMD_IDDB => p.len() == 4 && cps::stream_hazard(b).is_none(),
+        // INFO and nothing else; the seq is the caller's, so never a frame with a hazard past its first byte
+        CMD_CODEPLUG => p == [0] && cps::stream_hazard(b).is_none(),
         CMD_STORAGE => match p.first() {
             Some(0) => p.len() == 1,
             Some(1) => p.len() == 7 && len_ok(&p[5..7]),
@@ -354,6 +364,11 @@ pub enum GuardError {
         offset: usize,
         pattern: &'static str,
     },
+    #[error(
+        "openfw_end 0x{openfw_end_phys:06X} is not a page boundary above the database's area 2 (0x{IDDB_AREA2_PHYS_START:06X}) \
+         and at most 0x{IDDB_OPENFW_END_MAX:06X}"
+    )]
+    BadOpenfwEnd { openfw_end_phys: u32 },
     #[error("not one well-formed X 2 frame")]
     NotAMergeFrame,
     #[error(
@@ -396,6 +411,77 @@ fn check_range(addr: u32, len: u32) -> Result<(), GuardError> {
     Ok(())
 }
 
+// --- The DMR ID database session ---
+
+/// Area 1 of the DMR ID database, physical: the radio reader's `flash_base() + 0x30000`, 256 KB (dmr_iddb.c:23-26,
+/// with board.c's `openfw_flash` 0x720000).
+pub const IDDB_AREA1_PHYS: std::ops::Range<u32> =
+    (AREA1 + DM32_PHYS_BASE)..(AREA1 + AREA1_SIZE + DM32_PHYS_BASE);
+/// Where area 2 starts, physical (`flash_base() + 0xB8000`); it runs up to the radio's `openfw_end`.
+pub const IDDB_AREA2_PHYS_START: u32 = AREA2 + DM32_PHYS_BASE;
+/// The highest `openfw_end` a database session takes: the DM-32UV's (board.c), where its native codeplug starts.
+pub const IDDB_OPENFW_END_MAX: u32 = DM32_OPENFW_END;
+
+/// Whether `[a, b)` (image addresses) overlaps a half-open span of `spans`.
+const fn overlaps_any(a: usize, b: usize, spans: &[(usize, usize)]) -> bool {
+    let mut i = 0;
+    while i < spans.len() {
+        if a < spans[i].1 && spans[i].0 < b {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+// The database areas, checked when this crate compiles rather than trusted: whole pages, area 1 below area 2, clear
+// of every codeplug region the editor writes, and above the radio's own areas (the EEPROM image 0x700000, the
+// calibration copy, settings ring, journal, satellite and stub sectors up to 0x720000), and below the native codeplug.
+const _: () = {
+    let a1 = (IDDB_AREA1_PHYS.start - DM32_PHYS_BASE) as usize;
+    let a1_end = (IDDB_AREA1_PHYS.end - DM32_PHYS_BASE) as usize;
+    let a2 = (IDDB_AREA2_PHYS_START - DM32_PHYS_BASE) as usize;
+    let top = (IDDB_OPENFW_END_MAX - DM32_PHYS_BASE) as usize;
+    assert!(
+        a1.is_multiple_of(SECTOR as usize)
+            && a1_end.is_multiple_of(SECTOR as usize)
+            && a2.is_multiple_of(SECTOR as usize)
+    );
+    assert!(IDDB_AREA1_PHYS.start >= 0x720000);
+    assert!(a1 < a1_end && a1_end <= a2 && a2 < top);
+    assert!(IDDB_OPENFW_END_MAX <= 0xF00000);
+    assert!(!overlaps_any(a1, a1_end, &EDITOR_REGIONS) && !overlaps_any(a2, top, &EDITOR_REGIONS));
+    assert!(!overlaps_any(a1, a1_end, &KEEP_OUT) && !overlaps_any(a2, top, &KEEP_OUT));
+};
+
+/// The database space of one radio: its `openfw_end` (physical), from the radio at run time. A
+/// [`WriteGuard::new_iddb`] session writes whole 4 KB pages of area 1 ([`IDDB_AREA1_PHYS`]) and of area 2
+/// ([`IDDB_AREA2_PHYS_START`] up to `openfw_end_phys`), and nothing else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IddbArea {
+    pub openfw_end_phys: u32,
+}
+
+impl IddbArea {
+    /// The page-aligned image addresses of every database page, area 1 then area 2. `openfw_end_phys` must be a page
+    /// boundary above area 2's start and at most [`IDDB_OPENFW_END_MAX`]: anything else is refused rather than
+    /// rounded, since a radio reporting it is not one whose map we know.
+    fn pages(self) -> Result<Vec<u32>, GuardError> {
+        let end = self.openfw_end_phys;
+        if !end.is_multiple_of(SECTOR) || end <= IDDB_AREA2_PHYS_START || end > IDDB_OPENFW_END_MAX
+        {
+            return Err(GuardError::BadOpenfwEnd {
+                openfw_end_phys: end,
+            });
+        }
+        Ok(IDDB_AREA1_PHYS
+            .step_by(SECTOR as usize)
+            .chain((IDDB_AREA2_PHYS_START..end).step_by(SECTOR as usize))
+            .map(|p| p - DM32_PHYS_BASE)
+            .collect())
+    }
+}
+
 /// A [`ReadOnlyGuard`] that may also write, inside one approved plan.
 ///
 /// Built from the read-only guard of an already open port (so [`crate::serial::open_readonly`] stays the only way to
@@ -422,6 +508,18 @@ fn check_range(addr: u32, len: u32) -> Result<(), GuardError> {
 /// dropped by every `X 3` (answered or not), by `C 5`, by an `X 1` (the firmware refuses one while a sector is
 /// pending, and drops it), by any failed step, and after [`CPS_SESSION`] without a frame. Where the guard cannot know
 /// the radio's state (no answer), it assumes no sector is pending, which can only make it refuse more.
+///
+/// # The DMR ID database session
+///
+/// [`new_iddb`](Self::new_iddb) builds the same guard for the database instead of the codeplug: its approved ranges
+/// are every whole 4 KB page of the two database areas ([`IddbArea`]), and only those. No codeplug region, no
+/// `KEEP_OUT`, nothing of the radio's own areas, nothing at or past `openfw_end`: a page outside the areas is
+/// [`GuardError::SectorNotApproved`] at `X 1`, a merge running past a page's end [`GuardError::MergeOutsideRanges`].
+/// Every other check (typed steps, exact echoes, the pending sector, stream hazards, [`MIN_WRITE_GAP`], the raw path's
+/// reads-only) is the codeplug session's, unchanged. The firmware does not narrow this for us: its `writable()`
+/// (cps_openfw.c:359-377) takes any sector of the EEPROM image (0x700000..0x710000) or of 0x720000..`openfw_end`
+/// clear of the settings ring, journal and native codeplug, the 1 MB flash codeplug image included. Within the areas
+/// the guard admits any page: which pages change is the planner's, as the codeplug plan's ranges are.
 pub struct WriteGuard<T: Transport> {
     inner: T,
     last_write_end: Option<Instant>,
@@ -453,6 +551,44 @@ impl<T: Transport> WriteGuard<T> {
         T: TestTransport,
     {
         Self::build(port, ranges)
+    }
+
+    /// A database session (see the type's docs): every whole page of the two database areas below
+    /// `area.openfw_end_phys`, nothing else. The same permit as [`new`](Self::new); one pass through the gates buys
+    /// one session of either kind.
+    pub fn new_iddb(
+        port: ReadOnlyGuard<T>,
+        permit: WritePermit,
+        area: IddbArea,
+    ) -> Result<Self, GuardError> {
+        drop(permit);
+        Self::build_iddb(port, area)
+    }
+
+    /// [`new_iddb`](Self::new_iddb) for tests, as [`new_for_test`](Self::new_for_test) is for [`new`](Self::new):
+    /// the test token, a [`TestTransport`] only. Feature `test-util` only.
+    #[cfg(feature = "test-util")]
+    pub fn new_iddb_for_test(
+        port: ReadOnlyGuard<T>,
+        _token: crate::testutil::TestGates,
+        area: IddbArea,
+    ) -> Result<Self, GuardError>
+    where
+        T: TestTransport,
+    {
+        Self::build_iddb(port, area)
+    }
+
+    fn build_iddb(port: ReadOnlyGuard<T>, area: IddbArea) -> Result<Self, GuardError> {
+        let ranges: Vec<(u32, u32)> = area.pages()?.into_iter().map(|p| (p, SECTOR)).collect();
+        Ok(Self {
+            inner: port.inner,
+            last_write_end: port.last_write_end,
+            ranges,
+            pending: None,
+            reply_timeout: REPLY_TIMEOUT,
+            session: CPS_SESSION,
+        })
     }
 
     fn build(port: ReadOnlyGuard<T>, ranges: &[(u32, u32)]) -> Result<Self, GuardError> {
