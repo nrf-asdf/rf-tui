@@ -1161,3 +1161,55 @@ fn a_failed_commit_keeps_the_session_and_refuses_the_x_guard() {
     assert_eq!(h.fast_stats().state, 1, "the radio's session is still open");
     assert!(g.into_x_guard().is_err(), "no X guard over an open session");
 }
+
+// --- time on the radio (stage 5d), from the stage5c real-radio run ---
+
+/// F2: SUMS over the 1,153 pages of a worldwide ID database took 12.7 s on the radio (about 11 ms a 4 KB page, blank
+/// pages included). The sim counts that time on its virtual clock, not in real time.
+#[test]
+fn sim_sums_time_matches_radio() {
+    let (mut r, h) = fw();
+    // a mix: some pages of records, the rest erased
+    for k in 0..40u32 {
+        h.poke(BASE + 0x2_0000 + k * 0x7000, &records(k as u8));
+    }
+    let (t0, c0) = (h.radio_ms(), h.now_ms());
+    let wall = std::time::Instant::now();
+    let n = 1_153u32;
+    let mut link = dm32_proto::fast::FastLink::new(&mut r, Duration::from_secs(1));
+    let mut i = 0;
+    while i < n {
+        let k = (n - i).min(16);
+        fast_sums(&mut link, 0x2_0000 + i * BLOCK as u32, k as u8).unwrap();
+        i += k;
+    }
+    let radio = f64::from(h.radio_ms() - t0) / 1000.0;
+    assert!(
+        (12.7 * 0.85..=12.7 * 1.15).contains(&radio),
+        "{radio:.2} s of radio time for SUMS of {n} pages (the radio: 12.7 s)"
+    );
+    assert!(
+        f64::from(h.now_ms() - c0) / 1000.0 >= radio,
+        "the radio's own clock ran through the SUMS"
+    );
+    assert!(wall.elapsed().as_secs_f64() < radio, "modelled, not slept");
+}
+
+/// F3: one 4 KB block written (440 stream bytes: BEGIN, BLOCK, 8 DATA, END, a one-block SUMS, COMMIT) took 0.4 s.
+/// The sim's share of that is the radio's: the flash write at END and the SUMS (the wire and the USB round trips are
+/// the rest, and the sim has neither).
+#[test]
+fn sim_one_block_write_time_matches_radio() {
+    let (mut r, h) = fw();
+    let b = records(7);
+    let t0 = h.radio_ms();
+    assert_eq!(cp(&mut r, &[BEGIN, 0]), [OK, 0, 0]);
+    assert_eq!(send_block(&mut r, 0x3000, &b), [OK]);
+    assert_eq!(cp(&mut r, &sums_req(0x3000, 1))[0], OK);
+    assert_eq!(cp(&mut r, &[COMMIT]), [OK]);
+    let radio = f64::from(h.radio_ms() - t0) / 1000.0;
+    assert!(
+        (0.2..=0.4).contains(&radio),
+        "{radio:.3} s of radio time for one block (the radio: 0.4 s with the wire)"
+    );
+}

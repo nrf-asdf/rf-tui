@@ -68,14 +68,16 @@ use dm32_proto::transport::Transport;
 
 use super::{
     BackedUp, CHANGED_AT_PROMPT, Confirmed, EXIT_CLOSE_FAILED, EXIT_NOT_CONFIRMED, EXIT_REFUSED,
-    EXIT_WRITE_FAILED, Simulated, WriteEnv, backup_target, check_scripted, estimate_secs,
-    gate_identify, gate_storage, hash_runs, plural, refuse, save_backup, uid_of,
+    EXIT_WRITE_FAILED, Simulated, WriteEnv, backup_target, check_scripted, gate_identify,
+    gate_storage, hash_runs, plural, refuse, save_backup, uid_of,
 };
 mod fast;
 
+use crate::fast_path::{read_secs, stream_len, write_secs};
 use crate::iddb_cmd::{check_openfw_end, describe, describe_file, file_reader, fit_of, page_addr};
 use crate::write::{
-    Pacing, VerifyError, VerifyFailure, WriteError, close, verify_pages_until, write_runs_noted,
+    Pacing, VerifyError, VerifyFailure, WriteError, X_READ_PAGE_SECS, close, verify_pages_until,
+    write_runs_noted, x_iddb_secs, x_write_secs,
 };
 
 /// Written, verified and closed, but the radio's own lookup does not show the database as written.
@@ -436,7 +438,7 @@ fn recheck(
     let _ = writeln!(
         err,
         "reading the {n} planned pages again before writing (about {} on the radio's link)",
-        mmss((n as f64 * READ_PAGE_SECS) as u64)
+        mmss((n as f64 * X_READ_PAGE_SECS) as u64)
     );
     let started = Instant::now();
     let mut reader = CpsReader::new(t, env.write.read);
@@ -578,17 +580,24 @@ pub fn run_iddb_write_with<T: Transport + Simulated>(
     let n_writes = planned.runs.len();
     let hash = hash_runs(HASH_DOMAIN, &fresh.uid, &planned.runs, None);
     let bytes: usize = planned.runs.iter().map(|r| r.bytes.len()).sum();
-    let reads = 2 * (n_writes - 1) * PAGE; // the re-read after the confirmation, and the read-back
     let secs = match &planned.fast {
-        None => estimate_secs(n_writes, bytes) + reads as f64 / 10_000.0,
-        // about 0.35 s a block on the fast protocol, its verify and re-read a few SUMS; the X path's pages as 5b's
+        None => x_iddb_secs(n_writes, bytes),
+        // the re-read: SUMS of the planned pages; three sessions, each block by its compressed size and verified by
+        // SUMS; the X path's pages as 5b's, read back once (their re-read is in the SUMS)
         Some((x, _)) => {
-            0.5 + 0.35 * (n_writes - x.len()) as f64
+            let streams: Vec<usize> = planned
+                .runs
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| !x.contains(i))
+                .map(|(_, r)| stream_len(r.bytes[..].try_into().expect("a page")))
+                .collect();
+            read_secs(n_writes - 1, 0)
+                + write_secs(3, &streams)
                 + if x.is_empty() {
                     0.0
                 } else {
-                    estimate_secs(x.len(), x.len() * PAGE)
-                        + 2.0 * (x.len() * PAGE) as f64 / 10_000.0
+                    x_write_secs(x.len(), x.len() * PAGE) + x.len() as f64 * X_READ_PAGE_SECS
                 }
         }
     };
@@ -760,9 +769,6 @@ struct Check<'a> {
     openfw_end_phys: u32,
 }
 
-/// An estimate of one page's read-back on the real link: 4096 bytes at 115200 baud (about 11.5 KB/s) and the guard's
-/// gap; replaced by the measured rate once the read-back has run a while.
-const READ_PAGE_SECS: f64 = 0.5;
 /// A read-back progress line every this many pages (256 KB).
 const READ_LINE_PAGES: usize = 64;
 
@@ -784,7 +790,7 @@ impl Clock {
         self.done += 1;
         let el = self.started.elapsed().as_secs_f64();
         let writes_left = el * (self.total - self.done) as f64 / self.done as f64;
-        let left = writes_left + self.read_pages as f64 * READ_PAGE_SECS;
+        let left = writes_left + self.read_pages as f64 * X_READ_PAGE_SECS;
         let _ = writeln!(
             err,
             "iddb write: page writes {}/{} (page {}), {} elapsed, about {} left{}",
@@ -838,7 +844,7 @@ fn read_back<T: Transport>(
         let _ = writeln!(
             err,
             "iddb write: reading back {what} ({n} pages, about {} on the radio's link)",
-            mmss((n as f64 * READ_PAGE_SECS) as u64)
+            mmss((n as f64 * X_READ_PAGE_SECS) as u64)
         );
     }
     let started = Instant::now();

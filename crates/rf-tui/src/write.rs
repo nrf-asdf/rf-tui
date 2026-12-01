@@ -105,8 +105,10 @@
 //!
 //! The guard waits [`dm32_proto::guard::MIN_WRITE_GAP`] (120 ms) before every frame and drains before every step,
 //! so the time goes on frames, not bytes: the hotspot edit (`X 1`, one `X 2`, `X 3`, one read, `C 5`) takes about
-//! 0.85 s, and a large write runs at about 1.8 KB/s (255 data bytes an `X 2` frame). The reviewer's estimate;
-//! `gates` shows it before the confirmation.
+//! 0.85 s, and a large write runs at about 1.8 KB/s (255 data bytes an `X 2` frame). The reviewer's estimate
+//! ([`x_write_secs`]); `gates` shows it before the confirmation. A read runs at about 0.4 s a 4 KB page
+//! ([`X_READ_PAGE_SECS`], measured), and an `iddb write` at about 3.5 s a page with its reads ([`x_iddb_secs`]; stage
+//! 5b measured 433 pages in 1,611 s).
 
 use dm32_codeplug::image::Image;
 use dm32_codeplug::plan::{Run, SECTOR, sectors, write_ranges};
@@ -117,6 +119,24 @@ use dm32_proto::lz4::{BLOCK, crc32};
 use dm32_proto::transport::{Transport, drain_bounded};
 use std::fmt;
 use std::time::Duration;
+
+/// The time an X path write takes: about 0.85 s for a one-sector edit (`X 1`, one `X 2`, `X 3`, a read-back, `C 5`),
+/// about 1.8 KB/s for a large write (see "How long it takes").
+pub fn x_write_secs(sectors: usize, bytes: usize) -> f64 {
+    0.4 + 0.45 * sectors as f64 + bytes as f64 / 1800.0
+}
+
+/// An X path read (`R 1`) of a 4 KB page. Stage 5c F1 (the stage5c real-radio run): the editor regions (129,760
+/// bytes, 31.7 pages) in 12.9 s wall, about 0.4 s a page once the half second of identify the fast read's wall shows
+/// is taken off.
+pub const X_READ_PAGE_SECS: f64 = 0.4;
+
+/// The time an `iddb write` of `n_writes` pages (`bytes` in all) takes on the X path: the writes ([`x_write_secs`]),
+/// the re-read of the planned pages after the confirmation and the read-back after the writes (page 0 once each).
+/// Stage 5b R3 (the stage5b real-radio run): 433 page writes in 1,611 s, about 3.5 s a page.
+pub fn x_iddb_secs(n_writes: usize, bytes: usize) -> f64 {
+    x_write_secs(n_writes, bytes) + (2 * n_writes.saturating_sub(1)) as f64 * X_READ_PAGE_SECS
+}
 
 /// The wait before the retry when the radio did not answer (transport.js :335).
 pub const RETRY_WAIT_NO_ANSWER: Duration = Duration::from_millis(1500);

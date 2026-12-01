@@ -265,6 +265,57 @@ pub(crate) fn read_editor(
     Ok((image, blocks))
 }
 
+// --- time estimates (stage 5d), from the real radio: firmware 144fc773, the stage5c real-radio run ---
+
+/// Bytes a second on the radio's link: 115200 baud, 8N1.
+pub const WIRE_BYTES_PER_SEC: f64 = 11_520.0;
+/// SUMS, a 4 KB block, blank or not. F2: 1,153 pages in 12.7 s (the requests' wire time inside the figure).
+pub const SUMS_BLOCK_SECS: f64 = 0.011;
+/// READ of a block not blank, beyond its SUMS. F1: 34 blocks (19 blank, 15 read) in 0.8 s, so the 15 READs took the
+/// 0.43 s the SUMS (34 x 11 ms) left. Codeplug blocks are sparse and compress well; a dense block streams longer.
+pub const READ_BLOCK_SECS: f64 = 0.028;
+/// One short request and its answer (BEGIN, COMMIT, and a DATA window's turnaround): the USB serial adapter's latency
+/// and the frames. Not measured apart: the share F3's 0.4 s leaves after the flash, the wire and the SUMS.
+pub const REQUEST_SECS: f64 = 0.01;
+/// A block's fixed cost: BLOCK and END (two requests) and the radio's write of it through its sector journal (about
+/// 280 ms: three journaled sector writes; the sim models the same, dm32-sim fast.rs `FLASH_BLOCK_US`).
+pub const BLOCK_SECS: f64 = 0.3;
+/// A DATA frame's bytes beside its stream bytes: the frame (8), op and offset (3) out, the 11-byte answer back.
+const DATA_FRAME_BYTES: usize = 22;
+
+/// The time a fast read takes: SUMS of `blocks`, then READ of `read` of them.
+pub fn read_secs(blocks: usize, read: usize) -> f64 {
+    blocks as f64 * SUMS_BLOCK_SECS + read as f64 * READ_BLOCK_SECS
+}
+
+/// The time one block's write takes, from its stream length (0: a blank block, BLOCK and END only): its DATA frames
+/// on the wire, a turnaround a window of them (the guard sends [`dm32_proto::fast::WINDOW`] at once), the block's
+/// fixed cost, and its share of the verify (one SUMS block). The compressed size drives it: real names compress less
+/// than synthetic text, and a flat rate a block was about twice too quick for them (the stage 5c review).
+pub fn block_secs(stream: usize) -> f64 {
+    let frames = stream.div_ceil(dm32_proto::fast::DATA_MAX);
+    (stream + frames * DATA_FRAME_BYTES) as f64 / WIRE_BYTES_PER_SEC
+        + frames.div_ceil(dm32_proto::fast::WINDOW) as f64 * REQUEST_SECS
+        + BLOCK_SECS
+        + SUMS_BLOCK_SECS
+}
+
+/// The time a fast write takes: `sessions` (BEGIN and COMMIT each) and a block for each stream length in `streams`
+/// ([`block_secs`]). F3: one block of 440 stream bytes, 0.4 s.
+pub fn write_secs(sessions: usize, streams: &[usize]) -> f64 {
+    sessions as f64 * 2.0 * REQUEST_SECS + streams.iter().map(|&s| block_secs(s)).sum::<f64>()
+}
+
+/// The stream length a block is sent with: the guard's first encoding (ours; another only when ours can't be framed,
+/// about 1 in 5,500), 0 for a blank block.
+pub fn stream_len(block: &[u8; BLOCK]) -> usize {
+    if block.iter().all(|&b| b == 0xFF) {
+        0
+    } else {
+        dm32_proto::lz4::lz4_encode_block(block).len()
+    }
+}
+
 /// `m:ss`.
 pub fn mmss(secs: f64) -> String {
     let s = secs.max(0.0) as u64;

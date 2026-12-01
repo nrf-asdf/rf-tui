@@ -68,6 +68,18 @@ const R_CRC: u8 = 7;
 const R_STREAM: u8 = 8;
 const R_FLASH: u8 = 9;
 
+// The radio's time (stage 5d), from the real radio (firmware 144fc773, the stage5c real-radio run). The sim models no
+// wire, so these are the radio's share only; each moves the virtual clock (the firmware's loop is busy meanwhile, and
+// `hal_millis` runs on, the session's 10 s included) and is counted in `Sim::radio_us`. Nothing is slept.
+/// SUMS: a 4 KB block read from the flash (with the VFO overlay) and its CRC-32, blank blocks included. F2: 1,153 pages
+/// in 12.7 s, about 11 ms a page (the 73 requests' own wire time, under 0.6 s at 115200 baud, is inside that figure).
+const SUMS_BLOCK_US: u64 = 11_000;
+/// END: a block's write through the sector journal (three journaled sector writes: erase and program). F3: one block
+/// of 440 stream bytes took 0.4 s from BEGIN to COMMIT; about 50 ms of that is the wire (some 600 bytes of frames at
+/// 115200 baud), 11 ms the verify's SUMS, and the rest the five round trips (BEGIN, BLOCK, a window of DATA, END,
+/// COMMIT; not measured apart) and this. 280 ms leaves those round trips about 10 ms each.
+const FLASH_BLOCK_US: u64 = 280_000;
+
 /// `cps_fast_stats_t` (cps_fast.h :75-84) with the state (`cps_fast_get_stats` :734-738): RAM, from zero at each
 /// boot. The view's `cpsf.*` keys (debuglink_view.c :551-557).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -159,6 +171,12 @@ impl Sim {
         }
         self.fast.written = false;
         self.fast.state = state;
+    }
+
+    /// The radio busy for `us` (see [`SUMS_BLOCK_US`]): its clock runs on; counted for the tests.
+    fn radio_busy(&mut self, us: u64) {
+        self.radio_us += us;
+        self.clock_us = self.clock_us.saturating_add(us);
     }
 
     /// `cps_fast_tick` (:661-666), direct mode: a session 10 s past its last request ends as an ABORT. Run at every
@@ -315,6 +333,7 @@ impl Sim {
             out.extend_from_slice(&crc32(&b).to_le_bytes());
         }
         out[6..8].copy_from_slice(&mask.to_le_bytes());
+        self.radio_busy(SUMS_BLOCK_US * u64::from(count));
         out
     }
 
@@ -505,7 +524,10 @@ impl Sim {
         // :548 (staged mode's `stage_block` :545-546 is unreachable here)
         self.vfo_written(p, &block);
         let ok = match self.kv_commit(p, &block) {
-            Outcome::Done(ok) => ok,
+            Outcome::Done(ok) => {
+                self.radio_busy(FLASH_BLOCK_US);
+                ok
+            }
             Outcome::PowerCut => {
                 self.power_off();
                 return Vec::new();

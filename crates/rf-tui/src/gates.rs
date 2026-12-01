@@ -108,7 +108,9 @@ use sha2::{Digest, Sha256};
 use crate::codeplug_cmd::{EXIT_ENCODE_REFUSED, classify_file, read_regions, refusal_exit};
 use crate::compat::{Access, access_for, describe};
 use crate::safe_write::{CommitOps, create_partial, exists_message, finalize, hex, partial_path};
-use crate::write::{Pacing, WriteFailure, close, verify_with, write_verify_close_noted};
+use crate::write::{
+    Pacing, WriteFailure, close, verify_with, write_verify_close_noted, x_write_secs,
+};
 
 pub mod fast;
 pub mod iddb;
@@ -449,12 +451,6 @@ fn key_line(k: &KeyChange) -> String {
         KeyChangeKind::Added => "added",
     };
     format!("{what}: {alg} key, ID {}", k.id)
-}
-
-/// About 0.85 s for a one-sector edit (X 1, one X 2, X 3, a read-back, C 5), about 1.8 KB/s for a large write
-/// (write.rs, "How long it takes").
-fn estimate_secs(sectors: usize, bytes: usize) -> f64 {
-    0.4 + 0.45 * sectors as f64 + bytes as f64 / 1800.0
 }
 
 fn plural(n: usize, one: &str, many: &str) -> String {
@@ -1596,7 +1592,7 @@ fn print_plan(p: &Planned, m: &Merged, sh: &Shown<'_>, out: &mut dyn Write) {
                 "plan: 1 sector, 0 bytes: X 1 and X 3 of sector 0x{s:05X} (rewritten as it is, no X 2), a read-back, \
                  C 5"
             );
-            let _ = writeln!(out, "estimated time: about {:.1} s", estimate_secs(1, 0));
+            let _ = writeln!(out, "estimated time: about {:.1} s", x_write_secs(1, 0));
         }
         None => {
             let secs = sectors(&p.runs);
@@ -1639,7 +1635,7 @@ fn print_plan(p: &Planned, m: &Merged, sh: &Shown<'_>, out: &mut dyn Write) {
                         out,
                         "estimated time: about {:.1} s (about 0.85 s for a one-sector edit, about 1.8 KB/s for a large \
                          write)",
-                        estimate_secs(secs.len(), bytes)
+                        x_write_secs(secs.len(), bytes)
                     );
                 }
                 Some(fp) => fp.print(out),

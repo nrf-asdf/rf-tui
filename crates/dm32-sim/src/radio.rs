@@ -276,6 +276,9 @@ pub(crate) struct Sim {
     // the firmware model
     /// The virtual clock in microseconds (u64: never wraps; the firmware sees its low 32 bits of milliseconds).
     pub(crate) clock_us: u64,
+    /// The radio's own working time the sim models (fast.rs: SUMS, a fast block's flash write), over the sim's life.
+    /// Already in `clock_us`; counted apart so a test can see it without the real time the clock also follows.
+    pub(crate) radio_us: u64,
     pub(crate) powered: bool,
     pub(crate) eng: Engine,
     pub(crate) storage: StorageStats,
@@ -435,6 +438,7 @@ impl Sim {
             out: VecDeque::new(),
             answered_reads: 0,
             clock_us: 0,
+            radio_us: 0,
             powered: true,
             eng: Engine::new(),
             storage: StorageStats::default(),
@@ -1278,6 +1282,13 @@ impl SimHandle {
     /// The virtual clock (`hal_millis`).
     pub fn now_ms(&self) -> u32 {
         self.sim().now_ms()
+    }
+
+    /// The radio's working time the sim models, in milliseconds over the sim's life: what the fast protocol's SUMS
+    /// and block writes cost on the radio (fast.rs, calibrated from the stage5c real-radio run). The virtual clock
+    /// moves by it too; nothing is slept.
+    pub fn radio_ms(&self) -> u32 {
+        (self.sim().radio_us / 1000) as u32
     }
 
     /// Let `ms` of virtual time pass, then tick the shim (`cps_feed(NULL, 0, now)`).
