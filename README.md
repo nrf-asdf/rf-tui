@@ -355,10 +355,13 @@ received and played the echo. Every test runs the same frame:
    (exit 3).
 7. With the fence blocking again, the radio's call view is read about every 250 ms for 10 s (and 2 s more, so an
    echo ending just too late is named as late). **Pass** needs, on the
-   same channel with no restart: the played-call count up, a played call from the talk target (not the radio's own
-   ID) ending within 10 s of PTT up, heard as one continuous call for at least half the PTT time less 1 s (the radio shows a call only after
-   its first second; the length is timed by the host's own polls, never from our own transmission). A call from any
-   other station is reported, never counted. The evidence is printed either way.
+   same channel with no restart: the radio seen transmitting (`core` `state=tx`) during the hold and no keying
+   refused by the fence over the test (`txlim.refused` unchanged); the played-call count up; a played **private
+   call from the talk target to this radio's own ID** (not from it) ending within 10 s of PTT up, heard as one
+   continuous call for at least half the PTT time less 1 s (the radio shows a call only after its first second; the
+   length is timed by the host's own polls, never from our own transmission). A call from any other station is
+   reported, never counted, and that includes the talk target answering another ID: with `hear_all` set the radio
+   plays private calls to other IDs too. The evidence is printed either way.
 
 `--compare` (needs voice capture and the test tone in the build; refused otherwise, nothing sent) also captures the
 echoed voice frames and prints what was caught. It is informational: this build does not check the test tone's

@@ -400,7 +400,8 @@ fn no_echo_fails_9() {
     assert_eq!(o.code, 9, "{}", o.text());
     assert!(o.out.contains("parrot: FAIL"), "{}", o.out);
     assert!(
-        o.out.contains("no played call from the talk target 91"),
+        o.out
+            .contains("no played private call from the talk target 91 to this radio"),
         "{}",
         o.out
     );
@@ -490,6 +491,69 @@ fn other_station_in_window_is_not_a_pass() {
         o.out
     );
     assert!(o.out.contains("parrot: FAIL"), "{}", o.out);
+}
+
+/// Another station's parrot echo (a private call from the talk target to ANOTHER ID) arrives in the window, and
+/// the radio plays it because `hear_all` is set (dmr_call.c:597): from the right source, played, long enough, in
+/// time, but not addressed to us. Not a pass.
+#[test]
+fn another_stations_echo_to_another_id_is_not_a_pass() {
+    let (mut r, h) = dmr_radio();
+    silent_parrot(&h);
+    h.set_hear_all(true);
+    let released = Cell::new(false);
+    let o = parrot(
+        Line::with(&mut r, |f, h| {
+            if is_release(f) && !released.replace(true) {
+                h.inject_private_call(TG, 1_234_567, 2500);
+            }
+            Act::Pass
+        }),
+        &[],
+        "transmit\n",
+    );
+    assert_eq!(o.code, 9, "{}", o.text());
+    assert!(o.out.contains("parrot: FAIL"), "{}", o.out);
+    assert!(o.out.contains("dst=1234567 private"), "{}", o.out);
+    assert!(o.out.contains("not addressed to this radio"), "{}", o.out);
+}
+
+/// The fence refused our PTT (something else set it to another frequency after the frame lifted it): the radio
+/// counts the refusal and never transmits. An echo to us then (a stale one, or another station's test) must not
+/// pass a test that did not transmit: exit 9, saying why.
+#[test]
+fn fence_refusing_our_ptt_is_not_a_pass() {
+    let (mut r, h) = dmr_radio();
+    silent_parrot(&h);
+    let refused0 = h.refused_tx();
+    let (down, released) = (Cell::new(false), Cell::new(false));
+    let o = parrot(
+        Line::with(&mut r, |f, h| {
+            if is_ptt_down(f) && !down.replace(true) {
+                h.set_fence(dm32_sim::Fence {
+                    block: false,
+                    hz: vec![146_520_000],
+                });
+            }
+            if is_release(f) && !released.replace(true) {
+                h.inject_private_call(TG, OWN_ID, 2500);
+            }
+            Act::Pass
+        }),
+        &[],
+        "transmit\n",
+    );
+    assert_eq!(h.refused_tx(), refused0 + 1, "the radio refused the keying");
+    assert!(h.tx_log().is_empty(), "nothing went on air");
+    assert_eq!(o.code, 9, "{}", o.text());
+    assert!(o.out.contains("parrot: FAIL"), "{}", o.out);
+    assert!(o.out.contains("refused"), "{}", o.out);
+    assert!(
+        o.out.contains("never showed the radio transmitting"),
+        "{}",
+        o.out
+    );
+    assert!(h.fence().block, "blocking again");
 }
 
 /// Review focus 3: a transport error after PTT down (one write lost on the line) ends the hold; the frame releases
@@ -1462,6 +1526,8 @@ mod judgement {
         let ev = Evidence {
             keyed: true,
             released_uptime_ms: Some(10_000),
+            states: vec!["idle".into(), "tx".into()],
+            refused_before: Some(0),
             ..Evidence::default()
         };
         let heard = Heard {
@@ -1564,6 +1630,63 @@ mod judgement {
     fn an_unknown_release_time_is_not_a_pass() {
         let (b, mut e, h, a) = good();
         e.released_uptime_ms = None;
+        assert!(!judge(&plan(), &b, &e, &h, &a).pass);
+    }
+
+    /// The echo must be a private call to us, in `last.*` and in `call.*` both: a group call from the target, or a
+    /// private one to another ID (played under hear_all), is another station's.
+    #[test]
+    fn only_a_private_call_to_us_is_the_echo() {
+        for (dst, group) in [(OWN_ID, true), (1_234_567, false), (TG, true)] {
+            let (b, e, mut h, a) = good();
+            h.lasts[0].dst = dst;
+            h.lasts[0].group = group;
+            let v = judge(&plan(), &b, &e, &h, &a);
+            assert!(!v.pass, "last.* to {dst} group={group}");
+            let (b, e, mut h, a) = good();
+            let f = h.echo.as_mut().unwrap();
+            f.dst = dst;
+            f.group = group;
+            let v = judge(&plan(), &b, &e, &h, &a);
+            assert!(!v.pass, "call.* to {dst} group={group}");
+        }
+        let (b, e, mut h, a) = good();
+        h.lasts[0].dst = 1_234_567;
+        let v = judge(&plan(), &b, &e, &h, &a);
+        assert!(
+            v.why_not
+                .iter()
+                .any(|w| w.contains("not addressed to this radio")),
+            "{:?}",
+            v.why_not
+        );
+    }
+
+    /// We must have transmitted: the core view showed `tx` during the hold, and the fence refused nothing.
+    #[test]
+    fn no_transmission_is_not_a_pass() {
+        let (b, mut e, h, a) = good();
+        e.states = vec!["idle".into(), "tx_denied".into()];
+        let v = judge(&plan(), &b, &e, &h, &a);
+        assert!(!v.pass);
+        assert!(
+            v.why_not
+                .iter()
+                .any(|w| w.contains("never showed the radio transmitting")),
+            "{:?}",
+            v.why_not
+        );
+        let (b, e, h, mut a) = good();
+        a.status.refused = 1;
+        let v = judge(&plan(), &b, &e, &h, &a);
+        assert!(!v.pass);
+        assert!(
+            v.why_not.iter().any(|w| w.contains("refused 1 keying")),
+            "{:?}",
+            v.why_not
+        );
+        let (b, mut e, h, a) = good();
+        e.refused_before = None;
         assert!(!judge(&plan(), &b, &e, &h, &a).pass);
     }
 }

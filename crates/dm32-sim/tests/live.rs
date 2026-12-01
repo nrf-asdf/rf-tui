@@ -808,3 +808,29 @@ fn host_idle_time_passes_on_the_radio() {
         b - a
     );
 }
+
+/// dmr_call.c:591-598 `rx_accept`: a private call to another ID is played only when `cfg.listen.hear_all` is set
+/// (and then goes to `last.*` like any played call); without it, heard but not played.
+#[test]
+fn hear_all_plays_private_calls_to_other_ids() {
+    let (mut r, h) = radio();
+    to_dmr(&mut r, &h);
+    let played = |r: &mut SimRadio| view::read_dmr_stats(r, T).unwrap().rx_calls_played;
+    h.inject_private_call(91, 1_234_567, 1500);
+    h.advance(1700);
+    assert_eq!(played(&mut r), 0, "not to us, hear_all off: not played");
+    assert!(view::read_dmr_call_view(&mut r, T).unwrap().last.is_none());
+
+    h.set_hear_all(true);
+    h.inject_private_call(91, 1_234_567, 1500);
+    h.advance(1700);
+    assert_eq!(played(&mut r), 1, "hear_all: played");
+    let l = view::read_dmr_call_view(&mut r, T).unwrap().last.unwrap();
+    assert_eq!((l.src, l.dst, l.group), (91, 1_234_567, false));
+    // a restart keeps the setting (it is configuration, not RAM state)
+    h.restart();
+    to_dmr(&mut r, &h);
+    h.inject_private_call(91, 7_654_321, 1500);
+    h.advance(1700);
+    assert_eq!(played(&mut r), 1, "counted since the restart");
+}

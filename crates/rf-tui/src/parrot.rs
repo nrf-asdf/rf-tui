@@ -5,18 +5,24 @@
 //!
 //! Everything is judged on the SAME channel, with no restart, from the moment just before key-up to the judgement:
 //!
+//! - **We transmitted**: the `core` view showed the radio transmitting (`state=tx`) during the hold, and the fence
+//!   refused nothing over the test (`txlim.refused` the same before key-up and at the judgement). An echo of a
+//!   keying the radio never made is not ours.
 //! - **Arrived and played**: `dmr_stats` `call.rx_calls_played` went up, and `last.*` (written by the radio only when
-//!   a received call it PLAYED ends; cleared on a channel change) changed to a call whose source is the channel's talk
-//!   target, not the radio's own ID, ending (`last.ms`, the radio's clock) within 10 s of PTT up (by the radio's
-//!   clock, estimated from a `link` read during the hold).
-//! - **Long enough**: measured by the host, from its own poll timestamps (every ~250 ms) while `call.*` shows a call
-//!   from the talk target that is not from the radio's own ID: first to last sighting of ONE continuous call (a poll
-//!   without it, or its `last.*` entry, ends it; the longest such call counts). Never from `call.ms` (the radio publishes it in whole
-//!   seconds, 0 for a call's first second) and never from our own transmission (`call.*` shows it too, with our own
-//!   ID as the source). It must have been seen at least once and be at least half the PTT time less 1 s, the
-//!   publishing lag.
+//!   a received call it PLAYED ends; cleared on a channel change) changed to a PRIVATE call from the channel's talk
+//!   target to the radio's own ID (not from it), ending (`last.ms`, the radio's clock) within 10 s of PTT up (by the
+//!   radio's clock, estimated from a `link` read during the hold). Private and to us, because the radio also plays
+//!   private calls to other IDs when `cfg.listen.hear_all` is set (dmr_call.c:597): the same parrot answering
+//!   another station would otherwise pass.
+//! - **Long enough**: measured by the host, from its own poll timestamps (every ~250 ms) while `call.*` shows that
+//!   call (private, from the talk target, to us): first to last sighting of ONE continuous call (a poll without it,
+//!   or its `last.*` entry, ends it; the longest such call counts). Never from `call.ms` (the radio publishes it in
+//!   whole seconds, 0 for a call's first second) and never from our own transmission (`call.*` shows it too, with
+//!   our own ID as the source). It must have been seen at least once and be at least half the PTT time less 1 s,
+//!   the publishing lag.
 //!
-//! A call from any other station in the window is reported, never counted.
+//! A call from any other station in the window (the talk target answering another ID included) is reported, never
+//! counted.
 
 use std::io::Write;
 use std::time::{Duration, Instant};
@@ -68,9 +74,9 @@ pub struct Followed {
 /// What the host heard after PTT up.
 #[derive(Debug, Clone, Default)]
 pub struct Heard {
-    /// Calls from the talk target, as `call.*` showed them.
+    /// Private calls from the talk target to us, as `call.*` showed them.
     pub echo: Option<Followed>,
-    /// Calls from other stations (not the target, not our own ID).
+    /// Calls from other stations (not a private call from the target to us, not our own ID).
     pub others: Vec<(u32, u32, bool)>,
     /// Each new `last.*` entry seen, in order.
     pub lasts: Vec<LastCall>,
@@ -126,7 +132,32 @@ pub fn judge(
     if released.is_none() {
         no.push("the moment of PTT up on the radio's clock is not known".into());
     }
-    let from_target = |src: u32| Some(src) == target && src != before.own_id;
+    // we transmitted: the radio showed it, and the fence refused nothing
+    if !ev.saw_tx() {
+        no.push(format!(
+            "the radio's core view never showed the radio transmitting during the hold (states: {}): it may not have \
+             keyed, and an echo of nothing is not ours",
+            if ev.states.is_empty() {
+                "none read".to_string()
+            } else {
+                ev.states.join(" -> ")
+            }
+        ));
+    }
+    match ev.refused_before {
+        None => no.push("the TX fence's refusal count before key-up is not known".into()),
+        Some(b) if a.refused > b => no.push(format!(
+            "the TX fence refused {} keying(s) during the test (txlim.refused {b} -> {}): the radio did not transmit \
+             as the test needs",
+            a.refused - b,
+            a.refused
+        )),
+        Some(_) => {}
+    }
+    let own = before.own_id;
+    let from_target = |src: u32| Some(src) == target && src != own;
+    // the echo: private, from the talk target, to this radio
+    let to_us = |src: u32, dst: u32, group: bool| from_target(src) && !group && dst == own;
     let ended_in_window = |l: &LastCall| {
         released.is_some_and(|r| {
             let at = u64::from(l.heard_at_ms);
@@ -136,9 +167,13 @@ pub fn judge(
     let echo_last = heard
         .lasts
         .iter()
-        .find(|l| from_target(l.src) && ended_in_window(l));
+        .find(|l| to_us(l.src, l.dst, l.group) && ended_in_window(l));
     if echo_last.is_none() {
-        match heard.lasts.iter().find(|l| from_target(l.src)) {
+        let elsewhere = heard
+            .lasts
+            .iter()
+            .find(|l| from_target(l.src) && !to_us(l.src, l.dst, l.group));
+        match heard.lasts.iter().find(|l| to_us(l.src, l.dst, l.group)) {
             Some(l) => no.push(format!(
                 "a call from the talk target {} ended at {} ms on the radio's clock, outside the 10 s after PTT up \
                  ({})",
@@ -147,13 +182,23 @@ pub fn judge(
                 released.map_or("unknown".into(), |r| format!("{r} ms"))
             )),
             None => no.push(match target {
-                Some(t) => format!("no played call from the talk target {t} ended within 10 s of PTT up"),
+                Some(t) => format!(
+                    "no played private call from the talk target {t} to this radio ({own}) ended within 10 s of PTT \
+                     up"
+                ),
                 None => "the channel has no talk target".into(),
             }),
         }
+        if let Some(l) = elsewhere {
+            no.push(format!(
+                "the talk target's call {} was not addressed to this radio ({own}): another station's echo (the \
+                 radio plays those when hear_all is set)",
+                who(l.src, l.dst, l.group)
+            ));
+        }
     }
     let need = u64::from(plan.hold_ms / 2).saturating_sub(PUBLISH_LAG_MS);
-    match heard.echo.filter(|e| from_target(e.src)) {
+    match heard.echo.filter(|e| to_us(e.src, e.dst, e.group)) {
         None => no.push("the echo was never seen in the radio's call view: its length is not known".into()),
         Some(e) if e.seen_ms < need => no.push(format!(
             "the echo was heard for {} ms, short of {} ms (half the {} ms PTT less 1 s for the radio's publishing lag)",
@@ -185,7 +230,8 @@ fn read_before<T: Transport>(t: &mut T, timeout: Duration) -> Result<Before, Str
 /// After PTT up (the fence blocking again): `dmr_call` every `env.poll` until [`LISTEN_GRACE_MS`] past the 10 s
 /// window (so an echo ending just too late is seen and named as late, not missed), or until the echo has ended and
 /// shows in `last.*`. Every fourth poll also reads the status (the channel must not move, the clock must not go
-/// back). Each continuous run of sightings of the target in `call.*` is one call; the longest is the echo.
+/// back). Each continuous run of sightings of the echo (private, from the target, to us) in `call.*` is one call;
+/// the longest is the echo.
 fn listen<T: Transport>(
     s: &mut ControlSession<T>,
     plan: &TxPlan,
@@ -196,6 +242,9 @@ fn listen<T: Transport>(
     let timeout = s.timeout();
     let target = plan.target.map(|t| t.0);
     let own = before.own_id;
+    // the echo: a private call from the talk target to this radio (module docs); anything else is another station
+    let is_echo =
+        |src: u32, dst: u32, group: bool| Some(src) == target && src != own && !group && dst == own;
     let deadline = released_at + Duration::from_millis(ECHO_WINDOW_MS + LISTEN_GRACE_MS);
     let mut h = Heard::default();
     let mut last_at = before.status.last.map(|l| l.heard_at_ms);
@@ -242,18 +291,18 @@ fn listen<T: Transport>(
         {
             last_at = Some(l.heard_at_ms);
             h.lasts.push(l);
-            if l.src != own && Some(l.src) != target && !h.others.contains(&(l.src, l.dst, l.group))
-            {
+            let ours = is_echo(l.src, l.dst, l.group);
+            if l.src != own && !ours && !h.others.contains(&(l.src, l.dst, l.group)) {
                 h.others.push((l.src, l.dst, l.group));
             }
-            if Some(l.src) == target {
+            if ours {
                 // the call being followed has ended
                 echo_ended = true;
                 close(&mut cur, &mut h);
             }
         }
         match v.call.filter(|c| !c.is_from(own)) {
-            Some(c) if Some(c.src) == target => {
+            Some(c) if is_echo(c.src, c.dst, c.group) => {
                 let (first, f) = cur.get_or_insert((
                     now,
                     Followed {

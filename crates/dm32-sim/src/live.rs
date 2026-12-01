@@ -393,7 +393,7 @@ pub(crate) struct Live {
     screen: String,
     focus: u32,
 
-    fence: Fence,
+    pub(crate) fence: Fence,
     refused: u32,
     last_hz: u32,
     denied: Option<&'static str>,
@@ -424,6 +424,9 @@ pub(crate) struct Live {
     tx_calls: u32,
     tx_denied: u32,
     parrot: Option<Parrot>,
+    /// `cfg.listen.hear_all`: private calls to other IDs are played too (dmr_call.c:597). Configuration: kept over
+    /// a restart.
+    pub(crate) hear_all: bool,
 
     pending: Pending,
     aprs_due: Option<u32>,
@@ -557,6 +560,7 @@ impl Live {
             tx_calls: 0,
             tx_denied: 0,
             parrot: None,
+            hear_all: false,
             pending: Pending::default(),
             aprs_due: None,
             test_tone: true,
@@ -609,6 +613,7 @@ impl Live {
         fresh.zone = self.zone;
         fresh.pos = self.pos;
         fresh.parrot = self.parrot;
+        fresh.hear_all = self.hear_all;
         fresh.test_tone = self.test_tone;
         fresh.voice_capture = self.voice_capture;
         fresh.tones = self.tones;
@@ -1120,7 +1125,7 @@ impl Live {
                 || self.chan().is_some_and(|ch| ch.listen.contains(&c.dst));
             return listened || c.dst == ALL_CALL;
         }
-        c.dst == self.own_id || c.dst == ALL_CALL
+        c.dst == self.own_id || c.dst == ALL_CALL || self.hear_all
     }
 
     fn air_start(&mut self, i: usize, t: u32) {
@@ -1785,11 +1790,16 @@ impl Live {
     /// Another station's call on the current channel's receive frequency, starting now: private when `dst` is our
     /// ID, a group call otherwise.
     pub(crate) fn inject_call(&mut self, now: u32, src: u32, dst: u32, ms: u32) {
+        self.inject(now, src, dst, dst != self.own_id, ms);
+    }
+
+    /// As [`inject_call`](Self::inject_call), `group` as given (a private call to another ID).
+    pub(crate) fn inject(&mut self, now: u32, src: u32, dst: u32, group: bool, ms: u32) {
         let rx_hz = self.chan().map_or(0, |c| c.rx_hz);
         self.air.push(AirCall {
             src,
             dst,
-            group: dst != self.own_id,
+            group,
             start: now,
             end: now.wrapping_add(ms),
             rx_hz,

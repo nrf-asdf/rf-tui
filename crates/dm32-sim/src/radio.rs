@@ -1146,6 +1146,24 @@ impl SimHandle {
         s.live().inject_call(now, src, dst, ms);
     }
 
+    /// Another station's PRIVATE call to `dst` (any ID, ours or not) on the current channel from now for `ms`.
+    pub fn inject_private_call(&self, src: u32, dst: u32, ms: u32) {
+        let mut s = self.sim();
+        let now = s.now_ms();
+        s.live().inject(now, src, dst, false, ms);
+    }
+
+    /// The fence set from outside this host's requests (another program on the debug link, a firmware bug): test
+    /// setup for a fence that refuses a keying the host thinks is let through.
+    pub fn set_fence(&self, f: Fence) {
+        self.sim().live().fence = f;
+    }
+
+    /// `cfg.listen.hear_all` (dmr_call.c:597): private calls to other IDs are played, and go to `last.*`.
+    pub fn set_hear_all(&self, on: bool) {
+        self.sim().live().hear_all = on;
+    }
+
     /// The radio's own pending traffic and TX timers.
     pub fn set_pending(&self, p: Pending) {
         let mut s = self.sim();
