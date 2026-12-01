@@ -7,6 +7,7 @@
 pub mod flash;
 pub mod image;
 pub mod journal;
+pub mod live;
 pub mod radio;
 pub mod shim;
 pub mod vfo;
@@ -14,6 +15,7 @@ pub mod vfo;
 pub use flash::FlashMap;
 pub use image::synthetic_image;
 pub use journal::{JournalStep, PowerCut, StorageStats};
+pub use live::{Fence, Parrot, Pending, TxEvent};
 pub use radio::{Faults, SimConfig, SimHandle, SimRadio, StorageModel};
 pub use shim::CpsStats;
 pub use vfo::VfoSettings;

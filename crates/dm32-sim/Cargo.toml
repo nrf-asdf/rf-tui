@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+dm32-codeplug = { path = "../dm32-codeplug" }
 dm32-proto = { path = "../dm32-proto" }
 
 [dev-dependencies]
