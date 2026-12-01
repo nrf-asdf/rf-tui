@@ -25,7 +25,7 @@ use crate::flash::{Flash, FlashMap};
 use crate::image::synthetic_image;
 use crate::journal::{PowerCut, Storage, StorageStats};
 use crate::live::{Fence, Live, Parrot, Pending, TxEvent, TxTones};
-use crate::shim::{CPS_STALL_MS, CpsStats, Engine};
+use crate::shim::{CPS_GAP_MS, CPS_STALL_MS, CpsStats, Engine};
 use crate::vfo::VfoSettings;
 
 const SPI_LEN: usize = 0x100_0000;
@@ -35,6 +35,8 @@ const CODEPLUG_BASE: u32 = 0x70_0000;
 const EEPROM_LEN: u32 = 0x1_0000;
 const VFO_ADDR: u32 = 0x7590;
 const READ_MEM_MAX: usize = 1000;
+/// hostlink.h:47.
+const HOSTLINK_CPS_IDLE_MS: u32 = 10_000;
 
 /// The real radio's VERSION reply (a full frame, seq 7): the payload is re-framed per request.
 const FW_VERSION_FRAME: &[u8] =
@@ -299,6 +301,12 @@ pub(crate) struct Sim {
     pub(crate) fast: FastEngine,
     /// CODEPLUG requests by op byte over the sim's life (the fast faults count them).
     fast_ops: [u32; 256],
+    /// The host link's dispatch state (hostlink.c:69-80, :326-352): `mode == HOSTLINK_CPS`, `last_byte_ms`,
+    /// `last_main_ms`, `side_ended`. RAM.
+    hl_cps: bool,
+    hl_last_byte_ms: u32,
+    hl_last_main_ms: u32,
+    hl_side_ended: bool,
 }
 
 /// The modes a VERSION text's `features=` says the build runs, by `radio_mode_t` (FM, DMR, P25, NXDN, YSF, M17;
@@ -444,6 +452,10 @@ impl Sim {
             iddb_header: None,
             fast: FastEngine::default(),
             fast_ops: [0; 256],
+            hl_cps: false,
+            hl_last_byte_ms: 0,
+            hl_last_main_ms: 0,
+            hl_side_ended: false,
         }
     }
 
@@ -496,6 +508,8 @@ impl Sim {
         self.eng.init();
         self.iddb_header = None; // RAM: the reader checks the header again at its first use
         self.fast = FastEngine::default(); // RAM (cps_fast.c :706 `cps_fast_resume`'s memset; `stats` zeroed too)
+        self.hl_cps = false; // the host link starts idle (hostlink.c:69)
+        self.hl_side_ended = false;
         self.storage = StorageStats::default();
         if self.storage_ready() {
             let map = self.cfg.flash_map.clone().expect("ready means a map");
@@ -574,6 +588,10 @@ impl Sim {
         }
         let mut out = Vec::new();
         for (cmd, seq, p) in all {
+            // a power cut in one frame's work (an END in the journal) ends the write: nothing after it is taken
+            if !self.powered {
+                break;
+            }
             out.extend(self.answer_frame(cmd, seq, &p));
         }
         out
@@ -918,7 +936,7 @@ impl Sim {
         if let Some(d) = since.filter(|_| self.debug_clock) {
             self.pass(u64::try_from(d.as_micros()).unwrap_or(u64::MAX));
         }
-        if self.cfg.firmware_cps && !(bytes.first() == Some(&0xA5) && self.cfg.debug_link) {
+        if self.cfg.firmware_cps && !self.side_takes(bytes) {
             self.write_firmware(bytes);
             return Ok(());
         }
@@ -930,6 +948,30 @@ impl Sim {
         Ok(())
     }
 
+    /// The host link's `dispatch` (hostlink.c:326-352) and `side_take` (:259-290) for one write on the firmware
+    /// profile: whether the debug link takes it (`true`) or the bytes go to the CPS shim (`dispatch_main` :294-322,
+    /// which puts the link in CPS mode). In idle mode a frame start always goes to the debug link. In CPS mode only at
+    /// a new request: right after a side frame, or 3 ms (`CPS_GAP_MS`) after the last byte with no CPS request half
+    /// taken (`cps_mid_request`, cps_openfw.c :726-729); otherwise an `A5` is data of the shim's request (a UART
+    /// delivers a request in pieces). A write is taken whole by one side (the sim's writes are whole frames).
+    fn side_takes(&mut self, bytes: &[u8]) -> bool {
+        let now = self.now_ms();
+        let mid = self.hl_cps && self.eng.mid_request();
+        let new_request =
+            self.hl_side_ended || (now.wrapping_sub(self.hl_last_byte_ms) >= CPS_GAP_MS && !mid);
+        self.hl_last_byte_ms = now;
+        let side =
+            self.cfg.debug_link && bytes.first() == Some(&0xA5) && (!self.hl_cps || new_request);
+        if side {
+            self.hl_side_ended = true;
+        } else {
+            self.hl_side_ended = false;
+            self.hl_last_main_ms = now;
+            self.hl_cps = true;
+        }
+        side
+    }
+
     /// The firmware's `hal_millis`.
     pub(crate) fn now_ms(&self) -> u32 {
         (self.clock_us / 1000) as u32
@@ -939,6 +981,10 @@ impl Sim {
     fn pass(&mut self, us: u64) {
         self.clock_us = self.clock_us.saturating_add(us);
         self.fast_tick(); // the host link loop ticks both (hostlink.c:563)
+        // hostlink.c:598-604: CPS mode ends 10 s after the last CPS byte (debug link traffic doesn't hold it)
+        if self.hl_cps && self.now_ms().wrapping_sub(self.hl_last_main_ms) > HOSTLINK_CPS_IDLE_MS {
+            self.hl_cps = false;
+        }
         self.reply.clear();
         self.cps_feed(&[]);
         let reply = std::mem::take(&mut self.reply);

@@ -1038,3 +1038,97 @@ fn info_and_status_idle() {
     assert_eq!(cp(&mut r, &[INFO]).len(), 27);
     assert_eq!(status(&mut r), (0, 0, 0, 0, 0));
 }
+
+// --- fix round 1 ---
+
+/// A power cut in one frame of a batched write (END in the journal) ends the write: the frames after it are never
+/// taken, and nothing is answered.
+#[test]
+fn a_power_cut_inside_a_batched_write_stops_at_the_cut() {
+    let (mut r, h) = fw();
+    let b = records(17);
+    let s = lz4_encode_block(&b);
+    assert_eq!(cp(&mut r, &[BEGIN, 0]), [OK, 0, 0]);
+    assert_eq!(
+        cp(&mut r, &block_req(0x3000, 1, s.len() as u16, crc32(&b))),
+        [OK]
+    );
+    for (i, c) in s.chunks(61).enumerate() {
+        assert_eq!(cp(&mut r, &data_req((61 * i) as u16, c))[0], OK);
+    }
+    h.power_cut_at(Some(PowerCut {
+        step: JournalStep::ProgramTarget,
+        nth_sector: 1,
+    }));
+    let mut bytes = encode(0x1C, 0x21, &[END]).unwrap();
+    bytes.extend(encode(0x1C, 0x22, &[STATUS]).unwrap());
+    bytes.extend(encode(0x1C, 0x23, &[INFO]).unwrap());
+    assert!(
+        ask(&mut r, &bytes).is_empty(),
+        "a powered-off radio answers nothing"
+    );
+    assert!(!h.powered());
+    assert_eq!((h.fast_requests(STATUS), h.fast_requests(INFO)), (0, 0));
+    h.power_cut_at(None);
+    h.boot();
+    assert_eq!(
+        &stored(&h, 0x3000)[..],
+        &b[..],
+        "the journal finished the block"
+    );
+    assert_eq!(status(&mut r).0, 0);
+}
+
+/// hostlink.c:326-352: while the CPS shim holds part of a request, a debug-link frame start is data of that request
+/// (a UART delivers a request in pieces); in idle mode, or at a new request, it is a frame.
+#[test]
+fn a_frame_while_the_shim_holds_a_partial_request_goes_to_the_shim() {
+    let mut c = SimConfig::firmware_dm32();
+    c.auto_clock = false;
+    let mut r = SimRadio::new(c);
+    let h = r.handle();
+    // idle: a frame is a frame
+    assert_eq!(cp(&mut r, &[INFO]).len(), 27);
+    // a CPS sector, then the first 10 of an X 2's 100 data bytes: the shim holds the request
+    assert_eq!(
+        ask(&mut r, &x_prepare((BASE + 0x5000) / 4096)),
+        [0x58, 0x01]
+    );
+    let mut x2 = vec![b'X', 2];
+    x2.extend_from_slice(&(BASE + 0x5000).to_be_bytes());
+    x2.extend_from_slice(&100u16.to_be_bytes());
+    x2.extend_from_slice(&[0x11; 10]);
+    assert!(ask(&mut r, &x2).is_empty());
+    h.advance(5); // past the 3 ms gap: still mid-request, so still the shim's
+    let frame = encode(0x1C, 9, &[INFO]).unwrap();
+    assert!(
+        frames(&ask(&mut r, &frame)).is_empty(),
+        "no debug-link answer"
+    );
+    assert_eq!(
+        h.fast_requests(INFO),
+        1,
+        "only the idle-mode INFO reached the engine"
+    );
+    // the frame's bytes are the X 2's data
+    let rest = vec![0x22; 100 - 10 - frame.len()];
+    assert_eq!(ask(&mut r, &rest), [0x58, 0x02]);
+    let logged = h.log().last().unwrap().clone();
+    assert_eq!(&logged[18..18 + frame.len()], &frame[..]);
+    // the request whole, 3 ms of quiet: a new request, the frame is a frame again
+    h.advance(5);
+    assert_eq!(cp(&mut r, &[INFO]).len(), 27);
+    assert_eq!(h.fast_requests(INFO), 2);
+}
+
+/// PIN_READ (op 10): the DM-32 builds CONFIG_STARTUP_PIN; with no read PIN (the sim models none) it is refused
+/// (cps_fast.c:608-611).
+#[test]
+fn pin_read_is_refused() {
+    let (mut r, _) = fw();
+    let mut p = vec![10];
+    p.extend_from_slice(b"123456");
+    p.push(INFO);
+    assert_eq!(cp(&mut r, &p), [REFUSED]);
+    assert_eq!(cp(&mut r, &[10]), [REFUSED]);
+}

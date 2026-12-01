@@ -43,6 +43,7 @@ const OP_END: u8 = 6;
 const OP_COMMIT: u8 = 7;
 const OP_STATUS: u8 = 8;
 const OP_ABORT: u8 = 9;
+const OP_PIN_READ: u8 = 10;
 
 // cps_fast.h :44-45
 const FMT_LZ4: u8 = 1;
@@ -255,14 +256,21 @@ impl Sim {
                 }
                 status_only(ST_OK)
             }
-            // :656-657 (op 10, PIN_READ, without CONFIG_STARTUP_PIN's lock is not modelled either)
-            _ => status_only(ST_BAD_ARG),
+            // :608-611 PIN_READ: the DM-32 builds CONFIG_STARTUP_PIN (boards/dm32/config.mk:39), and the sim models no
+            // read PIN (`settings_read_pin_available` false, settings_pin.c:170-173): refused, whatever follows
+            OP_PIN_READ => status_only(ST_REFUSED),
+            _ => status_only(ST_BAD_ARG), // :656-657
         }
     }
 
-    /// `op_info` (:303-320); `stage_cap()` (:191-195) is 0: board.c :249-265 gives the DM-32 no staging area.
+    /// `op_info` (:303-320); `stage_cap()` (:191-195) is hard-coded 0: board.c :249-265 gives the DM-32 no staging
+    /// area (debug-asserted: staged mode is not modelled).
     fn fast_info(&self) -> Vec<u8> {
         let m = self.cfg.flash_map.as_ref().expect("checked by the caller");
+        debug_assert_eq!(
+            m.staging_size, 0,
+            "a staging area: staged mode is not modelled"
+        );
         let cap: u16 = 0;
         let flags = u8::from(cap != 0) | if self.storage_ready() { 2 } else { 0 };
         let mut b = vec![ST_OK, CPSF_VERSION, flags];
@@ -369,7 +377,13 @@ impl Sim {
             return self.fast_refuse(R_STORAGE);
         }
         if a[0] == MODE_STAGED {
-            return self.fast_refuse(R_NO_STAGING); // stage_cap() == 0
+            // stage_cap() hard-coded 0 (the DM-32's map has no staging area; staged sessions are not ported)
+            debug_assert_eq!(
+                self.cfg.flash_map.as_ref().map_or(0, |m| m.staging_size),
+                0,
+                "a staging area: staged mode is not modelled"
+            );
+            return self.fast_refuse(R_NO_STAGING);
         }
         let f = &mut self.fast;
         f.state = ST_OPEN;

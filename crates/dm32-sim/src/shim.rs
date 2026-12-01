@@ -70,6 +70,11 @@ impl Engine {
         self.last_rx_ms = last;
     }
 
+    /// `cps_mid_request` (:726-729): the shim holds part of a request (or is discarding an overflow).
+    pub(crate) fn mid_request(&self) -> bool {
+        self.req_len > 0 || self.overflow
+    }
+
     /// The pending sector's physical address.
     pub(crate) fn pending(&self) -> Option<u32> {
         self.sector.as_ref().map(|_| self.sector_addr)
