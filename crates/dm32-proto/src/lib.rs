@@ -12,6 +12,7 @@ pub mod guard;
 pub mod iddb;
 pub mod identify;
 pub mod live;
+pub mod lz4;
 pub mod memory;
 pub mod ports;
 pub mod serial;

@@ -111,3 +111,20 @@ is `iddb.js`'s encoder, because `encode_c` writes a section that runs past offse
 `iddb-regen.sh --check` and skips with a message on exit 3. `radioid_csv_matches_oracle` runs only with
 `DM32_RADIOID_CSV` set to a RadioID `user.csv` kept outside the repo: it pipes the whole list to both oracles
 (`iddb.js`'s encoder on the raw texts, `encode_c` on the cleaned ones), compares digests and prints counts only.
+
+## LZ4 and CRC-32 (fast codeplug protocol)
+
+The oracles are the same pinned firmware tree's own LZ4 codecs (cps-fast.md 5), staged **from the pinned commit**
+(`git archive`) on every run of `lz4-oracle.sh MODE` (hex lines on stdin, one answer line each; exit 3 when the tree,
+`cc` or `python3` isn't there or isn't pinned):
+
+- `c-enc`, `c-dec`: the radio's `core/cps/cps_lz4.c`, compiled with `cc` and the driver `lz4-oracle.c`. `c-enc` gives
+  `cps_lz4_encode`'s stream; `c-dec` feeds a stream to `cps_lz4_dec_feed` whole and in pieces of 1, 7 and 61 bytes and
+  reports, for each, the first piece refused and `cps_lz4_dec_done`, plus the block when it decoded.
+- `py-enc`, `py-dec`: `stub/stubtool.py`'s `lz4_encode` and `lz4_block` (those `tools/cps_fast.py` uses), through
+  `lz4-oracle.py TREE` (`python3 -I`, stubtool imported by path).
+
+`crates/dm32-proto/tests/lz4.rs` holds `dm32_proto::lz4` to them on synthetic blocks: `lz4_encode_radio` equals
+`cps_lz4_encode` byte for byte; `Lz4Stream` refuses the same piece and gives the same verdict and block as the radio's
+decoder on every stream of a corpus of valid, truncated, extended and corrupted streams; each side's encoder output
+decodes with the other's decoder. Those tests skip with a message on exit 3; nothing is committed from them.
