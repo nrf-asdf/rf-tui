@@ -1,7 +1,8 @@
 //! The DMR ID database in format C (the firmware tree's `docs/spec/iddb-compact.md`), written fresh (4.1): a name
 //! for each DMR ID, in 4 KB pages that the radio finds through an index, the repeated names and towns coded through a
-//! dictionary. Byte-identical to the firmware tree's own encoder (`tools/iddb_write.py` `encode_c`, `prepare`,
-//! `clean`) for the same records, and read back as the radio reads it (`core/codeplug/dmr_iddb.c`): format C, and
+//! dictionary. Texts cleaned as the web editor's `iddb.js` `clean`; for the same cleaned texts, byte-identical to the
+//! firmware tree's own encoder (`tools/iddb_write.py` `encode_c`, `prepare`) and to `iddb.js`; read back as the radio
+//! reads it (`core/codeplug/dmr_iddb.c`): format C, and
 //! formats N / n / BCD for `iddb show` on a radio that holds one of those.
 //!
 //! Addresses are image addresses as everywhere in this crate ([`crate::image`]): the STM32 wire address, the flash
@@ -13,14 +14,14 @@
 //! - `encode_c` writes a section (index, table, strings) that runs past database offset 0x40000 on into image
 //!   0x90000.. instead of area 2. Here every page goes where the spec, the web editor (`iddb.js`) and the radio's
 //!   reader (`c_read`) put it. They agree whenever the sections end inside area 1, as with RadioID's worldwide list.
-//! - The web editor's `clean` spells letters without a decomposition in Latin first (ø → o, ß → ss, ł → l) and
-//!   drops only U+0300..U+036F; `iddb_write.clean`, followed here, turns those letters into spaces and drops every
-//!   combining mark. 384 of RadioID's 318,916 texts differ between the two (2026-12-01).
+//! - `iddb_write.clean` turns letters without a decomposition into spaces and drops every combining mark; the web
+//!   editor's `clean`, followed here (the controller's ruling), spells them in Latin first (ø → o, ß → ss, ł → l)
+//!   and drops only U+0300..U+036F (other marks become spaces). 384 of RadioID's 318,916 texts differ between the two
+//!   (2026-12-01). `encode_c` cleans again, which leaves an `iddb.js`-cleaned text unchanged.
 
 use crate::image::{DM32_PHYS_BASE, FLASH_IMAGE_BASE};
 use std::collections::HashMap;
 use unicode_normalization::UnicodeNormalization;
-use unicode_normalization::char::canonical_combining_class;
 
 mod radioid;
 pub use radioid::{CsvError, records_from_radioid_csv};
@@ -129,12 +130,42 @@ impl Database {
     }
 }
 
-/// Text the alphabet holds (`iddb_write.clean`): NFD, combining marks dropped, anything else outside space, `0-9`,
-/// `A-Z`, `a-z` and `.` a space, spaces collapsed and trimmed. Letters with no decomposition (ø, ł, ß) become spaces.
+/// The letters without a decomposed form that `fields.js` `foldLetters` spells in plain Latin (its `FOLD` table).
+const FOLD: [(char, &str); 18] = [
+    ('Ł', "L"),
+    ('ł', "l"),
+    ('Đ', "D"),
+    ('đ', "d"),
+    ('Ħ', "H"),
+    ('ħ', "h"),
+    ('ı', "i"),
+    ('Œ', "OE"),
+    ('œ', "oe"),
+    ('Æ', "AE"),
+    ('æ', "ae"),
+    ('Ø', "O"),
+    ('ø', "o"),
+    ('ß', "ss"),
+    ('Þ', "Th"),
+    ('þ', "th"),
+    ('Ð', "D"),
+    ('ð', "d"),
+];
+
+/// Text the alphabet holds, as the web editor's `iddb.js` `clean` (the controller's ruling, 2026-12-01): the letters
+/// of [`FOLD`] spelled in Latin (ø → o, ß → ss, ł → l), NFD, the combining marks U+0300..U+036F dropped, anything else
+/// outside space, `0-9`, `A-Z`, `a-z` and `.` (other marks included) a space, spaces collapsed and trimmed.
 pub fn clean(text: &str) -> String {
-    let mapped: String = text
+    let mut folded = String::with_capacity(text.len());
+    for c in text.chars() {
+        match FOLD.iter().find(|(f, _)| *f == c) {
+            Some((_, latin)) => folded.push_str(latin),
+            None => folded.push(c),
+        }
+    }
+    let mapped: String = folded
         .nfd()
-        .filter(|&c| canonical_combining_class(c) == 0)
+        .filter(|c| !('\u{0300}'..='\u{036F}').contains(c))
         .map(|c| {
             if c.is_ascii() && ALPHABET.contains(&(c as u8)) {
                 c
@@ -150,7 +181,7 @@ pub fn clean(text: &str) -> String {
         .join(" ")
 }
 
-/// `iddb_write.prepare`: IDs 1 to 2^24 - 1, the first of each ID kept (input order), texts cleaned and cut to 48
+/// `iddb_write.prepare` / `iddb.js` `prepare`: IDs 1 to 2^24 - 1, the first of each ID kept (input order), texts cleaned and cut to 48
 /// characters, sorted by ID.
 fn prepare(records: &[Record]) -> Vec<Record> {
     let mut seen = std::collections::HashSet::new();
@@ -379,7 +410,9 @@ pub fn room(openfw_end_phys: u32) -> usize {
 pub fn place(db: &Database, openfw_end_phys: u32) -> Result<Vec<(u32, [u8; PAGE])>, IddbError> {
     let room = room(openfw_end_phys);
     if db.size() > room {
-        // the largest prefix that fits (4.1 rule 5 drops from the top of the ID range)
+        // the largest prefix that fits (4.1 rule 5 drops from the top of the ID range), by binary search. It assumes
+        // the size grows with the prefix, which the dictionary can bend slightly; a reported fit is still always valid
+        // (`lo` only ever moves to a prefix that was encoded and fits), at worst a few records short of the largest
         let (mut lo, mut hi) = (0, db.records.len());
         while lo + 1 < hi {
             let mid = lo + (hi - lo) / 2;

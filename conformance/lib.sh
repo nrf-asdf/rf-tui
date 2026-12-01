@@ -42,3 +42,14 @@ require_pinned_firmware() {
 		return 1
 	fi
 }
+
+# stage_firmware_js DIR: the firmware tree's site/static/js at the pinned commit (never the working tree, which may
+# be modified) into DIR/js, the cache-busting ?v= dropped from imports as stage_js does. Needs require_pinned_firmware.
+stage_firmware_js() {
+	mkdir -p "$1"
+	git -C "$firmware" archive "$fw_want" site/static/js | tar -x -C "$1"
+	mv "$1/site/static/js" "$1/js"
+	rm -rf "$1/site"
+	find "$1/js" -name '*.js' -exec sed -i.bak -E 's/(\.js)\?v=[0-9a-f]+"/\1"/g' {} +
+	find "$1/js" -name '*.bak' -delete
+}

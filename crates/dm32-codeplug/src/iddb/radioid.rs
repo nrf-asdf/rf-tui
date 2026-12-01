@@ -1,7 +1,7 @@
 //! RadioID.net's `user.csv` (`RADIO_ID,CALLSIGN,FIRST_NAME,LAST_NAME,CITY,STATE,COUNTRY`, RFC 4180 through
 //! [`crate::csv::parse`]) as records: the text is `CALLSIGN FIRST_NAME CITY` (qdmr's convention), parts that are empty
 //! or only spaces dropped, the first row of each ID kept. Raw text: [`super::encode_c`] cleans it to the radio's
-//! alphabet (`iddb_write.prepare`), then splits it at its first two spaces into the record's three tokens.
+//! alphabet (`iddb.js` `clean`, cut as `iddb_write.prepare`), then splits it at its first two spaces into the record's three tokens.
 //!
 //! Errors name a row (the header is row 1, blank lines not counted) or a column, never a value: the file names real
 //! people.
