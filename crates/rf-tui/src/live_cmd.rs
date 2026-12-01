@@ -17,10 +17,11 @@ use dm32_proto::serial::{OpenError, open_readonly};
 use dm32_proto::transport::Transport;
 use dm32_proto::view::{self, Fence};
 
-use crate::confirm::{self, ConfirmError, Tty, typed_confirmation};
+use crate::confirm::{self, ConfirmError, Tty};
 use crate::control::{
     ControlSession, Identified, LiveStatus, SessionError, identify_live, read_status,
 };
+use crate::onair;
 
 /// Bad flags, or a confirmation asked for without a terminal.
 pub const EXIT_USAGE: i32 = 2;
@@ -34,7 +35,7 @@ pub const EXIT_NOT_SEEN: i32 = 6;
 pub const EXIT_FENCE: i32 = 8;
 
 /// The word `tx-fence off` asks for.
-pub const FENCE_OFF_WORD: &str = "transmit";
+pub const FENCE_OFF_WORD: &str = onair::TRANSMIT_WORD;
 
 pub const LIVE_EXIT_CODES: &str = "\
 Exit codes:
@@ -44,7 +45,8 @@ Exit codes:
      that does not exist, the radio not on its home screen (key). A --name that matches nothing also exits 3:
      the search moves through the zone (or the zones) and puts the radio back where it was
   5  tx-fence off: the typed answer was not the word
-  6  sent, but the radio refused it or its view does not show the effect
+  6  sent, but the radio refused it or its view does not show the effect (tx-fence off: the fence was not seen
+     lifted)
   8  the TX fence could not be set or confirmed blocking (or was lost and could not be set again). Every control
      command is sent only right after the fence was confirmed blocking, so none went out while it was not;
      earlier ones in the same command may have (the output says so, and where a search left the radio). 8 also when the command itself succeeded but the fence could not be confirmed
@@ -55,7 +57,7 @@ blocking after the command: clear it with `rf-tui live tx-fence off` in your own
 radio.";
 
 const FENCE_OFF_ABOUT: &str = "\
-Lift the TX fence so the radio can transmit again.
+Lift the TX fence so the radio can transmit again: RADIO op 35 `[0, 0]`, then the radio's view read back.
 
 You type the word `transmit` at a terminal: stdin and stdout must both be a terminal, and there is no --yes and no
 environment variable. This guards against accidents (a script, a pipe, a pasted command), not against a determined
@@ -89,6 +91,10 @@ pub enum LiveCmd {
     /// The TX fence: show it, or lift it (typed confirmation).
     #[command(subcommand)]
     TxFence(FenceCmd),
+    /// Rung F: with the TX fence blocking, PTT down for 1 s; the radio must refuse to key. Typed confirmation, as an
+    /// on-air test; never lifts the fence. Exit codes as `rf-tui test --help`.
+    #[command(hide = true, after_help = crate::test_cmd::TEST_EXIT_CODES)]
+    ProbeRefusedPtt(PortArg),
 }
 
 #[derive(Args, Debug, Clone)]
@@ -227,6 +233,11 @@ pub struct LiveEnv<'a> {
     /// Whether standard output (`out`) is a terminal.
     pub stdout_tty: bool,
     pub poll: Duration,
+    /// The on-air tests: whether to stop (Ctrl-C was pressed). The real commands read [`onair::interrupted`].
+    pub stop: &'a dyn Fn() -> bool,
+    /// The on-air tests: run right after the operator typed the word (the real commands install the Ctrl-C handler
+    /// there, so Ctrl-C at the prompt still ends the program). An `Err` refuses the test.
+    pub on_confirmed: &'a dyn Fn() -> Result<(), String>,
 }
 
 impl LiveCmd {
@@ -240,6 +251,7 @@ impl LiveCmd {
             LiveCmd::Key(a) => &a.port.port,
             LiveCmd::Watch(a) => &a.port.port,
             LiveCmd::TxFence(FenceCmd::Status(p) | FenceCmd::Off(p)) => &p.port,
+            LiveCmd::ProbeRefusedPtt(p) => &p.port,
         }
     }
 }
@@ -254,6 +266,8 @@ pub fn run(cmd: LiveCmd, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         input: Tty::new(stdin.get_mut() as &mut dyn BufRead, tty),
         stdout_tty: confirm::stdout_is_tty(),
         poll: Duration::from_millis(250),
+        stop: &onair::interrupted,
+        on_confirmed: &onair::install_interrupt_handler,
     };
     run_live_with(open_readonly, &cmd, &mut env, out, err)
 }
@@ -273,6 +287,11 @@ pub fn run_live_with<T: Transport>(
     {
         let _ = writeln!(err, "--cc and --ts are DMR settings: not with fm");
         return EXIT_USAGE;
+    }
+    if let LiveCmd::ProbeRefusedPtt(_) = cmd
+        && let Some(code) = crate::test_cmd::terminal_refusal(env, err)
+    {
+        return code;
     }
     if let LiveCmd::TxFence(FenceCmd::Off(_)) = cmd {
         let which = if !env.input.is_tty() {
@@ -325,7 +344,8 @@ pub fn run_live_with<T: Transport>(
                 EXIT_REFUSED
             }
         },
-        LiveCmd::TxFence(FenceCmd::Off(_)) => fence_off(&mut port, env, out, err),
+        LiveCmd::TxFence(FenceCmd::Off(_)) => fence_off(port, id, env, out, err),
+        LiveCmd::ProbeRefusedPtt(_) => crate::test_cmd::probe_refused_ptt(port, id, env, out, err),
         LiveCmd::Channel(a) => channel(port, id, a, timeout, out, err),
         LiveCmd::Zone(a) => zone(port, id, a, timeout, out, err),
         LiveCmd::Vfo(a) => control(
@@ -356,7 +376,7 @@ pub fn run_live_with<T: Transport>(
     }
 }
 
-fn fence_text(f: Fence, refused: u32) -> String {
+pub(crate) fn fence_text(f: Fence, refused: u32) -> String {
     let r = format!("{refused} keyings refused since the radio started");
     match f {
         Fence::BlockAll => format!("blocking every transmission ({r})"),
@@ -365,11 +385,11 @@ fn fence_text(f: Fence, refused: u32) -> String {
     }
 }
 
-const FENCE_LEFT: &str = "TX fence left blocking: the radio will not transmit, its own PTT included, until you run \
+pub(crate) const FENCE_LEFT: &str = "TX fence left blocking: the radio will not transmit, its own PTT included, until you run \
 `rf-tui live tx-fence off` in your own terminal (it asks you to type a word) or power-cycle the radio.";
 
 /// The exit code for a session error, with its message. `sent`: a control request may have gone out.
-fn session_exit(e: SessionError, sent: bool, err: &mut dyn Write) -> i32 {
+pub(crate) fn session_exit(e: SessionError, sent: bool, err: &mut dyn Write) -> i32 {
     match e {
         SessionError::Refused(w) => {
             let _ = writeln!(err, "refused: {w}; nothing was sent");
@@ -451,10 +471,10 @@ fn control<T: Transport, P>(
     code
 }
 
-const FENCE_UNKNOWN: &str = "TX fence state unknown: it could not be confirmed blocking at the end, so it may be \
+pub(crate) const FENCE_UNKNOWN: &str = "TX fence state unknown: it could not be confirmed blocking at the end, so it may be \
 off and the radio may be able to transmit. Check it with `rf-tui live tx-fence status`";
 
-fn refuse(err: &mut dyn Write, what: &str) -> i32 {
+pub(crate) fn refuse(err: &mut dyn Write, what: &str) -> i32 {
     let _ = writeln!(err, "refused: {what}; nothing was sent");
     EXIT_REFUSED
 }
@@ -488,7 +508,7 @@ fn wait_for<T: Transport>(
 
 const TRIES: u32 = 6;
 
-fn where_text(s: &LiveStatus) -> String {
+pub(crate) fn where_text(s: &LiveStatus) -> String {
     format!(
         "zone {} `{}`, channel {}/{} `{}` (#{}), RX {} MHz",
         s.zone_index + 1,
@@ -568,56 +588,84 @@ fn channel<T: Transport>(
         }
         Ok(st)
     };
-    control(port, id, timeout, err, pre, |s, start, err| {
-        if let Some(n) = a.n {
-            let p = n - 1;
-            return match request_and_see(
-                s,
-                RadioOp::ZonePos(p as u16),
-                &format!("position {n} in the zone"),
-                |st| st.zone_pos == p,
-                err,
-            ) {
-                Ok(st) => {
-                    let _ = writeln!(out, "{}", where_text(&st));
-                    0
-                }
-                Err(c) => c,
-            };
-        }
-        let name = a.name.as_deref().unwrap_or_default();
-        if same_name(&start.channel_name, name) {
-            let _ = writeln!(out, "{} (already there)", where_text(&start));
-            return 0;
-        }
-        // Walk the zone: the view names only the channel on view.
-        for p in (0..start.zone_size).filter(|p| *p != start.zone_pos) {
-            match request_and_see(
-                s,
-                RadioOp::ZonePos(p as u16),
-                &format!("position {} in the zone", p + 1),
-                |st| st.zone_pos == p,
-                err,
-            ) {
-                Ok(st) if same_name(&st.channel_name, name) => {
-                    let _ = writeln!(out, "{}", where_text(&st));
-                    return 0;
-                }
-                Ok(_) => {}
-                Err(c) => return walk_failed(s, &start, false, c, err),
+    control(
+        port,
+        id,
+        timeout,
+        err,
+        pre,
+        |s, start, err| match go_to_channel(s, &start, a.n, a.name.as_deref(), err) {
+            Ok((st, already)) => {
+                let _ = writeln!(
+                    out,
+                    "{}{}",
+                    where_text(&st),
+                    if already { " (already there)" } else { "" }
+                );
+                0
             }
+            Err(c) => c,
+        },
+    )
+}
+
+/// Go to a channel of the current zone (`start` is where the radio is): by position `n` (1-based), or by `name`
+/// (a walk through the zone, the radio put back where it was when nothing matches). `Ok((where, already there))`;
+/// `Err(exit code)` with its reason printed.
+pub(crate) fn go_to_channel<T: Transport>(
+    s: &mut ControlSession<T>,
+    start: &LiveStatus,
+    n: Option<u32>,
+    name: Option<&str>,
+    err: &mut dyn Write,
+) -> Result<(LiveStatus, bool), i32> {
+    if let Some(n) = n {
+        if n == 0 || n > start.zone_size {
+            let _ = writeln!(
+                err,
+                "unknown channel: zone `{}` has {} channels, there is no position {n}",
+                start.zone_name, start.zone_size
+            );
+            return Err(EXIT_REFUSED);
         }
-        if let Err(c) = back_to(s, &start, false, err) {
-            return walk_failed(s, &start, false, c, err);
-        }
-        let _ = writeln!(
+        let p = n - 1;
+        return request_and_see(
+            s,
+            RadioOp::ZonePos(p as u16),
+            &format!("position {n} in the zone"),
+            |st| st.zone_pos == p,
             err,
-            "unknown channel: no channel named `{name}` in zone `{}` (the search went through its {} channels and \
-             put the radio back on `{}`)",
-            start.zone_name, start.zone_size, start.channel_name
-        );
-        EXIT_REFUSED
-    })
+        )
+        .map(|st| (st, false));
+    }
+    let name = name.unwrap_or_default();
+    if same_name(&start.channel_name, name) {
+        return Ok((start.clone(), true));
+    }
+    // Walk the zone: the view names only the channel on view.
+    for p in (0..start.zone_size).filter(|p| *p != start.zone_pos) {
+        match request_and_see(
+            s,
+            RadioOp::ZonePos(p as u16),
+            &format!("position {} in the zone", p + 1),
+            |st| st.zone_pos == p,
+            err,
+        ) {
+            Ok(st) if same_name(&st.channel_name, name) => return Ok((st, false)),
+            Ok(_) => {}
+            Err(c) => return Err(walk_failed(s, start, false, c, err)),
+        }
+    }
+    if let Err(c) = back_to(s, start, false, err) {
+        return Err(walk_failed(s, start, false, c, err));
+    }
+    let _ = writeln!(
+        err,
+        "unknown channel: no channel named `{name}` in zone `{}` (the search went through its {} channels and put \
+         the radio back on `{}`)",
+        start.zone_name, start.zone_size, start.channel_name
+    );
+    Err(EXIT_REFUSED)
 }
 
 /// A `--name` search stopped partway (exit `code`, its reason already printed): the radio may have been moved from
@@ -1244,14 +1292,17 @@ fn watch<T: Transport>(
     }
 }
 
-/// `tx-fence off`: shows the fence, asks for the typed word, and (with the transmit permission) lifts it.
+/// `tx-fence off`: shows the fence, asks for the typed word, then opens a control session (the fence set and
+/// confirmed blocking first, as for every control command) and lifts it with the transmit permission
+/// ([`onair::lift_fence`]), confirmed in the view.
 fn fence_off<T: Transport>(
-    port: &mut ReadOnlyGuard<T>,
+    mut port: ReadOnlyGuard<T>,
+    id: Identified,
     env: &mut LiveEnv<'_>,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> i32 {
-    let core = match view::read_core(port, env.timeout) {
+    let core = match view::read_core(&mut port, env.timeout) {
         Ok(c) => c,
         Err(e) => {
             let _ = writeln!(err, "reading the core view: {e}; nothing was sent");
@@ -1268,9 +1319,9 @@ fn fence_off<T: Transport>(
         "Lifting the fence lets the radio transmit again: its own PTT, and anything it sends by itself. You, the \
          operator, are responsible for what it transmits."
     );
-    let mut o = Tty::new(out, env.stdout_tty);
-    match typed_confirmation(FENCE_OFF_WORD, &mut env.input, &mut o) {
-        Ok(()) => {}
+    let mut o = Tty::new(&mut *out, env.stdout_tty);
+    let ok = match onair::confirm_transmit(&mut env.input, &mut o) {
+        Ok(ok) => ok,
         Err(e @ ConfirmError::NotATerminal(_)) => {
             let _ = writeln!(err, "{e}; nothing was sent");
             return EXIT_USAGE;
@@ -1279,14 +1330,33 @@ fn fence_off<T: Transport>(
             let _ = writeln!(err, "{e}; nothing was sent, the fence is still on");
             return EXIT_NOT_CONFIRMED;
         }
+    };
+    let mut s = match ControlSession::open_identified(port, id, env.timeout) {
+        Ok(s) => s,
+        Err(e) => {
+            drop(ok);
+            return session_exit(e, false, err);
+        }
+    };
+    match onair::lift_fence(&mut s, ok) {
+        Ok(()) => {
+            let _ = writeln!(
+                out,
+                "tx fence: off. The radio may transmit again, its own PTT included"
+            );
+            0
+        }
+        Err(e) => {
+            let _ = writeln!(err, "lifting the TX fence: {e}");
+            let _ = writeln!(
+                err,
+                "{}",
+                match view::read_core(s.port(), env.timeout) {
+                    Ok(c) => format!("tx fence now: {}", fence_text(c.fence, c.refused)),
+                    Err(e) => format!("tx fence now: unknown ({e})"),
+                }
+            );
+            EXIT_NOT_SEEN
+        }
     }
-    // Lifting the fence is RADIO op 35 `[0, 0]`, which re-enables transmission: it is not on the control list and
-    // needs the transmit permission, which only the on-air module may grant (stage 5 Task 5). Until that lands this
-    // build cannot send it.
-    let _ = writeln!(
-        err,
-        "refused: this build cannot lift the fence (lifting it needs the transmit permission, which is not in this \
-         build yet); nothing was sent. Power-cycle the radio to clear it"
-    );
-    EXIT_REFUSED
 }

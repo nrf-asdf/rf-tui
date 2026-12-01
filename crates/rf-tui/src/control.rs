@@ -35,7 +35,8 @@ use std::time::Duration;
 use dm32_proto::guard::ReadOnlyGuard;
 use dm32_proto::identify::{Firmware, Link as Via, Timing, identify};
 use dm32_proto::live::{
-    self, ControlGuard, ControlPermit, FenceConfirmed, Gesture, KeyAction, LiveError,
+    self, ControlGuard, ControlPermit, FenceConfirmed, Gesture, KeyAction, LiveError, TxGuard,
+    TxPermit,
 };
 use dm32_proto::transport::Transport;
 use dm32_proto::view::{
@@ -186,7 +187,8 @@ fn confirm_blocked(
 
 /// An open control session over one port: the fence blocking, the [`ControlGuard`] built.
 pub struct ControlSession<T: Transport> {
-    guard: ControlGuard<T>,
+    /// `None` only inside [`transmit`](Self::transmit), which puts it back on every path (a panic included).
+    guard: Option<ControlGuard<T>>,
     timeout: Duration,
     uptime_ms: u64,
     /// Why the fence was set again, each time it was.
@@ -221,7 +223,7 @@ impl<T: Transport> ControlSession<T> {
             .map_err(SessionError::FenceLost)?;
         let guard = ControlGuard::new(port, mint(&blocked)).with_reply_timeout(timeout);
         Ok(Self {
-            guard,
+            guard: Some(guard),
             timeout,
             uptime_ms: blocked.uptime_ms,
             reblocks: Vec::new(),
@@ -230,10 +232,18 @@ impl<T: Transport> ControlSession<T> {
         })
     }
 
+    fn g(&mut self) -> &mut ControlGuard<T> {
+        self.guard
+            .as_mut()
+            .expect("the guard is taken only inside transmit(), which puts it back")
+    }
+
     /// Re-check the fence (module docs, step 3): still blocking and no restart, or set again and confirmed, or
     /// `FenceLost`.
     pub fn ensure_fence(&mut self) -> Result<(), SessionError> {
-        let why = match confirm_blocked(&mut self.guard, self.timeout, self.uptime_ms) {
+        let timeout = self.timeout;
+        let since = self.uptime_ms;
+        let why = match confirm_blocked(self.g(), timeout, since) {
             Ok(b) => {
                 self.uptime_ms = b.uptime_ms;
                 return Ok(());
@@ -241,12 +251,12 @@ impl<T: Transport> ControlSession<T> {
             Err(why) => why,
         };
         // Lost (or unreadable): from here the baseline is the radio's clock now, whatever it read before.
-        let now = read_link(&mut self.guard, self.timeout)
+        let now = read_link(self.g(), timeout)
             .map_err(|e| SessionError::FenceLost(format!("reading the link view: {e}")))?;
-        self.guard
+        self.g()
             .block_fence()
             .map_err(|e| SessionError::FenceLost(format!("setting it again: {e}")))?;
-        let b = confirm_blocked(&mut self.guard, self.timeout, now.uptime_ms)
+        let b = confirm_blocked(self.g(), timeout, now.uptime_ms)
             .map_err(|w| SessionError::FenceLost(format!("after setting it again, {w}")))?;
         self.uptime_ms = b.uptime_ms;
         self.reblocks.push(why);
@@ -260,7 +270,7 @@ impl<T: Transport> ControlSession<T> {
     ) -> Result<R, SessionError> {
         self.ensure_fence()?;
         self.commands += 1;
-        Ok(f(&mut self.guard)?)
+        Ok(f(self.g())?)
     }
 
     /// [`ensure_fence`](Self::ensure_fence), then `check` on the port (reads only), then the key: the home-screen
@@ -272,16 +282,38 @@ impl<T: Transport> ControlSession<T> {
         check: impl FnOnce(&mut dyn Transport) -> Result<(), String>,
     ) -> Result<(), SessionError> {
         self.ensure_fence()?;
-        check(&mut self.guard).map_err(SessionError::Refused)?;
+        check(self.g()).map_err(SessionError::Refused)?;
         self.commands += 1;
-        Ok(self.guard.key(action, gesture)?)
+        Ok(self.g().key(action, gesture)?)
     }
 
     /// The control guard, without the fence check: only for this crate's modules that check it themselves (the
     /// on-air frame). Everything else goes through [`command`](Self::command) or [`key_if`](Self::key_if).
-    #[allow(dead_code)] // the on-air module (stage 5 Task 5) is its first user
+    #[allow(dead_code)] // the on-air frame uses `transmit`; kept for this crate's own fence-checked callers
     pub(crate) fn guard(&mut self) -> &mut ControlGuard<T> {
-        &mut self.guard
+        self.g()
+    }
+
+    /// The on-air frame's way to transmit: the session's guard becomes a [`TxGuard`] with `permit` for `f`, and is
+    /// a plain control guard again after it, on every path: `f` panicking included (the guard is put back, then the
+    /// panic goes on). It does not release PTT or re-block the fence: `f` does (`onair::run_onair`), and the fence
+    /// is checked again with [`ensure_fence`](Self::ensure_fence) after. Only `onair.rs` can mint the permit.
+    pub(crate) fn transmit<R>(
+        &mut self,
+        permit: TxPermit,
+        f: impl FnOnce(&mut TxGuard<T>) -> R,
+    ) -> R {
+        let g = self
+            .guard
+            .take()
+            .expect("the guard is taken only inside transmit(), which puts it back");
+        let mut tx = TxGuard::new(g, permit);
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut tx)));
+        self.guard = Some(tx.into_control());
+        match r {
+            Ok(r) => r,
+            Err(p) => std::panic::resume_unwind(p),
+        }
     }
 
     /// Control requests handed to the guard so far (each sent, or possibly sent).
@@ -291,7 +323,7 @@ impl<T: Transport> ControlSession<T> {
 
     /// The port for reads (GET_VIEW and the other reads the read-only guard takes).
     pub fn port(&mut self) -> &mut dyn Transport {
-        &mut self.guard
+        self.g()
     }
 
     pub fn timeout(&self) -> Duration {
@@ -314,7 +346,8 @@ impl<T: Transport> ControlSession<T> {
 
     /// What the radio is doing now ([`read_status`]).
     pub fn status(&mut self) -> Result<LiveStatus, SessionError> {
-        Ok(read_status(&mut self.guard, self.timeout)?)
+        let timeout = self.timeout;
+        Ok(read_status(self.g(), timeout)?)
     }
 }
 

@@ -3,9 +3,9 @@
 //! - [`ControlGuard`]: the reads [`guard::allowed`] takes, plus KEY (kinds 0, 2 and 3, actions up, down and back
 //!   only) and the RADIO ops on the control list ([`RadioOp`]), including the TX fence set to block every
 //!   transmission. Built only from a [`ControlPermit`], which only the module that confirmed the fence may mint.
-//! - [`TxGuard`]: wraps a `ControlGuard` and additionally sends PTT, RADIO op 33 (the DMR test tone) and RADIO op 35
-//!   with exactly one frequency ([`TxOp`]). Built only from a [`TxPermit`], which only the module that took the
-//!   operator's typed confirmation may mint.
+//! - [`TxGuard`]: wraps a `ControlGuard` and additionally sends PTT, RADIO op 33 (the DMR test tone), RADIO op 35
+//!   with exactly one frequency and RADIO op 35 lifting the fence (`[35, 0, 0]`, `live tx-fence off`) ([`TxOp`]).
+//!   Built only from a [`TxPermit`], which only the module that took the operator's typed confirmation may mint.
 //! - [`block_all`]: the TX fence set to block everything, through a plain [`ReadOnlyGuard`]. It needs no permit: it
 //!   can only take transmission away, and the fence has to be in place before a `ControlPermit` can exist.
 //!
@@ -219,6 +219,9 @@ pub enum TxOp {
     FenceOne(u32),
     /// RADIO op 33: the DMR voice test signal in place of the mic (on) or the mic again.
     TestTone(bool),
+    /// RADIO op 35 `[0, 0]`: no block and no list, the fence lifted: the radio may transmit anywhere again
+    /// (`live tx-fence off`).
+    FenceOff,
     /// PTT `<BH>`: hold (down) or release, with the firmware's time-out (at most 10 000 ms).
     Ptt { down: bool, max_ms: u16 },
 }
@@ -235,7 +238,7 @@ impl TxOp {
     pub fn cmd(&self) -> u8 {
         match self {
             TxOp::Ptt { .. } => CMD_PTT,
-            TxOp::FenceOne(_) | TxOp::TestTone(_) => CMD_RADIO,
+            TxOp::FenceOne(_) | TxOp::TestTone(_) | TxOp::FenceOff => CMD_RADIO,
         }
     }
 
@@ -247,6 +250,7 @@ impl TxOp {
                 p
             }
             TxOp::TestTone(on) => vec![OP_TEST_TONE, u8::from(on)],
+            TxOp::FenceOff => vec![OP_FENCE, 0, 0],
             TxOp::Ptt { down, max_ms } => {
                 let mut p = vec![u8::from(down)];
                 p.extend_from_slice(&max_ms.to_le_bytes());
@@ -326,6 +330,8 @@ fn tx_payload_ok(cmd: u8, p: &[u8]) -> bool {
         (CMD_RADIO, [OP_TEST_TONE, on]) => bool_byte(*on),
         // no block flag, exactly one frequency
         (CMD_RADIO, [OP_FENCE, 0, 1, _, _, _, _]) => true,
+        // no block flag, no frequency: the fence lifted
+        (CMD_RADIO, [OP_FENCE, 0, 0]) => true,
         _ => false,
     }
 }
@@ -341,7 +347,7 @@ pub fn control_allowed(frame: &[u8]) -> bool {
 }
 
 /// The transmit allowlist, on a whole frame: PTT (time-out 1-10 000 ms), RADIO op 33, RADIO op 35 with exactly one
-/// frequency, a valid frame, no stream hazard. Nothing else (the control ops go through the [`ControlGuard`]).
+/// frequency or lifting the fence (`[35, 0, 0]`), a valid frame, no stream hazard. Nothing else (the control ops go through the [`ControlGuard`]).
 pub fn tx_allowed(frame: &[u8]) -> bool {
     frame_ok(frame, tx_payload_ok)
 }
@@ -684,9 +690,10 @@ impl<T: Transport> Transport for ControlGuard<T> {
     }
 }
 
-/// A [`ControlGuard`] that may also transmit: PTT, the DMR test tone, and the fence lifted to one frequency. Built
-/// from a `ControlGuard` and a [`TxPermit`]; [`into_control`](Self::into_control) gives the control guard back, to
-/// re-block the fence. The control ops are not reachable through it; reads are, through [`Transport`].
+/// A [`ControlGuard`] that may also transmit: PTT, the DMR test tone, the fence lifted to one frequency or lifted
+/// altogether. Built from a `ControlGuard` and a [`TxPermit`]; [`into_control`](Self::into_control) gives the control
+/// guard back. The control ops are not reachable through it, except [`block_fence`](Self::block_fence), which can
+/// only take transmission away; reads are, through [`Transport`].
 ///
 /// Dropping it does not release PTT or re-block the fence: the caller does both on every exit path, and the
 /// firmware's PTT time-out is the net under a caller that cannot.
@@ -697,6 +704,16 @@ pub struct TxGuard<T: Transport> {
 impl<T: Transport> TxGuard<T> {
     pub fn new(control: ControlGuard<T>, permit: TxPermit) -> Self {
         drop(permit);
+        Self { control }
+    }
+
+    /// The tests' way in: no permit, the test token, and only a [`guard::TestTransport`] (never a serial port), as
+    /// [`ControlGuard::new_for_test`]. Feature `test-util` only.
+    #[cfg(feature = "test-util")]
+    pub fn new_for_test(control: ControlGuard<T>, _token: crate::testutil::TestGates) -> Self
+    where
+        T: guard::TestTransport,
+    {
         Self { control }
     }
 
@@ -719,6 +736,19 @@ impl<T: Transport> TxGuard<T> {
     /// RADIO op 35: the radio may key on `hz` only.
     pub fn fence_one(&mut self, hz: u32) -> Result<(), LiveError> {
         self.tx(TxOp::FenceOne(hz)).map(drop)
+    }
+
+    /// RADIO op 35 `[0, 0]`: the fence lifted, the radio may transmit anywhere again.
+    pub fn fence_off(&mut self) -> Result<(), LiveError> {
+        self.tx(TxOp::FenceOff).map(drop)
+    }
+
+    /// RADIO op 35 `[1, 0]`, through the control list: block every transmission again. The one control op a
+    /// `TxGuard` sends: it only takes transmission away, so the on-air frame can re-block right after PTT up without
+    /// giving up the transmit guard first (the test tone still has to be turned off after it). Re-blocking does not
+    /// stop a DMR keying the radio already armed (the firmware checks the fence once, at PTT down): release PTT first.
+    pub fn block_fence(&mut self) -> Result<(), LiveError> {
+        self.control.block_fence()
     }
 
     /// RADIO op 33: the DMR test tone in place of the mic (on), or the mic again.

@@ -211,6 +211,43 @@ fn the_test_token_stays_out_of_shipped_code() {
     }
 }
 
+/// The on-air tests' operator token (`rf-tui/src/onair.rs`, feature `test-util`): an `OperatorOk` that no one
+/// typed. Like `TestGates`, tests only: no shipped file names it, and no target that names it names a port.
+const OPERATOR_TEST_TOKEN: &str = "OperatorOk::for_test";
+
+#[test]
+fn the_operator_test_token_stays_out_of_shipped_code() {
+    let u = users(OPERATOR_TEST_TOKEN);
+    for f in &u {
+        assert!(
+            !in_src(f),
+            "{f} names the operator's test token in shipped code: an OperatorOk in src/ comes only from the typed \
+             confirmation"
+        );
+    }
+    // the rule has something to check: the on-air tests use it
+    assert!(
+        u.iter().any(|f| f.starts_with("crates/rf-tui/tests/")),
+        "no test uses {OPERATOR_TEST_TOKEN}: {u:?}"
+    );
+    // and it exists only with the test-util feature
+    let onair = sources()
+        .into_iter()
+        .find(|(f, _)| f == ONAIR)
+        .expect("onair.rs")
+        .1;
+    let flat = flat(&onair);
+    assert!(
+        flat.contains("#[cfg(feature = \"test-util\")] pub fn for_test()"),
+        "{ONAIR}: OperatorOk::for_test must be behind #[cfg(feature = \"test-util\")]"
+    );
+    assert_eq!(
+        flat.matches("fn for_test").count(),
+        1,
+        "{ONAIR}: one for_test"
+    );
+}
+
 /// What names a real port, or the means to open one.
 const PORT_NEEDLES: [&str; 4] = ["open_readonly", "serial::", "SerialTransport", "serialport"];
 
@@ -310,7 +347,10 @@ fn no_target_holds_the_test_token_and_a_port() {
                 .find(|(_, t)| code_has(t, needle))
                 .map(|(f, _)| f.clone())
         };
-        let Some(token) = has("TestGates").or_else(|| has("new_for_test")) else {
+        let Some(token) = has("TestGates")
+            .or_else(|| has("new_for_test"))
+            .or_else(|| has(OPERATOR_TEST_TOKEN))
+        else {
             continue;
         };
         for port in PORT_NEEDLES {

@@ -21,6 +21,7 @@ Upstream revisions are pinned in `UPSTREAM.lock`.
     rf-tui codeplug import-csv --file IMG --csv DIR|FILE... --out NEW.bin [--json] [--strict]
     rf-tui codeplug write --port PATH --file NEW.bin [--keep-identity] [--backup PATH] [--dry-run] [--replace-keys] [--yes --expect-plan SHA256]
     rf-tui live status|channel|zone|vfo|mode|power|key|watch|tx-fence ... --port PATH   # see `live` below
+    rf-tui test parrot --port PATH --channel N|NAME [--seconds S] [--compare]   # TRANSMITS: see `test` below
 
 `--sim` only applies to the TUI; combining it with a subcommand is a usage error. In the
 TUI, `q` or Ctrl-C quits, `Esc` goes back, `r` refreshes the port list.
@@ -29,7 +30,8 @@ Every command but `codeplug write` is read-only towards the radio: the guard in 
 but identification and read requests, and every port is opened read-only, so these commands cannot change the radio.
 `codeplug import-csv` is offline: it reads a file and writes a new file. `codeplug write` is the one command that
 writes, and only after its eight gates have passed (see [`codeplug write`](#codeplug-write)). `live` changes what the
-radio is doing (never its stored settings or codeplug) and never transmits: see [`live`](#live).
+radio is doing (never its stored settings or codeplug) and never transmits: see [`live`](#live). `test` is the one
+command that transmits, and only after you type `transmit` at a terminal: see [`test`](#test-on-air-tests).
 
 ### Exit codes (`identify`, `info`, `dump`, `codeplug`)
 
@@ -298,9 +300,10 @@ your own terminal (type `transmit` when asked) or power-cycle the radio. `status
 only read: they leave the fence as it is.
 
 `tx-fence off` needs stdin and stdout to be a terminal, and has no `--yes` and no environment variable. That guards
-against accidents (a script, a pipe, a pasted command), not against a determined caller. (In this build it stops
-after the confirmation: lifting the fence needs the transmit permission, which the on-air test module brings. Until
-then, power-cycle the radio to clear it.)
+against accidents (a script, a pipe, a pasted command), not against a determined caller. After the word it sets and
+confirms the fence blocking (as every control command does), then lifts it (RADIO op 35 `[0, 0]`, through the same
+transmit permission the on-air tests use) and reads the radio's view back: exit 0 only when it shows the fence off,
+6 when it does not.
 
 `key` sends only up, down and back, and only while the radio shows its home screen (checked before the fence is set
 and again right before the key): no key press can reach a menu. `--name` matches the name the radio shows, case
@@ -317,6 +320,53 @@ and, if nothing matches, puts the radio back where it was.
 | 8 | the TX fence could not be set or confirmed blocking. Every control command is sent only right after the fence was confirmed blocking, so none went out while it was not; earlier ones in the same command may have (the output says so, and where a search left the radio). Also when the command itself succeeded but the fence could not be confirmed afterwards (its own outcome is printed first) |
 
 The same table is in `rf-tui live --help`.
+
+### `test` (on-air tests)
+
+**These transmit.** Only the licensed operator runs one, when they direct that test, at that time, in their own
+terminal.
+
+    rf-tui test parrot --port PATH --channel N|NAME [--seconds S] [--compare]
+
+`parrot` keys up on a DMR channel of the current zone (by position or name) whose talk target is a parrot (an echo
+service such as 9990), for `--seconds` (2-8, default 3), and passes only on the radio's own evidence that it
+received and played the echo. Every test runs the same frame:
+
+1. Read-only checks: the radio idle on a channel (DMR for `parrot`), not receive-only, the talk target not the
+   radio's own ID, and nothing of the radio's own waiting to go out (DMR data, an emergency, APRS, roaming).
+2. The power set to the lowest level (stepped down, each step read back).
+3. **The plan**: frequency, power, mode, CC / TS, talk target, test tone or microphone, how long PTT is held and the
+   radio's own PTT time-out (hold + 300 ms), **how long it can be on air** (the time-out plus up to ~1.8 s of DMR
+   tail after release), the number of key-ups, and that you are responsible for the transmission. You type
+   `transmit` (stdin and stdout must be terminals; no `--yes`, no environment variable, no scripted form; this
+   guards against accidents, not against a determined caller).
+4. Checked again after your answer, plus: no APRS beacon or ARS registration due within the test's window + 10 s.
+5. The TX fence lifted to the channel's TX frequency only (read back), the DMR test tone on (or the microphone, said
+   in the plan, when the build has none), PTT down, held, with the `core` and `link` views read throughout.
+6. **On every way out** (done, an error, a lost cable, Ctrl-C, a fault): PTT released first, then the fence
+   re-blocked, then the test tone off, then the fence confirmed blocking in the radio's view. Each step is reported.
+   Re-blocking does not cut a DMR keying the radio already armed: releasing PTT does. If PTT up cannot be sent, the
+   radio's own PTT time-out ends the keying.
+7. With the fence blocking again, the radio's call view is read about every 250 ms for 10 s. **Pass** needs, on the
+   same channel with no restart: the played-call count up, a played call from the talk target (not the radio's own
+   ID) ending within 10 s of PTT up, heard for at least half the PTT time less 1 s (the radio shows a call only after
+   its first second; the length is timed by the host's own polls, never from our own transmission). A call from any
+   other station is reported, never counted. The evidence is printed either way.
+
+`--compare` (needs voice capture and the test tone in the build; refused otherwise, nothing sent) also captures the
+echoed voice frames and prints what was caught. It is informational: this build does not check the test tone's
+pattern, and the pass does not depend on it.
+
+| code | meaning |
+|------|---------|
+| 0 | pass |
+| 3 | refused before anything was transmitted (the port, identify, not a terminal, the channel, pending traffic or a timer due, the power, `--compare` unsupported) |
+| 5 | the typed answer was not `transmit` |
+| 8 | the TX fence could not be confirmed blocking at the end (it may be open): check with `live tx-fence status` or power-cycle |
+| 9 | fail: it transmitted, and the radio's evidence does not show a pass |
+| 10 | an error after the fence was lifted: PTT released, fence re-blocked and confirmed (each step reported) |
+
+The same table is in `rf-tui test --help`. The fence is left blocking when the test ends, as after `live`.
 
 ### Read-only vs read & write
 

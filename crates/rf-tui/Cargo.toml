@@ -13,8 +13,13 @@ path = "src/lib.rs"
 name = "rf-tui"
 path = "src/main.rs"
 
+[features]
+# OperatorOk::for_test, the on-air tests' token (tests only: dm32-proto/tests/permit_callers.rs)
+test-util = ["dm32-proto/test-util"]
+
 [dependencies]
 clap = { version = "4", features = ["derive"] }
+ctrlc = "3.5"
 dm32-codeplug = { path = "../dm32-codeplug" }
 dm32-proto = { path = "../dm32-proto" }
 dm32-sim = { path = "../dm32-sim" }

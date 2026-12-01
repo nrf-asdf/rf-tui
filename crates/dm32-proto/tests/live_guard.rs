@@ -255,13 +255,21 @@ fn tx_allowlist_admits_only_ptt_tone_and_one_fence() {
     assert!(tx_allowed(&radio(&[33, 1])));
     assert!(tx_allowed(&radio(&[33, 0])));
     assert!(tx_allowed(&radio(&[35, 0, 1, 0x58, 0x9F, 0xCB, 0x19])));
+    // the fence lifted (`live tx-fence off`): admitted on the transmit side only
+    assert!(tx_allowed(&radio(&[35, 0, 0])));
+    assert!(!control_allowed(&radio(&[35, 0, 0])));
+    assert_eq!(TxOp::FenceOff.payload(), [35, 0, 0]);
+    assert_eq!(TxOp::FenceOff.cmd(), CMD_RADIO);
 
     let refused: [(&str, Vec<u8>); 13] = [
         (
             "op 35 n=2",
             radio(&[35, 0, 2, 0x58, 0x9F, 0xCB, 0x19, 0x58, 0x9F, 0xCB, 0x19]),
         ),
-        ("op 35 n=0 (off)", radio(&[35, 0, 0])),
+        (
+            "op 35 off with a frequency",
+            radio(&[35, 0, 0, 0x58, 0x9F, 0xCB, 0x19]),
+        ),
         ("op 35 block", radio(&[35, 1, 0])),
         ("op 35 n=1 short", radio(&[35, 0, 1, 0x58, 0x9F, 0xCB])),
         ("op 33 not a bool", radio(&[33, 2])),
@@ -385,8 +393,7 @@ fn a_payload_that_holds_a_hazard_has_no_frame() {
     }
 }
 
-// `TxGuard` has no test constructor yet (the operator's test token comes with the on-air tests): its ops are
-// checked here at the frame level, which is what the guard applies on every send.
+// The frame-level check the guard applies on every send (the guard itself: `guards::tx_guard_*` below).
 #[test]
 fn tx_ops_outside_the_firmware_caps_are_off_the_list() {
     let over = TxOp::Ptt {
@@ -434,7 +441,7 @@ fn release_is_always_sendable() {
 mod guards {
     use super::*;
     use dm32_proto::guard::{MIN_WRITE_GAP, ReadOnlyGuard};
-    use dm32_proto::live::ControlGuard;
+    use dm32_proto::live::{ControlGuard, TxGuard};
     use dm32_proto::session::LinkError;
     use dm32_proto::testutil::{ScriptedTransport, TestGates};
     use dm32_proto::transport::Transport;
@@ -569,6 +576,37 @@ mod guards {
         let mut buf = [0u8; 4];
         assert_eq!(g.read(&mut buf, Duration::from_millis(10)).unwrap(), 1);
         assert_eq!(g.transport().written(), [view]);
+    }
+
+    fn tx(t: ScriptedTransport) -> TxGuard<ScriptedTransport> {
+        TxGuard::new_for_test(guard(t), TestGates)
+    }
+
+    /// Task 1's deferred check, through a real `TxGuard`: `ptt(false, 0)` (an error path's "PTT up, whatever")
+    /// sends exactly the release frame, `[0x00, 0x10, 0x27]`, and nothing else.
+    #[test]
+    fn tx_guard_ptt_up_with_max_0_sends_the_release_frame() {
+        let mut t = ScriptedTransport::new();
+        let (rel, rr) = exchange(CMD_PTT, &[0x00, 0x10, 0x27], FIRST_SEQ, &[0x10, 0x27]);
+        t.on(&rel, &rr);
+        let mut g = tx(t);
+        assert_eq!(g.ptt(false, 0).unwrap(), 10_000);
+        let c = g.into_control();
+        assert_eq!(c.transport().written(), [rel]);
+    }
+
+    #[test]
+    fn tx_guard_lifts_and_blocks_the_fence() {
+        let mut t = ScriptedTransport::new();
+        let (off, offr) = exchange(CMD_RADIO, &[35, 0, 0], FIRST_SEQ, &[]);
+        let (blk, blkr) = exchange(CMD_RADIO, &[35, 1, 0], FIRST_SEQ + 1, &[]);
+        let (rel, rr) = exchange(CMD_PTT, &[0x00, 0x10, 0x27], FIRST_SEQ + 2, &[0x10, 0x27]);
+        t.on(&off, &offr).on(&blk, &blkr).on(&rel, &rr);
+        let mut g = tx(t);
+        g.fence_off().unwrap();
+        g.block_fence().unwrap();
+        g.release().unwrap();
+        assert_eq!(g.into_control().transport().written(), [off, blk, rel]);
     }
 
     /// The fence block needs no permit and sends exactly `[35, 1, 0]`: the scripted radio answers only that frame.

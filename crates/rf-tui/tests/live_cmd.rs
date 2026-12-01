@@ -62,6 +62,8 @@ fn run_on<T: Transport>(t: T, args: &[&str], input: &str, ttys: (bool, bool)) ->
         input: Tty::new(&mut reader as &mut dyn BufRead, ttys.0),
         stdout_tty: ttys.1,
         poll: Duration::from_millis(250),
+        stop: &|| false,
+        on_confirmed: &|| Ok(()),
     };
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let code = run_live_with(
@@ -457,6 +459,39 @@ fn tx_fence_off_typed_wrong_word_exits_5_fence_kept() {
         frames(&h)[n..]
             .iter()
             .all(|x| !is_control(x) && !is_fence_block(x))
+    );
+}
+
+/// `tx-fence off` after the typed word: the session sets and confirms the block first (as every control command
+/// does), then the transmit guard sends `[35, 0, 0]` and the view reads `txlim=off`.
+#[test]
+fn tx_fence_off_lifts_after_typed_word() {
+    let (mut r, h) = radio();
+    let o = run_on(Borrowed(&mut r), &["channel", "2"], "", (false, false));
+    assert_eq!(o.code, 0, "{}", o.err);
+    assert!(h.fence().block);
+    let n = frames(&h).len();
+    let o = run_on(
+        Borrowed(&mut r),
+        &["tx-fence", "off"],
+        "transmit\n",
+        (true, true),
+    );
+    assert_eq!(o.code, 0, "{}\n{}", o.out, o.err);
+    assert!(o.out.contains("tx fence: off"), "{}", o.out);
+    assert_eq!(h.fence(), dm32_sim::Fence::default(), "lifted");
+    let sent = frames(&h)[n..].to_vec();
+    let block = sent.iter().position(is_fence_block).expect("blocked first");
+    let off = sent
+        .iter()
+        .position(|f| f.0 == RADIO && f.1 == [35, 0, 0])
+        .expect("lifted");
+    assert!(block < off);
+    // nothing else that transmits or controls
+    assert!(
+        sent.iter()
+            .all(|f| !is_control(f) || (f.0 == RADIO && f.1 == [35, 0, 0])),
+        "{sent:?}"
     );
 }
 

@@ -26,12 +26,13 @@ fn core_fence_parses() {
     assert_eq!(c.tx_deny, None);
     assert_eq!(c.refused, 2);
     assert_eq!(c.mode, "dmr");
+    assert_eq!(c.last_hz, 432_775_000);
 
-    let off = "section=core\nstate=idle\ntx_deny=none\ncan_tx=1\ntxlim=off\ntxlim.n=0\ntxlim.refused=0\nmode=fm\n";
+    let off = "section=core\nstate=idle\ntx_deny=none\ncan_tx=1\ntxlim=off\ntxlim.n=0\ntxlim.refused=0\ntxlim.last_hz=0\nmode=fm\n";
     assert_eq!(parse_core(&sec(off)).unwrap().fence, Fence::Off);
 
     // `txlim=list` carries only a count: the view never prints the frequencies.
-    let list = "section=core\nstate=tx\ntx_deny=rx_only\ncan_tx=0\ntxlim=list\ntxlim.n=1\ntxlim.refused=0\nmode=dmr\n";
+    let list = "section=core\nstate=tx\ntx_deny=rx_only\ncan_tx=0\ntxlim=list\ntxlim.n=1\ntxlim.refused=0\ntxlim.last_hz=0\nmode=dmr\n";
     let c = parse_core(&sec(list)).unwrap();
     assert_eq!(c.fence, Fence::List(1));
     assert_eq!(c.tx_deny.as_deref(), Some("rx_only"));
@@ -314,5 +315,66 @@ fn read_through_transport_and_wrong_section() {
     assert!(matches!(
         read_link(&mut t, T),
         Err(ViewError::Link(LinkError::Timeout { cmd: 0x09 }))
+    ));
+}
+
+/// The radio's own timed transmissions (an APRS beacon, a DMR ARS registration): when the next one is due, so an
+/// on-air test can refuse to open the fence when one would fall inside its window.
+#[test]
+fn tx_timers_parse() {
+    let ap = "section=aprs\naprs.built=1\naprs.next_s=12\naprs.rf_active=0\naprs.msg_pending=0\n";
+    assert_eq!(parse_aprs_next_s(&sec(ap)).unwrap(), Some(12));
+    assert_eq!(
+        parse_aprs_next_s(&sec(&ap.replace("next_s=12", "next_s=-1"))).unwrap(),
+        None
+    );
+    assert_eq!(
+        parse_aprs_next_s(&sec(&ap.replace("next_s=12", "next_s=0"))).unwrap(),
+        Some(0)
+    );
+    assert_eq!(
+        parse_aprs_next_s(&sec("section=aprs\naprs.built=0\n")).unwrap(),
+        None
+    );
+    assert!(matches!(
+        parse_aprs_next_s(&sec(&ap.replace("aprs.next_s=12\n", ""))),
+        Err(ViewError::Missing {
+            key: "aprs.next_s",
+            ..
+        })
+    ));
+    assert!(matches!(
+        parse_aprs_next_s(&sec(&ap.replace("next_s=12", "next_s=soon"))),
+        Err(ViewError::BadValue { .. })
+    ));
+
+    let d = "section=dmr_data\ndata.built=1\ndata.busy=0\ndata.ars_state=registered\ndata.ars_next_ms=65000\n";
+    assert_eq!(parse_ars_next_ms(&sec(d)).unwrap(), Some(65_000));
+    assert_eq!(
+        parse_ars_next_ms(&sec(&d.replace("next_ms=65000", "next_ms=0"))).unwrap(),
+        None
+    );
+    assert_eq!(
+        parse_ars_next_ms(&sec("section=dmr_data\ndata.built=0\n")).unwrap(),
+        None
+    );
+    assert!(matches!(
+        parse_ars_next_ms(&sec(&d.replace("data.ars_next_ms=65000\n", ""))),
+        Err(ViewError::Missing {
+            key: "data.ars_next_ms",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn core_last_hz_is_required() {
+    let no = CORE_BLOCK.replace("txlim.last_hz=432775000\n", "");
+    assert!(matches!(
+        parse_core(&sec(&no)),
+        Err(ViewError::Missing {
+            key: "txlim.last_hz",
+            ..
+        })
     ));
 }

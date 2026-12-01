@@ -189,6 +189,8 @@ pub struct Core {
     pub fence: Fence,
     /// "`txlim.refused` keyings it refused since the start".
     pub refused: u32,
+    /// `txlim.last_hz`: the frequency of the last keying the limit refused (0: none yet).
+    pub last_hz: u32,
     /// `mode=fm|dmr|p25|nxdn|ysf|m17` (`mode_key`).
     pub mode: String,
 }
@@ -210,6 +212,7 @@ pub fn parse_core(s: &Section) -> Result<Core, ViewError> {
         tx_deny,
         fence,
         refused: s.num32("txlim.refused")?,
+        last_hz: s.num32("txlim.last_hz")?,
         mode: s.text("mode")?,
     })
 }
@@ -483,6 +486,31 @@ pub fn parse_pending_roam(s: &Section) -> Result<bool, ViewError> {
     }
     Ok(!matches!(s.need("roam.state")?, "off" | "watch" | "locked")
         || s.need("roam.pending")? != "none")
+}
+
+/// `aprs.next_s`: seconds until the next APRS beacon the radio sends by itself, `None` when none is scheduled
+/// (`-1`, debuglink_aprs.c) or the build has no APRS (`aprs.built=0`).
+pub fn parse_aprs_next_s(s: &Section) -> Result<Option<u32>, ViewError> {
+    if !s.built("aprs.built")? {
+        return Ok(None);
+    }
+    let v = s.need("aprs.next_s")?;
+    let n: i64 = v.parse().map_err(|_| s.bad("aprs.next_s", v))?;
+    match n {
+        -1 => Ok(None),
+        n => u32::try_from(n)
+            .map(Some)
+            .map_err(|_| s.bad("aprs.next_s", v)),
+    }
+}
+
+/// `data.ars_next_ms`: the firmware uptime (the `link` view's `uptime_ms` clock) at which the next DMR ARS
+/// registration is due, `None` when none is (`0`, dmrDataService.h) or the build has no DMR data (`data.built=0`).
+pub fn parse_ars_next_ms(s: &Section) -> Result<Option<u32>, ViewError> {
+    if !s.built("data.built")? {
+        return Ok(None);
+    }
+    Ok(Some(s.num32("data.ars_next_ms")?).filter(|t| *t != 0))
 }
 
 /// Reads `dmr_data`, `dmr_ext`, `roam` and `aprs` (four requests).
