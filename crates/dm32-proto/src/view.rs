@@ -112,13 +112,10 @@ impl Section {
         self.need(key).map(str::to_string)
     }
 
-    /// `<prefix>.built`: absent or `0` means the build has no such feature ("Built without APRS: `aprs.built=0`").
+    /// `<prefix>.built`: `0` means the build has no such feature ("Built without APRS: `aprs.built=0`"). Every
+    /// renderer prints it first, so an ABSENT key is a damaged reply (Missing), never "not built".
     fn built(&self, key: &'static str) -> Result<bool, ViewError> {
-        match self.get(key) {
-            None | Some("0") => Ok(false),
-            Some("1") => Ok(true),
-            Some(v) => Err(self.bad(key, v)),
-        }
+        self.flag(key)
     }
 }
 
@@ -278,7 +275,12 @@ pub fn read_dmr(t: &mut dyn Transport, timeout: Duration) -> Result<Dmr, ViewErr
 
 // ---- dmr_call (3) ----
 
-/// A call in progress, from `call.*`. Firmware (`debuglink_view_dmr.c`, `case 1`) prints `call.src`, `call.dst`,
+/// The call state in `call.*`: a call heard OR OUR OWN TRANSMISSION. At TX start the firmware zeroes the caller and
+/// sets `src` = our own ID, `dst` = the target, `group` = !private, `call_start_ms` = now (`dmr_call.c:1722-1731`),
+/// and `call.ms` keeps running through key-up and the TX-end tail (`dmr_call.c:2445-2446`). So `Some(Call)` during
+/// a test transmission has `src == dmr.own_id` and is NOT a received echo: use [`Call::is_from`] against
+/// `Dmr::own_id`, and prefer [`LastCall`] (written only when a PLAYED received call ends) plus
+/// `DmrStats::rx_calls_played` to decide that an echo arrived. Firmware (`debuglink_view_dmr.c`, `case 1`) prints `call.src`, `call.dst`,
 /// `call.group`, `call.rssi_dbm` and `call.ms` on EVERY read, and the call fields keep the previous call's values
 /// after it ends (the radio copies them only while its DMR state is not idle). So `src` alone does not say a call
 /// is up. `call.ms` ("duration of the current call", `dmr_call.c`: 0 unless a call is running) does.
@@ -293,8 +295,11 @@ pub struct Call {
     pub rssi_dbm: Option<i32>,
 }
 
-/// The last call heard, from `last.*`. `last.ms` is a firmware-uptime TIMESTAMP (`cv->last_heard_ms`, the same
-/// clock as the `link` view's `uptime_ms`), not a duration: it changes when a new call has been heard.
+/// The last PLAYED received call, from `last.*`: copied from the caller only when a received call that was being
+/// played ends (`rx_end`, `dmr_call.c:607-611: s.rx == RXC_PLAY`), never by our own transmission. `last.ms` is a
+/// firmware-uptime TIMESTAMP of that END (`cv->last_heard_ms`, the clock of the `link` view's `uptime_ms`), not a
+/// duration: it changes when a new call has been heard. `last.*` carries no length; time the call with
+/// `Call::ms` while it runs. A new echo shows as `heard_at_ms` changing (and `rx_calls_played` rising).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LastCall {
     pub src: u32,
@@ -312,40 +317,39 @@ pub struct DmrCallView {
 }
 
 pub fn parse_dmr_call(s: &Section) -> Result<DmrCallView, ViewError> {
-    let call = match s.get("call.ms") {
-        None => None,
-        Some(_) => {
-            let ms = s.num32("call.ms")?;
-            if ms == 0 {
-                None
-            } else {
-                let rssi = s.need("call.rssi_dbm")?;
-                let rssi: i32 = rssi.parse().map_err(|_| s.bad("call.rssi_dbm", rssi))?;
-                Some(Call {
-                    src: s.num32("call.src")?,
-                    dst: s.num32("call.dst")?,
-                    group: s.flag("call.group")?,
-                    ms,
-                    rssi_dbm: (rssi != 0).then_some(rssi),
-                })
-            }
-        }
+    // A build without DMR sends `dmr.built=0` and nothing else. In a DMR build the section does not print
+    // `dmr.built`, and `call.ms` / `last.ms` are always there (`last.ms` is the section's last line, so a cut-off
+    // reply loses it): absent means truncated or garbled, not idle.
+    if s.get("dmr.built") == Some("0") {
+        return Ok(DmrCallView {
+            call: None,
+            last: None,
+        });
+    }
+    let call = if s.num32("call.ms")? == 0 {
+        None
+    } else {
+        let ms = s.num32("call.ms")?;
+        let rssi = s.need("call.rssi_dbm")?;
+        let rssi: i32 = rssi.parse().map_err(|_| s.bad("call.rssi_dbm", rssi))?;
+        Some(Call {
+            src: s.num32("call.src")?,
+            dst: s.num32("call.dst")?,
+            group: s.flag("call.group")?,
+            ms,
+            rssi_dbm: (rssi != 0).then_some(rssi),
+        })
     };
-    let last = match s.get("last.ms") {
-        None => None,
-        Some(_) => {
-            let at = s.num32("last.ms")?;
-            if at == 0 {
-                None
-            } else {
-                Some(LastCall {
-                    src: s.num32("last.src")?,
-                    dst: s.num32("last.dst")?,
-                    group: s.flag("last.group")?,
-                    heard_at_ms: at,
-                })
-            }
-        }
+    let at = s.num32("last.ms")?;
+    let last = if at == 0 {
+        None
+    } else {
+        Some(LastCall {
+            src: s.num32("last.src")?,
+            dst: s.num32("last.dst")?,
+            group: s.flag("last.group")?,
+            heard_at_ms: at,
+        })
     };
     Ok(DmrCallView { call, last })
 }
@@ -386,7 +390,8 @@ pub fn read_dmr_stats(t: &mut dyn Transport, timeout: Duration) -> Result<DmrSta
 // ---- link (6) ----
 
 /// `link`: `uptime_ms ui.screen input.injected`. `uptime_ms` going backwards between two reads means the radio
-/// restarted (`serial` in `core` counts view changes and does not).
+/// restarted (`serial` in `core` counts view changes and does not). It is `hal_millis()` printed as a `u32`
+/// (`debuglink_view.c:374`) and wraps at about 49.7 days; a wrap also reads as a restart, the safe direction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Link {
     pub uptime_ms: u64,
@@ -398,7 +403,7 @@ pub struct Link {
 
 pub fn parse_link(s: &Section) -> Result<Link, ViewError> {
     Ok(Link {
-        uptime_ms: s.num("uptime_ms")?,
+        uptime_ms: u64::from(s.num32("uptime_ms")?),
         screen: s.text("ui.screen")?,
         injected: s.num32("input.injected")?,
     })
@@ -426,6 +431,13 @@ pub struct Pending {
     pub aprs: bool,
     /// `roam`: `roam.state` of `search` or `survey` (it probes sites), or `roam.pending` not `none`.
     pub roam: bool,
+}
+
+impl Call {
+    /// True when this call is our own (`src` is `own_id`, from the `dmr` section's `dmr.own_id`).
+    pub fn is_from(&self, own_id: u32) -> bool {
+        self.src == own_id
+    }
 }
 
 impl Pending {

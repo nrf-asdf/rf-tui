@@ -60,7 +60,25 @@ fn call_idle_is_none() {
     assert_eq!(v.call, None);
     // last.ms is a timestamp, kept as such.
     assert_eq!(v.last.unwrap().heard_at_ms, 123_456);
-    // No DMR in the build: `dmr.built=0` only.
+    // No DMR in the build: `dmr.built=0` only. In a DMR build a missing call.ms / last.ms is damage, not idle.
+    let cut = "section=dmr_call\ncall.src=1\ncall.dst=2\ncall.group=1\ntruncated=1\n";
+    assert!(matches!(
+        parse_dmr_call(&sec(cut)),
+        Err(ViewError::Missing {
+            key: "call.ms",
+            truncated: true,
+            ..
+        })
+    ));
+    let no_last = "section=dmr_call\ncall.ms=0\ntruncated=1\n";
+    assert!(matches!(
+        parse_dmr_call(&sec(no_last)),
+        Err(ViewError::Missing {
+            key: "last.ms",
+            truncated: true,
+            ..
+        })
+    ));
     let none = parse_dmr_call(&sec("section=dmr_call\ndmr.built=0\n")).unwrap();
     assert_eq!(none.call, None);
     assert_eq!(none.last, None);
@@ -93,6 +111,27 @@ fn call_active_parses() {
 }
 
 #[test]
+fn own_tx_is_distinguishable_from_a_played_echo() {
+    // Key-up: the firmware zeroes the caller and sets src = own id, so call.* shows OUR transmission.
+    let dmr = "section=dmr\ndmr.built=1\ndmr.state=tx\ndmr.phase=tx_voice\ndmr.own_id=3100001\ndmr.target_id=9\ndmr.target_private=0\n";
+    let own = parse_dmr(&sec(dmr)).unwrap().own_id;
+    let tx = "section=dmr_call\ncall.src=3100001\ncall.dst=9\ncall.group=1\ncall.rssi_dbm=0\ncall.ms=2100\nlast.src=0\nlast.dst=0\nlast.group=0\nlast.ms=0\n";
+    let v = parse_dmr_call(&sec(tx)).unwrap();
+    let c = v.call.expect("our own TX runs call.ms");
+    assert!(c.is_from(own), "own transmission, not an echo");
+    assert_eq!(
+        v.last, None,
+        "nothing played yet: last.* is untouched by our TX"
+    );
+    // The echo: a played call from the repeater/parrot ended; last.* now names it, call.* is idle again.
+    let echo = "section=dmr_call\ncall.src=3100001\ncall.dst=9\ncall.group=1\ncall.rssi_dbm=-80\ncall.ms=0\nlast.src=4000\nlast.dst=9\nlast.group=1\nlast.ms=98765\n";
+    let v = parse_dmr_call(&sec(echo)).unwrap();
+    assert_eq!(v.call, None);
+    let l = v.last.unwrap();
+    assert!(l.src != own && l.heard_at_ms == 98_765);
+}
+
+#[test]
 fn link_screen_home() {
     let t =
         "section=link\nuptime_ms=123456\nui.screen=home\nui.depth=0\ninput.injected=0x00000000\n";
@@ -102,9 +141,13 @@ fn link_screen_home() {
     assert_eq!(l.injected, 0);
     let held = t.replace("0x00000000", "0x00040000");
     assert_eq!(parse_link(&sec(&held)).unwrap().injected, 0x40000);
-    // u64: a long uptime does not wrap.
-    let big = t.replace("123456", "5000000000");
-    assert_eq!(parse_link(&sec(&big)).unwrap().uptime_ms, 5_000_000_000);
+    // The firmware prints a u32 that wraps at ~49.7 days (a wrap reads as a restart); anything wider is garbled.
+    let max = t.replace("123456", "4294967295");
+    assert_eq!(
+        parse_link(&sec(&max)).unwrap().uptime_ms,
+        u64::from(u32::MAX)
+    );
+    assert!(parse_link(&sec(&t.replace("123456", "5000000000"))).is_err());
 }
 
 #[test]
@@ -175,6 +218,14 @@ fn pending_data() {
     );
     assert!(parse_pending_data(&sec(&idle.replace("registered", "registering"))).unwrap());
     assert!(!parse_pending_data(&sec("section=dmr_data\ndata.built=0\n")).unwrap());
+    // An absent .built is a damaged reply, not "not built".
+    assert!(matches!(
+        parse_pending_data(&sec("section=dmr_data\n")),
+        Err(ViewError::Missing {
+            key: "data.built",
+            ..
+        })
+    ));
 }
 
 #[test]
@@ -199,6 +250,19 @@ fn pending_emergency_aprs_roam() {
     }
     assert!(parse_pending_roam(&sec(&ro.replace("pending=none", "pending=weak"))).unwrap());
     assert!(!parse_pending_roam(&sec("section=roam\nroam.built=0\n")).unwrap());
+    for (r, k) in [
+        (
+            parse_pending_emergency(&sec("section=dmr_ext\n")),
+            "em.built",
+        ),
+        (parse_pending_aprs(&sec("section=aprs\n")), "aprs.built"),
+        (parse_pending_roam(&sec("section=roam\n")), "roam.built"),
+    ] {
+        assert!(
+            matches!(r, Err(ViewError::Missing { key, .. }) if key == k),
+            "{k}"
+        );
+    }
 }
 
 #[test]
