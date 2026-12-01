@@ -56,6 +56,9 @@ const VOLUME_MAX: u8 = 16;
 const VOLUME_KNOB: u8 = 0xFF;
 const CAPTURE_MAX: u8 = 32;
 const DMR_PRIVATE: u32 = 1 << 24;
+const DMR_ID_MAX: u32 = DMR_PRIVATE - 1;
+/// Op 31's "keep" for mode and colour code.
+const KEEP: u8 = 0xFF;
 
 /// The first seq hint, as the debug-link session's.
 const FIRST_SEQ: u8 = 0x41;
@@ -141,7 +144,7 @@ pub enum RadioOp {
     Monitor(bool),
     /// 12: clear temporary changes.
     ClearTemporary,
-    /// 15: DMR talk target (24-bit ID or talkgroup).
+    /// 15: DMR talk target (24-bit ID or talkgroup; the guard refuses a larger one).
     DmrTarget { id: u32, private: bool },
     /// 16: a codeplug contact as the talk target.
     DmrContact(u16),
@@ -188,7 +191,7 @@ impl RadioOp {
             RadioOp::Monitor(on) => with(11, &[u8::from(on)]),
             RadioOp::ClearTemporary => vec![12],
             RadioOp::DmrTarget { id, private } => {
-                let t = (id & 0xFF_FFFF) | if private { DMR_PRIVATE } else { 0 };
+                let t = (id & DMR_ID_MAX) | if private { DMR_PRIVATE } else { 0 };
                 with(15, &t.to_le_bytes())
             }
             RadioOp::DmrContact(i) => with(16, &i.to_le_bytes()),
@@ -221,6 +224,14 @@ pub enum TxOp {
 }
 
 impl TxOp {
+    /// PTT up as `rfoundry_debug.py`'s `ptt(False)` sends it: `max_ms` 10 000, payload `[0x00, 0x10, 0x27]`.
+    pub fn release() -> TxOp {
+        TxOp::Ptt {
+            down: false,
+            max_ms: PTT_MAX_MS,
+        }
+    }
+
     pub fn cmd(&self) -> u8 {
         match self {
             TxOp::Ptt { .. } => CMD_PTT,
@@ -270,8 +281,10 @@ fn key_ok(p: &[u8]) -> bool {
     }
 }
 
-/// RADIO payloads on the control list: the op, its exact argument length, and the values the firmware would
-/// otherwise have to refuse.
+/// RADIO payloads on the control list: the op, its exact argument length, and every bounded value debuglink.md 3.8
+/// gives (on / off bytes, the tone's which and type, the scan command, volume, mode / colour code / timeslot, the
+/// capture count, the DMR target's 25 bits). Unbounded values (a frequency, a position, a tone's value) are the
+/// radio core's to refuse.
 fn radio_control_ok(p: &[u8]) -> bool {
     let Some((&op, a)) = p.split_first() else {
         return false;
@@ -281,12 +294,16 @@ fn radio_control_ok(p: &[u8]) -> bool {
         2 | 3 | 16 => a.len() == 2,
         4 | 9 | 11 => matches!(a, [b] if bool_byte(*b)),
         5 => a.len() == 4,
-        10 => a.len() == 4,
+        // which 1 TX, 2 RX, 3 both; type 0 none, 1 CTCSS, 2 DCS, 3 DCS inverted
+        10 => matches!(a, [w, k, _, _] if (1..=3).contains(w) && *k <= 3),
         12 | 17 | 18 | 32 => a.is_empty(),
         15 => matches!(a, [x, y, z, w] if u32::from_le_bytes([*x, *y, *z, *w]) < 2 * DMR_PRIVATE),
         OP_SCAN => matches!(a, [c] if *c == ScanStop::Stop as u8 || *c == ScanStop::Cancel as u8),
         OP_VOLUME => matches!(a, [s] if *s <= VOLUME_MAX || *s == VOLUME_KNOB),
-        31 => a.len() == 3,
+        // mode 0-4 (FM, DMR, P25, NXDN, YSF) or 0xFF keep; colour code 0-15 or 0xFF keep; timeslot 1, 2 or 0 keep
+        31 => {
+            matches!(a, [m, cc, ts] if (*m <= 4 || *m == KEEP) && (*cc <= 15 || *cc == KEEP) && *ts <= 2)
+        }
         OP_VOICE_CAPTURE => matches!(a, [n] if *n <= CAPTURE_MAX),
         OP_FENCE => a == [1, 0],
         _ => false,
@@ -632,7 +649,16 @@ impl<T: Transport> ControlGuard<T> {
     }
 
     /// One RADIO op on the control list.
+    /// A DMR target above 24 bits is refused (the encoding would mask it to another ID).
     pub fn radio(&mut self, op: RadioOp) -> Result<(), LiveError> {
+        if let RadioOp::DmrTarget { id, .. } = op
+            && id > DMR_ID_MAX
+        {
+            return Err(LiveError::Refused {
+                guard: "control",
+                what: format!("DMR target {id} is over 24 bits"),
+            });
+        }
         self.control(CMD_RADIO, &op.encode(), &op).map(drop)
     }
 
@@ -700,13 +726,28 @@ impl<T: Transport> TxGuard<T> {
         self.tx(TxOp::TestTone(on)).map(drop)
     }
 
-    /// PTT down or up, with the firmware's time-out `max_ms` (1-10 000). Returns the time-out the radio applied.
+    /// PTT down, with the firmware's time-out `max_ms` (1-10 000), or up. Returns the time-out the radio applied.
+    ///
+    /// `down` false goes to [`release`](Self::release) whatever `max_ms` is, so an error path that writes
+    /// `ptt(false, 0)` still releases.
     pub fn ptt(&mut self, down: bool, max_ms: u16) -> Result<u16, LiveError> {
-        let r = self.tx(TxOp::Ptt { down, max_ms })?;
+        let op = if down {
+            TxOp::Ptt { down, max_ms }
+        } else {
+            TxOp::release()
+        };
+        let r = self.tx(op)?;
         match r.as_slice() {
             [lo, hi, ..] => Ok(u16::from_le_bytes([*lo, *hi])),
             _ => Err(LiveError::ShortReply { cmd: CMD_PTT }),
         }
+    }
+
+    /// PTT up: always exactly [`TxOp::release`] (`[0x00, 0x10, 0x27]`, the oracle's `ptt(False)`), whose payload is
+    /// on the transmit list and has a hazard-free frame at every seq, so a release is never refused before it is
+    /// sent.
+    pub fn release(&mut self) -> Result<(), LiveError> {
+        self.tx(TxOp::release()).map(drop)
     }
 
     /// The control guard back, with no transmit permission.

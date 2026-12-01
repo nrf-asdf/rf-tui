@@ -198,6 +198,24 @@ fn control_allowlist_refuses() {
     add("op 41 over 32".into(), radio(&[41, 33]));
     add("op 12 with an arg".into(), radio(&[12, 0]));
     add("op 15 past bit 24".into(), radio(&[15, 0, 0, 0, 2]));
+    // op 10: which 1-3, type 0-3
+    for (w, k) in [(0u8, 1u8), (4, 1), (1, 4), (3, 0xFF)] {
+        add(
+            format!("op 10 which {w} type {k}"),
+            radio(&[10, w, k, 0x75, 0x03]),
+        );
+    }
+    // op 31: mode 0-4 or keep, colour code 0-15 or keep, timeslot 0-2
+    for (m, cc, ts) in [
+        (5u8, 1u8, 1u8),
+        (0xFE, 1, 1),
+        (1, 16, 1),
+        (1, 0xFE, 1),
+        (1, 1, 3),
+        (1, 1, 0xFF),
+    ] {
+        add(format!("op 31 {m} {cc} {ts}"), radio(&[31, m, cc, ts]));
+    }
     add("RADIO empty".into(), radio(&[]));
     // PTT, and every other command
     add("PTT down".into(), f(CMD_PTT, &[1, 0xE4, 0x0C]));
@@ -379,6 +397,39 @@ fn tx_ops_outside_the_firmware_caps_are_off_the_list() {
     assert!(!tx_allowed(&frame));
 }
 
+#[test]
+fn op_10_and_31_admit_their_whole_ranges() {
+    for w in 1..=3u8 {
+        for k in 0..=3u8 {
+            assert!(control_allowed(&radio(&[10, w, k, 0x75, 0x03])), "{w} {k}");
+        }
+    }
+    for m in [0u8, 1, 2, 3, 4, 0xFF] {
+        for cc in [0u8, 15, 0xFF] {
+            for ts in 0..=2u8 {
+                assert!(control_allowed(&radio(&[31, m, cc, ts])), "{m} {cc} {ts}");
+            }
+        }
+    }
+}
+
+/// PTT up must never be refused before it is sent: the oracle's `ptt(False)` bytes, on the transmit list, with a
+/// hazard-free frame from every seq hint.
+#[test]
+fn release_is_always_sendable() {
+    let r = TxOp::release();
+    assert_eq!(r.cmd(), CMD_PTT);
+    assert_eq!(r.payload(), [0x00, 0x10, 0x27]);
+    for hint in 0..=255u8 {
+        let (seq, frame) = debug_frame(r.cmd(), &r.payload(), hint).unwrap();
+        assert!(
+            stream_hazard(&frame).is_none(),
+            "hint {hint:02X} seq {seq:02X}"
+        );
+        assert!(tx_allowed(&frame), "hint {hint:02X}");
+    }
+}
+
 #[cfg(feature = "test-util")]
 mod guards {
     use super::*;
@@ -429,6 +480,45 @@ mod guards {
                 "{frame:02X?}"
             );
         }
+        assert!(
+            g.transport().written().is_empty(),
+            "{:02X?}",
+            g.transport().written()
+        );
+    }
+
+    #[test]
+    fn a_typed_op_refused_for_a_stream_hazard_sends_nothing() {
+        let mut g = guard(ScriptedTransport::new());
+        // 344 ms is 0x0158: `58 01` (X 1) in the argument, whatever the seq
+        let e = g.hold(KeyAction::Up, 0x0158).unwrap_err();
+        assert!(matches!(e, LiveError::StreamHazard { .. }), "{e:?}");
+        let e = g.hold(KeyAction::Back, 0x0643).unwrap_err();
+        assert!(matches!(e, LiveError::StreamHazard { .. }), "{e:?}");
+        assert!(
+            g.transport().written().is_empty(),
+            "{:02X?}",
+            g.transport().written()
+        );
+    }
+
+    #[test]
+    fn a_dmr_target_over_24_bits_is_refused() {
+        let mut g = guard(ScriptedTransport::new());
+        for id in [1u32 << 24, u32::MAX] {
+            let e = g
+                .radio(RadioOp::DmrTarget { id, private: false })
+                .unwrap_err();
+            assert!(matches!(e, LiveError::Refused { .. }), "{id}: {e:?}");
+        }
+        // the largest 24-bit ID is on the list
+        assert!(control_allowed(&radio(
+            &RadioOp::DmrTarget {
+                id: 0xFF_FFFF,
+                private: true
+            }
+            .encode()
+        )));
         assert!(
             g.transport().written().is_empty(),
             "{:02X?}",
