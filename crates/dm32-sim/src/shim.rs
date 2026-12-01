@@ -236,7 +236,7 @@ impl Sim {
     }
 
     /// `codeplug_kv_commit` (codeplug_kv.c :242-245).
-    fn kv_commit(&mut self, addr: u32, sector: &[u8]) -> Outcome {
+    pub(crate) fn kv_commit(&mut self, addr: u32, sector: &[u8]) -> Outcome {
         if self.kv_keep(addr, sector) {
             self.kv_kept += 1;
             return Outcome::Done(true);
@@ -313,7 +313,7 @@ impl Sim {
     /// `cps_openfw_vfo_written` (:165-189): a committed sector whose VFO A record differs from the live record and
     /// decodes gives the VFO its settings (:177-188). The record read back afterwards is the one re-encoded from them,
     /// not the one written.
-    fn vfo_written(&mut self, addr: u32, data: &[u8]) {
+    pub(crate) fn vfo_written(&mut self, addr: u32, data: &[u8]) {
         let Some(v) = self.vfo_addr() else {
             return;
         };
@@ -389,8 +389,9 @@ impl Sim {
                     self.refuse();
                     return;
                 };
-                // :418-423 the shared buffer (`buffer_held`: someone else has it) and the sector's bytes
-                let bytes = if self.cfg.buffer_held {
+                // :418-423 the shared buffer (`buffer_held`: someone else has it; a fast block open holds it,
+                // cps_fast.c :468) and the sector's bytes
+                let bytes = if self.cfg.buffer_held || self.fast.holds_buffer() {
                     None
                 } else {
                     self.flash.read(addr, SECTOR as usize).map(<[u8]>::to_vec)

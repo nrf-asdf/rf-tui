@@ -4,6 +4,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod fast;
 pub mod flash;
 pub mod image;
 pub mod journal;
@@ -12,6 +13,7 @@ pub mod radio;
 pub mod shim;
 pub mod vfo;
 
+pub use fast::FastStats;
 pub use flash::FlashMap;
 pub use image::synthetic_image;
 pub use journal::{JournalStep, PowerCut, StorageStats};
