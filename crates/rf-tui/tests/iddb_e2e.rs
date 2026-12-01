@@ -22,7 +22,7 @@ use dm32_proto::identify::Timing;
 use dm32_proto::transport::Transport;
 use dm32_sim::{JournalStep, PowerCut, SimConfig, SimHandle};
 use rf_tui::gates::iddb::{
-    IddbEnv, IddbWriteRequest, NO_DATABASE_NOW, OLD_OR_NONE, run_iddb_write_with,
+    IddbEnv, IddbWriteRequest, NO_DATABASE_NOW, NONE_OR_NEW, OLD_OR_NONE, run_iddb_write_with,
 };
 use rf_tui::gates::{EXIT_REFUSED, EXIT_WRITE_FAILED, Simulated, WriteEnv};
 use rf_tui::iddb_cmd::{
@@ -462,7 +462,8 @@ fn old_users() -> Vec<User> {
     population(1500, 2_000_001, 5)
 }
 
-fn put_old(radio: &Shared, old: &[User]) {
+/// The old database's pages, poked onto the radio as an earlier write would have left them.
+fn put_old(radio: &Shared, old: &[User]) -> Vec<[u8; 4096]> {
     let recs: Vec<dm32_codeplug::iddb::Record> = old
         .iter()
         .map(|u| dm32_codeplug::iddb::Record {
@@ -474,6 +475,7 @@ fn put_old(radio: &Shared, old: &[User]) {
     for (p, page) in db.pages.iter().enumerate() {
         radio.h.poke(phys(p), page);
     }
+    db.pages
 }
 
 /// `iddb build` over the radio's port (the fit checked against its `openfw_end`): the file's bytes.
@@ -682,6 +684,8 @@ fn full_flow_build_dry_run_scripted_write_lookups() {
 fn printed(d: &Done) -> Vec<Holds> {
     if d.code == 0 {
         vec![Holds::New]
+    } else if d.err.contains(NONE_OR_NEW) {
+        vec![Holds::None, Holds::New]
     } else if d.err.contains(NO_DATABASE_NOW) {
         vec![Holds::None]
     } else if d.err.contains(OLD_OR_NONE) {
@@ -701,47 +705,125 @@ fn cut_users() -> Vec<User> {
     population(3000, 3_100_001, 3)
 }
 
-/// One cut: the old database on the radio, the power dies at `step` of the `nth` journaled sector of the write. The
-/// command fails and says what the radio holds; after a reboot the radio's lookup shows exactly that (`want`), whole;
-/// a re-run writes only the pages the radio still lacks and converges; a third run sends nothing.
-fn cut_case(step: JournalStep, nth: u32, want: Holds, what: &str) {
+/// One power cut. The journaled sectors of the write are: 1, page 0's erase; 2..=n, pages 1..n-1; n+1, page 0's
+/// final write (the old database's page 0 differs from all 0xFF, so the erase is never an identical-sector skip).
+struct Cut {
+    step: JournalStep,
+    nth: u32,
+    /// What the radio holds after the reboot.
+    want: Holds,
+    /// `X 1` sends by the time the command gave up: every sector before the cut one, the cut one, and its retry (which
+    /// the unpowered radio does not answer). Proves where the cut landed.
+    x1: usize,
+    /// The file's pages (other than page 0) the radio lacks after the reboot.
+    left: usize,
+    what: String,
+}
+
+/// The cut: the old database on the radio, the power dies at `c.step` of the `c.nth` journaled sector. The command
+/// fails and says what the radio holds; the `X 1` count and the last sector prove where; after a reboot the radio's raw
+/// pages and its own lookup show exactly `c.want`, whole; a re-run writes only the pages the radio still lacks (none
+/// when it holds the new database) and converges; a third run sends nothing.
+fn cut_case(c: &Cut) {
+    let what = c.what.as_str();
     let d = scratch("cut");
     let radio = radio();
     let old = old_users();
-    put_old(&radio, &old);
+    let old_pages = put_old(&radio, &old);
     let users = cut_users();
     let (file, bytes) = build(&radio, &d, &users, &[7], "new");
     let n = bytes.len() / 4096;
+    assert!(old_pages.len() < n, "{what}");
     let before = radio.h.flash();
     radio.h.power_cut_at(Some(PowerCut {
-        step,
-        nth_sector: nth,
+        step: c.step,
+        nth_sector: c.nth,
     }));
     let cut = write_on(radio.port(quiet), &wreq(&file, &d));
     assert_eq!(cut.code, EXIT_WRITE_FAILED, "{what}\n{}", cut.text());
     assert!(!radio.h.powered(), "{what}: the power cut happened");
+    let x1 = x1_sectors(&radio.h);
+    let cut_sector = if c.nth == 1 || c.nth as usize == n + 1 {
+        P0
+    } else {
+        phys(c.nth as usize - 1)
+    };
+    assert_eq!(x1.len(), c.x1, "{what}: X 1 sends at the cut: {x1:x?}");
+    assert_eq!(
+        x1[x1.len() - 2..],
+        [cut_sector, cut_sector],
+        "{what}: the cut sector and its retry"
+    );
     let said = printed(&cut);
     radio.h.power_cut_at(None);
     radio.h.boot();
     assert!(
-        said.contains(&want),
-        "{what}: the radio holds {want:?}, the command said {said:?}\n{}",
+        said.contains(&c.want),
+        "{what}: the radio holds {:?}, the command said {said:?}\n{}",
+        c.want,
         cut.text()
     );
-    assert_holds(&radio, want, &old, &users, count_of(&users), what);
-    assert_only_database_pages_changed(&before, &radio.h.flash(), n.max(4), what);
 
-    // the re-run: page 0 erased, the pages still missing, page 0; nothing else
+    // the raw pages: wholly one state
+    let flash = radio.h.flash();
+    let page = |p: usize| &flash[phys(p) as usize..phys(p) as usize + 4096];
+    let file_page = |p: usize| &bytes[p * 4096..(p + 1) * 4096];
+    let was = |p: usize| &before[phys(p) as usize..phys(p) as usize + 4096];
     let left = pages_left(&radio.h, &bytes);
+    assert_eq!(left.len(), c.left, "{what}: pages left {left:?}");
+    match c.want {
+        Holds::Old => {
+            for (p, o) in old_pages.iter().enumerate() {
+                assert!(page(p) == &o[..], "{what}: old page {p}");
+            }
+            for p in old_pages.len()..n {
+                assert!(page(p) == was(p), "{what}: page {p} as it was");
+            }
+        }
+        Holds::None => {
+            assert!(page(0).iter().all(|&b| b == 0xFF), "{what}: page 0 erased");
+            let done = n - 1 - c.left;
+            for p in 1..n {
+                let want = if p <= done { file_page(p) } else { was(p) };
+                assert!(
+                    page(p) == want,
+                    "{what}: page {p} (the first {done} written)"
+                );
+            }
+        }
+        Holds::New => {
+            for p in 0..n {
+                assert!(page(p) == file_page(p), "{what}: new page {p}");
+            }
+        }
+    }
+    assert_holds(&radio, c.want, &old, &users, count_of(&users), what);
+    assert_only_database_pages_changed(&before, &flash, n, what);
+
+    // the re-run: page 0 erased, the pages still missing, page 0; nothing at all when the radio holds the new one
     let sent = x1_sectors(&radio.h).len();
     let re = write_on(radio.port(quiet), &wreq(&file, &d));
     assert_eq!(re.code, 0, "{what}\n{}", re.text());
-    assert_eq!(
-        x1_sectors(&radio.h)[sent..],
-        order(&left)[..],
-        "{what}: the re-run writes only the {} pages left",
-        left.len()
-    );
+    if c.want == Holds::New {
+        assert_eq!(
+            x1_sectors(&radio.h).len(),
+            sent,
+            "{what}: the re-run sent nothing"
+        );
+        assert!(
+            re.out
+                .contains("the radio already holds this database: nothing was sent"),
+            "{what}\n{}",
+            re.text()
+        );
+    } else {
+        assert_eq!(
+            x1_sectors(&radio.h)[sent..],
+            order(&left)[..],
+            "{what}: the re-run writes only the {} pages left",
+            left.len()
+        );
+    }
     assert_holds(&radio, Holds::New, &old, &users, count_of(&users), what);
     let third = write_on(radio.port(quiet), &wreq(&file, &d));
     assert!(
@@ -760,14 +842,11 @@ fn cut_pages() -> usize {
     bytes.len() / 4096
 }
 
-fn run_cases(cases: Vec<(JournalStep, u32, Holds, String)>) {
+fn run_cases(cases: Vec<Cut>) {
     std::thread::scope(|s| {
         let hs: Vec<_> = cases
-            .into_iter()
-            .map(|(step, nth, want, what)| {
-                let w = what.clone();
-                (w, s.spawn(move || cut_case(step, nth, want, &what)))
-            })
+            .iter()
+            .map(|c| (c.what.clone(), s.spawn(move || cut_case(c))))
             .collect();
         let bad: Vec<String> = hs
             .into_iter()
@@ -777,79 +856,97 @@ fn run_cases(cases: Vec<(JournalStep, u32, Holds, String)>) {
     });
 }
 
+fn cut(step: JournalStep, nth: usize, want: Holds, x1: usize, left: usize, what: &str) -> Cut {
+    Cut {
+        step,
+        nth: nth as u32,
+        want,
+        x1,
+        left,
+        what: format!("{what}, {step:?}"),
+    }
+}
+
 #[test]
 fn cut_write_leaves_no_database_then_rerun_converges() {
-    let n = cut_pages() as u32;
+    let n = cut_pages();
     assert!(n >= 6, "{n} pages");
     let mut cases = Vec::new();
     // during page 0's erase (journaled sector 1): before the journal header is whole the old database stays; from
-    // the target's erase on, the boot's replay finishes the erase: no database
+    // the target's erase on, the boot's replay finishes the erase: no database. No other page was sent either way
     for (k, step) in JournalStep::ALL.into_iter().enumerate() {
         let want = if k < 5 { Holds::Old } else { Holds::None };
-        cases.push((step, 1, want, format!("erase, {step:?}")));
+        cases.push(cut(step, 1, want, 2, n - 1, "page 0's erase"));
     }
-    // right after the erase's read-back: the first other page's write never starts
-    cases.push((
-        JournalStep::EraseJ1,
+    use JournalStep::*;
+    // right after the erase's read-back: page 1's write never starts
+    cases.push(cut(
+        EraseJ1,
         2,
         Holds::None,
-        "right after the erase".into(),
+        3,
+        n - 1,
+        "right after the erase",
     ));
-    // the first other page half programmed (the replay finishes it)
-    cases.push((
-        JournalStep::ProgramTarget,
+    // page 1 half programmed: the replay finishes it
+    cases.push(cut(
+        ProgramTarget,
         2,
         Holds::None,
-        "first page, mid-program".into(),
+        3,
+        n - 2,
+        "page 1 mid-program",
     ));
-    // mid pages
-    cases.push((
-        JournalStep::ProgramTarget,
+    // mid pages: page n/2 half programmed (sector 1 + n/2), finished by the replay
+    cases.push(cut(
+        ProgramTarget,
         1 + n / 2,
         Holds::None,
-        "mid pages".into(),
+        2 + n / 2,
+        n - 1 - n / 2,
+        "mid pages",
     ));
-    // the last other page, its done byte not yet written
-    cases.push((
-        JournalStep::ProgramDone,
+    // the last other page, its done byte not yet written: every other page on the radio
+    cases.push(cut(
+        ProgramDone,
         n,
         Holds::None,
-        "last other page".into(),
+        n + 1,
+        0,
+        "last other page",
     ));
-    // just before page 0's final write: every other page written and verified, page 0 still erased
-    cases.push((
-        JournalStep::EraseJ1,
+    // page 0's final write before its journal header is whole: every other page written, page 0 still erased
+    cases.push(cut(
+        EraseJ1,
         n + 1,
         Holds::None,
-        "just before page 0's final write".into(),
+        n + 2,
+        0,
+        "just before page 0's final write",
     ));
-    cases.push((
-        JournalStep::ProgramHeader,
+    cases.push(cut(
+        ProgramHeader,
         n + 1,
         Holds::None,
-        "page 0's final write, journal header half written".into(),
+        n + 2,
+        0,
+        "page 0's final write",
     ));
     run_cases(cases);
 }
 
-/// After page 0's final write reached the flash (target programmed and compared, the journal's done byte not yet set),
-/// before its read-back: the boot's replay keeps the new header, so the radio holds the new database whole. The
-/// command, whose `X 3` went unanswered, prints NO_DATABASE_NOW ("page 0 is erased ... no database now").
+/// After page 0's final write reached the flash (its journal header whole, the target erased or programmed), before its
+/// read-back: the boot's replay finishes it, so the radio holds the new database whole, and the command (whose `X 3`
+/// went unanswered) says no database or the new one ([`NONE_OR_NEW`]); the re-run finds nothing to write.
 #[test]
-#[ignore = "BUG: a failed send of page 0's final write prints NO_DATABASE_NOW, but the commit may have been taken \
-            (the power died after the target was programmed): the radio then holds the new database, not none"]
 fn cut_after_page0_final_write_says_what_the_radio_holds() {
-    let n = cut_pages() as u32;
+    let n = cut_pages();
+    use JournalStep::*;
     run_cases(
-        [
-            JournalStep::EraseTarget,
-            JournalStep::ProgramTarget,
-            JournalStep::CompareTarget,
-            JournalStep::ProgramDone,
-        ]
-        .into_iter()
-        .map(|s| (s, n + 1, Holds::New, format!("page 0's final write, {s:?}")))
-        .collect(),
+        [EraseTarget, ProgramTarget, CompareTarget, ProgramDone]
+            .into_iter()
+            .map(|s| cut(s, n + 1, Holds::New, n + 2, 0, "page 0's final write"))
+            .collect(),
     );
 }
 

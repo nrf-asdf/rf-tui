@@ -37,8 +37,9 @@
 //! only after a session that wrote ends (or at a restart, or when it hears a DMR call), so a lookup before `C 5`
 //! would see the old one. It asks for ID 0 (format and count) and up to three IDs of the file.
 //!
-//! A write cut anywhere after the first page-0 commit leaves page 0 erased: the radio shows no names (never wrong
-//! ones) until a re-run, which reads the radio afresh and so converges.
+//! A write cut anywhere after the first page-0 commit and before page 0's final write leaves page 0 erased: the radio
+//! shows no names (never wrong ones) until a re-run, which reads the radio afresh and so converges. One cut during
+//! page 0's final write may also have committed it ([`NONE_OR_NEW`]): no database, or the new one whole.
 
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -70,6 +71,13 @@ pub const EXIT_LOOKUP_MISMATCH: i32 = 8;
 pub const NO_DATABASE_NOW: &str = "the radio's database header (page 0) is erased, so the radio has no DMR ID \
      database now: it shows no names, never wrong ones. Run `rf-tui iddb write` again to finish; it reads the radio \
      afresh and converges";
+/// What a write that failed during or after page 0's final write leaves: every other page was written and verified
+/// with page 0 erased, so page 0's final commit, if the radio took it before the failure (an `X 3` whose reply was
+/// lost, or the power dying after the flash was programmed: the journal's replay finishes it), gives the new database
+/// whole, and otherwise page 0 is still erased.
+pub const NONE_OR_NEW: &str = "the radio has no database, or the new one whole if page 0's final write reached the \
+     flash. Run `rf-tui iddb show` to see which; `rf-tui iddb write` again finishes it (it finds nothing to write \
+     if the new database is there)";
 /// The line before the typed confirmation.
 pub const DONT_TOUCH_IDDB: &str = "Keep the radio connected and on until the write finishes. Ctrl-C between pages \
      stops it, and the radio then has no database until the write is run again.";
@@ -781,7 +789,9 @@ fn write_database<T: Transport>(
         }
         return failed(&e, err);
     }
-    // 3. page 0, read back
+    // 3. page 0, read back. A failed send that may have reached the radio may still have committed it (a lost X 3
+    // reply, a power cut after the flash was programmed): no database, or the new one whole. Stopped before its X 1
+    // (Ctrl-C) or refused at every X 1, page 0 is still erased
     if let Err(e) = send(
         guard,
         std::slice::from_ref(last),
@@ -790,7 +800,13 @@ fn write_database<T: Transport>(
         stop,
         err,
     ) {
-        return failed(&e, err);
+        if e.nothing_committed {
+            return failed(&e, err);
+        }
+        let _ = writeln!(err, "{e}");
+        let _ = writeln!(err, "{NONE_OR_NEW}");
+        bk(backup, err);
+        return EXIT_WRITE_FAILED;
     }
     let ok = match read_back(
         guard,
