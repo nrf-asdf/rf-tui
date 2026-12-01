@@ -31,7 +31,8 @@ use dm32_proto::transport::Transport;
 use dm32_sim::{Faults, JournalStep, PowerCut, SimConfig, SimHandle, VfoSettings};
 use rf_tui::codeplug_cmd::run_read_with;
 use rf_tui::gates::iddb::{
-    IddbEnv, IddbWriteRequest, NO_DATABASE_NOW, NONE_OR_NEW, OLD_OR_NONE, run_iddb_write_with,
+    IddbEnv, IddbWriteRequest, NO_DATABASE_NOW, NONE_OR_NEW, OLD_OR_NONE, OLD_OR_NONE_FAST,
+    run_iddb_write_with,
 };
 use rf_tui::gates::{
     AFTER_FAILURE, EXIT_CLOSE_FAILED, EXIT_REFUSED, EXIT_WRITE_FAILED, NOTHING_TO_WRITE, Simulated,
@@ -621,7 +622,7 @@ fn printed(d: &Done) -> Vec<Holds> {
         vec![Holds::None, Holds::New]
     } else if d.err.contains(NO_DATABASE_NOW) {
         vec![Holds::None]
-    } else if d.err.contains(OLD_OR_NONE) {
+    } else if d.err.contains(OLD_OR_NONE) || d.err.contains(OLD_OR_NONE_FAST) {
         vec![Holds::Old, Holds::None]
     } else if d
         .err
@@ -779,11 +780,13 @@ fn f1_rehearsal_fast_read_equals_the_x_read_byte_for_byte() {
 /// `--yes`: there is no plan hash to bind it to) of the same file, on a port that does not claim to be the sim. Each
 /// reads the database space by SUMS alone (every page the file's by CRC-32, none READ), finds nothing to write, and
 /// sends nothing that writes; no backup is made; the flash is byte for byte as it was; the wire carries a small
-/// fraction of the database. A database into area 2, so both areas' SUMS are rehearsed.
+/// fraction of the database. A database into area 2, so both areas' SUMS are rehearsed. Full size: 318,916 synthetic
+/// users, the world database's count (stage5b.md; on the radio, 1,153 pages); about 1,000 pages here, the synthetic
+/// texts being shorter. Some 5 s in a debug build.
 #[test]
 fn f2_rehearsal_the_same_database_again_is_sums_only_and_sends_no_block() {
     let d = scratch("f2");
-    let recs = users(30_000, 1_000_001);
+    let recs = users(318_916, 1_000_001);
     let pages = db_pages(&recs);
     let n = pages.len();
     assert!(n > 64 + 16, "{n} pages: into area 2");

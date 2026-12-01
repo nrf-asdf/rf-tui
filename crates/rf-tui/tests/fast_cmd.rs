@@ -926,10 +926,10 @@ fn a_failed_commit_with_x_sectors_due_fails_naming_them() {
 
 /// A step's first block failing after BEGIN may have reached the flash (a FLASH refusal at END comes after the sector
 /// was erased; an END whose answer was lost may have written it): never "nothing was written". In step 1 that is
-/// 5b's OLD_OR_NONE, in step 3 NONE_OR_NEW.
+/// OLD_OR_NONE_FAST (the fast path's own words for 5b's OLD_OR_NONE), in step 3 NONE_OR_NEW.
 #[test]
 fn iddb_a_failed_first_block_is_never_nothing_written() {
-    use rf_tui::gates::iddb::{NONE_OR_NEW, OLD_OR_NONE};
+    use rf_tui::gates::iddb::{NONE_OR_NEW, OLD_OR_NONE, OLD_OR_NONE_FAST};
     let d = scratch("first");
     let old = db_pages(&users(300, 3_100_001));
     let new = db_pages(&users(400, 3_200_001));
@@ -949,7 +949,8 @@ fn iddb_a_failed_first_block_is_never_nothing_written() {
         &ireq(&file, &d, false),
     );
     assert_eq!(done.code, EXIT_WRITE_FAILED, "{}", done.text());
-    assert!(done.err.contains(OLD_OR_NONE), "{}", done.text());
+    assert!(done.err.contains(OLD_OR_NONE_FAST), "{}", done.text());
+    assert!(!done.err.contains(OLD_OR_NONE), "{}", done.text());
     assert!(!done.err.contains("nothing was written"), "{}", done.text());
     // step 3: page 0's final write refused at its BLOCK
     let radio = radio_with_db(&old);
@@ -974,5 +975,177 @@ fn iddb_a_failed_first_block_is_never_nothing_written() {
         !done.err.contains(rf_tui::gates::iddb::NO_DATABASE_NOW),
         "{}",
         done.text()
+    );
+}
+
+/// Step 1 cut on the fast path, at each point that can cut it: page 0's BLOCK refused (nothing reached the flash),
+/// every END answer lost (the erase went through, unacknowledged), and a power cut halfway through END's erase of the
+/// page (the radio off with the page half erased; its journal finishes the erase at the next boot). Each says
+/// OLD_OR_NONE_FAST, never the X path's "partly erased" OLD_OR_NONE; page 0 is whole, the old page or erased, while
+/// the radio runs and after a restart; no other page is touched. (A FLASH refusal of an erase can't be staged on the
+/// sim: its compare fault leaves the page's last byte erased, which an erased page already is.)
+#[test]
+fn fast_cut_message_is_accurate() {
+    use dm32_sim::{Faults, JournalStep, PowerCut};
+    use rf_tui::gates::iddb::{OLD_OR_NONE, OLD_OR_NONE_FAST};
+    assert!(!OLD_OR_NONE_FAST.contains("partly"));
+    let d = scratch("cutmsg");
+    let old = db_pages(&users(300, 3_100_001));
+    let new = db_pages(&users(400, 3_200_001));
+    let file = db_file(&d, "new.iddb", &new);
+    let page0 = page_addr(0);
+    let cut = PowerCut {
+        step: JournalStep::EraseTarget,
+        nth_sector: 1,
+    };
+    // (what, the faults from BEGIN on, page 0 erased)
+    let cases: [(&str, Faults, bool); 3] = [
+        (
+            "BLOCK refused",
+            Faults {
+                fast_refuse_blocks: vec![page0],
+                ..Faults::default()
+            },
+            false,
+        ),
+        (
+            "every END answer lost",
+            Faults {
+                lose_fast_answer: (1..=9).map(|k| (6, k)).collect(),
+                ..Faults::default()
+            },
+            true,
+        ),
+        (
+            "a power cut in the erase",
+            Faults {
+                power_cut: Some(cut),
+                ..Faults::default()
+            },
+            true,
+        ),
+    ];
+    for (what, faults, erased) in cases {
+        let radio = radio_with_db(&old);
+        let cut = faults.power_cut.is_some();
+        let mut faults = Some(faults);
+        let done = iwrite(
+            radio.port(move |b, h| {
+                // after the room gate's and the read's requests: from BEGIN on
+                if fast_op(b) == Some(3)
+                    && let Some(f) = faults.take()
+                {
+                    h.set_faults(f);
+                }
+            }),
+            &ireq(&file, &d, false),
+        );
+        assert_eq!(done.code, EXIT_WRITE_FAILED, "{what}\n{}", done.text());
+        assert!(
+            done.err.contains(OLD_OR_NONE_FAST),
+            "{what}\n{}",
+            done.text()
+        );
+        assert!(!done.err.contains(OLD_OR_NONE), "{what}\n{}", done.text());
+        assert_eq!(radio.h.fast_requests(7), 0, "{what}: no COMMIT");
+        assert_eq!(radio.h.powered(), !cut, "{what}: the cut happened");
+        for when in ["while it runs", "after a restart"] {
+            if radio.h.powered() {
+                let p0 = radio_pages(&radio.h, 1)[0];
+                if erased {
+                    assert!(p0 == [0xFF; PAGE], "{what}, {when}: page 0 erased");
+                } else {
+                    assert!(p0 == old[0], "{what}, {when}: page 0 as it was");
+                }
+                assert!(
+                    radio_pages(&radio.h, old.len())[1..] == old[1..],
+                    "{what}, {when}: no other page touched"
+                );
+            }
+            radio.h.set_faults(Faults::default());
+            radio.h.boot();
+        }
+    }
+}
+
+/// A byte lost on the line inside a pipelined DATA window (an overrun): the frame it was in fails the radio's CRC-16
+/// and is not taken, so its answer never comes (and the frames after it are refused STREAM for the gap), the window
+/// fails, and the block is sent again from BLOCK. Wherever the byte is lost (a header, a payload, a CRC; the first
+/// frame, a middle one), the write ends verified with exactly the flash the X path gives: it never reports success
+/// with other bytes in the flash.
+#[test]
+fn dropped_byte_mid_window_is_caught() {
+    let d = scratch("dropbyte");
+    let file = three_block_file(&d);
+    let x = Shared::new(radio_cfg());
+    assert_eq!(
+        write_on(x.port(quiet), &req(&file, &d, true), &mut env()).code,
+        0
+    );
+    for (n, i) in [(1, 3), (1, 7), (1, 40), (1, 140), (2, 68), (2, 200)] {
+        let mut cfg = radio_cfg();
+        cfg.faults.drop_fast_window_byte = Some((n, i));
+        let radio = Shared::new(cfg);
+        let done = write_on(radio.port(quiet), &req(&file, &d, false), &mut env());
+        assert_eq!(done.code, 0, "write {n}, byte {i}\n{}", done.text());
+        assert!(
+            done.out.contains("written and verified"),
+            "write {n}, byte {i}\n{}",
+            done.text()
+        );
+        assert!(
+            no_journal(&radio.h.flash()) == no_journal(&x.h.flash()),
+            "write {n}, byte {i}: the flash differs from the X path's"
+        );
+        // the loss was felt: one block sent again from BLOCK
+        let planned = plan_sectors(&done.out).len() as u32;
+        assert_eq!(
+            fast_ops(&radio.h, 4),
+            planned + 1,
+            "write {n}, byte {i}: one BLOCK again\n{}",
+            done.text()
+        );
+    }
+}
+
+/// A BLOCK whose address is corrupted on the line in a way the debug link's CRC-16 does not catch (1 in 65,536
+/// corruptions) writes the block's bytes to another block. The SUMS verify of the planned block catches it: the
+/// write fails, names the block, and does not COMMIT. (The other block it landed on is outside the plan and is not
+/// looked at by the verify: the backup holds it.)
+#[test]
+fn wrong_address_caught_by_verify() {
+    let d = scratch("misaddr");
+    let file = d.join("want.bin");
+    std::fs::write(&file, corpus_at(F432775)).unwrap();
+    let mut cfg = radio_cfg();
+    cfg.faults.misaddress_fast_block = Some((1, 0x4000));
+    let radio = Shared::new(cfg);
+    let before = radio.h.flash();
+    let done = write_on(radio.port(quiet), &req(&file, &d, false), &mut env());
+    assert_eq!(plan_sectors(&done.out), vec![0x3000], "{}", done.text());
+    assert_eq!(done.code, EXIT_WRITE_FAILED, "{}", done.text());
+    assert!(
+        !done.out.contains("written and verified"),
+        "{}",
+        done.text()
+    );
+    assert!(
+        done.err
+            .contains("the radio does not match what was written at 0x03"),
+        "{}",
+        done.text()
+    );
+    assert_eq!(fast_ops(&radio.h, 7), 0, "no COMMIT after a failed verify");
+    let after = radio.h.flash();
+    let blk = |f: &[u8], a: usize| f[BASE + a..BASE + a + 4096].to_vec();
+    assert_eq!(
+        blk(&after, 0x3000),
+        blk(&before, 0x3000),
+        "the planned block untouched"
+    );
+    assert_ne!(
+        blk(&after, 0x4000),
+        blk(&before, 0x4000),
+        "the stray write landed"
     );
 }

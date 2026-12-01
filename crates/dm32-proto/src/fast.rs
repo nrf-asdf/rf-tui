@@ -48,11 +48,12 @@
 //! - [`MIN_WRITE_GAP`] before its first frame: the port's last write may have been a CPS request (its 3 ms request
 //!   boundary, and the shim's 50 ms stall for any half-taken request).
 //! - [`FAULT_GAP`] (220 ms) after any failure (no answer, a refusal, a garbled reply), its reads through
-//!   [`Transport::write_all`] included. A fault may have left half a debug frame in the radio's parser, which waits
-//!   `DL_FRAME_TIMEOUT_MS` (200 ms, dl_frame.h:25) before dropping it: a frame sent sooner is taken as that frame's
-//!   payload. MIN_WRITE_GAP's 120 ms is shorter than that, hence the longer gap. Bytes a fault hands to the CPS shim
-//!   are held until its stall, and a frame sent meanwhile is read as their continuation. Both lose the frame (an
-//!   answer missing, then the recovery); neither can write, by the above.
+//!   [`Transport::write_all`] and [`FastWriteGuard::reads`] included (a failed read owes it too). A fault may have
+//!   left half a debug frame in the radio's parser, which waits `DL_FRAME_TIMEOUT_MS` (200 ms, dl_frame.h:25)
+//!   before dropping it: a frame sent sooner is taken as that frame's payload. MIN_WRITE_GAP's 120 ms is shorter
+//!   than that, hence the longer gap. Bytes a fault hands to the CPS shim are held until its stall, and a frame sent
+//!   meanwhile is read as their continuation. Both lose the frame (an answer missing, then the recovery); neither can
+//!   write, by the above.
 //! - After a fault in idle mode the stray bytes can also start another protocol: `E0` a hotspot trial
 //!   (hostlink.c:298), `C0` or `$` the KISS/NMEA TNC when the user turned it on (aprs_host.c:26-33), `7E` PPP where
 //!   built. None of them writes the flash; they cost liveness only (TNC mode holds the port until 30 s without a
@@ -72,6 +73,7 @@ use crate::transport::{Transport, drain_bounded};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 /// `DL_CMD_CODEPLUG` (debuglink_proto.h).
@@ -99,8 +101,17 @@ const BUSY_WAIT: Duration = Duration::from_secs(5);
 /// (else its first bytes would be taken as the dropped frame's payload: lost, not harmful), and than the shim's
 /// 50 ms stall.
 pub const FAULT_GAP: Duration = Duration::from_millis(220);
-/// The guard's first seq: apart from [`FastLink`]'s (0x41), so the two counters don't meet for 128 requests.
-const GUARD_SEQ: u8 = 0xC1;
+/// The seq counter's next value, for the whole process: every [`FastLink`] and [`FastWriteGuard`] starts from it and
+/// moves it past each seq it takes, so a new link continues where the last one stopped (0x41 at the start).
+///
+/// The firmware keeps no seq state: the debug link's parser stores a frame's seq and echoes it in the reply
+/// (dl_frame.c:96, 144; hostlink.c never reads it), so any byte is a valid seq and none is a "duplicate" to the radio.
+/// The hazard is ours: answers are matched by seq, and a link that restarted at 0x41 would take a late answer to the
+/// previous link's request with that seq (a lost answer arriving after its time-out) as the answer to its own. With
+/// the counter carried over, a new link's first seq is the clean seq after the previous link's last, so a late answer
+/// can only be matched by a request 256 seqs on. Each seq is still the first from the counter on whose frame holds no
+/// hazard pair ([`clean_frame`]).
+static NEXT_SEQ: AtomicU8 = AtomicU8::new(0x41);
 /// Passes over one block, the first included, before its last failure is returned.
 const ATTEMPTS: usize = 3;
 
@@ -288,8 +299,9 @@ struct Wire {
 }
 
 impl Wire {
+    /// A counter that continues the process's ([`NEXT_SEQ`]).
     fn new(timeout: Duration) -> Self {
-        Self::starting(0x41, timeout)
+        Self::starting(NEXT_SEQ.load(Ordering::Relaxed), timeout)
     }
 
     fn starting(seq: u8, timeout: Duration) -> Self {
@@ -305,6 +317,7 @@ impl Wire {
     fn frame(&mut self, op: Op, payload: &[u8], avoid: &[u8]) -> Result<(u8, Vec<u8>), FastError> {
         let (s, f) = clean_frame(payload, self.seq, avoid).ok_or(FastError::StreamHazard { op })?;
         self.seq = s.wrapping_add(1);
+        NEXT_SEQ.store(self.seq, Ordering::Relaxed);
         Ok((s, f))
     }
 
@@ -382,26 +395,74 @@ fn is_busy(r: &Result<Vec<u8>, FastError>) -> bool {
 // --- reads ---
 
 /// The read side of the fast protocol over any transport (normally a [`ReadOnlyGuard`], or a [`FastWriteGuard`]
-/// for a write session's verify): INFO, SUMS, READ, STATUS.
+/// for a write session's verify, through [`FastWriteGuard::reads`]): INFO, SUMS, READ, STATUS.
 pub struct FastLink<'t> {
-    t: &'t mut dyn Transport,
+    port: Port<'t>,
     wire: Wire,
+}
+
+/// What a [`FastLink`] reads over: any transport, or a write guard lending it its port (whose quiet after a failure
+/// the link's requests keep, [`GuardPort`]).
+enum Port<'t> {
+    Plain(&'t mut dyn Transport),
+    Guard(&'t mut dyn GuardPort),
+}
+
+impl Port<'_> {
+    fn transport(&mut self) -> &mut dyn Transport {
+        match self {
+            Port::Plain(t) => &mut **t,
+            Port::Guard(g) => &mut **g,
+        }
+    }
+}
+
+/// A [`FastWriteGuard`] as its [`reads`](FastWriteGuard::reads) link sees it.
+trait GuardPort: Transport {
+    /// Wait out any quiet the guard owes and drain the input. `true` when it did: the link then forgets its own
+    /// half-read answers too, as the guard's [`Wire::reset`] would.
+    fn settle_owed(&mut self) -> io::Result<bool>;
+    /// A request failed: the next frame owes [`FAULT_GAP`].
+    fn fault(&mut self);
 }
 
 impl<'t> FastLink<'t> {
     pub fn new(t: &'t mut dyn Transport, timeout: Duration) -> Self {
         Self {
-            t,
+            port: Port::Plain(t),
             wire: Wire::new(timeout),
         }
     }
 
     /// Start the seq counter at `seq` (each request takes the first clean seq from the counter on, and the counter
-    /// moves past it). Answers are matched by seq, so two counters on one port must not overlap: on a
-    /// [`FastWriteGuard`], read through [`FastWriteGuard::reads`], which shares the guard's counter.
+    /// moves past it; by default a new link continues the process's counter, [`NEXT_SEQ`]). Answers are matched by
+    /// seq, so two counters on one port must not overlap: on a [`FastWriteGuard`], read through
+    /// [`FastWriteGuard::reads`], which shares the guard's counter.
     pub fn with_seq(mut self, seq: u8) -> Self {
         self.wire.seq = seq;
         self
+    }
+
+    fn transport(&mut self) -> &mut dyn Transport {
+        self.port.transport()
+    }
+
+    /// One request's frame out: on a guard's port after any quiet the guard owes, the link's own decoder reset with
+    /// the guard's drain.
+    fn send(&mut self, frame: &[u8]) -> io::Result<()> {
+        if let Port::Guard(g) = &mut self.port
+            && g.settle_owed()?
+        {
+            self.wire.reset();
+        }
+        self.transport().write_all(frame)
+    }
+
+    /// A request failed: on a guard's port its next frame owes [`FAULT_GAP`], as after the guard's own steps.
+    fn fault(&mut self) {
+        if let Port::Guard(g) = &mut self.port {
+            g.fault();
+        }
     }
 
     /// One read request and its answer's data. Every read op is stateless on the radio, so one that gets no answer is
@@ -413,12 +474,19 @@ impl<'t> FastLink<'t> {
         let mut tries = 0;
         loop {
             let (s, f) = self.wire.frame(op, &p, &[])?;
-            self.t.write_all(&f)?;
-            let a = self.wire.collect(&mut *self.t, &[s])?.pop().flatten();
+            self.send(&f)?;
+            let a = self
+                .wire
+                .collect(self.port.transport(), &[s])?
+                .pop()
+                .flatten();
             let r = ok(op, a);
             if is_busy(&r) && Instant::now() < busy_until {
                 std::thread::sleep(Duration::from_millis(20));
                 continue;
+            }
+            if r.is_err() {
+                self.fault();
             }
             tries += 1;
             if matches!(r, Err(FastError::NoAnswer { .. })) && tries < ATTEMPTS {
@@ -740,6 +808,12 @@ fn encoding(b: &[u8; BLOCK], k: usize) -> Vec<u8> {
 
 fn prepare(addr: u32, b: &[u8; BLOCK]) -> Result<Prepared, FastError> {
     let crc = crc32(b);
+    // The block's address travels in this frame under the debug link's CRC-16 only: the CRC-32 below covers the
+    // block's bytes, not where they go. A corrupted address that still passes the CRC-16 (1 corruption in 65,536)
+    // and lands on a block the radio accepts (`block_ok`, cps_fast.c:153-165) writes these bytes there. The write's
+    // SUMS verify of every planned block (rf-tui `write::verify_sums`, before COMMIT) then finds the planned block
+    // unchanged and the write fails, uncommitted: rf-tui tests/fast_cmd.rs `wrong_address_caught_by_verify`. The
+    // block it landed on is not in the verify (it is outside the plan); the run's backup holds what it held.
     let block_payload = |fmt: u8, len: usize| {
         let mut p = vec![Op::Block.byte()];
         p.extend_from_slice(&addr.to_le_bytes());
@@ -909,7 +983,7 @@ impl<T: Transport> FastWriteGuard<T> {
         let (inner, last_write_end) = port.into_parts();
         Ok(Self {
             inner,
-            wire: Wire::starting(GUARD_SEQ, REPLY_TIMEOUT),
+            wire: Wire::new(REPLY_TIMEOUT),
             owed: Some(MIN_WRITE_GAP),
             last_write_end,
             blocks,
@@ -989,11 +1063,15 @@ impl<T: Transport> FastWriteGuard<T> {
     /// Run fast reads (SUMS, READ, STATUS: a write session's verify) on this guard's port with the guard's own seq
     /// counter and reply decoder, so a late answer to one of the guard's requests is never taken as a read's (the
     /// counter never reuses a recent seq). Use this rather than a separate [`FastLink`] over the guard, whose
-    /// counter would start apart from the guard's.
+    /// counter would run beside the guard's. The reads keep the guard's quiet: a request of theirs that fails owes
+    /// the next frame (a read's own retry, or the guard's next step) [`FAULT_GAP`], and a quiet waited out before
+    /// one of them resets the link's decoder, the one the guard's half-read answers are in.
     pub fn reads<R>(&mut self, f: impl FnOnce(&mut FastLink<'_>) -> R) -> R {
-        let timeout = self.wire.timeout;
-        let wire = std::mem::replace(&mut self.wire, Wire::new(timeout));
-        let mut link = FastLink { t: self, wire };
+        let wire = std::mem::replace(&mut self.wire, Wire::starting(0, Duration::ZERO));
+        let mut link = FastLink {
+            port: Port::Guard(self),
+            wire,
+        };
         let r = f(&mut link);
         let wire = link.wire;
         self.wire = wire;
@@ -1262,6 +1340,17 @@ impl<T: Transport> FastWriteGuard<T> {
         };
         // the purpose was checked when this guard was built, by the same checks
         Ok(built.expect("the purpose passed the same checks when the fast guard was built"))
+    }
+}
+
+impl<T: Transport> GuardPort for FastWriteGuard<T> {
+    fn settle_owed(&mut self) -> io::Result<bool> {
+        let owed = self.owed.is_some();
+        self.settle()?;
+        Ok(owed)
+    }
+    fn fault(&mut self) {
+        self.failed();
     }
 }
 

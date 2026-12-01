@@ -7,7 +7,7 @@ use std::time::Duration;
 use dm32_codeplug::iddb::{self, Record};
 use dm32_proto::cps::{close_c5, x_commit, x_merge, x_prepare};
 use dm32_proto::debuglink::{Decoder, encode};
-use dm32_proto::fast::{FastError, FastWriteGuard, Purpose, Reason, fast_sums};
+use dm32_proto::fast::{FastError, FastWriteGuard, Purpose, Reason, fast_sums, plan_chunks};
 use dm32_proto::guard::ReadOnlyGuard;
 use dm32_proto::lz4::{
     BLANK_CRC, BLOCK, crc32, lz4_decode_block, lz4_encode_block, lz4_encode_radio,
@@ -662,7 +662,7 @@ fn window_with_a_lost_answer_resends_the_block() {
     let have: [u8; BLOCK] = stored(&h, 0x3000).try_into().unwrap();
     let mut want = have;
     want[0x100..0x200].fill(0x42);
-    let pieces = lz4_encode_block(&want).len().div_ceil(61);
+    let pieces = plan_chunks(&lz4_encode_block(&want)).unwrap().len() as u32;
     assert!(pieces > 16, "{pieces} pieces: several windows");
     // the 3rd DATA's answer is lost: the radio took it
     h.set_faults(Faults {
@@ -679,13 +679,19 @@ fn window_with_a_lost_answer_resends_the_block() {
     .unwrap()
     .with_reply_timeout(Duration::from_millis(300));
     g.preflight(&[(0x3000, &want, Some(&have))]).unwrap();
+    assert_eq!(
+        g.stream_len(0x3000),
+        Some(lz4_encode_block(&want).len()),
+        "our encoding"
+    );
     g.begin().unwrap();
     g.write_block(0x3000).unwrap();
     g.commit().unwrap();
     assert_eq!(&stored(&h, 0x3000)[..], &want[..]);
     // BLOCK went twice: the window, then the block again
     assert_eq!(h.fast_requests(BLOCKOP), 2);
-    assert!(h.fast_requests(DATA) > pieces as u32);
+    // DATA: the first window's 8 (the 3rd's answer lost fails it), then every piece again, one at a time
+    assert_eq!(h.fast_requests(DATA), 8 + pieces);
     assert_eq!(h.fast_stats().blocks_written, 1);
     assert_eq!(h.storage_stats().sector_writes, 1);
 }
@@ -712,12 +718,22 @@ fn window_with_a_dropped_frame_resends_the_block() {
     .unwrap()
     .with_reply_timeout(Duration::from_millis(300));
     g.preflight(&[(0x4000, &want, Some(&have))]).unwrap();
+    assert_eq!(
+        g.stream_len(0x4000),
+        Some(lz4_encode_block(&want).len()),
+        "our encoding"
+    );
+    let pieces = plan_chunks(&lz4_encode_block(&want)).unwrap().len() as u32;
+    assert!(pieces > 8, "{pieces} pieces: more than a window");
     g.begin().unwrap();
     g.write_block(0x4000).unwrap();
     g.commit().unwrap();
     assert_eq!(&stored(&h, 0x4000)[..], &want[..]);
     assert_eq!(h.fast_requests(BLOCKOP), 2);
-    assert!(h.fast_stats().refused >= 1);
+    // DATA: the first window's 8 (the 2nd lost on the line, the 6 after it refused STREAM for the gap), then every
+    // piece again, one at a time
+    assert_eq!(h.fast_requests(DATA), 8 + pieces);
+    assert_eq!(h.fast_stats().refused, 6, "the 6 after the gap");
 }
 
 /// A refused block (RANGE) comes back typed from the guard, nothing written.
