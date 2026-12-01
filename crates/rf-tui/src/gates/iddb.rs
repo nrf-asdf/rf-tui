@@ -29,7 +29,9 @@
 //!
 //! # The write
 //!
-//! [`WriteGuard::new_iddb`]: whole pages of the two areas below the radio's `openfw_end`, nothing else. Page 0 erased,
+//! [`WriteGuard::new_iddb`]: whole pages of the two areas below the radio's `openfw_end`, nothing else. Page 0 erased
+//! and read back (an `X 2` cut short is still acknowledged and committed with what came, which could leave the old
+//! header over the new pages; a failed read-back stops the write before any other page),
 //! then the other pages (Ctrl-C checked before each, never inside one), each read back whole and compared; then
 //! page 0 written and read back; then `C 5`, and only then the lookup: the radio caches the header and reads it again
 //! only after a session that wrote ends (or at a restart, or when it hears a DMR call), so a lookup before `C 5`
@@ -44,7 +46,7 @@ use std::time::{Duration, Instant};
 
 use dm32_codeplug::iddb::{AREA1, AREA1_SIZE, AREA2, DM32_OPENFW_END, PAGE, decode_in, room};
 use dm32_codeplug::plan::Run;
-use dm32_proto::cps::{CpsReader, DM32_FLASH_BASE, merge_frames};
+use dm32_proto::cps::{CpsReader, CpsTiming, DM32_FLASH_BASE, merge_frames};
 use dm32_proto::guard::{IddbArea, ReadOnlyGuard, WriteGuard};
 use dm32_proto::iddb::{Lookup, codeplug_info, iddb_lookup};
 use dm32_proto::serial::OpenError;
@@ -57,7 +59,9 @@ use super::{
     gate_identify, gate_storage, hash_runs, plural, refuse, save_backup, uid_of,
 };
 use crate::iddb_cmd::{check_openfw_end, describe, describe_file, file_reader, fit_of, page_addr};
-use crate::write::{Pacing, WriteError, close, verify_pages_with, write_runs_until};
+use crate::write::{
+    Pacing, VerifyError, VerifyFailure, WriteError, close, verify_pages_until, write_runs_until,
+};
 
 /// Written, verified and closed, but the radio's own lookup does not show the database as written.
 pub const EXIT_LOOKUP_MISMATCH: i32 = 8;
@@ -194,11 +198,28 @@ fn read_space(
     let a1 = n.min(AREA1_SIZE as usize / PAGE);
     let spans = [(AREA1, a1), (AREA2, n - a1)];
     let mut out = Vec::with_capacity(n * PAGE);
+    let total = n * PAGE;
+    let started = Instant::now();
+    let mut next_line = READ_LINE_PAGES * PAGE;
     let mut reader = CpsReader::new(t, env.write.read);
     for (img, k) in spans.into_iter().filter(|&(_, k)| k > 0) {
         let phys = DM32_FLASH_BASE + img;
+        let before = out.len();
+        let mut line = |got: u32, _: u32| {
+            let done = before + got as usize;
+            if done >= next_line && done < total {
+                next_line = done + READ_LINE_PAGES * PAGE;
+                let el = started.elapsed().as_secs_f64();
+                let _ = writeln!(
+                    err,
+                    "read: {done}/{total} bytes, {} elapsed, about {} left",
+                    mmss(el as u64),
+                    mmss((el * (total - done) as f64 / done as f64) as u64)
+                );
+            }
+        };
         let b = reader
-            .read_range(1, phys, (k * PAGE) as u32, env.read_chunk, &mut |_, _| {})
+            .read_range(1, phys, (k * PAGE) as u32, env.read_chunk, &mut line)
             .map_err(|e| refuse(err, &format!("the read failed at 0x{phys:06X}: {e}")))?;
         if b.len() != k * PAGE {
             return Err(refuse(err, &format!("the read at 0x{phys:06X} came short")));
@@ -327,8 +348,24 @@ fn recheck(
     let mut pages: Vec<u32> = p.runs.iter().map(|r| r.addr).collect();
     pages.sort_unstable();
     pages.dedup();
+    let n = pages.len();
+    let _ = writeln!(
+        err,
+        "reading the {n} planned pages again before writing (about {} on the radio's link)",
+        mmss((n as f64 * READ_PAGE_SECS) as u64)
+    );
+    let started = Instant::now();
     let mut reader = CpsReader::new(t, env.write.read);
-    for a in pages {
+    for (i, a) in pages.into_iter().enumerate() {
+        if i > 0 && i % READ_LINE_PAGES == 0 {
+            let el = started.elapsed().as_secs_f64();
+            let _ = writeln!(
+                err,
+                "read again: {i}/{n} pages, {} elapsed, about {} left",
+                mmss(el as u64),
+                mmss((el * (n - i) as f64 / i as f64) as u64)
+            );
+        }
         let got = reader
             .read_range(
                 1,
@@ -578,28 +615,40 @@ struct Check<'a> {
     openfw_end_phys: u32,
 }
 
-/// Progress across the three phases: page writes done of the plan's, elapsed, time left.
+/// An estimate of one page's read-back on the real link: 4096 bytes at 115200 baud (about 11.5 KB/s) and the guard's
+/// gap; replaced by the measured rate once the read-back has run a while.
+const READ_PAGE_SECS: f64 = 0.5;
+/// A read-back progress line every this many pages (256 KB).
+const READ_LINE_PAGES: usize = 64;
+
+fn mmss(secs: u64) -> String {
+    format!("{}:{:02}", secs / 60, secs % 60)
+}
+
+/// Progress of the page writes: done of the plan's, elapsed, and time left including the read-back still to come.
 struct Clock {
     started: Instant,
     done: usize,
     total: usize,
+    /// Pages the read-back after the writes will read.
+    read_pages: usize,
 }
 
 impl Clock {
     fn line(&mut self, sector: u32, err: &mut dyn Write) {
         self.done += 1;
-        let el = self.started.elapsed().as_secs();
-        let left = el * (self.total - self.done) as u64 / self.done as u64;
+        let el = self.started.elapsed().as_secs_f64();
+        let writes_left = el * (self.total - self.done) as f64 / self.done as f64;
+        let left = writes_left + self.read_pages as f64 * READ_PAGE_SECS;
         let _ = writeln!(
             err,
-            "iddb write: page writes {}/{} (page {}), {}:{:02} elapsed, about {}:{:02} left",
+            "iddb write: page writes {}/{} (page {}), {} elapsed, about {} left (with the read-back of {} pages)",
             self.done,
             self.total,
             page_of(sector),
-            el / 60,
-            el % 60,
-            left / 60,
-            left % 60
+            mmss(el as u64),
+            mmss(left as u64),
+            self.read_pages
         );
     }
 }
@@ -615,6 +664,39 @@ fn send<T: Transport>(
     write_runs_until(guard, runs, |p| clock.line(p.sector, err), pacing, stop).map(|_| ())
 }
 
+/// Read `pages` back with progress lines (one first, then every [`READ_LINE_PAGES`]), Ctrl-C seen before each page.
+fn read_back<T: Transport>(
+    guard: &mut WriteGuard<T>,
+    what: &str,
+    pages: &[(u32, Vec<u8>)],
+    timing: CpsTiming,
+    stop: &mut dyn FnMut() -> bool,
+    err: &mut dyn Write,
+) -> Result<crate::write::Verified, VerifyError> {
+    let n = pages.len();
+    if n > 1 {
+        let _ = writeln!(
+            err,
+            "iddb write: reading back {what} ({n} pages, about {} on the radio's link)",
+            mmss((n as f64 * READ_PAGE_SECS) as u64)
+        );
+    }
+    let started = Instant::now();
+    verify_pages_until(guard, pages, timing, &mut |done, total| {
+        if done > 0 && done % READ_LINE_PAGES == 0 {
+            let el = started.elapsed().as_secs_f64();
+            let left = el * (total - done) as f64 / done as f64;
+            let _ = writeln!(
+                err,
+                "iddb write: read back {done}/{total} pages, {} elapsed, about {} left",
+                mmss(el as u64),
+                mmss(left as u64)
+            );
+        }
+        stop()
+    })
+}
+
 fn bk(backup: &Path, err: &mut dyn Write) {
     let _ = writeln!(
         err,
@@ -622,6 +704,11 @@ fn bk(backup: &Path, err: &mut dyn Write) {
         backup.display()
     );
 }
+
+/// What a write that stopped at page 0's erase (its write or its read-back) leaves: no other page was sent.
+pub const OLD_OR_NONE: &str = "no other page was sent. Page 0 may be as it was, erased, or partly erased with its \
+     old header (a write frame cut short is still acknowledged): the radio has its old database (perhaps missing \
+     records of its first page) or none. Run `rf-tui iddb write` again; it reads the radio afresh";
 
 /// The write itself, 4.3's order, then `C 5`, then the lookup.
 fn write_database<T: Transport>(
@@ -639,10 +726,12 @@ fn write_database<T: Transport>(
         started: Instant::now(),
         done: 0,
         total: runs.len(),
+        read_pages: runs.len() - 1,
     };
     let IddbEnv { write, stop, .. } = env;
     let stop: &mut dyn FnMut() -> bool = &mut **stop;
-    // 1. page 0 erased
+    // 1. page 0 erased, and read back: an X 2 cut short is still acknowledged and its sector committed with what
+    // came, which could keep the old header over the new pages written next
     if let Err(e) = send(
         guard,
         std::slice::from_ref(erase),
@@ -658,11 +747,15 @@ fn write_database<T: Transport>(
                 "nothing was written: the radio's database is as it was"
             );
         } else {
-            let _ = writeln!(
-                err,
-                "page 0 is wholly old or wholly erased: the radio has its old database or none; write again"
-            );
+            let _ = writeln!(err, "{OLD_OR_NONE}");
         }
+        bk(backup, err);
+        return EXIT_WRITE_FAILED;
+    }
+    let erased = [(erase.addr, vec![0xFF; PAGE])];
+    if let Err(e) = read_back(guard, "page 0", &erased, write.read, stop, err) {
+        let _ = writeln!(err, "page 0's erase: {e}");
+        let _ = writeln!(err, "{OLD_OR_NONE}");
         bk(backup, err);
         return EXIT_WRITE_FAILED;
     }
@@ -677,7 +770,15 @@ fn write_database<T: Transport>(
         return failed(&e, err);
     }
     let expected: Vec<(u32, Vec<u8>)> = middle.iter().map(|r| (r.addr, r.bytes.clone())).collect();
-    if let Err(e) = verify_pages_with(guard, &expected, write.read) {
+    if let Err(e) = read_back(guard, "the written pages", &expected, write.read, stop, err) {
+        if e.failure == VerifyFailure::Stopped {
+            let _ = writeln!(
+                err,
+                "every changed page was written; the read-back stopped before page {} (Ctrl-C), so the pages from \
+                 there on are unchecked",
+                page_of(e.addr)
+            );
+        }
         return failed(&e, err);
     }
     // 3. page 0, read back
@@ -691,8 +792,26 @@ fn write_database<T: Transport>(
     ) {
         return failed(&e, err);
     }
-    let ok = match verify_pages_with(guard, &[(last.addr, last.bytes.clone())], write.read) {
+    let ok = match read_back(
+        guard,
+        "page 0",
+        &[(last.addr, last.bytes.clone())],
+        write.read,
+        stop,
+        err,
+    ) {
         Ok(v) => v,
+        Err(e) if e.failure == VerifyFailure::Stopped => {
+            let _ = writeln!(
+                err,
+                "stopped (Ctrl-C) after page 0 was written, before it was read back: every other page is written and \
+                 verified, and the radio holds the new header unchecked. No C 5 was sent: the radio reads the header \
+                 when its session ends (about 10 s) or it restarts. Run `rf-tui iddb write` again to check (it \
+                 finds nothing to write if page 0 is right)"
+            );
+            bk(backup, err);
+            return EXIT_WRITE_FAILED;
+        }
         Err(e) => {
             let _ = writeln!(err, "{e}");
             let _ = writeln!(
@@ -756,12 +875,19 @@ fn lookup_after(
         );
         return EXIT_LOOKUP_MISMATCH;
     }
-    let file = match decode_in(file_reader(c.file), c.openfw_end_phys.min(DM32_OPENFW_END)) {
-        Ok(d) => d,
-        Err(_) => return 0,
+    let none_checked = |out: &mut dyn Write| {
+        let _ = writeln!(
+            out,
+            "no IDs checked: the file's records can't be read back (it is not a format C database), so only the \
+             format and count were compared"
+        );
+        0
+    };
+    let Ok(file) = decode_in(file_reader(c.file), c.openfw_end_phys.min(DM32_OPENFW_END)) else {
+        return none_checked(out);
     };
     let Ok(recs) = file.records() else {
-        return 0;
+        return none_checked(out);
     };
     let mut asked = 0;
     let picks = [0, recs.len() / 2, recs.len().saturating_sub(1)];
@@ -784,10 +910,18 @@ fn lookup_after(
             }
         }
     }
-    let _ = writeln!(
-        out,
-        "{} looked up on the radio as written",
-        plural(asked, "ID", "IDs")
-    );
+    if asked == 0 {
+        let _ = writeln!(
+            out,
+            "no IDs checked: none of the file's IDs could be asked over the link (or it holds none), so only the \
+             format and count were compared"
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "{} looked up on the radio as written",
+            plural(asked, "ID", "IDs")
+        );
+    }
     0
 }

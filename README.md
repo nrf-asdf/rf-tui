@@ -315,11 +315,14 @@ again. A page that can't be framed safely for the CPS shim is named, and the wri
 write guard admits whole pages of the two database areas only, never the codeplug, the settings ring, the journal or
 the native codeplug at 0xF00000.
 
-The order (iddb-compact.md 4.3): page 0 erased first, so from then on the radio has no database; every other
+The order (iddb-compact.md 4.3): page 0 erased first and read back (a write frame cut short is still acknowledged,
+so the erase is checked before anything else is sent; if it did not take, the write stops there: the radio has its
+old database or none), so from then on the radio has no database; every other
 changed page, each read back whole and compared; page 0 written last and read back; the session closed (`C 5`); and
 only then the check, because the radio reads the new header only after a writing session ends: the radio's lookup
-must show the file's format and record count and the file's text for a few of its IDs. Progress (page writes done
-and total, elapsed, time left) goes to stderr. A first worldwide load is about 1,155 page writes, some 45-50 minutes
+must show the file's format and record count and the file's text for a few of its IDs. Progress goes to stderr: page writes done
+and total, elapsed and time left (the read-back still to come included), and a line every 256 KB of every read.
+Ctrl-C is seen between pages and between the pages of a read-back, and the message says what the radio then holds. A first worldwide load is about 1,155 page writes, some 45-50 minutes
 over the guarded link, plus reading the pages before, again after the confirmation, and back after the write (about
 7 minutes each at 115200 baud). **Ctrl-C between pages** stops it; so does any failure: the radio then has no database
 (it shows no names, never wrong ones) until `iddb write` runs again, which reads the radio afresh and converges.

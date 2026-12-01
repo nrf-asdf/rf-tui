@@ -18,7 +18,8 @@ use dm32_proto::session::DebugLink;
 use dm32_proto::transport::Transport;
 use dm32_sim::{SimConfig, SimHandle, SimRadio};
 use rf_tui::gates::iddb::{
-    EXIT_LOOKUP_MISMATCH, IddbEnv, IddbWriteRequest, NO_DATABASE_NOW, run_iddb_write_with,
+    EXIT_LOOKUP_MISMATCH, IddbEnv, IddbWriteRequest, NO_DATABASE_NOW, OLD_OR_NONE,
+    run_iddb_write_with,
 };
 use rf_tui::gates::{EXIT_REFUSED, EXIT_USAGE, EXIT_WRITE_FAILED, Simulated, WriteEnv};
 use rf_tui::iddb_cmd::{LinkEnv, Source, run_lookup_with, run_show_with};
@@ -857,5 +858,105 @@ fn ctrl_c_mid_write_leaves_no_database_and_a_rerun_converges() {
         done.out.contains("the radio already holds this database"),
         "{}",
         done.text()
+    );
+}
+
+/// The page-0 erase is read back before any other page is sent: an `X 2` cut to its header (acknowledged, nothing
+/// merged) leaves page 0 with the old `Id` header, and the write stops there, every other page untouched.
+#[test]
+fn a_clipped_erase_stops_before_any_other_page() {
+    let d = scratch("clip");
+    let old = users(100, 2_000_001);
+    let f = db_file(&d, &users(200, 3_100_001));
+    let mut cfg = SimConfig::firmware_dm32();
+    // the 2nd X is the erase's first X 2: the line stalls after its 8 header bytes, so the shim takes it with no data
+    // and acknowledges it (cps_openfw.c: "clipped to what came"); the rest of the frame arrives as junk
+    cfg.faults.stall_in_x = Some((2, 8));
+    let radio = SimRadio::new(cfg);
+    let h = radio.handle();
+    for (a, p) in iddb::place(&iddb::encode_c(&old).unwrap(), 0xF0_0000).unwrap() {
+        h.poke(BASE + a, &p);
+    }
+    let before = h.flash();
+    let done = write_on(radio, &req(&f, &d.join("b")), &mut env(None));
+    assert_eq!(done.code, EXIT_WRITE_FAILED, "{}", done.text());
+    assert!(done.err.contains("page 0's erase"), "{}", done.text());
+    assert!(done.err.contains(OLD_OR_NONE), "{}", done.text());
+    assert!(!done.err.contains(NO_DATABASE_NOW), "{}", done.text());
+    assert_eq!(
+        x1_sectors(&h),
+        vec![BASE + AREA1],
+        "only page 0 was prepared"
+    );
+    let after = h.flash();
+    let p0 = (BASE + AREA1) as usize;
+    assert_eq!(
+        &after[p0..p0 + 2],
+        b"Id",
+        "the old header survived the cut frame"
+    );
+    for (i, (a, b)) in before.iter().zip(&after).enumerate() {
+        let i = i as u32;
+        if !(BASE + AREA1..BASE + AREA1 + PAGE as u32).contains(&i)
+            && !(0x71_9000..0x71_B000).contains(&i)
+        {
+            assert_eq!(a, b, "byte 0x{i:06X} changed");
+        }
+    }
+}
+
+/// Ctrl-C during the read-back of the written pages, and during page 0's: each says what the radio holds.
+#[test]
+fn ctrl_c_during_the_read_backs_says_what_the_radio_holds() {
+    let d = scratch("stoprb");
+    let f = db_file(&d, &users(200, 3_100_001));
+    let n = std::fs::read(&f).unwrap().len() / PAGE;
+    // stop is asked: the erase (1), its read-back (2), each other page (n - 1), then before each page read back
+    let radio = SimRadio::new(SimConfig::firmware_dm32());
+    let h = radio.handle();
+    let done = write_on(radio, &req(&f, &d.join("b0")), &mut env(Some(2 + (n - 1))));
+    assert_eq!(done.code, EXIT_WRITE_FAILED, "{}", done.text());
+    assert!(
+        done.err.contains("reading back the written pages"),
+        "{}",
+        done.text()
+    );
+    assert!(
+        done.err
+            .contains("the read-back stopped before page 1 (Ctrl-C)"),
+        "{}",
+        done.text()
+    );
+    assert!(done.err.contains(NO_DATABASE_NOW), "{}", done.text());
+    let flash = h.flash();
+    let p0 = (BASE + AREA1) as usize;
+    assert!(flash[p0..p0 + PAGE].iter().all(|&b| b == 0xFF));
+    assert!(!h.written().iter().any(|w| w.starts_with(&[0x43, 0x05])));
+
+    // after page 0's write, before its read-back
+    let radio = SimRadio::new(SimConfig::firmware_dm32());
+    let h = radio.handle();
+    let done = write_on(
+        radio,
+        &req(&f, &d.join("b1")),
+        &mut env(Some(2 + 2 * (n - 1) + 1)),
+    );
+    assert_eq!(done.code, EXIT_WRITE_FAILED, "{}", done.text());
+    assert!(
+        done.err
+            .contains("after page 0 was written, before it was read back"),
+        "{}",
+        done.text()
+    );
+    assert!(!done.err.contains(NO_DATABASE_NOW), "{}", done.text());
+    assert!(
+        !h.written().iter().any(|w| w.starts_with(&[0x43, 0x05])),
+        "no C 5"
+    );
+    let file = std::fs::read(&f).unwrap();
+    assert_eq!(
+        &h.flash()[p0..p0 + PAGE],
+        &file[..PAGE],
+        "page 0 was written"
     );
 }

@@ -481,10 +481,12 @@ framed safely is named and the write refused. Then the plan, its hash and the es
 `write N`, N the number of page writes. Without that answer (--dry-run, no answer, stdin not a terminal) nothing is
 sent. After the answer the chip UID and every planned page are read again.
 
-The write (iddb-compact.md 4.3): page 0 (the header) is erased first, so from then on the radio has no database;
+The write (iddb-compact.md 4.3): page 0 (the header) is erased first and read back (if the erase did not take, the
+write stops there, before any other page), so from then on the radio has no database;
 then every other changed page, each read back and compared; then page 0 last, read back; then the session is closed
 (C 5), and only then does the radio read the new header: rf-tui asks it (IDDB) for the record count and a few IDs
-of the file. Progress (pages, elapsed, time left) goes to stderr. Ctrl-C between pages stops the write: the radio
+of the file. Progress (page writes, and every 256 KB of every read, with elapsed and time left) goes to stderr.
+Ctrl-C between pages (written or read back) stops the write, and says what the radio then holds; mostly the radio
 then has no database (never a wrong one) until `iddb write` runs again, which reads the radio afresh and converges.
 
 --yes skips the typed answer: the simulated radio only, unless DM32_ALLOW_SCRIPTED_WRITE=1 is set and --expect-plan

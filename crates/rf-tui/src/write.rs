@@ -220,6 +220,8 @@ pub enum VerifyFailure {
     Unreadable(String),
     /// The run at `addr` is not one verify can check (it crosses a 4 KB sector, or lies past `have`): a caller bug.
     BadRun,
+    /// The caller asked to stop (Ctrl-C) before the sector at `addr` was read back: it and every later one unchecked.
+    Stopped,
 }
 
 /// A verify that failed, at image address `addr`.
@@ -242,6 +244,10 @@ impl fmt::Display for VerifyError {
                 f,
                 "the radio could not be read back at 0x{addr:05X} ({e}); the write is unverified, and the radio \
                  will load what it now holds when its session ends; write it again"
+            ),
+            VerifyFailure::Stopped => write!(
+                f,
+                "the read-back stopped (Ctrl-C) before 0x{addr:05X}: from there on nothing was checked"
             ),
             VerifyFailure::BadRun => write!(
                 f,
@@ -504,22 +510,34 @@ pub fn verify_with<T: Transport>(
         }
         expected.push((sector, e));
     }
-    read_back(guard, &expected, timing, |a| {
-        ranges.iter().any(|&(s, e)| (s..e).contains(&(a as usize)))
-    })
+    read_back(
+        guard,
+        &expected,
+        timing,
+        |a| ranges.iter().any(|&(s, e)| (s..e).contains(&(a as usize))),
+        &mut |_, _| false,
+    )
 }
 
 /// Read every sector of `expected` back whole (`R 1`, 4096 bytes at its start) and compare the bytes at the image
-/// addresses `compared` takes. The first difference is the error.
+/// addresses `compared` takes. The first difference is the error. `each(done, total)` is called before each sector
+/// (sectors read so far, of how many); when it answers true the read-back stops there ([`VerifyFailure::Stopped`]).
 fn read_back<T: Transport>(
     guard: &mut WriteGuard<T>,
     expected: &[(u32, Vec<u8>)],
     timing: CpsTiming,
     compared: impl Fn(u32) -> bool,
+    each: &mut dyn FnMut(usize, usize) -> bool,
 ) -> Result<Verified, VerifyError> {
     let mut reader = CpsReader::new(guard, timing);
-    for (sector, want) in expected {
+    for (k, (sector, want)) in expected.iter().enumerate() {
         let sector = *sector;
+        if each(k, expected.len()) {
+            return Err(VerifyError {
+                addr: sector,
+                failure: VerifyFailure::Stopped,
+            });
+        }
         let got = reader
             .read_range(
                 1,
@@ -559,6 +577,17 @@ pub fn verify_pages_with<T: Transport>(
     pages: &[(u32, Vec<u8>)],
     timing: CpsTiming,
 ) -> Result<Verified, VerifyError> {
+    verify_pages_until(guard, pages, timing, &mut |_, _| false)
+}
+
+/// [`verify_pages_with`], calling `each(done, total)` before each page (progress; true stops the read-back there
+/// with [`VerifyFailure::Stopped`], so Ctrl-C is seen within one page's read).
+pub fn verify_pages_until<T: Transport>(
+    guard: &mut WriteGuard<T>,
+    pages: &[(u32, Vec<u8>)],
+    timing: CpsTiming,
+    each: &mut dyn FnMut(usize, usize) -> bool,
+) -> Result<Verified, VerifyError> {
     if let Some((a, _)) = pages
         .iter()
         .find(|(a, p)| !a.is_multiple_of(SECTOR) || p.len() != SECTOR as usize)
@@ -568,7 +597,7 @@ pub fn verify_pages_with<T: Transport>(
             failure: VerifyFailure::BadRun,
         });
     }
-    read_back(guard, pages, timing, |_| true)
+    read_back(guard, pages, timing, |_| true, each)
 }
 
 /// `C 5`: end the session; the radio re-reads its codeplug. Only after a verify passed.
