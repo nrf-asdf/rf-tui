@@ -473,7 +473,8 @@ pub fn run_lookup_with<T: Transport>(
 pub const WRITE_HELP: &str = "\
 Before anything is sent: identify (open firmware this build knows, a DM-32 board, programming not locked), the
 radio's storage (ours, codeplug at 0x700000), its openfw_end from CODEPLUG INFO (the database's area 2 ends there; a
-radio that does not report it, or reports one past 0xF00000 or off a page boundary, is refused), the file placed in
+radio that does not report it, reports one past 0xF00000 or off a page boundary, or puts openfw_flash elsewhere
+than 0x720000, is refused), the file placed in
 the radio's room (a database that doesn't fit is refused with the number of users that would), the chip UID and the
 radio's database pages read afresh, a plan of the pages that differ, and a backup of area 1 and area 2 up to the end
 of the new database (never overwrites; mode 0600; default ~/.local/share/rf-tui/backups/). A page that can't be
@@ -482,12 +483,19 @@ framed safely is named and the write refused. Then the plan, its hash and the es
 sent. After the answer the chip UID and every planned page are read again.
 
 The write (iddb-compact.md 4.3): page 0 (the header) is erased first and read back (if the erase did not take, the
-write stops there, before any other page), so from then on the radio has no database;
-then every other changed page, each read back and compared; then page 0 last, read back; then the session is closed
+write stops there, before any other page), then the session is ended (C 5) so the radio reads its erased header
+again: from then on the radio has no database and calls it hears show no names (without it, its cached header would
+be used against pages being rewritten). Then every other changed page, each read back and compared; then page 0 last, read back; then the session is closed
 (C 5), and only then does the radio read the new header: rf-tui asks it (IDDB) for the record count and a few IDs
 of the file. Progress (page writes, and every 256 KB of every read, with elapsed and time left) goes to stderr.
 Ctrl-C between pages (written or read back) stops the write, and says what the radio then holds; mostly the radio
 then has no database (never a wrong one) until `iddb write` runs again, which reads the radio afresh and converges.
+
+A worldwide database takes about 70 minutes. Run it with the radio on a powered USB port (not a bus-powered hub),
+charged, and the computer awake: the radio ends its session after 10 s of quiet. A stop costs more than the pages
+left: the re-run reads the radio's pages again before writing (about 21 minutes for a worldwide database). On macOS
+the write keeps the Mac awake from the confirmation on (caffeinate -dimsu -w <pid>, ended with the write; a warning
+if caffeinate can't be started); elsewhere it reminds you to keep the machine awake.
 
 --yes skips the typed answer: the simulated radio only, unless DM32_ALLOW_SCRIPTED_WRITE=1 is set and --expect-plan
 gives the hash a dry run printed.
@@ -498,7 +506,7 @@ Exit codes:
   3  refused or failed before anything was sent (a gate, the file, the fit, an unframable page, the backup, a plan
      hash other than --expect-plan, the radio changed while the prompt waited)
   5  the typed answer was not `write N`; nothing sent
-  6  the write or its read-back stopped after sending (a failure or Ctrl-C): the radio has no database; write again
+  6  the write failed after sending: see the message for the radio's state
   7  written and verified, but closing the session (C 5) failed: restart the radio
   8  written, verified and closed, but the radio's lookup does not show the database as written";
 

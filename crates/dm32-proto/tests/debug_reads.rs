@@ -463,6 +463,10 @@ fn codeplug_info_frame_parse_and_openfw_end() {
     let i = codeplug_info(&mut DebugLink::new(&mut ro, T)).unwrap();
     assert_eq!(i.openfw_eeprom, 0x70_0000);
     assert_eq!(i.openfw_end_phys(), 0xF0_0000);
+    assert_eq!(
+        i.flash_offset, 0x2_0000,
+        "openfw_flash - openfw_eeprom, bytes 12..16"
+    );
     assert!(i.flash_writable);
 }
 

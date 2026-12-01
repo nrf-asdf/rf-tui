@@ -13,6 +13,8 @@ use crate::version::ParseError;
 pub const CMD_IDDB: u8 = 0x1F;
 /// `DL_CMD_CODEPLUG` (debuglink_proto.h): the fast codeplug protocol. Only its op 0, INFO, is on the allowlist.
 pub const CMD_CODEPLUG: u8 = 0x1C;
+/// `openfw_flash - openfw_eeprom` on the DM-32 (board.c: 0x720000 - 0x700000), which the database areas assume.
+pub const DM32_FLASH_OFFSET: u32 = 0x2_0000;
 /// CODEPLUG INFO's reply after the status byte (cps-fast.md 3.1; cps_fast.c `op_info` returns 27 with the status).
 const INFO_LEN: usize = 26;
 /// The longest text the radio answers with (`DMR_IDDB_TEXT_MAX`).
@@ -118,6 +120,10 @@ pub fn iddb_lookup(link: &mut DebugLink<'_>, id: u32) -> Result<Lookup, LookupEr
 pub struct CodeplugInfo {
     /// Flags bit 1: the flash can be written (`storage_ready()`).
     pub flash_writable: bool,
+    /// `openfw_flash - openfw_eeprom` (bytes 12..16): where the radio's open-firmware flash starts, as an offset from
+    /// the EEPROM image. The database reader's areas are `flash_base() + 0x30000` and `+ 0xB8000` (dmr_iddb.c:23-24),
+    /// so they are where the write guard puts them only when this is [`DM32_FLASH_OFFSET`].
+    pub flash_offset: u32,
     /// `openfw_end - openfw_eeprom`: the image's end as an offset from the EEPROM image.
     pub end_offset: u32,
     /// `openfw_eeprom` (physical).
@@ -141,8 +147,8 @@ pub enum InfoError {
     Malformed(&'static str),
 }
 
-/// The INFO reply after the status byte (cps-fast.md 3.1): version 1, flags, block 4096, ..., the image's end at 16
-/// and `openfw_eeprom` at 20 (LE). Anything else is [`InfoError::Malformed`]: a layout this build does not know is
+/// The INFO reply after the status byte (cps-fast.md 3.1): version 1, flags, block 4096, ..., `openfw_flash`'s offset
+/// at 12, the image's end at 16 and `openfw_eeprom` at 20 (LE). Anything else is [`InfoError::Malformed`]: a layout this build does not know is
 /// never guessed at.
 pub fn parse_info(b: &[u8]) -> Result<CodeplugInfo, InfoError> {
     let le32 = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().expect("4 bytes"));
@@ -161,6 +167,7 @@ pub fn parse_info(b: &[u8]) -> Result<CodeplugInfo, InfoError> {
     }
     Ok(CodeplugInfo {
         flash_writable: b[1] & 2 != 0,
+        flash_offset: le32(12),
         end_offset,
         openfw_eeprom,
     })

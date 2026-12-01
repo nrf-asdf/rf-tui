@@ -12,12 +12,13 @@
 //! 3. **STORAGE INFO**: stage 4's gate (our region, the codeplug at 0x700000). Then gate 3b, **the room**
 //!    ([`Room`]): `openfw_end` from CODEPLUG INFO (op 0, the one fast-protocol frame on the read
 //!    allowlist). Refused when INFO is unavailable or unparseable, says the flash can't be written, reports
-//!    `openfw_eeprom` other than 0x700000, or an `openfw_end` past 0xF00000, off a page boundary or not above area 2.
+//!    `openfw_eeprom` other than 0x700000, `openfw_flash` other than 0x720000 (the areas are offsets from it), or an
+//!    `openfw_end` past 0xF00000, off a page boundary or not above area 2.
 //!    The file must fit that room: else refused, with the number of users (the lowest IDs) that would.
 //! 4. **Chip UID, fresh read, chip UID** ([`Fresh`]): area 1 whole and area 2 up to the file's end, read with `R 1`
 //!    (physical addresses; the firmware's `cmd_read` takes any flash address, cps_openfw.c `cmd_read`). The radio's
 //!    database as its reader sees it is asked once (IDDB, ID 0) and shown in the plan; that lookup also loads the
-//!    reader's header cache, which only a session end after a write refreshes.
+//!    reader's header cache, which the write's `C 5` after page 0's erase refreshes (see the write, below).
 //! 6. **Plan** ([`Planned`]): the file's pages that differ from the fresh read; when any does (page 0 included),
 //!    page 0 erased (all `FF`) first, the others in address order, page 0 last. Each page is one whole-page run,
 //!    framed by `cps::merge_frames`; a page that can't be framed is named, and the write refused.
@@ -31,14 +32,25 @@
 //!
 //! [`WriteGuard::new_iddb`]: whole pages of the two areas below the radio's `openfw_end`, nothing else. Page 0 erased
 //! and read back (an `X 2` cut short is still acknowledged and committed with what came, which could leave the old
-//! header over the new pages; a failed read-back stops the write before any other page),
-//! then the other pages (Ctrl-C checked before each, never inside one), each read back whole and compared; then
-//! page 0 written and read back; then `C 5`, and only then the lookup: the radio caches the header and reads it again
-//! only after a session that wrote ends (or at a restart, or when it hears a DMR call), so a lookup before `C 5`
-//! would see the old one. It asks for ID 0 (format and count) and up to three IDs of the file.
+//! header over the new pages; a failed read-back stops the write before any other page), then `C 5`; then the other
+//! pages (Ctrl-C checked before each, never inside one), each read back whole and compared; then page 0 written and
+//! read back; then `C 5`, and only then the lookup.
+//!
+//! Both `C 5`s are for the radio's header cache: its reader (dmr_iddb.c:398-404 `dmr_iddb_count`) reads the header
+//! again only when `codeplug_serial()` has moved, which happens when a CPS session that committed a sector ends
+//! (`C 5`, 10 s of quiet, cps_openfw.c:98-106) or at a restart; hearing a DMR call does not (radio_sm.c:1966 looks the
+//! caller up through the same cache). Gate 4's lookup cached the old header, so without the first `C 5` every call
+//! heard during the write would be looked up with it against pages being rewritten; with it, the radio has no
+//! database from the erase on. Without the second, the lookup would see the erased header. It asks for ID 0 (format
+//! and count) and up to three IDs of the file. The `X 1` after a `C 5` starts the next session: the shim keeps no
+//! session state but the pending sector, which `C 5` drops; the guard is not consumed by `C 5`, so one permit still
+//! buys one write.
 //!
 //! A write cut anywhere after the first page-0 commit and before page 0's final write leaves page 0 erased: the radio
-//! shows no names (never wrong ones) until a re-run, which reads the radio afresh and so converges. One cut during
+//! shows no names (never wrong ones) until a re-run, which reads the radio afresh and so converges. Once the `C 5`
+//! after the erase is answered the radio already has no database ([`NO_DATABASE_NOW`]); a cut between the erase's
+//! commit and that `C 5` (page 0's read-back) leaves the old header cached, but no other page has changed by then,
+//! and the session's end (10 s of quiet, or the restart a power cut is) clears it. One cut during
 //! page 0's final write may also have committed it ([`NONE_OR_NEW`]): no database, or the new one whole.
 
 use std::io::{BufRead, Write};
@@ -49,7 +61,7 @@ use dm32_codeplug::iddb::{AREA1, AREA1_SIZE, AREA2, DM32_OPENFW_END, PAGE, decod
 use dm32_codeplug::plan::Run;
 use dm32_proto::cps::{CpsReader, CpsTiming, DM32_FLASH_BASE, merge_frames};
 use dm32_proto::guard::{IddbArea, ReadOnlyGuard, WriteGuard};
-use dm32_proto::iddb::{Lookup, codeplug_info, iddb_lookup};
+use dm32_proto::iddb::{DM32_FLASH_OFFSET, Lookup, codeplug_info, iddb_lookup};
 use dm32_proto::serial::OpenError;
 use dm32_proto::session::DebugLink;
 use dm32_proto::transport::Transport;
@@ -67,7 +79,8 @@ use crate::write::{
 /// Written, verified and closed, but the radio's own lookup does not show the database as written.
 pub const EXIT_LOOKUP_MISMATCH: i32 = 8;
 
-/// What a write that stopped after page 0's erase leaves.
+/// What a write that stopped after page 0's erase and the `C 5` after it leaves: the radio read its erased header
+/// again at that `C 5`, so it has no database from then on.
 pub const NO_DATABASE_NOW: &str = "the radio's database header (page 0) is erased, so the radio has no DMR ID \
      database now: it shows no names, never wrong ones. Run `rf-tui iddb write` again to finish; it reads the radio \
      afresh and converges";
@@ -79,8 +92,10 @@ pub const NONE_OR_NEW: &str = "the radio has no database, or the new one whole i
      flash. Run `rf-tui iddb show` to see which; `rf-tui iddb write` again finishes it (it finds nothing to write \
      if the new database is there)";
 /// The line before the typed confirmation.
-pub const DONT_TOUCH_IDDB: &str = "Keep the radio connected and on until the write finishes. Ctrl-C between pages \
-     stops it, and the radio then has no database until the write is run again.";
+pub const DONT_TOUCH_IDDB: &str = "Keep the radio connected and on, and this computer awake, until the write \
+     finishes. From page 0's erase (the first write) until page 0's final write the radio has no database: calls it \
+     hears show no names. Ctrl-C between pages stops the write, and the radio then has no database until the write is \
+     run again.";
 
 /// The R reads' size: the stage 4 read's, proven on the radio.
 const READ_CHUNK: u16 = 4096;
@@ -98,6 +113,11 @@ pub struct IddbWriteRequest {
     pub expect_plan: Option<String>,
 }
 
+/// What [`IddbEnv::keep_awake`] returns: held until the command returns, then dropped (which ends the assertion).
+pub type KeptAwake = Box<dyn std::any::Any>;
+/// [`IddbEnv::keep_awake`]'s type: told where to say what it did.
+pub type KeepAwake<'a> = Box<dyn FnMut(&mut dyn Write) -> KeptAwake + 'a>;
+
 /// Timings, waits and Ctrl-C: the defaults are the real ones.
 pub struct IddbEnv<'a> {
     pub write: WriteEnv<'a>,
@@ -108,6 +128,10 @@ pub struct IddbEnv<'a> {
     pub arm_stop: Box<dyn FnMut() -> Result<(), String> + 'a>,
     /// Asked before each page write: true stops the write there.
     pub stop: Box<dyn FnMut() -> bool + 'a>,
+    /// Called once, right after the confirmation (before the chip UID and the planned pages are read again and the
+    /// write): keeps the computer awake (a sleep over 10 s ends the radio's session), saying so on the writer given.
+    /// What it returns is held until the command returns. The default is [`crate::awake::keep_awake`].
+    pub keep_awake: KeepAwake<'a>,
 }
 
 impl Default for IddbEnv<'_> {
@@ -120,6 +144,7 @@ impl Default for IddbEnv<'_> {
             read_chunk: READ_CHUNK,
             arm_stop: Box::new(crate::onair::install_interrupt_handler),
             stop: Box::new(crate::onair::interrupted),
+            keep_awake: Box::new(|err| Box::new(crate::awake::keep_awake(err))),
         }
     }
 }
@@ -166,6 +191,17 @@ fn gate_room(
             &format!(
                 "CODEPLUG INFO puts the codeplug at 0x{:X}, not 0x{DM32_FLASH_BASE:X}",
                 info.openfw_eeprom
+            ),
+        ));
+    }
+    if info.flash_offset != DM32_FLASH_OFFSET {
+        return Err(refuse(
+            err,
+            &format!(
+                "CODEPLUG INFO puts openfw_flash at 0x{:X}, not 0x{:X}: the database's areas (openfw_flash + 0x30000 \
+                 and + 0xB8000) would not be where this build writes them",
+                u64::from(info.openfw_eeprom) + u64::from(info.flash_offset),
+                DM32_FLASH_BASE + DM32_FLASH_OFFSET
             ),
         ));
     }
@@ -571,6 +607,8 @@ pub fn run_iddb_write_with<T: Transport + Simulated>(
             Ok(_) => {}
         }
     }
+    // from here to the end the computer must not sleep: held until this returns
+    let _awake = (env.keep_awake)(err);
     match uid_of(t, env.write.link_timeout) {
         Ok(u) if u == fresh.uid => {}
         Ok(_) => {
@@ -761,9 +799,27 @@ fn write_database<T: Transport>(
         return EXIT_WRITE_FAILED;
     }
     let erased = [(erase.addr, vec![0xFF; PAGE])];
-    if let Err(e) = read_back(guard, "page 0", &erased, write.read, stop, err) {
-        let _ = writeln!(err, "page 0's erase: {e}");
-        let _ = writeln!(err, "{OLD_OR_NONE}");
+    let erase_ok = match read_back(guard, "page 0", &erased, write.read, stop, err) {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = writeln!(err, "page 0's erase: {e}");
+            let _ = writeln!(err, "{OLD_OR_NONE}");
+            bk(backup, err);
+            return EXIT_WRITE_FAILED;
+        }
+    };
+    // 1b. C 5: the session that committed the erase ends, so the radio reads its header again (codeplug_written
+    // moves codeplug_serial, which dmr_iddb_count follows) and finds none: from here to page 0's final write a call
+    // it hears finds no database, rather than the header gate 4's lookup cached looked up against pages being
+    // rewritten. The next X 1 is simply the next request of a new session (cps_openfw.c keeps no session state
+    // beyond the pending sector, which C 5 has dropped). C 5's other effects are the closing C 5's: the codeplug
+    // reloaded, and a stored "use anyway" of a foreign codeplug dropped (codeplug.c codeplug_written).
+    if let Err(e) = close(guard, erase_ok) {
+        let _ = writeln!(
+            err,
+            "page 0 is erased, but ending the session after it (C 5) failed ({e}): stopped before any other page"
+        );
+        let _ = writeln!(err, "{NO_DATABASE_NOW}");
         bk(backup, err);
         return EXIT_WRITE_FAILED;
     }
@@ -821,8 +877,8 @@ fn write_database<T: Transport>(
             let _ = writeln!(
                 err,
                 "stopped (Ctrl-C) after page 0 was written, before it was read back: every other page is written and \
-                 verified, and the radio holds the new header unchecked. No C 5 was sent: the radio reads the header \
-                 when its session ends (about 10 s) or it restarts. Run `rf-tui iddb write` again to check (it \
+                 verified, and the radio holds the new header unchecked. No closing C 5 was sent: the radio reads the \
+                 header when its session ends (about 10 s) or it restarts. Run `rf-tui iddb write` again to check (it \
                  finds nothing to write if page 0 is right)"
             );
             bk(backup, err);
@@ -832,9 +888,9 @@ fn write_database<T: Transport>(
             let _ = writeln!(err, "{e}");
             let _ = writeln!(
                 err,
-                "every other page was written and verified; page 0 did not read back as written, so the radio may \
-                 have no database; write again"
+                "every other page was written and verified; page 0 did not read back as written"
             );
+            let _ = writeln!(err, "{NONE_OR_NEW}");
             bk(backup, err);
             return EXIT_WRITE_FAILED;
         }

@@ -690,19 +690,30 @@ impl Sim {
     /// read then, while the records, index and dictionary are read from the flash at each lookup (:294-352,
     /// :462-493).
     fn iddb_cmd(&mut self, p: &[u8]) -> Vec<u8> {
-        use dm32_codeplug::iddb::{AREA1, decode_in};
         const OK: u8 = 0;
         const BAD_ARG: u8 = 2;
         const REFUSED: u8 = 7;
-        /// format C's header (dmr_iddb.c:111 `C_HEADER`), which covers format N's 12 (:27).
-        const HEADER: usize = 32;
         if self.cfg.programming_locked {
             return vec![REFUSED]; // debuglink.c:818-821 CONFIG_STARTUP_PIN, the lock closed
         }
         if p.len() != 4 {
             return vec![BAD_ARG]; // debuglink_iddb.c:17-20
         }
-        let id = le32(p);
+        let (format, count, text) = self.iddb_reader(le32(p));
+        let mut b = vec![OK, format];
+        b.extend_from_slice(&count.to_le_bytes());
+        b.push(u8::from(text.is_some()));
+        b.extend_from_slice(text.unwrap_or_default().as_bytes());
+        b
+    }
+
+    /// The firmware's reader (`dmr_iddb_format`, `dmr_iddb_count`, `dmr_iddb_lookup`) for `id`, through its header
+    /// cache: what the IDDB command answers, and what a received DMR call shows (radio_sm.c `find_name_text`
+    /// :1950-1966, which asks `dmr_iddb_lookup` for an ID no contact names). Format 0 and count 0: no database.
+    fn iddb_reader(&mut self, id: u32) -> (u8, u32, Option<String>) {
+        use dm32_codeplug::iddb::{AREA1, decode_in};
+        /// format C's header (dmr_iddb.c:111 `C_HEADER`), which covers format N's 12 (:27).
+        const HEADER: usize = 32;
         let serial = self.reloads;
         if self.iddb_header.as_ref().is_none_or(|(s, _)| *s != serial) {
             let h = iddb_read(&self.flash, AREA1, HEADER);
@@ -732,11 +743,7 @@ impl Sim {
                 d.lookup(id),
             ),
         };
-        let mut b = vec![OK, format];
-        b.extend_from_slice(&count.to_le_bytes());
-        b.push(u8::from(text.is_some()));
-        b.extend_from_slice(text.unwrap_or_default().as_bytes());
-        b
+        (format, count, text)
     }
 
     fn progmem_slice(&self, addr: u32, len: usize) -> Option<&[u8]> {
@@ -1108,6 +1115,13 @@ impl SimHandle {
     /// Every reboot `C 6` asked for after a `C 0` (`true`: save first), over the sim's life.
     pub fn reboots(&self) -> Vec<bool> {
         self.sim().reboots.clone()
+    }
+
+    /// A DMR call from `id` heard now: the database's format letter (0: no database), its record count and the text
+    /// the radio shows for `id`, read through the reader's header cache exactly as the IDDB command's answer is
+    /// (radio_sm.c :1966 `dmr_iddb_lookup`). Sends nothing and changes nothing but that cache, as on the radio.
+    pub fn heard(&self, id: u32) -> (u8, u32, Option<String>) {
+        self.sim().iddb_reader(id)
     }
 
     /// Codeplug reloads: a session end (`C 5` or the timeout) after a commit, over the sim's life.

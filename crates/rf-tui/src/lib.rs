@@ -5,6 +5,7 @@
 #![deny(unsafe_code)]
 
 pub mod app;
+pub mod awake;
 pub mod cli;
 pub mod codeplug_cmd;
 pub mod compat;

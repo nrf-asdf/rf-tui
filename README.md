@@ -307,7 +307,8 @@ by the CPS shim as a write is said so and not sent).
 
 `write` runs `codeplug write`'s gates where they apply: identify, storage, then the radio's `openfw_end` from
 CODEPLUG INFO (op 0, the only fast-protocol request rf-tui sends; a radio that does not answer it, or reports one
-past 0xF00000 or off a page boundary, is refused), the fit, the chip UID and a fresh read of area 1 and area 2 up to
+past 0xF00000 or off a page boundary, or puts `openfw_flash` elsewhere than 0x720000, where the areas are counted
+from, is refused), the fit, the chip UID and a fresh read of area 1 and area 2 up to
 the new database's end, the plan (the pages that differ), the backup of that read (a database file: `iddb write
 --file BACKUP` puts it back; never overwrites, 0600, default `~/.local/share/rf-tui/backups/iddb-before-write-<UTC
 time>.bin`), the plan and its hash, the typed `write N` (N page writes), the chip UID and every planned page read
@@ -317,15 +318,26 @@ the native codeplug at 0xF00000.
 
 The order (iddb-compact.md 4.3): page 0 erased first and read back (a write frame cut short is still acknowledged,
 so the erase is checked before anything else is sent; if it did not take, the write stops there: the radio has its
-old database or none), so from then on the radio has no database; every other
-changed page, each read back whole and compared; page 0 written last and read back; the session closed (`C 5`); and
-only then the check, because the radio reads the new header only after a writing session ends: the radio's lookup
-must show the file's format and record count and the file's text for a few of its IDs. Progress goes to stderr: page writes done
+old database or none), then the session ended (`C 5`) so the radio reads its now erased header again: from then on
+the radio has no database, and the calls it hears during the write show no names (its reader caches the header and
+reads it again only when a writing session ends, so without this `C 5` it would look calls up with the old header
+against pages being rewritten); every other changed page, each read back whole and compared; page 0 written last and
+read back; the session closed (`C 5`) again; and only then the check, because the radio reads the new header only
+after a writing session ends: the radio's lookup must show the file's format and record count and the file's text
+for a few of its IDs. Each `C 5` also reloads the codeplug and drops a stored "use anyway" of a foreign codeplug, as
+`codeplug write`'s does. Progress goes to stderr: page writes done
 and total, elapsed and time left (the read-back still to come included), and a line every 256 KB of every read.
 Ctrl-C is seen between pages and between the pages of a read-back, and the message says what the radio then holds. A first worldwide load is about 1,155 page writes, some 45-50 minutes
 over the guarded link, plus reading the pages before, again after the confirmation, and back after the write (about
-7 minutes each at 115200 baud). **Ctrl-C between pages** stops it; so does any failure: the radio then has no database
-(it shows no names, never wrong ones) until `iddb write` runs again, which reads the radio afresh and converges.
+7 minutes each at 115200 baud): **about 70 minutes in all**. **Ctrl-C between pages** stops it; so does any failure: the
+radio then has no database (it shows no names, never wrong ones) until `iddb write` runs again, which reads the radio
+afresh and converges; but that re-run reads the radio's pages again before it writes anything (about 21 minutes for
+a worldwide database), so a stop is expensive. **Run it with the radio on a powered USB port** (a powered hub or the
+computer's own port, not a bus-powered hub or a sleeping dock), the radio charged, and the computer awake: the radio
+ends its session after 10 s of quiet, so a computer that sleeps mid-write stops it. On macOS the write keeps the Mac
+awake itself from the confirmation on (`caffeinate -dimsu -w <its pid>`, ended with the write; if caffeinate can't
+be started it says so and recommends running under `caffeinate -dimsu`); elsewhere it reminds you to keep the machine
+awake.
 Scripted writes take `--yes --expect-plan` and `DM32_ALLOW_SCRIPTED_WRITE=1` exactly as `codeplug write`.
 
 | code | meaning |
@@ -334,7 +346,7 @@ Scripted writes take `--yes --expect-plan` and `DM32_ALLOW_SCRIPTED_WRITE=1` exa
 | 2 | usage (`--yes` on a real port without `DM32_ALLOW_SCRIPTED_WRITE=1` and `--expect-plan`); nothing sent |
 | 3 | refused or failed before anything was sent: a gate, the file, the fit, an unframable page, the backup, a plan hash other than `--expect-plan`, the radio changed while the prompt waited |
 | 5 | the typed answer was not `write N`; nothing sent |
-| 6 | the write or a read-back stopped after sending (a failure or Ctrl-C): the radio has no database; write again |
+| 6 | the write failed after sending (a failure or Ctrl-C): see the message for the radio's state; write again |
 | 7 | written and verified, but `C 5` failed: restart the radio |
 | 8 | written, verified and closed, but the radio's lookup does not show the database as written |
 

@@ -238,6 +238,7 @@ fn env() -> IddbEnv<'static> {
         },
         read_chunk: 32768,
         arm_stop: Box::new(|| Ok(())),
+        keep_awake: Box::new(|_| Box::new(())),
         stop: Box::new(|| false),
     }
 }
@@ -1127,8 +1128,8 @@ fn a_restart_mid_write_is_absorbed_by_the_pages_retry() {
 }
 
 /// The radio restarts at page 2's commit and again at its retry's: the write stops, says the radio has no database
-/// (page 0 erased, page 1 written), and the radio's lookup agrees with no reboot needed (the restarts cleared its
-/// header cache); a re-run writes pages 2 on and converges.
+/// (page 0 erased, page 1 written), and the radio's lookup agrees with no reboot needed (the C 5 after the erase, and
+/// the restarts, cleared its header cache); a re-run writes pages 2 on and converges.
 #[test]
 fn repeated_restarts_stop_the_write_clearly_and_a_rerun_converges() {
     let d = scratch("restart2");
@@ -1146,13 +1147,15 @@ fn repeated_restarts_stop_the_write_clearly_and_a_rerun_converges() {
         vec![P0, phys(1), phys(2), phys(2)],
         "stopped at page 2's retry"
     );
-    assert!(
-        !radio
+    assert_eq!(
+        radio
             .h
             .written()
             .iter()
-            .any(|w| w.starts_with(&[0x43, 0x05])),
-        "no C 5"
+            .filter(|w| w.starts_with(&[0x43, 0x05]))
+            .count(),
+        1,
+        "only the C 5 after page 0's erase, no closing one"
     );
     assert_holds(
         &radio,
@@ -1328,5 +1331,119 @@ fn r1_read_only_then_format_n_replaced() {
         &users,
         count_of(&users),
         "format N replaced",
+    );
+}
+
+// --- the radio's lookups while the write runs ---
+
+/// What a DMR call heard during the write shows, sampled before each request reaches the radio: where in the write it
+/// was (the requests so far), the reader's format and count, and the text of each probe ID.
+struct Heard {
+    at: usize,
+    format: u8,
+    count: u32,
+    texts: Vec<Option<String>>,
+}
+
+/// The radio's reader caches the database header and reads it again only when a session that committed ends
+/// (dmr_iddb.c:398-404, cps_openfw.c:98-106). The write's own lookup (gate 4) loads the old header into that cache;
+/// without a session end after page 0's erase, every call heard during the write would be looked up with the old
+/// header against pages being rewritten. So the write ends the session (`C 5`) once the erase reads back: from then on
+/// until page 0's final write the radio has no database (format 0, no names), and the old database's names are never
+/// served against the new pages.
+#[test]
+fn calls_heard_during_the_write_find_no_database_after_the_erase() {
+    let d = scratch("heard");
+    let radio = radio();
+    let old = old_users();
+    put_old(&radio, &old);
+    let new = population(1_000, 3_100_001, 3);
+    let (file, bytes) = build(&radio, &d, &new, &[], "new");
+    let n = bytes.len() / 4096;
+    let mut ids: Vec<u32> = probes(&old).iter().map(|u| u.id).collect();
+    ids.extend(probes(&new).iter().map(|u| u.id));
+
+    let heard = std::rc::Rc::new(std::cell::RefCell::new(Vec::<Heard>::new()));
+    let log = std::rc::Rc::clone(&heard);
+    let start = radio.h.written().len();
+    let hook = move |_: &[u8], h: &SimHandle| {
+        let (format, count, _) = h.heard(0);
+        let texts = ids.iter().map(|&id| h.heard(id).2).collect();
+        log.borrow_mut().push(Heard {
+            at: h.written().len() - start,
+            format,
+            count,
+            texts,
+        });
+    };
+    let wr = write_on(radio.port(hook), &wreq(&file, &d));
+    assert_eq!(wr.code, 0, "{}", wr.text());
+    let all: Vec<usize> = (1..n).collect();
+    assert_eq!(x1_sectors(&radio.h), order(&all));
+
+    // the requests of this write, in order: page 0's erase (X 1 .. X 3), its read-back, then C 5 before any other page
+    let sent: Vec<Vec<u8>> = radio.h.written()[start..].to_vec();
+    let is_x1 = |w: &Vec<u8>| w.len() == 5 && w[0] == b'X' && w[1] == 1;
+    let x1_at: Vec<usize> = (0..sent.len()).filter(|&i| is_x1(&sent[i])).collect();
+    let c5_at: Vec<usize> = (0..sent.len())
+        .filter(|&i| sent[i].starts_with(&[0x43, 0x05]))
+        .collect();
+    let last_x1 = *x1_at.last().unwrap();
+    let heard = heard.borrow();
+    let old_texts: Vec<Option<String>> =
+        probes(&old).iter().map(|u| Some(u.want.clone())).collect();
+    let none = vec![None; old_texts.len() + probes(&new).len()];
+    // before the erase: the old database, whole
+    let before = heard.iter().find(|s| s.at == x1_at[0]).unwrap();
+    assert_eq!((before.format, before.count), (b'C', old.len() as u32));
+    assert_eq!(before.texts[..old_texts.len()], old_texts[..]);
+    // from the first page after the erase to page 0's final write: no database, no names (the new pages are being
+    // written), at every request
+    let during: Vec<&Heard> = heard
+        .iter()
+        .filter(|s| s.at >= x1_at[1] && s.at <= last_x1)
+        .collect();
+    assert!(during.len() > n, "{} samples", during.len());
+    for s in &during {
+        assert_eq!(
+            (s.format, s.count, &s.texts),
+            (0, 0, &none),
+            "a call heard before request {} of the write",
+            s.at
+        );
+    }
+    assert_eq!(
+        c5_at.len(),
+        2,
+        "C 5 after the erase and after page 0's final write"
+    );
+    assert!(
+        x1_at[0] < c5_at[0] && c5_at[0] < x1_at[1],
+        "the first C 5 is between page 0's erase and the first other page: X 1 at {x1_at:?}, C 5 at {c5_at:?}"
+    );
+    assert!(c5_at[1] > last_x1);
+
+    // and so from that C 5 on, every request until the closing C 5 found no database
+    assert!(
+        heard
+            .iter()
+            .filter(|s| s.at > c5_at[0] && s.at <= c5_at[1])
+            .all(|s| (s.format, s.count, &s.texts) == (0, 0, &none))
+    );
+    // between the erase's commit and that C 5 only page 0 is read back: no other page has changed yet
+    assert!(
+        sent[x1_at[0] + 1..c5_at[0]]
+            .iter()
+            .all(|w| w[0] != b'X' || w[1] != 1),
+        "no page is prepared before the C 5"
+    );
+    // after the write: the new database
+    assert_holds(
+        &radio,
+        Holds::New,
+        &old,
+        &new,
+        count_of(&new),
+        "after the write",
     );
 }

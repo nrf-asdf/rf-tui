@@ -2,3 +2,5 @@
 target/
 dist/
 .cargo-home/
+*.iddb
+user.csv

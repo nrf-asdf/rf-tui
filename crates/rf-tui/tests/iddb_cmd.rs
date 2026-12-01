@@ -18,7 +18,7 @@ use dm32_proto::session::DebugLink;
 use dm32_proto::transport::Transport;
 use dm32_sim::{SimConfig, SimHandle, SimRadio};
 use rf_tui::gates::iddb::{
-    EXIT_LOOKUP_MISMATCH, IddbEnv, IddbWriteRequest, NO_DATABASE_NOW, OLD_OR_NONE,
+    EXIT_LOOKUP_MISMATCH, IddbEnv, IddbWriteRequest, NO_DATABASE_NOW, NONE_OR_NEW, OLD_OR_NONE,
     run_iddb_write_with,
 };
 use rf_tui::gates::{EXIT_REFUSED, EXIT_USAGE, EXIT_WRITE_FAILED, Simulated, WriteEnv};
@@ -119,6 +119,7 @@ fn env(stop_after: Option<usize>) -> IddbEnv<'static> {
         },
         read_chunk: 32768,
         arm_stop: Box::new(|| Ok(())),
+        keep_awake: Box::new(|_| Box::new(())),
         stop: Box::new(move || {
             n += 1;
             stop_after.is_some_and(|k| n > k)
@@ -494,6 +495,14 @@ fn openfw_end_comes_from_info_and_bad_info_refuses() {
         );
         assert_nothing_sent(&done, &h);
     }
+    // openfw_flash elsewhere than 0x20000 past the codeplug: the areas (flash_base() + 0x30000 / + 0xB8000) are not
+    // where the guard puts them
+    let mut cfg = SimConfig::firmware_dm32();
+    cfg.flash_map.as_mut().unwrap().openfw_flash = 0x73_0000;
+    let (done, h) = write(cfg, &req(&f, &d.join("b-flash")));
+    assert_eq!(done.code, EXIT_REFUSED, "{}", done.text());
+    assert!(done.err.contains("openfw_flash"), "{}", done.text());
+    assert_nothing_sent(&done, &h);
     // the INFO request is the one CODEPLUG frame sent: op 0
     let radio = SimRadio::new(SimConfig::firmware_dm32());
     let h = radio.handle();
@@ -931,7 +940,13 @@ fn ctrl_c_during_the_read_backs_says_what_the_radio_holds() {
     let flash = h.flash();
     let p0 = (BASE + AREA1) as usize;
     assert!(flash[p0..p0 + PAGE].iter().all(|&b| b == 0xFF));
-    assert!(!h.written().iter().any(|w| w.starts_with(&[0x43, 0x05])));
+    let c5 = |h: &SimHandle| {
+        h.written()
+            .iter()
+            .filter(|w| w.starts_with(&[0x43, 0x05]))
+            .count()
+    };
+    assert_eq!(c5(&h), 1, "only the C 5 after page 0's erase");
 
     // after page 0's write, before its read-back
     let radio = SimRadio::new(SimConfig::firmware_dm32());
@@ -949,9 +964,10 @@ fn ctrl_c_during_the_read_backs_says_what_the_radio_holds() {
         done.text()
     );
     assert!(!done.err.contains(NO_DATABASE_NOW), "{}", done.text());
-    assert!(
-        !h.written().iter().any(|w| w.starts_with(&[0x43, 0x05])),
-        "no C 5"
+    assert_eq!(
+        c5(&h),
+        1,
+        "no closing C 5: only the one after page 0's erase"
     );
     let file = std::fs::read(&f).unwrap();
     assert_eq!(
@@ -959,4 +975,122 @@ fn ctrl_c_during_the_read_backs_says_what_the_radio_holds() {
         &file[..PAGE],
         "page 0 was written"
     );
+}
+
+/// Page 0's final write acknowledged, but its read-back differs (a byte changed under it here): every other page is
+/// written and verified, so the radio has no database or the new one whole ([`NONE_OR_NEW`]), never "may have no
+/// database" alone; no closing C 5.
+#[test]
+fn a_failed_page0_final_read_back_says_none_or_new() {
+    let d = scratch("p0rb");
+    let f = db_file(&d, &users(200, 3_100_001));
+    let shared = Shared::new(SimConfig::firmware_dm32());
+    let p0 = BASE + AREA1;
+    let (mut p0_prepares, mut committed, mut poked) = (0, false, false);
+    let port = shared.port(move |b: &[u8], h: &SimHandle| {
+        if b.len() == 5 && b[0] == b'X' && b[1] == 1 {
+            let s = u32::from_be_bytes([0, b[2], b[3], b[4]]) * 4096;
+            p0_prepares += usize::from(s == p0);
+        }
+        if p0_prepares == 2 && b.starts_with(b"X\x03") {
+            committed = true;
+        }
+        if committed && !poked && b.first() == Some(&b'R') {
+            poked = true;
+            h.poke(p0 + 100, &[0x5A]);
+        }
+    });
+    let done = write_on(port, &req(&f, &d.join("b")), &mut env(None));
+    assert_eq!(done.code, EXIT_WRITE_FAILED, "{}", done.text());
+    assert!(done.err.contains(NONE_OR_NEW), "{}", done.text());
+    assert!(
+        !done.err.contains("may have no database"),
+        "{}",
+        done.text()
+    );
+    assert_eq!(
+        shared
+            .h
+            .written()
+            .iter()
+            .filter(|w| w.starts_with(&[0x43, 0x05]))
+            .count(),
+        1,
+        "only the C 5 after the erase"
+    );
+}
+
+/// The computer is kept awake from the confirmation on (once, before the chip UID is read again and anything is
+/// written), and not for a dry run, an unanswered prompt or a refusal.
+#[test]
+fn kept_awake_from_the_confirmation_on_only() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    let d = scratch("awake");
+    let f = db_file(&d, &users(200, 3_100_001));
+    // (X requests the radio had seen, "held" dropped yet) at each call
+    let run = |r: IddbWriteRequest, typed: &str| {
+        let radio = SimRadio::new(SimConfig::firmware_dm32());
+        let h = radio.handle();
+        let calls: Rc<RefCell<Vec<usize>>> = Rc::default();
+        let dropped = Rc::new(std::cell::Cell::new(false));
+        let mut e = env(None);
+        let (c, hh, dd) = (Rc::clone(&calls), h.clone(), Rc::clone(&dropped));
+        struct Held(Rc<std::cell::Cell<bool>>);
+        impl Drop for Held {
+            fn drop(&mut self) {
+                self.0.set(true);
+            }
+        }
+        e.keep_awake = Box::new(move |err| {
+            let _ = writeln!(err, "AWAKE");
+            c.borrow_mut().push(hh.x_requests());
+            Box::new(Held(Rc::clone(&dd)))
+        });
+        let (mut o, mut er) = (Vec::new(), Vec::new());
+        let code = run_iddb_write_with(
+            move |_| Ok(ReadOnlyGuard::new(radio)),
+            "sim",
+            &r,
+            &mut e,
+            &mut Cursor::new(typed.as_bytes().to_vec()),
+            &mut o,
+            &mut er,
+        );
+        let calls = calls.borrow().clone();
+        (
+            code,
+            calls,
+            dropped.get(),
+            String::from_utf8(er).unwrap(),
+            h,
+        )
+    };
+    // --yes: once, before any X; released when the write returns
+    let (code, calls, dropped, err, h) = run(req(&f, &d.join("b1")), "");
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(calls, vec![0], "{err}");
+    assert!(dropped);
+    assert!(h.x_requests() > 0);
+    let awake = err.find("AWAKE").unwrap();
+    assert!(err[awake..].contains("iddb write: page writes 1/"), "{err}");
+    // the typed confirmation: after the prompt's answer
+    let mut r = req(&f, &d.join("b2"));
+    r.yes = false;
+    let n_writes = std::fs::read(&f).unwrap().len() / PAGE + 1;
+    let (code, calls, _, err, _) = run(r.clone(), &format!("write {n_writes}\n"));
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(calls, vec![0], "{err}");
+    assert!(
+        err.find("Type `write").unwrap() < err.find("AWAKE").unwrap(),
+        "{err}"
+    );
+    // not for a dry run, no answer, a wrong answer
+    let mut dry = req(&f, &d.join("b3"));
+    dry.dry_run = true;
+    for (r, typed) in [(dry, ""), (r.clone(), ""), (r, "write 1\n")] {
+        let (_, calls, _, err, h) = run(r, typed);
+        assert!(calls.is_empty(), "{err}");
+        assert_eq!(h.x_requests(), 0);
+    }
 }
