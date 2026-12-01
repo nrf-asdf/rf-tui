@@ -394,6 +394,15 @@ fn tx_fence_off_help_is_honest() {
 }
 
 #[test]
+fn exit_8_after_success_is_in_the_help() {
+    assert!(
+        rf_tui::live_cmd::LIVE_EXIT_CODES.contains(
+            "8 also when the command itself succeeded but the fence could not be confirmed"
+        )
+    );
+}
+
+#[test]
 fn tx_fence_off_with_typed_word() {
     let confirm = |input: &str, ttys: (bool, bool)| {
         let mut out = Vec::new();
@@ -660,6 +669,16 @@ fn fence_lost_at_the_end_is_not_reported_as_blocking() {
         ..Faults::default()
     });
     let o = run_on(t, &["channel", "1"], "", (false, false));
+    assert_eq!(
+        o.code, 8,
+        "the command succeeded, the fence was not confirmed after: {}",
+        o.err
+    );
+    assert!(
+        o.out.contains("Simplex 1"),
+        "its own outcome first: {}",
+        o.out
+    );
     assert!(!h.fence().block);
     assert!(o.err.contains("TX fence state unknown"), "{}", o.err);
     assert!(!o.err.contains("TX fence left blocking"), "{}", o.err);

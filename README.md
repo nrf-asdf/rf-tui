@@ -314,7 +314,7 @@ and, if nothing matches, puts the radio back where it was.
 | 3 | refused before the request was sent: the port, identify, a channel or zone that does not exist, not the home screen (`key`); also a `--name` that matched nothing (after the search put the radio back) |
 | 5 | `tx-fence off`: the typed answer was not the word |
 | 6 | sent, but the radio refused it or its view does not show the effect |
-| 8 | the TX fence could not be set or confirmed blocking: no control command was sent |
+| 8 | the TX fence could not be set or confirmed blocking: no further control command was sent; also when the command itself succeeded but the fence could not be confirmed afterwards (its own outcome is printed first) |
 
 The same table is in `rf-tui live --help`.
 

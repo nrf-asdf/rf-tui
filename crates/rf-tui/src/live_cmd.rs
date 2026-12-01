@@ -45,8 +45,9 @@ Exit codes:
      the search moves through the zone (or the zones) and puts the radio back where it was
   5  tx-fence off: the typed answer was not the word
   6  sent, but the radio refused it or its view does not show the effect
-  8  the TX fence could not be set or confirmed blocking (or was lost and could not be set again): no control
-     command was sent
+  8  the TX fence could not be set or confirmed blocking (or was lost and could not be set again): no further
+     control command was sent. 8 also when the command itself succeeded but the fence could not be confirmed
+     afterwards (the command's own outcome is printed first)
 
 While rf-tui controls the radio the TX fence blocks every transmission, the radio's own PTT included. It stays
 blocking after the command: clear it with `rf-tui live tx-fence off` in your own terminal, or power-cycle the
@@ -438,6 +439,9 @@ fn control<T: Transport, P>(
         }
         Some(Err(e)) => {
             let _ = writeln!(err, "{FENCE_UNKNOWN} ({e})");
+            // the command's own outcome is printed above; a script must never read success while the fence may
+            // be off
+            return EXIT_FENCE;
         }
         None => {
             let _ = writeln!(err, "{FENCE_UNKNOWN}");
