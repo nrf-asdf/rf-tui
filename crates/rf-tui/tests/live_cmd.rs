@@ -188,8 +188,7 @@ fn restart_mid_session_reblocks_before_next_command() {
     let before = frames(&h).len();
     s.ensure_fence().unwrap();
     assert!(h.fence().block, "re-blocked");
-    s.guard()
-        .radio(dm32_proto::live::RadioOp::ChannelStep(1))
+    s.command(|g| g.radio(dm32_proto::live::RadioOp::ChannelStep(1)))
         .unwrap();
     let after = frames(&h)[before..].to_vec();
     let block = after.iter().position(is_fence_block).expect("re-blocked");
@@ -509,6 +508,8 @@ struct WallClock<'a> {
     at: std::time::Instant,
     /// Before the nth `dmr_call` read, another station calls: (n, src, dst, ms).
     call_at_poll: Option<(u32, u32, u32, u32)>,
+    /// Before the nth `dmr_call` read, the radio restarts.
+    restart_at_poll: Option<u32>,
     polls: u32,
 }
 
@@ -519,6 +520,7 @@ impl<'a> WallClock<'a> {
             h: h.clone(),
             at: std::time::Instant::now(),
             call_at_poll: None,
+            restart_at_poll: None,
             polls: 0,
         }
     }
@@ -535,6 +537,9 @@ impl Transport for WallClock<'_> {
                 && n == self.polls
             {
                 self.h.inject_call(src, dst, ms);
+            }
+            if self.restart_at_poll == Some(self.polls) {
+                self.h.restart();
             }
         }
         self.inner.write_all(b)
@@ -554,4 +559,182 @@ impl Transport for Borrowed<'_> {
     fn read(&mut self, buf: &mut [u8], timeout: Duration) -> std::io::Result<usize> {
         self.0.read(buf, timeout)
     }
+}
+
+/// Faults keyed on the RADIO op 2 (zone position) requests the radio sees, counted from 1.
+#[derive(Default)]
+struct Faults {
+    /// From the nth op 2 on, the request is lost on the line (never reaches the radio, so no reply).
+    drop_op2_from: Option<u32>,
+    /// Once the nth op 2 has gone, the radio restarts before the next view read (once).
+    restart_after_op2: Option<u32>,
+    /// Once the nth op 2 has gone, the radio restarts before the next view read, and again before the view read
+    /// after every fence frame: the fence can no longer be confirmed.
+    hostile_after_op2: Option<u32>,
+}
+
+struct Faulty {
+    inner: SimRadio,
+    h: SimHandle,
+    f: Faults,
+    op2s: u32,
+    restart_next_view: bool,
+    hostile: bool,
+    /// Lose the next view request (armed from the test).
+    drop_view: Rc<Cell<bool>>,
+}
+
+impl Faulty {
+    fn new(f: Faults) -> (Self, SimHandle, Rc<Cell<bool>>) {
+        let (inner, h) = radio();
+        let drop_view = Rc::new(Cell::new(false));
+        (
+            Self {
+                inner,
+                h: h.clone(),
+                f,
+                op2s: 0,
+                restart_next_view: false,
+                hostile: false,
+                drop_view: drop_view.clone(),
+            },
+            h,
+            drop_view,
+        )
+    }
+}
+
+impl Transport for Faulty {
+    fn write_all(&mut self, b: &[u8]) -> std::io::Result<()> {
+        let radio = b.len() > 6 && b[2] == RADIO;
+        let get_view = b.len() > 6 && b[2] == 0x09;
+        if radio && b[6] == 2 {
+            self.op2s += 1;
+            if self.f.restart_after_op2 == Some(self.op2s) {
+                self.restart_next_view = true;
+            }
+            if self.f.hostile_after_op2 == Some(self.op2s) {
+                self.hostile = true;
+                self.restart_next_view = true;
+            }
+            if self.f.drop_op2_from.is_some_and(|n| self.op2s >= n) {
+                return Ok(());
+            }
+        }
+        if radio && b[6] == 35 && self.hostile {
+            self.restart_next_view = true;
+        }
+        if get_view {
+            if self.drop_view.replace(false) {
+                return Ok(());
+            }
+            if std::mem::take(&mut self.restart_next_view) {
+                self.h.restart();
+            }
+        }
+        self.inner.write_all(b)
+    }
+    fn read(&mut self, buf: &mut [u8], timeout: Duration) -> std::io::Result<usize> {
+        self.inner.read(buf, timeout)
+    }
+}
+
+#[test]
+fn restart_during_the_last_command_is_caught_at_the_end() {
+    let (t, h, _) = Faulty::new(Faults {
+        restart_after_op2: Some(1),
+        ..Faults::default()
+    });
+    let o = run_on(t, &["channel", "1"], "", (false, false));
+    assert_eq!(o.code, 0, "{}", o.err);
+    assert!(h.fence().block, "set again after the restart");
+    assert!(o.err.contains("TX fence was set again"), "{}", o.err);
+    assert!(o.err.contains("restarted"), "the reason: {}", o.err);
+    assert!(o.err.contains("TX fence left blocking"), "{}", o.err);
+}
+
+#[test]
+fn fence_lost_at_the_end_is_not_reported_as_blocking() {
+    let (t, h, _) = Faulty::new(Faults {
+        hostile_after_op2: Some(1),
+        ..Faults::default()
+    });
+    let o = run_on(t, &["channel", "1"], "", (false, false));
+    assert!(!h.fence().block);
+    assert!(o.err.contains("TX fence state unknown"), "{}", o.err);
+    assert!(!o.err.contains("TX fence left blocking"), "{}", o.err);
+}
+
+#[test]
+fn a_walk_failing_partway_says_where_the_radio_is() {
+    // the third position request and everything after it is lost: the search stops on position 3, and the way
+    // back is lost too
+    let (t, h, _) = Faulty::new(Faults {
+        drop_op2_from: Some(3),
+        ..Faults::default()
+    });
+    let o = run_on(t, &["channel", "--name", "No Such"], "", (false, false));
+    assert_eq!(o.code, 6, "{}", o.err);
+    assert_eq!(h.channel(), 3);
+    assert!(o.err.contains("not back where it started"), "{}", o.err);
+    assert!(o.err.contains("DCS Normal"), "the position now: {}", o.err);
+    assert!(o.err.contains("Simplex 1"), "where it started: {}", o.err);
+    assert!(h.fence().block);
+    assert!(o.err.contains("TX fence left blocking"), "{}", o.err);
+}
+
+#[test]
+fn a_fence_lost_partway_through_a_walk_says_requests_were_sent() {
+    let (t, h, _) = Faulty::new(Faults {
+        hostile_after_op2: Some(2),
+        ..Faults::default()
+    });
+    let o = run_on(t, &["channel", "--name", "No Such"], "", (false, false));
+    assert_eq!(o.code, 8, "{}", o.err);
+    assert!(
+        o.err.contains("no further control command was sent"),
+        "{}",
+        o.err
+    );
+    assert!(
+        !o.err.contains("; no control command was sent"),
+        "requests were sent before the fence was lost: {}",
+        o.err
+    );
+    assert!(o.err.contains("search stopped partway"), "{}", o.err);
+    assert!(o.err.contains("TX fence state unknown"), "{}", o.err);
+    let f = frames(&h);
+    assert_eq!(
+        f.iter().filter(|x| x.0 == RADIO && x.1[0] == 2).count(),
+        2,
+        "no request after the fence was lost"
+    );
+}
+
+#[test]
+fn a_reblock_after_a_failed_view_read_gives_that_reason() {
+    let (t, h, drop_view) = Faulty::new(Faults::default());
+    let mut s = ControlSession::open(ReadOnlyGuard::new(t), &Timing::default(), T).unwrap();
+    drop_view.set(true);
+    s.ensure_fence().unwrap();
+    assert_eq!(s.reblocks(), 1);
+    let why = &s.reblock_reasons()[0];
+    assert!(why.contains("reading the core view"), "{why}");
+    assert!(!why.contains("restart"), "{why}");
+    assert!(h.fence().block);
+}
+
+#[test]
+fn watch_reports_a_restart() {
+    let (mut r, h) = radio();
+    let o = run_on(Borrowed(&mut r), &["channel", "2"], "", (false, false));
+    assert_eq!(o.code, 0, "{}", o.err);
+    h.advance(5000);
+    let mut w = WallClock::new(&mut r, &h);
+    w.restart_at_poll = Some(3);
+    let o = run_on(w, &["watch", "--for", "2"], "", (false, false));
+    assert_eq!(o.code, 0, "{}", o.err);
+    assert!(o.out.contains("radio restarted"), "{}", o.out);
+    assert!(o.out.contains("s into the watch"), "{}", o.out);
+    assert!(o.out.contains("TX fence now: off"), "{}", o.out);
 }

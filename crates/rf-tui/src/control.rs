@@ -34,7 +34,9 @@ use std::time::Duration;
 
 use dm32_proto::guard::ReadOnlyGuard;
 use dm32_proto::identify::{Firmware, Link as Via, Timing, identify};
-use dm32_proto::live::{self, ControlGuard, ControlPermit, FenceConfirmed, LiveError};
+use dm32_proto::live::{
+    self, ControlGuard, ControlPermit, FenceConfirmed, Gesture, KeyAction, LiveError,
+};
 use dm32_proto::transport::Transport;
 use dm32_proto::view::{
     self, Call, Fence, LastCall, Section, ViewError, read_core, read_link, read_section,
@@ -187,7 +189,10 @@ pub struct ControlSession<T: Transport> {
     guard: ControlGuard<T>,
     timeout: Duration,
     uptime_ms: u64,
-    reblocks: u32,
+    /// Why the fence was set again, each time it was.
+    reblocks: Vec<String>,
+    /// Control requests handed to the guard (sent, or possibly sent).
+    commands: u32,
     identified: Identified,
 }
 
@@ -219,7 +224,8 @@ impl<T: Transport> ControlSession<T> {
             guard,
             timeout,
             uptime_ms: blocked.uptime_ms,
-            reblocks: 0,
+            reblocks: Vec::new(),
+            commands: 0,
             identified,
         })
     }
@@ -227,13 +233,13 @@ impl<T: Transport> ControlSession<T> {
     /// Re-check the fence (module docs, step 3): still blocking and no restart, or set again and confirmed, or
     /// `FenceLost`.
     pub fn ensure_fence(&mut self) -> Result<(), SessionError> {
-        match confirm_blocked(&mut self.guard, self.timeout, self.uptime_ms) {
+        let why = match confirm_blocked(&mut self.guard, self.timeout, self.uptime_ms) {
             Ok(b) => {
                 self.uptime_ms = b.uptime_ms;
                 return Ok(());
             }
-            Err(_why) => {}
-        }
+            Err(why) => why,
+        };
         // Lost (or unreadable): from here the baseline is the radio's clock now, whatever it read before.
         let now = read_link(&mut self.guard, self.timeout)
             .map_err(|e| SessionError::FenceLost(format!("reading the link view: {e}")))?;
@@ -243,7 +249,7 @@ impl<T: Transport> ControlSession<T> {
         let b = confirm_blocked(&mut self.guard, self.timeout, now.uptime_ms)
             .map_err(|w| SessionError::FenceLost(format!("after setting it again, {w}")))?;
         self.uptime_ms = b.uptime_ms;
-        self.reblocks += 1;
+        self.reblocks.push(why);
         Ok(())
     }
 
@@ -253,12 +259,34 @@ impl<T: Transport> ControlSession<T> {
         f: impl FnOnce(&mut ControlGuard<T>) -> Result<R, LiveError>,
     ) -> Result<R, SessionError> {
         self.ensure_fence()?;
+        self.commands += 1;
         Ok(f(&mut self.guard)?)
     }
 
-    /// The control guard. Call [`ensure_fence`](Self::ensure_fence) first, or use [`command`](Self::command).
-    pub fn guard(&mut self) -> &mut ControlGuard<T> {
+    /// [`ensure_fence`](Self::ensure_fence), then `check` on the port (reads only), then the key: the home-screen
+    /// rule, checked right before the key. `check`'s `Err` is [`SessionError::Refused`], the key not sent.
+    pub fn key_if(
+        &mut self,
+        action: KeyAction,
+        gesture: Gesture,
+        check: impl FnOnce(&mut dyn Transport) -> Result<(), String>,
+    ) -> Result<(), SessionError> {
+        self.ensure_fence()?;
+        check(&mut self.guard).map_err(SessionError::Refused)?;
+        self.commands += 1;
+        Ok(self.guard.key(action, gesture)?)
+    }
+
+    /// The control guard, without the fence check: only for this crate's modules that check it themselves (the
+    /// on-air frame). Everything else goes through [`command`](Self::command) or [`key_if`](Self::key_if).
+    #[allow(dead_code)] // the on-air module (stage 5 Task 5) is its first user
+    pub(crate) fn guard(&mut self) -> &mut ControlGuard<T> {
         &mut self.guard
+    }
+
+    /// Control requests handed to the guard so far (each sent, or possibly sent).
+    pub fn commands_sent(&self) -> u32 {
+        self.commands
     }
 
     /// The port for reads (GET_VIEW and the other reads the read-only guard takes).
@@ -272,7 +300,12 @@ impl<T: Transport> ControlSession<T> {
 
     /// How many times the fence was found lost and set again.
     pub fn reblocks(&self) -> u32 {
-        self.reblocks
+        self.reblocks.len() as u32
+    }
+
+    /// Why, each time: what the check found (the fence off, the clock gone back, a view that could not be read).
+    pub fn reblock_reasons(&self) -> &[String] {
+        &self.reblocks
     }
 
     pub fn identified(&self) -> &Identified {

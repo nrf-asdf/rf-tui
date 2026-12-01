@@ -376,7 +376,12 @@ fn session_exit(e: SessionError, sent: bool, err: &mut dyn Write) -> i32 {
         SessionError::FenceLost(w) => {
             let _ = writeln!(
                 err,
-                "stopped: the TX fence could not be confirmed blocking ({w}); no control command was sent"
+                "stopped: the TX fence could not be confirmed blocking ({w}); {}",
+                if sent {
+                    "no further control command was sent (earlier ones in this command were)"
+                } else {
+                    "no control command was sent"
+                }
             );
             EXIT_FENCE
         }
@@ -417,18 +422,32 @@ fn control<T: Transport, P>(
         Err(e) => return session_exit(e, false, err),
     };
     let code = act(&mut s, p, err);
-    if s.reblocks() > 0 {
-        let _ = writeln!(
-            err,
-            "note: the radio restarted (the fence was found off) and the fence was set again {} time(s)",
-            s.reblocks()
-        );
+    // The fence is checked once more, after the last request and its read-back: a restart during or after the
+    // command would have cleared it, and nothing since looked.
+    let last = if code == EXIT_FENCE {
+        None
+    } else {
+        Some(s.ensure_fence())
+    };
+    for why in s.reblock_reasons() {
+        let _ = writeln!(err, "note: the TX fence was set again: {why}");
     }
-    if code != EXIT_FENCE {
-        let _ = writeln!(err, "{FENCE_LEFT}");
+    match last {
+        Some(Ok(())) => {
+            let _ = writeln!(err, "{FENCE_LEFT}");
+        }
+        Some(Err(e)) => {
+            let _ = writeln!(err, "{FENCE_UNKNOWN} ({e})");
+        }
+        None => {
+            let _ = writeln!(err, "{FENCE_UNKNOWN}");
+        }
     }
     code
 }
+
+const FENCE_UNKNOWN: &str = "TX fence state unknown: it could not be confirmed blocking at the end, so it may be \
+off and the radio may be able to transmit. Check it with `rf-tui live tx-fence status`";
 
 fn refuse(err: &mut dyn Write, what: &str) -> i32 {
     let _ = writeln!(err, "refused: {what}; nothing was sent");
@@ -494,7 +513,8 @@ fn request_and_poll<T: Transport>(
     err: &mut dyn Write,
 ) -> Result<(bool, LiveStatus), i32> {
     if let Err(e) = s.command(|g| g.radio(op)) {
-        return Err(session_exit(e, true, err));
+        let sent = s.commands_sent() > 1 || !matches!(e, SessionError::FenceLost(_));
+        return Err(session_exit(e, sent, err));
     }
     wait_for(s, TRIES, done).map_err(|e| session_exit(e, true, err))
 }
@@ -579,11 +599,11 @@ fn channel<T: Transport>(
                     return 0;
                 }
                 Ok(_) => {}
-                Err(c) => return c,
+                Err(c) => return walk_failed(s, &start, false, c, err),
             }
         }
         if let Err(c) = back_to(s, &start, false, err) {
-            return c;
+            return walk_failed(s, &start, false, c, err);
         }
         let _ = writeln!(
             err,
@@ -593,6 +613,48 @@ fn channel<T: Transport>(
         );
         EXIT_REFUSED
     })
+}
+
+/// A `--name` search stopped partway (exit `code`, its reason already printed): the radio may have been moved from
+/// `start`. Tries to put it back (the fence checked first, as for every request), then says where it is, from the
+/// view if it can still be read.
+fn walk_failed<T: Transport>(
+    s: &mut ControlSession<T>,
+    start: &LiveStatus,
+    zone: bool,
+    code: i32,
+    err: &mut dyn Write,
+) -> i32 {
+    let _ = writeln!(
+        err,
+        "the search stopped partway; it started on {}. Trying to put the radio back",
+        where_text(start)
+    );
+    // its own failure, if any, is printed by `request_and_see`; the view read below says where the radio is
+    let _ = back_to(s, start, zone, err);
+    match s.status() {
+        Ok(st) if st.zone_index == start.zone_index && st.zone_pos == start.zone_pos => {
+            let _ = writeln!(
+                err,
+                "the radio is back where it started: {}",
+                where_text(&st)
+            );
+        }
+        Ok(st) => {
+            let _ = writeln!(
+                err,
+                "the radio was moved and is not back where it started: it is on {}",
+                where_text(&st)
+            );
+        }
+        Err(e) => {
+            let _ = writeln!(
+                err,
+                "the radio may have been moved and is not known to be back: its position could not be read ({e})"
+            );
+        }
+    }
+    code
 }
 
 /// Back to where `start` was (zone too when `zone`), confirmed in the view. `Err(code)` when that failed.
@@ -681,11 +743,11 @@ fn zone<T: Transport>(
                     return 0;
                 }
                 Ok(_) => {}
-                Err(c) => return c,
+                Err(c) => return walk_failed(s, &start, true, c, err),
             }
         }
         if let Err(c) = back_to(s, &start, true, err) {
-            return c;
+            return walk_failed(s, &start, true, c, err);
         }
         let _ = writeln!(
             err,
@@ -843,13 +905,6 @@ fn key<T: Transport>(
         status_or_refuse(t, timeout, err)
     };
     control(port, id, timeout, err, pre, |s, start, err| {
-        if let Err(e) = s.ensure_fence() {
-            return session_exit(e, false, err);
-        }
-        // the home screen, again, right before the key
-        if let Err(c) = home(s.port(), err) {
-            return c;
-        }
         let action = match a.action {
             KeyArg::Up => KeyAction::Up,
             KeyArg::Down => KeyAction::Down,
@@ -860,8 +915,18 @@ fn key<T: Transport>(
         } else {
             Gesture::Press
         };
-        if let Err(e) = s.guard().key(action, g) {
-            return session_exit(SessionError::Control(e), true, err);
+        // the fence, then the home screen again, right before the key
+        let check = |t: &mut dyn Transport| match view::read_link(t, timeout) {
+            Ok(l) if l.screen == "home" => Ok(()),
+            Ok(l) => Err(format!(
+                "the radio is on screen `{}`, not home: a key is sent only on the home screen",
+                l.screen
+            )),
+            Err(e) => Err(format!("reading the link view: {e}")),
+        };
+        if let Err(e) = s.key_if(action, g, check) {
+            let sent = matches!(e, SessionError::Control(_));
+            return session_exit(e, sent, err);
         }
         // up and down move between channels on the home screen: see it when the zone has more than one
         let moves = action != KeyAction::Back && !start.vfo && start.zone_size > 1;
@@ -1028,6 +1093,9 @@ fn print_call(
     let _ = out.flush();
 }
 
+/// `watch` gives up after this many failed reads in a row.
+const WATCH_MAX_ERRORS: u32 = 5;
+
 /// `watch`: polls `dmr_call` every `env.poll` and prints each received call once it ends (our own transmissions
 /// left out: `call.*` shows those too). A call too short for `call.*` to show (`call.ms` is published in whole
 /// seconds) still shows in `last.*` once it ends, without a duration.
@@ -1039,21 +1107,79 @@ fn watch<T: Transport>(
     err: &mut dyn Write,
 ) -> i32 {
     let timeout = env.timeout;
-    let own = view::read_dmr(port, timeout).ok().map(|d| d.own_id);
-    let deadline = a.secs.map(|s| Instant::now() + Duration::from_secs(s));
+    let mut own = None;
+    for i in 1..=WATCH_MAX_ERRORS {
+        match view::read_dmr(port, timeout) {
+            Ok(d) => {
+                own = Some(d.own_id);
+                break;
+            }
+            Err(e) if i == WATCH_MAX_ERRORS => {
+                let _ = writeln!(
+                    err,
+                    "warning: the radio's own DMR ID could not be read ({e}): its own transmissions may be printed \
+                     as received calls"
+                );
+            }
+            Err(_) => std::thread::sleep(env.poll),
+        }
+    }
+    let started = Instant::now();
+    let deadline = a.secs.map(|s| started + Duration::from_secs(s));
     let mut cur: Option<Heard> = None;
     let mut ended: Option<Heard> = None;
     let mut last_at: Option<u32> = None;
     let mut first = true;
+    let mut uptime: Option<u64> = None;
+    let mut failures = 0u32;
     loop {
-        let v = match view::read_dmr_call_view(port, timeout) {
-            Ok(v) => v,
+        let read = view::read_dmr_call_view(port, timeout)
+            .and_then(|v| view::read_link(port, timeout).map(|l| (v, l)));
+        let (v, link) = match read {
+            Ok(r) => {
+                failures = 0;
+                r
+            }
             Err(e) => {
-                let _ = writeln!(err, "reading the dmr_call view: {e}");
-                return EXIT_REFUSED;
+                // one dropped reply must not end a long watch: report it, give up only after several in a row
+                failures += 1;
+                let _ = writeln!(
+                    err,
+                    "reading the radio's view failed ({failures} of {WATCH_MAX_ERRORS} in a row): {e}"
+                );
+                if failures >= WATCH_MAX_ERRORS {
+                    let _ = writeln!(err, "stopped watching: the radio does not answer");
+                    return EXIT_REFUSED;
+                }
+                std::thread::sleep(env.poll);
+                continue;
             }
         };
         let now = Instant::now();
+        if uptime.is_some_and(|u| link.uptime_ms < u) {
+            // a restart: the call in progress is cut, and the radio's TX fence is cleared
+            let fence = view::read_core(port, timeout)
+                .map(|c| fence_text(c.fence, c.refused))
+                .unwrap_or_else(|e| format!("unknown ({e})"));
+            let after = now.duration_since(started).as_secs_f64();
+            if a.json {
+                let j = serde_json::json!({"event": "restart", "after_s": after,
+                                           "uptime_ms": link.uptime_ms, "fence": fence});
+                let _ = writeln!(out, "{j}");
+            } else {
+                let _ = writeln!(
+                    out,
+                    "radio restarted {after:.1} s into the watch (its clock went back from {} ms to {} ms); TX \
+                     fence now: {fence}",
+                    uptime.unwrap_or_default(),
+                    link.uptime_ms
+                );
+            }
+            let _ = out.flush();
+            cur = None;
+            ended = None;
+        }
+        uptime = Some(link.uptime_ms);
         match v.call.filter(|c| own != Some(c.src)) {
             Some(c) => match &mut cur {
                 Some(h) if h.same(c.src, c.dst, c.group) => {

@@ -290,7 +290,9 @@ Live control over the debug link (open firmware, a firmware this build knows, a 
 transmission, its own PTT included: a key press or a request can then never key the transmitter. Before its first
 control request a command sets the fence and reads the radio's `core` view back to confirm it; before every later
 request it checks the fence again (a restart clears it; the radio's clock going backwards also shows a restart) and
-sets it again or stops. **The fence stays blocking when the command ends**, so a crash or a pulled cable never leaves
+sets it again or stops, and checks it once more after the last request: the command ends by saying the fence is
+blocking, or that its state is unknown (it may be off) when it could not confirm it. **The fence stays blocking when
+the command ends**, so a crash or a pulled cable never leaves
 the radio able to transmit under scripted control. To transmit by hand again, run `rf-tui live tx-fence off` in
 your own terminal (type `transmit` when asked) or power-cycle the radio. `status`, `watch` and `tx-fence status`
 only read: they leave the fence as it is.
