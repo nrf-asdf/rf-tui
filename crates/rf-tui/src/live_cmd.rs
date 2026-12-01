@@ -72,7 +72,8 @@ pub struct PortArg {
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum LiveCmd {
-    /// Channel, zone, frequency, mode, CC / TS, RX / TX state, TX fence, last call heard. Read-only.
+    /// Channel, zone, frequency, mode, CC / TS, RX / TX state, TX fence, last call heard, and the build (DMR test
+    /// tone, voice capture, firmware git and release). Read-only.
     Status(StatusArgs),
     /// Go to a channel of the current zone: by position (1 = the first) or by name.
     Channel(SelectArgs),
@@ -324,7 +325,8 @@ pub fn run_live_with<T: Transport>(
     match cmd {
         LiveCmd::Status(a) => match read_status(&mut port, timeout) {
             Ok(s) => {
-                print_status(&s, a.json, out);
+                let build = view::read_build(&mut port, timeout).map_err(|e| e.to_string());
+                print_status(&s, &build, a.json, out);
                 0
             }
             Err(e) => {
@@ -996,7 +998,13 @@ fn key<T: Transport>(
     })
 }
 
-fn print_status(s: &LiveStatus, json: bool, out: &mut dyn Write) {
+/// The status, and the build (`live status` reads it for rung D: the test tone, voice capture, the firmware).
+fn print_status(
+    s: &LiveStatus,
+    build: &Result<view::Build, String>,
+    json: bool,
+    out: &mut dyn Write,
+) {
     let fence = match s.fence {
         Fence::BlockAll => "block".to_string(),
         Fence::Off => "off".to_string(),
@@ -1023,6 +1031,10 @@ fn print_status(s: &LiveStatus, json: bool, out: &mut dyn Write) {
             "call": s.call.as_ref().map(call),
             "last": s.last.map(|l| serde_json::json!({"src": l.src, "dst": l.dst, "group": l.group,
                                                       "heard_at_ms": l.heard_at_ms})),
+            "features": build.as_ref().ok().map(|b| serde_json::json!({
+                "test_tone": b.features.test_tone, "voice_capture": b.features.voice_capture})),
+            "firmware": build.as_ref().ok().map(|b| serde_json::json!({"git": b.git, "release": b.release})),
+            "build_error": build.as_ref().err(),
         });
         let _ = writeln!(out, "{v}");
         return;
@@ -1062,6 +1074,28 @@ fn print_status(s: &LiveStatus, json: bool, out: &mut dyn Write) {
     let _ = writeln!(out, "state:    {}", s.state);
     let _ = writeln!(out, "tx fence: {}", fence_text(s.fence, s.refused));
     let _ = writeln!(out, "screen:   {}", s.screen);
+    match build {
+        Ok(b) => {
+            let yes = |v: bool| if v { "yes" } else { "no" };
+            let _ = writeln!(
+                out,
+                "features: test tone {} (DMR in VERSION features), voice capture {} (vcap.built)",
+                yes(b.features.test_tone),
+                yes(b.features.voice_capture)
+            );
+            let _ = writeln!(
+                out,
+                "firmware: git {}{}",
+                if b.git.is_empty() { "?" } else { &b.git },
+                b.release
+                    .as_deref()
+                    .map_or(String::new(), |r| format!(", release {r}"))
+            );
+        }
+        Err(e) => {
+            let _ = writeln!(out, "features: could not be read ({e})");
+        }
+    }
     match (&s.call, &s.last) {
         (Some(c), _) => {
             let _ = writeln!(out, "call:     {} (now)", call_text(c.src, c.dst, c.group));

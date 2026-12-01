@@ -278,7 +278,7 @@ The same table is in `rf-tui codeplug write --help`.
 
 Live control over the debug link (open firmware, a firmware this build knows, a DM-32), never transmitting:
 
-    rf-tui live status --port PATH [--json]           # zone, channel, frequency, mode, CC / TS, power, TX fence, last call
+    rf-tui live status --port PATH [--json]           # zone, channel, frequency, mode, CC / TS, power, TX fence, last call, the build (test tone, voice capture, firmware git)
     rf-tui live channel (N | --name NAME) --port PATH  # N: the position in the current zone, 1 = the first
     rf-tui live zone (N | --name NAME) --port PATH     # N: the zone's number, 1 = the first
     rf-tui live vfo MHZ --port PATH                    # the VFO, on a frequency (e.g. 145.500)
@@ -352,10 +352,11 @@ received and played the echo. Every test runs the same frame:
    re-blocked, then the test tone off, then the fence confirmed blocking in the radio's view. Each step is reported
    (after a panic, on stderr before the panic goes on). Re-blocking does not cut a DMR keying the radio already
    armed: releasing PTT does. A failed tone-off never exits 0 (10: the radio is left on the test tone).
-   **What it cannot cover:** if the process is killed outright (SIGKILL, the computer losing power) or the cable is
-   pulled, nothing more is sent: the radio's own PTT time-out (the hold + 300 ms) ends the keying, and the fence
-   stays open on the test frequency until the radio is power-cycled or a later `live` control command
-   re-blocks it (`live tx-fence status` shows it). Ctrl-C after you type the word but before the fence is lifted stops with nothing lifted
+   **What it cannot cover:** if the process is killed outright (SIGKILL, the computer losing power, on Windows
+   closing the console window) or the cable is pulled, nothing more is sent: the radio's own PTT time-out (the hold
+   + 300 ms) ends the keying, the fence stays open on the test frequency until the radio is power-cycled or a later
+   `live` control command re-blocks it (`live tx-fence status` shows it), and the DMR test tone (RADIO op 33, RAM
+   only) stays selected in place of the microphone until a power cycle. Ctrl-C after you type the word but before the fence is lifted stops with nothing lifted
    (exit 3).
 7. With the fence blocking again, the radio's call view is read about every 250 ms for 10 s (and 2 s more, so an
    echo ending just too late is named as late). **Pass** needs, on the
@@ -410,15 +411,20 @@ own PTT included, until you clear it: `rf-tui live tx-fence status --port P` sho
 only, so a restart clears it).
 
 **What a kill, a power loss or a pulled cable leaves behind.** Ctrl-C, SIGTERM and SIGHUP go through the same
-release / re-block path as a normal end. What the program cannot catch:
+release / re-block path as a normal end. What the program cannot catch: SIGKILL, the computer losing power, a pulled
+cable, and on Windows closing the console window (`CTRL_CLOSE_EVENT`: Windows ends the process a few seconds later
+whatever it is doing, and this program does not handle that event, so it gets no cleanup; stop a test with Ctrl-C
+instead):
 
 - During a `live` control command: the fence was set before the first request, so the radio is left blocking. Nothing
   to undo but the fence itself (above).
-- During an on-air test, after the fence was lifted (SIGKILL, the computer losing power, the cable pulled): nothing
-  more is sent. If PTT was down, the radio's own PTT time-out (the hold + 300 ms) ends the keying, and a DMR over can
-  stay on air up to ~1.8 s after that. The fence is left **open on the test frequency only** (`tx-fence status`
-  shows `open on 1 frequencies only`) until the radio is power-cycled or a later `live` control command blocks it
-  again. The test exits 8 (fence state unknown) when it is still running to say so.
+- During an on-air test, after the fence was lifted (SIGKILL, the computer losing power, the console window closed
+  on Windows, the cable pulled): nothing more is sent. If PTT was down, the radio's own PTT time-out (the hold +
+  300 ms) ends the keying, and a DMR over can stay on air up to ~1.8 s after that. The fence is left **open on the
+  test frequency only** (`tx-fence status` shows `open on 1 frequencies only`) until the radio is power-cycled or a
+  later `live` control command blocks it again. The DMR test tone (RADIO op 33) stays selected in place of the
+  microphone until the radio is power-cycled (it is RAM only, so a power cycle clears it; nothing else does): power-cycle
+  before using the radio by hand. The test exits 8 (fence state unknown) when it is still running to say so.
 - The radio losing power or restarting: the fence is cleared (RAM), so the radio can transmit by hand again; a
   running `live` command sees the restart (the fence off, or the radio's clock gone back) and sets the fence again
   before its next request, or stops with exit 8.

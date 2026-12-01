@@ -320,6 +320,15 @@ fn rung_d_read_only_probe() {
     let mhz = format!("rx / tx:  {}.{:06}", rx_hz / 1_000_000, rx_hz % 1_000_000);
     assert!(o.out.contains(&mhz), "{mhz}: {}", o.out);
     assert!(o.out.contains("tx fence: off"), "{}", o.out);
+    // the build, recorded for rung D
+    assert!(
+        o.out.contains(
+            "features: test tone yes (DMR in VERSION features), voice capture no (vcap.built)"
+        ),
+        "{}",
+        o.out
+    );
+    assert!(o.out.contains("firmware: git "), "{}", o.out);
 
     let o = live(Wire::new(&mut r, &seen), &["status", "--json"], "", PIPED);
     assert_eq!(o.code, 0, "{}", o.text());

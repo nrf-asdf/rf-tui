@@ -665,6 +665,38 @@ fn cable_pull_after_keyup_exits_8_fence_unknown() {
     assert!(!h.ptt_down(), "the radio's PTT time-out released it");
 }
 
+/// The fence check at the end of the frame fails (two reads lost on the line), so the frame exits 8: the command
+/// checks once more before it ends, and says the fence is now confirmed blocking.
+#[test]
+fn a_failed_final_fence_check_is_tried_once_more() {
+    let (mut r, h) = dmr_radio();
+    echoing(&h);
+    let (off, lost) = (Cell::new(false), Cell::new(0));
+    let o = parrot(
+        Line::with(&mut r, |f, _| {
+            if off.get() && lost.get() < 2 {
+                lost.set(lost.get() + 1);
+                return Act::Lose;
+            }
+            if is_tone(f, 0) {
+                off.set(true);
+            }
+            Act::Pass
+        }),
+        &[],
+        "transmit\n",
+    );
+    assert_eq!(o.code, 8, "{}", o.text());
+    assert!(o.err.contains("TX fence state unknown"), "{}", o.err);
+    assert!(
+        o.err.contains("confirmed blocking on a second check"),
+        "{}",
+        o.err
+    );
+    assert!(o.err.contains("TX fence left blocking"), "{}", o.err);
+    assert!(h.fence().block);
+}
+
 /// A radio restart during the hold clears the fence (and drops PTT): the hold sees the fence change, the frame
 /// releases, re-blocks and confirms, exit 10.
 #[test]

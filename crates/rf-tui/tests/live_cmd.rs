@@ -942,3 +942,36 @@ fn pending_input_is_discarded_before_the_answer_is_read() {
     assert_eq!(t.get_mut().discarded_first, Some(true));
     assert!(String::from_utf8(out).unwrap().contains("Type `transmit`"));
 }
+
+/// Rung D records what the build can do: `live status` prints the test tone (DMR in VERSION `features=`), voice
+/// capture (`vcap.built`) and the firmware's git / release, in text and in `--json`; reads only.
+#[test]
+fn status_shows_the_build_features() {
+    let (mut r, h) = radio();
+    for (tone, vcap) in [(true, false), (false, true)] {
+        h.set_features(tone, vcap);
+        let n = frames(&h).len();
+        let o = run_on(Borrowed(&mut r), &["status"], "", (false, false));
+        assert_eq!(o.code, 0, "{}", o.err);
+        let yes = |b: bool| if b { "yes" } else { "no" };
+        let want = format!(
+            "features: test tone {} (DMR in VERSION features), voice capture {} (vcap.built)",
+            yes(tone),
+            yes(vcap)
+        );
+        assert!(o.out.contains(&want), "{want}\n{}", o.out);
+        assert!(o.out.contains("firmware: git "), "{}", o.out);
+        let o = run_on(Borrowed(&mut r), &["status", "--json"], "", (false, false));
+        assert_eq!(o.code, 0, "{}", o.err);
+        let v: serde_json::Value = serde_json::from_str(o.out.trim()).unwrap();
+        assert_eq!(v["features"]["test_tone"], tone);
+        assert_eq!(v["features"]["voice_capture"], vcap);
+        assert!(v["firmware"]["git"].is_string(), "{v}");
+        assert!(
+            frames(&h)[n..]
+                .iter()
+                .all(|x| !is_control(x) && !is_fence_block(x)),
+            "status only reads"
+        );
+    }
+}

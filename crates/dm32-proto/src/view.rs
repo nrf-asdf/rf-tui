@@ -552,11 +552,29 @@ pub fn parse_features(
 
 /// VERSION then `voice_cap`.
 pub fn read_features(t: &mut dyn Transport, timeout: Duration) -> Result<Features, ViewError> {
+    Ok(read_build(t, timeout)?.features)
+}
+
+/// The build the radio runs: what it can do for the live tests, and its git commit and release (VERSION).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Build {
+    pub features: Features,
+    pub git: String,
+    pub release: Option<String>,
+}
+
+/// VERSION then `voice_cap` (as [`read_features`]), with the firmware's git and release.
+pub fn read_build(t: &mut dyn Transport, timeout: Duration) -> Result<Build, ViewError> {
     let v = DebugLink::new(t, timeout).request(crate::debuglink::CMD_VERSION, &[])?;
     let text = String::from_utf8_lossy(&v);
     let info = crate::version::parse(&text).map_err(ViewError::Version)?;
-    parse_features(
+    let features = parse_features(
         &info.features,
         &read_section(t, timeout, SECTION_VOICE_CAP, "voice_cap")?,
-    )
+    )?;
+    Ok(Build {
+        features,
+        git: info.git,
+        release: info.release,
+    })
 }

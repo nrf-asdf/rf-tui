@@ -31,7 +31,8 @@ Exit codes:
      and the test tone,
      or Ctrl-C after the word but before the fence was lifted
   5  the typed answer was not `transmit`: nothing was transmitted
-  8  the TX fence could not be confirmed blocking at the end (or at the start): it may be off. Check it with
+  8  the TX fence could not be confirmed blocking at the end (or at the start): it may be off. The program checks
+     once more before it exits and says whether it is now confirmed blocking. Check it with
      `rf-tui live tx-fence status`, or power-cycle the radio
   9  fail: the test transmitted, and the radio's evidence does not show a pass (the output says what was and was
      not heard)
@@ -40,8 +41,9 @@ Exit codes:
      turned off (the radio is left on it)
 
 Ctrl-C, SIGTERM and SIGHUP during a test release PTT and re-block the fence before the program stops. A kill it
-cannot catch (SIGKILL, power loss) or a pulled cable leaves the radio's own PTT time-out (the hold + 300 ms) to end
-the keying, and the fence open on the test frequency until a power cycle or a later `live` command.
+cannot catch (SIGKILL, power loss, on Windows closing the console window) or a pulled cable leaves the radio's own
+PTT time-out (the hold + 300 ms) to end the keying, the fence open on the test frequency until a power cycle or a
+later `live` command, and the DMR test tone (RAM only) selected until a power cycle.
 
 You type `transmit` at a terminal for every test: stdin and stdout must both be terminals, and there is no --yes,
 no environment variable and no scripted form. That guards against accidents (a script, a pipe, a pasted command),
@@ -166,14 +168,27 @@ pub(crate) fn report_error(e: &OnAirError, err: &mut dyn Write) -> i32 {
 }
 
 /// The fence once more at the end (after a refusal the session may have sent control requests), and the line that
-/// says how it was left. Returns `code`, or 8 when the fence could not be confirmed.
+/// says how it was left. Returns `code`, or 8 when the fence could not be confirmed. After an exit 8 from the frame
+/// (its own check failed, perhaps on one lost read) it is checked, and set again if need be, once more: the code
+/// stays 8 (a check failed during the test), and the output says whether the fence is now confirmed blocking.
 pub(crate) fn finish<T: Transport>(
     s: &mut ControlSession<T>,
     code: i32,
     err: &mut dyn Write,
 ) -> i32 {
     if code == EXIT_FENCE {
-        let _ = writeln!(err, "{FENCE_UNKNOWN}");
+        match s.ensure_fence() {
+            Ok(()) => {
+                let _ = writeln!(
+                    err,
+                    "TX fence confirmed blocking on a second check (the check at the end of the test had failed). \
+                     {FENCE_LEFT}"
+                );
+            }
+            Err(e) => {
+                let _ = writeln!(err, "{FENCE_UNKNOWN} (checked again: {e})");
+            }
+        }
         return code;
     }
     match s.ensure_fence() {
