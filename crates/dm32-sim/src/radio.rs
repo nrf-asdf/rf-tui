@@ -82,6 +82,9 @@ pub struct Faults {
     /// Every listed nth X is refused (`2D`) and its pending sector dropped (with `refuse_x`: a retry can be refused
     /// too).
     pub refuse_xs: Vec<u32>,
+    /// The next this many `X 1` requests are each refused (`2D`) with any pending sector dropped, as the firmware's
+    /// failure paths do (the storage buffer held by another user, say); the count runs down as they are refused.
+    pub refuse_next_x1: u32,
     /// Bytes queued before the nth X's reply (`2D` noise, say).
     pub noise_before_x: Option<(u32, Vec<u8>)>,
     /// A late byte queued right after the nth X's reply.

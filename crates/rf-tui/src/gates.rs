@@ -100,7 +100,7 @@ use sha2::{Digest, Sha256};
 use crate::codeplug_cmd::{EXIT_ENCODE_REFUSED, classify_file, read_regions, refusal_exit};
 use crate::compat::{Access, access_for, describe};
 use crate::safe_write::{CommitOps, create_partial, exists_message, finalize, hex, partial_path};
-use crate::write::{Pacing, WriteFailure, close, verify_with, write_verify_close};
+use crate::write::{Pacing, WriteFailure, close, verify_with, write_verify_close_noted};
 
 pub mod iddb;
 
@@ -790,20 +790,28 @@ pub fn run_write_with<T: Transport + Simulated>(
     match touch {
         Some(s) => run_touch(&mut guard, &have, s, env, &backup, out, err),
         None => {
-            let r = write_verify_close(
-                &mut guard,
-                &have,
-                &runs,
-                |p| {
-                    let _ = writeln!(
-                        err,
-                        "write: sector 0x{:05X} committed ({}/{})",
-                        p.sector, p.sectors_done, p.sectors_total
-                    );
-                },
-                &mut env.pacing,
-                env.read,
-            );
+            let r = {
+                let cell = std::cell::RefCell::new(&mut *err);
+                write_verify_close_noted(
+                    &mut guard,
+                    &have,
+                    &runs,
+                    |p| {
+                        let _ = writeln!(
+                            cell.borrow_mut(),
+                            "write: sector 0x{:05X} committed ({}/{})",
+                            p.sector,
+                            p.sectors_done,
+                            p.sectors_total
+                        );
+                    },
+                    &mut env.pacing,
+                    env.read,
+                    &mut |m| {
+                        let _ = writeln!(cell.borrow_mut(), "write: {m}");
+                    },
+                )
+            };
             report(r, &backup, out, err)
         }
     }

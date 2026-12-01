@@ -391,9 +391,10 @@ fn the_hotspot_edit_from_csv_to_radio() {
 fn a_failed_write_says_the_radio_loads_what_it_holds() {
     let d = scratch("fails");
     let mut cfg = radio_cfg();
-    // the X 2's reply is lost: the retry's X 1 is refused (the sector was pending), the write stops; the X 2 may
-    // have been taken, so nothing is claimed about what the radio holds
-    cfg.faults.lose_reply_on_x = Some(2);
+    // the X 3's reply is lost, and so is the retry's: both commits may have been taken, so nothing is claimed about
+    // what the radio holds
+    cfg.faults.lose_reply_on_x = Some(3);
+    cfg.faults.lose_replies_on_x = vec![6];
     let (done, h) = run(
         cfg,
         &req(WriteWhat::File(hotspot_file(&d)), &d.join("backup.bin")),
@@ -418,13 +419,38 @@ fn a_failed_write_says_the_radio_loads_what_it_holds() {
     assert_eq!(h.reloads(), 0, "no C 5 after a failed write");
 }
 
-/// A lost X 1 reply, then the retry's X 1 refused: the write stopped at X 1 on both attempts, so nothing was committed,
-/// and the message says so.
+/// A lost X 1 reply: the radio still holds the sector, the retry's X 1 is refused, and sent again, taken: the write
+/// converges with exact X sequence and notes.
+#[test]
+fn a_lost_x1_reply_converges_through_the_refused_x1_retry() {
+    let d = scratch("x1lost");
+    let mut cfg = radio_cfg();
+    cfg.faults.lose_reply_on_x = Some(1);
+    let (done, h) = run(
+        cfg,
+        &req(WriteWhat::File(hotspot_file(&d)), &d.join("backup.bin")),
+    );
+    assert_eq!(done.code, 0, "{}", done.text());
+    assert_eq!(x_counts(&h), (3, 1, 1), "{}", done.text());
+    assert!(
+        done.err
+            .contains("the radio refused X 1 for sector 0x03000; retrying (1/2)"),
+        "{}",
+        done.text()
+    );
+    assert_eq!(done.err.matches("retrying (").count(), 1);
+    assert_eq!(h.commits(), 1);
+    assert_eq!(h.reloads(), 1);
+}
+
+/// A lost X 1 reply, then the retry's X 1 refused on all three tries: the write stopped at X 1 on both attempts, so
+/// nothing was committed, and the message says so.
 #[test]
 fn a_write_stopped_at_its_first_x1_says_nothing_was_committed() {
     let d = scratch("x1");
     let mut cfg = radio_cfg();
     cfg.faults.lose_reply_on_x = Some(1);
+    cfg.faults.refuse_xs = vec![2, 3, 4];
     let (done, h) = run(
         cfg,
         &req(WriteWhat::File(hotspot_file(&d)), &d.join("backup.bin")),
@@ -440,7 +466,79 @@ fn a_write_stopped_at_its_first_x1_says_nothing_was_committed() {
         "{}",
         done.text()
     );
+    assert_eq!(x_counts(&h), (4, 0, 0), "{}", done.text());
     assert_eq!(h.commits(), 0);
+}
+
+/// `X 1` requests that reached the radio, and the `X 2` / `X 3` ones.
+fn x_counts(h: &SimHandle) -> (usize, usize, usize) {
+    let w = h.written();
+    let n = |b: u8| {
+        w.iter()
+            .filter(|w| w.first() == Some(&b'X') && w.get(1) == Some(&b))
+            .count()
+    };
+    (n(1), n(2), n(3))
+}
+
+/// A refused `X 1` (the radio's shared 4 KB buffer taken for a moment) is sent again after 250 ms, up to twice: one
+/// or two refusals in a row, and the write converges, each retry noted.
+#[test]
+fn a_refused_x1_is_retried_and_the_write_converges() {
+    for k in [1u32, 2] {
+        let d = scratch("x1retry");
+        let mut cfg = radio_cfg();
+        cfg.faults.refuse_next_x1 = k;
+        let (done, h) = run(
+            cfg,
+            &req(WriteWhat::File(hotspot_file(&d)), &d.join("backup.bin")),
+        );
+        assert_eq!(done.code, 0, "k={k}: {}", done.text());
+        assert_eq!(x_counts(&h), (k as usize + 1, 1, 1), "k={k}");
+        for i in 1..=k {
+            assert!(
+                done.err.contains(&format!(
+                    "the radio refused X 1 for sector 0x03000; retrying ({i}/2)"
+                )),
+                "k={k}: {}",
+                done.text()
+            );
+        }
+        assert_eq!(done.err.matches("retrying (").count(), k as usize);
+        assert_eq!(
+            &h.image()[0x37A1..0x37A7],
+            &[0x75, 0x27, 0x43, 0x00, 0x75, 0x27]
+        );
+        assert_eq!(h.reloads(), 1);
+    }
+}
+
+/// Three refusals in a row: the existing refusal, nothing committed, no `X 2` ever sent, and no further `X 1`.
+#[test]
+fn three_refused_x1s_stop_with_nothing_written() {
+    let d = scratch("x1three");
+    let mut cfg = radio_cfg();
+    cfg.faults.refuse_next_x1 = 3;
+    let (done, h) = run(
+        cfg,
+        &req(WriteWhat::File(hotspot_file(&d)), &d.join("backup.bin")),
+    );
+    assert_eq!(
+        done.code,
+        rf_tui::gates::EXIT_WRITE_FAILED,
+        "{}",
+        done.text()
+    );
+    assert!(done.err.contains("the radio refused"), "{}", done.text());
+    assert!(
+        done.err.contains(rf_tui::gates::NOTHING_COMMITTED),
+        "{}",
+        done.text()
+    );
+    assert_eq!(done.err.matches("retrying (").count(), 2);
+    assert_eq!(x_counts(&h), (3, 0, 0), "{}", done.text());
+    assert_eq!(h.commits(), 0);
+    assert_eq!(h.reloads(), 0);
 }
 
 // --- gate 1: encode_checked ---

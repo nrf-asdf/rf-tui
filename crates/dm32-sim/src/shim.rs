@@ -586,6 +586,16 @@ impl Sim {
         }
         self.eng.stats.last = self.eng.req[0];
         self.eng.stats.session = true;
+        if self.eng.req[0] == b'X'
+            && n > 1
+            && self.eng.req[1] == 1
+            && self.cfg.faults.refuse_next_x1 > 0
+        {
+            self.cfg.faults.refuse_next_x1 -= 1;
+            self.drop_sector();
+            self.refuse();
+            return;
+        }
         if self.eng.req[0] == b'X' && self.refuse_armed {
             // fault: refused as the firmware's own failure paths refuse (the pending sector dropped, nothing written)
             self.refuse_armed = false;

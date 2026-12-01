@@ -756,6 +756,83 @@ fn write_order_page0_first_and_last() {
     }
 }
 
+/// An iddb write whose radio refuses `n` `X 1`s in a row, armed just before the `at`th sector (1 = page 0's erase).
+fn write_refusing(n: u32, at: usize) -> (Done, SimHandle, usize) {
+    let d = scratch("x1refuse");
+    let recs = users(40, 3_100_001);
+    let f = db_file(&d, &recs);
+    let pages = std::fs::read(&f).unwrap().len() / PAGE;
+    let radio = SimRadio::new(SimConfig::firmware_dm32());
+    let h = radio.handle();
+    let mut e = env(None);
+    let hh = h.clone();
+    let mut calls = 0usize;
+    e.stop = Box::new(move || {
+        calls += 1;
+        if calls == at {
+            hh.configure(|c| c.faults.refuse_next_x1 = n);
+        }
+        false
+    });
+    let done = write_on(radio, &req(&f, &d.join("backup")), &mut e);
+    (done, h, pages)
+}
+
+/// One or two refused `X 1`s, at page 0's erase or in the middle of the pages (as at page 41 on the real radio): the
+/// write retries, notes it, and converges.
+#[test]
+fn a_refused_x1_is_retried_in_an_iddb_write() {
+    for at in [1usize, 5] {
+        for k in [1u32, 2] {
+            let (done, h, pages) = write_refusing(k, at);
+            assert_eq!(done.code, 0, "at {at} k {k}: {}", done.text());
+            // page 0 twice, every other page once, plus the refused attempts
+            assert_eq!(
+                x1_sectors(&h).len(),
+                pages + 1 + k as usize,
+                "at {at} k {k}"
+            );
+            assert_eq!(done.err.matches("retrying (").count(), k as usize);
+            assert!(
+                done.err
+                    .contains("iddb write: the radio refused X 1 for sector 0x")
+                    && done.err.contains("retrying (1/2)"),
+                "{}",
+                done.text()
+            );
+        }
+    }
+}
+
+/// Three refusals in a row at page 0's erase: nothing was written, and no `X 2` went out. In the middle of the pages:
+/// the existing "no database now" failure.
+#[test]
+fn three_refused_x1s_stop_an_iddb_write() {
+    let (done, h, _) = write_refusing(3, 1);
+    assert_eq!(done.code, EXIT_WRITE_FAILED, "{}", done.text());
+    assert!(
+        done.err
+            .contains("nothing was written: the radio's database is as it was"),
+        "{}",
+        done.text()
+    );
+    assert_eq!(x1_sectors(&h).len(), 3, "{}", done.text());
+    assert!(
+        h.written()
+            .iter()
+            .all(|w| !(w.first() == Some(&b'X') && w.get(1) == Some(&2))),
+        "no X 2"
+    );
+    assert_eq!(done.err.matches("retrying (").count(), 2);
+
+    let (done, h, _) = write_refusing(3, 5);
+    assert_eq!(done.code, EXIT_WRITE_FAILED, "{}", done.text());
+    assert!(done.err.contains(NO_DATABASE_NOW), "{}", done.text());
+    assert!(!done.err.contains("nothing was written"), "{}", done.text());
+    assert_eq!(done.err.matches("retrying (").count(), 2);
+    let _ = h;
+}
+
 #[test]
 fn c5_before_the_verify_lookup_and_progress_lines() {
     let d = scratch("c5");
