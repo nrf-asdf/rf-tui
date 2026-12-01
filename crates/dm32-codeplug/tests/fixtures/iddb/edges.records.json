@@ -1,0 +1,38 @@
+[
+{
+"id": 1,
+"text": "ONE"
+},
+{
+"id": 16777215,
+"text": "TOP Of Range"
+},
+{
+"id": 2,
+"text": ""
+},
+{
+"id": 3,
+"text": "№ ¶ §"
+},
+{
+"id": 4,
+"text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+},
+{
+"id": 5,
+"text": "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB C"
+},
+{
+"id": 6,
+"text": "C 1 2 3 4"
+},
+{
+"id": 2097152,
+"text": "GAP Four Bytes"
+},
+{
+"id": 6,
+"text": "DUPLICATE"
+}
+]

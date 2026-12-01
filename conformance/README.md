@@ -80,3 +80,29 @@ values.
 checkout and `?v=` stripping as `regen.sh`, shared in `lib.sh`) and writes `decoded.json` and the six CSVs to an
 empty `OUTDIR` outside the repo. `crates/dm32-codeplug/tests/real_codeplug.rs` then holds the Rust crate to them
 when `DM32_CODEPLUG_FILE` and `DM32_CODEPLUG_JS_DIR` are set. Failures name paths and offsets, never values.
+
+## DMR ID database (format C)
+
+`iddb-oracle.py TREE` runs the firmware tree's own `tools/iddb_write.py` (`encode_c`, `clean`) and
+`tools/iddb_read.py` on a JSON record list from stdin (`python3 -I`, the tools imported by path) and prints the
+blocks it writes (hex, by image address), `clean` of each text and the records its reader gives back; `--digest`
+prints sha256s instead, for sets too large to commit. `iddb-synthetic.py SET` makes the record sets: `synthetic`
+(5,000 records, skewed names and towns for one- and two-byte dictionary codes, unicode, duplicate and out-of-range
+IDs, gaps of one to four LEB128 bytes), `unicode`, `edges` and `dictmax` (a dictionary that stops at 16,512 entries;
+its rule is mirrored in the test, only its digest is committed). SYNTHETIC ONLY: never RadioID data, which names real
+people.
+
+    conformance/iddb-regen.sh           # rewrite crates/dm32-codeplug/tests/fixtures/iddb/
+    conformance/iddb-regen.sh --check   # fail if the committed vectors differ
+
+`DM32_FIRMWARE_DIR` points at the tree (default `~/Projects/github.com/donttellmeimcute/DM32-nxdn-p25/build/current`),
+which must be at UPSTREAM.lock's `[radiofoundry]` commit with the two tools unmodified. `crates/dm32-codeplug/tests/iddb.rs`
+holds `dm32_codeplug::iddb` to the vectors; `oracle_live_matches_vectors` reruns the oracle when the tree is there
+and skips with a message when it isn't. `radioid_csv_matches_oracle` runs only with `DM32_RADIOID_CSV` set to a
+RadioID `user.csv` kept outside the repo: it compares the whole list's bytes with the oracle (digests, through a pipe)
+and prints counts only.
+
+Where the tree disagrees with itself the crate follows the spec: `encode_c` writes a section that runs past database
+offset 0x40000 linearly (image 0x90000..) rather than into area 2, so `strings_crossing_area1_end_go_to_area2` pins
+the web editor's (`iddb.js`) bytes for that case instead. `clean` follows `iddb_write.clean`, not `iddb.js` (which
+spells ø, ß, ł and a few more in Latin first).

@@ -4,6 +4,7 @@
 
 pub mod csv;
 pub mod fields;
+pub mod iddb;
 pub mod image;
 pub mod integrity;
 pub mod keyring;

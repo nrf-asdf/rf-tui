@@ -23,3 +23,22 @@ stage_js() {
 	find "$1" -name '*.js' -exec sed -i.bak -E 's/(\.js)\?v=[0-9a-f]+"/\1"/g' {} +
 	find "$1" -name '*.bak' -delete
 }
+
+# The RadioFoundry firmware tree (UPSTREAM.lock [radiofoundry]): its tools/iddb_write.py and tools/iddb_read.py are the
+# DMR ID database oracle (iddb-oracle.py).
+firmware="${DM32_FIRMWARE_DIR:-$HOME/Projects/github.com/donttellmeimcute/DM32-nxdn-p25/build/current}"
+
+# Fails unless the tree is at the pinned commit with the oracle's files unmodified. Sets $fw_want.
+require_pinned_firmware() {
+	fw_want="$(awk -F'"' '/^\[/{s=($0=="[radiofoundry]")} s && /^commit *=/{print $2}' "$root/UPSTREAM.lock")"
+	local have
+	have="$(git -C "$firmware" rev-parse HEAD 2>/dev/null)" || { echo "no firmware tree at $firmware" >&2; return 1; }
+	if [ -z "$fw_want" ] || [ "$fw_want" != "$have" ]; then
+		echo "firmware tree at $firmware is $have, UPSTREAM.lock pins ${fw_want:-?}" >&2
+		return 1
+	fi
+	if ! git -C "$firmware" diff --quiet HEAD -- tools/iddb_write.py tools/iddb_read.py; then
+		echo "firmware tree at $firmware: tools/iddb_write.py or tools/iddb_read.py modified" >&2
+		return 1
+	fi
+}
