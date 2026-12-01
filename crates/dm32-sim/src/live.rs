@@ -4,16 +4,24 @@
 //!
 //! It follows the firmware, not the host: where the radio refuses, the sim refuses; where the radio says OK and then
 //! does nothing (a PTT the fence blocks, a channel step while transmitting), so does the sim. Every behaviour cites
-//! the firmware source it was modelled on (RadioFoundry `e89121e9`). What is not modelled is listed at the end of
-//! this comment; a key the sim cannot fill honestly is left out of its section (hosts ignore absent keys they do not
+//! the firmware source it was modelled on: the tree the radio runs, `DM32-nxdn-p25/build/current` (RadioFoundry
+//! `e89121e9` plus the integration patches, git `144fc773`; paths below are relative to it). What is not modelled
+//! is listed at the end of this comment; a key the sim cannot fill honestly is left out of its section (hosts ignore absent keys they do not
 //! need, and `dm32_proto::view` reports a missing key it does need as an error, never a default).
 //!
 //! Time is the sim's virtual clock (`hal_millis`); [`Live::tick`] runs every timed event (a PTT time-out, a key's
 //! release, a call starting or ending, a due beacon) at its own time, in order, up to now.
 //!
-//! Not modelled: the VFO (RADIO ops 4-6 and 32 answer OK and change nothing), tones, squelch, scan stepping (op 20
-//! sets the scan state only), the backlight's dropped first key, dual watch, TX time-out, the radio's own beeps
-//! (counted as `deny_beeps` only), RSSI.
+//! Not modelled: the VFO (RADIO ops 4-6 and 32 answer OK and change nothing), RX tones, squelch, scan stepping (op
+//! 20 sets the scan state only), the backlight's dropped first key, dual watch, TX time-out, the radio's local beeps
+//! (counted as `deny_beeps` only), RSSI (fixed). Transmit tones ARE modelled where they hold or delay RF
+//! ([`TxTones`]: talk permits, DMR end-tone tail holds, FM roger / end tone, the DCS tail).
+//!
+//! Known differences (none lets the sim transmit where the radio would not): the radio's band list has a 220-230
+//! MHz bench band (boards/dm32/board.c:46-47) that only manual FM keys (radio_sm.c:1750-1753 `key_tx`), so channel PTT
+//! there is refused on both, as `band` here; a closed programming lock (`CONFIG_STARTUP_PIN`) makes the radio refuse
+//! every debug command but PING, VERSION and CODEPLUG (debuglink.c:819-822), not modelled; RADIO op 44 (YSF
+//! settings, debuglink_view_radio.c:478-503) answers BAD_ARG here.
 
 use dm32_codeplug::image::Image;
 use dm32_codeplug::model;
@@ -38,13 +46,13 @@ const LONG_MS: u32 = 600;
 const LONG_EXTRA_MS: u32 = 120;
 /// input.h:12 `INPUT_REPEAT_MS`.
 const REPEAT_MS: u32 = 120;
-/// input_task.c:298: a hold is at least 3 scans of `INPUT_SCAN_MS` (input_engine.h:12, 10 ms).
+/// input_task.c:296-299: a hold is at least 3 scans of `INPUT_SCAN_MS` (input_engine.h:12, 10 ms).
 const MIN_HOLD_MS: u32 = 30;
-/// debuglink.c:46 `RADIO_OP_GAP_MS`.
+/// debuglink.c:50 `RADIO_OP_GAP_MS`.
 const RADIO_OP_GAP_MS: u32 = 20;
-/// dmr_call.h:61 `DMR_CALL_OWN_ECHO_MS`.
+/// dmr_call.h:64 `DMR_CALL_OWN_ECHO_MS`.
 const OWN_ECHO_MS: u32 = 700;
-/// A DMR transmission stays on air until its superframe ends (radio_sm.c:6190-6197, "on air until the superframe
+/// A DMR transmission stays on air until its superframe ends (radio_sm.c:8046-8053, "on air until the superframe
 /// ends"): six 60 ms bursts.
 const SUPERFRAME_MS: u32 = 360;
 /// tx_limit.h `TX_LIMIT_MAX` (debuglink.md 3.8 op 35: n <= 10).
@@ -53,18 +61,32 @@ const TX_LIMIT_MAX: usize = 10;
 const ALL_CALL: u32 = 0xFF_FFFF;
 /// `DL_VIEW_VERSION` (debuglink.h).
 const VIEW_VERSION: u32 = 5;
-/// boards/dm32/board.c:43, and `.power_default = 1`.
+/// boards/dm32/board.c:59, and `.power_default = 1` (:113).
 const POWER_NAMES: [&str; 5] = ["L-", "L", "M", "M+", "H"];
 const POWER_DEFAULT: u8 = 1;
-/// boards/dm32/board.c:24-26: the transmit bands.
+/// boards/dm32/board.c:34-56: the transmit bands (the 220-230 MHz bench band left out: see the report).
 const BANDS: [(u32, u32); 2] = [(136_000_000, 174_000_000), (400_000_000, 480_000_000)];
 /// How long the sim's self-originated bursts last (not from the firmware: plausible lengths, an AFSK beacon and an
 /// ARS registration).
 const APRS_TX_MS: u32 = 1000;
 const ARS_TX_MS: u32 = 300;
 const EMERGENCY_TX_MS: u32 = 1000;
+/// dmr_call.h:190 `DMR_CALL_TX_TAIL_HOLDS`.
+const TX_TAIL_HOLDS: u32 = 3;
+/// sigtone.h:19 `SIG_AIR_END_GUARD_MS`, sigtone.h:22 `SIG_MAX_MS`.
+const SIG_AIR_END_GUARD_MS: u32 = 100;
+const SIG_MAX_MS: u32 = 900;
+/// radio_sm.c:268-269 `PERMIT_HOLD_MIN_MS` / `PERMIT_HOLD_MAX_MS`; dmr_call.h:53 `DMR_CALL_PERMIT_MAX_MS`.
+const PERMIT_HOLD_MIN_MS: u32 = 40;
+const PERMIT_HOLD_MAX_MS: u32 = 600;
+const DMR_PERMIT_MAX_MS: u32 = 400;
+/// beep.c:32 `p_permit`: four 40 ms steps.
+const DMR_PERMIT_TONE_MS: u32 = 160;
+/// radio_sm.h:130 `RADIO_ROGER_STEP_MS`, two of them; radio_sm.h:132 `RADIO_SUBTONE_TAIL_MS`.
+const ROGER_MS: u32 = 2 * 100;
+const SUBTONE_TAIL_MS: u32 = 300;
 
-// Actions (hal/hal_input.h:10-33) and gestures (:36-40).
+// Actions (hal/hal_input.h:10-34) and gestures (:37-41).
 const ACT_UP: u8 = 1;
 const ACT_DOWN: u8 = 2;
 const ACT_BACK: u8 = 6;
@@ -72,14 +94,14 @@ const ACT_PTT: u8 = 19;
 const ACT_MONITOR: u8 = 20;
 const ACT_EMERGENCY: u8 = 22;
 const ACT_ENC_STEP: u8 = 23;
-const ACT_COUNT: u8 = 46;
+const ACT_COUNT: u8 = 47; // ACT_DMR_REPLAY added in build/current (hal_input.h:32)
 const G_PRESS: u8 = 0;
 const G_LONG: u8 = 1;
 const G_REPEAT: u8 = 2;
 const G_DOWN: u8 = 3;
 const G_UP: u8 = 4;
 
-/// The DM-32's key map (boards/dm32/board.c:46-68, bits from boards/dm32/dm32.h:33-35): bit, short action, long
+/// The DM-32's key map (boards/dm32/board.c:62-84, bits from boards/dm32/dm32.h:33-35): bit, short action, long
 /// action, raw edges, repeats.
 const KEYMAP: [(u32, u8, u8, bool, bool); 21] = [
     (16, 5, 5, false, false),   // GREEN select
@@ -132,11 +154,53 @@ impl Fence {
     }
 }
 
-/// One keying of the transmitter: where, and for how long (ms; it grows while the transmission is on).
+/// One keying of the transmitter: where, and its time on air in ms, RF time, tails included (the DMR over held for
+/// an end tone, the FM roger and DCS tail). `ms` grows while the transmission is on, and a transmission cut by a
+/// restart ends there. PTT's `max_ms` bounds the PTT LINE, not this: a DMR over can stay on air up to
+/// `(1 + DMR_CALL_TX_TAIL_HOLDS)` superframes (about 1.4 s) after the line drops.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TxEvent {
     pub hz: u32,
     pub ms: u32,
+}
+
+/// The radio's transmit tone settings: what keeps the transmitter keyed after PTT is let go, or delays its key-up.
+/// The defaults are the firmware's (radio_sm.c:220-247 `radio_settings_default` memsets, then `talk_permit = true`;
+/// every signaling output `SIG_OUT_DEFAULT`, `roger_beep` off); set them to the radio's settings under test.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TxTones {
+    /// DMR talk permit before key-up (`set.talk_permit`, the DM-32 has `CAP_BEEP_NOT_ON_AIR`: radio_sm.c:2068-2071,
+    /// 3022-3025): the over keys once the permit tone (`p_permit`, 4 x 40 ms, beep.c:32) has played, held at least
+    /// `PERMIT_HOLD_MIN_MS` 40 and at most `DMR_CALL_PERMIT_MAX_MS` 400 (dmr_call.c:1800-1806, 1964-1982). Not on a
+    /// no-beep channel. `None`: keys at once.
+    pub dmr_permit_ms: Option<u32>,
+    /// DMR end tone on air (the END event's output air / both): the tone chain's length in ms. After release the over
+    /// is held at each superframe boundary while the tone still plays, up to `DMR_CALL_TX_TAIL_HOLDS` (3) superframes
+    /// (dmr_call.h:185-190; dmr_call.c:1516-1520, 1546, 1603; radio_sm.c:2959-2981 via ptt_release :8034-8043). The
+    /// firmware adds `SIG_AIR_END_GUARD_MS` 100 of silence after it (sigtone.h:19). Not on a no-beep channel.
+    pub dmr_end_tone_ms: Option<u32>,
+    /// FM roger beep (`set.roger_beep` classic, the END output default): two 100 ms tones keyed after release
+    /// (radio_sm.c:6940-6951, 7958-7966; `RADIO_ROGER_STEP_MS` radio_sm.h:130).
+    pub fm_roger: bool,
+    /// FM end tone on air (END output air / both), its length in ms, in place of the roger beep; not on a no-beep
+    /// channel (radio_sm.c:6952-6953, 7961-7962).
+    pub fm_end_tone_ms: Option<u32>,
+    /// FM talk permit before keying (`talk_permit` with a permit style other than the default): keying waits for the
+    /// tone, 40 to 600 ms (`PERMIT_HOLD_MIN_MS` / `_MAX_MS`, radio_sm.c:268-269, 7774-7788, 7945-7951); the transmit
+    /// check runs again then. Not on a no-beep channel.
+    pub fm_permit_ms: Option<u32>,
+}
+
+impl Default for TxTones {
+    fn default() -> Self {
+        Self {
+            dmr_permit_ms: Some(DMR_PERMIT_TONE_MS),
+            dmr_end_tone_ms: None,
+            fm_roger: false,
+            fm_end_tone_ms: None,
+            fm_permit_ms: None,
+        }
+    }
 }
 
 /// An MMDVM parrot: a group call to talkgroup `id` is answered by a private call from `id` to the radio's own ID,
@@ -160,7 +224,7 @@ pub struct Pending {
     pub signal_state: String,
     /// `data.ars_state`: `ars_key` (off registering registered refused no_answer).
     pub ars_state: String,
-    /// `data.ars_next_ms`: when the next registration is due, firmware uptime, 0 none (dmrDataService.h:191). When
+    /// `data.ars_next_ms`: when the next registration is due, firmware uptime, 0 none (dmrDataService.h:195). When
     /// it falls due, the radio sends a registration burst on its channel (through the fence).
     pub ars_next_ms: u32,
     /// `em.state`: `em_state_key` (idle alarm hot_mic active failed).
@@ -204,6 +268,10 @@ struct Chan {
     dmr: bool,
     rx_only: bool,
     wide: bool,
+    /// `no_beep`: no talk permit, no end tone on air.
+    no_beep: bool,
+    /// A DCS TX tone: the FM tail (hrc7000.c:353-360 `hrc7000_tx_tail` only with CDCSS; radio_sm.c:6857-6881).
+    dcs_tx: bool,
     /// Raw power byte: 0 the radio's default, n level n - 1.
     power: u8,
     color_code: u8,
@@ -220,7 +288,7 @@ struct Chan {
 struct ZoneDef {
     name: String,
     /// Indexes into `chans` (members naming no channel dropped: `find_channel` skips what `channel_read` cannot read,
-    /// radio_sm.c:785-796).
+    /// radio_sm.c:1303-1314).
     chans: Vec<usize>,
 }
 
@@ -234,8 +302,15 @@ enum TxWhy {
 
 #[derive(Debug, Clone)]
 struct Tx {
+    /// Key-up: RF on (after a talk permit).
     start: u32,
+    /// Waiting for the talk permit to play: not on air until this time (DMR: radio state `tx`, DMR phase
+    /// `tx_permit`; FM: the radio core has not keyed yet).
+    permit_until: Option<u32>,
+    hz: u32,
     rx_hz: u32,
+    no_beep: bool,
+    dcs_tx: bool,
     log: usize,
     why: TxWhy,
     dmr: bool,
@@ -286,6 +361,8 @@ struct CallView {
     active: bool,
     /// While receiving: the call heard is played (not RXC_OTHER).
     played: bool,
+    /// `call.ms` at the call's last phase change (its start, our release): what the radio published then.
+    phase_ms: u32,
 }
 
 /// The live state.
@@ -326,6 +403,7 @@ pub(crate) struct Live {
     last_tx_ms: u32,
     tx_auto: bool,
     tx_log: Vec<TxEvent>,
+    pub(crate) tones: TxTones,
 
     air: Vec<AirCall>,
     rx: Option<usize>,
@@ -400,6 +478,8 @@ impl Live {
                     dmr: c.dmr,
                     rx_only: c.flags.rx_only,
                     wide: c.flags.wide_25k,
+                    no_beep: c.flags.no_beep,
+                    dcs_tx: matches!(c.tx_tone, dm32_codeplug::fields::Tone::Dcs { .. }),
                     power: c.power,
                     color_code: c.color_code,
                     ts: if c.ts2 { 2 } else { 1 },
@@ -454,6 +534,7 @@ impl Live {
             last_tx_ms: 0,
             tx_auto: false,
             tx_log: Vec::new(),
+            tones: TxTones::default(),
             air: Vec::new(),
             rx: None,
             call: CallView::default(),
@@ -497,7 +578,13 @@ impl Live {
     /// A restart (power cycle, reboot): everything in RAM back to its start, the channel position kept (it is a
     /// stored setting). The fence is RAM only, "a restart clears it" (debuglink.md 3.8 op 35; tx_limit.c statics).
     /// The world (the TX log, the parrot, the build's features) stays; calls on air are dropped with the old clock.
-    pub(crate) fn restart(&mut self) {
+    pub(crate) fn restart(&mut self, now: u32) {
+        // a transmission cut by the restart ends here, its time on air as far as it got
+        if let Some(tx) = self.tx.take()
+            && tx.permit_until.is_none()
+        {
+            self.tx_log[tx.log].ms = now.wrapping_sub(tx.start);
+        }
         let mut fresh = Live {
             chans: std::mem::take(&mut self.chans),
             zones: std::mem::take(&mut self.zones),
@@ -511,6 +598,7 @@ impl Live {
         fresh.parrot = self.parrot;
         fresh.test_tone = self.test_tone;
         fresh.voice_capture = self.voice_capture;
+        fresh.tones = self.tones;
         fresh.power = fresh.channel_power();
         *self = fresh;
     }
@@ -520,7 +608,7 @@ impl Live {
         self.chans.get(*z.chans.get(self.pos)?)
     }
 
-    /// radio_sm.c:307-313 `channel_power`: the codeplug's level, or the board's default.
+    /// radio_sm.c:458-464 `channel_power`: the codeplug's level, or the board's default.
     fn channel_power(&self) -> u8 {
         match self.chan().map(|c| c.power) {
             Some(p) if p != 0 && usize::from(p - 1) < POWER_NAMES.len() => p - 1,
@@ -536,12 +624,14 @@ impl Live {
     }
 
     fn mode_key(&self) -> &'static str {
-        // debuglink_view.c:63-67
+        // debuglink_view.c:63-67 `mode_key`
         match self.mode_override.unwrap_or(u8::from(self.is_dmr())) {
             0 => "fm",
             1 => "dmr",
             2 => "p25",
             3 => "nxdn",
+            4 => "ysf",
+            5 => "m17",
             _ => "?",
         }
     }
@@ -582,8 +672,9 @@ impl Live {
             }
             ts.push(k.until);
         }
-        if let Some(t) = self.tx.as_ref().and_then(|t| t.end_at) {
-            ts.push(t);
+        if let Some(tx) = &self.tx {
+            ts.extend(tx.permit_until);
+            ts.extend(tx.end_at);
         }
         for c in &self.air {
             match c.state {
@@ -630,6 +721,11 @@ impl Live {
                 self.key_released = Some(k.until);
                 self.sync_ptt(t);
             }
+        }
+        if let Some(at) = self.tx.as_ref().and_then(|x| x.permit_until)
+            && due(at, t)
+        {
+            self.permit_done(at);
         }
         if let Some(end) = self.tx.as_ref().and_then(|x| x.end_at)
             && due(end, t)
@@ -678,7 +774,7 @@ impl Live {
 
     // ---- the transmitter ----
 
-    /// radio_sm.c:1123-1132 `key_tx`: every keying goes through the test TX limit, which counts what it refuses
+    /// radio_sm.c:1731-1748 `key_rf` ("The test TX limit applies to all RF keying"): every keying goes through the test TX limit, which counts what it refuses
     /// (tx_limit.c:45-49). True when keyed.
     fn key_tx(&mut self, hz: u32) -> bool {
         if !self.fence.allows(hz) {
@@ -689,28 +785,34 @@ impl Live {
         true
     }
 
-    /// radio_sm.c:6092-6101 and 1134-1170 `tx_check`: the TX limit first (denied as `inhibit`, counted), then a
-    /// frequency outside the bands, then an RX-only channel. `None`: allowed.
-    fn tx_check(&mut self) -> Option<&'static str> {
+    /// radio_sm.c:1799-1866 `tx_check`, in its order: the TX limit (denied as `inhibit`), no TX frequency, an RX-only
+    /// channel, a frequency outside the bands. `count`: PTT's own check counts the limit's refusal
+    /// (radio_sm.c:7891-7897); the FM permit's re-check does not (:7783-7787). `None`: allowed.
+    fn tx_check(&mut self, count: bool) -> Option<&'static str> {
         let Some(c) = self.chan() else {
             return Some("no_freq");
         };
         let (hz, rx_only) = (c.tx_hz, c.rx_only);
         if !self.fence.allows(hz) {
-            self.refused += 1; // radio_sm.c:6095-6098
-            self.last_hz = hz;
+            if count {
+                self.refused += 1;
+                self.last_hz = hz;
+            }
             return Some("inhibit");
         }
-        if !BANDS.iter().any(|&(lo, hi)| (lo..=hi).contains(&hz)) {
-            return Some("band");
+        if hz == 0 {
+            return Some("no_freq");
         }
         if rx_only {
             return Some("rx_only");
         }
+        if !BANDS.iter().any(|&(lo, hi)| (lo..=hi).contains(&hz)) {
+            return Some("band");
+        }
         None
     }
 
-    /// radio_sm.c:1199-1217 `deny`: state `tx_denied`, the reason, the deny beep.
+    /// radio_sm.c:1885-1903 `deny`: state `tx_denied`, the reason, the deny beep.
     fn deny(&mut self, why: &'static str) {
         self.denied = Some(why);
         self.deny_beeps += 1;
@@ -719,7 +821,7 @@ impl Live {
         }
     }
 
-    /// The PTT line changed: the radio core's PTT edges (radio_sm.c `ptt_down` :6032, `ptt_up` :6225).
+    /// The PTT line changed: the radio core's PTT edges (radio_sm.c `ptt_down` :7817, `ptt_up` :8087).
     fn sync_ptt(&mut self, t: u32) {
         let line = self.ptt_line_now(t);
         if line == self.ptt_line {
@@ -733,72 +835,172 @@ impl Live {
         }
     }
 
+    /// radio_sm.c:7817-7956 `ptt_down`: the reception ends, `tx_check`, then DMR waits for its talk permit
+    /// (`dmr_ptt_down` :2984-3032, radio state `tx` from there) and FM for its own when set (:7945-7951, state
+    /// unchanged), else keys.
     fn ptt_edge_down(&mut self, t: u32) {
         if self.transmitting() {
             return; // an automatic burst is on: not modelled further
         }
         self.end_reception(t);
-        if let Some(why) = self.tx_check() {
+        if let Some(why) = self.tx_check(true) {
             self.deny(why);
             return;
         }
         let c = self.chan().expect("tx_check found a channel").clone();
-        if !self.key_tx(c.tx_hz) {
-            return;
+        let dmr = self.is_dmr();
+        let permit = if c.no_beep {
+            None
+        } else if dmr {
+            self.tones
+                .dmr_permit_ms
+                .map(|ms| ms.clamp(PERMIT_HOLD_MIN_MS, DMR_PERMIT_MAX_MS))
+        } else {
+            self.tones
+                .fm_permit_ms
+                .map(|ms| ms.clamp(PERMIT_HOLD_MIN_MS, PERMIT_HOLD_MAX_MS))
+        };
+        match permit {
+            Some(ms) => self.tx_arm(t, &c, TxWhy::Ptt, None, Some(t.wrapping_add(ms))),
+            None => {
+                if self.key_tx(c.tx_hz) {
+                    self.tx_arm(t, &c, TxWhy::Ptt, None, None);
+                }
+            }
         }
-        self.tx_start(t, c.tx_hz, c.rx_hz, TxWhy::Ptt, None);
     }
 
-    /// radio_sm.c:6166-6224 `ptt_release`, :5549-5555: a refusal goes back to idle; FM unkeys at once, DMR stays on
-    /// air until its superframe ends.
+    /// The talk permit has played: FM checks again (radio_sm.c:7774-7788, uncounted) and keys; DMR keys
+    /// (dmr_call.c:1964-1982 `tx_start_voice`). Every keying through the TX limit (radio_sm.c:1731-1748 `key_rf`).
+    fn permit_done(&mut self, t: u32) {
+        let Some(tx) = self.tx.take() else {
+            return;
+        };
+        if !tx.dmr
+            && let Some(why) = self.tx_check(false)
+        {
+            self.deny(why);
+            return;
+        }
+        if !self.key_tx(tx.hz) {
+            self.deny(if tx.dmr { "refused" } else { "inhibit" });
+            return;
+        }
+        self.tx = Some(tx);
+        self.key_up(t);
+    }
+
+    /// radio_sm.c:7997-8085 `ptt_release`, :6815-6829: a refusal goes back to idle; let go during a talk permit, never
+    /// keyed (:8009-8012); DMR stays on air to a superframe boundary, held up to three more while an end tone plays;
+    /// FM keeps the roger beep or end tone (:7958-7966), then a DCS tail (:6885-6893, 6857-6881), then unkeys.
     fn ptt_edge_up(&mut self, t: u32) {
         if self.denied.take().is_some() {
             return;
         }
-        let Some(tx) = self.tx.as_mut() else {
+        let tones = self.tones;
+        let Some(tx) = self.tx.clone() else {
             return;
         };
         if tx.why != TxWhy::Ptt || tx.end_at.is_some() {
             return;
         }
-        if tx.dmr {
+        if tx.permit_until.is_some() {
+            self.tx = None;
+            return;
+        }
+        let end = if tx.dmr {
+            // dmr_call.c:1546: the over ends at a superframe boundary after the release, held while the end tone
+            // still plays (tx_tail_hold, :1516-1520), at most DMR_CALL_TX_TAIL_HOLDS boundaries (:1603)
             let on = t.wrapping_sub(tx.start);
-            let frames = on.div_ceil(SUPERFRAME_MS).max(1);
-            tx.end_at = Some(tx.start.wrapping_add(frames * SUPERFRAME_MS));
+            let mut end = tx
+                .start
+                .wrapping_add(on.div_ceil(SUPERFRAME_MS).max(1) * SUPERFRAME_MS);
+            if let Some(ms) = tones.dmr_end_tone_ms.filter(|_| !tx.no_beep) {
+                let busy_until = t.wrapping_add(ms.min(SIG_MAX_MS) + SIG_AIR_END_GUARD_MS);
+                let mut holds = 0;
+                while holds < TX_TAIL_HOLDS && !due(busy_until, end) {
+                    end = end.wrapping_add(SUPERFRAME_MS);
+                    holds += 1;
+                }
+            }
+            end
         } else {
+            let tone = match (tones.fm_end_tone_ms, tones.fm_roger) {
+                (Some(ms), _) if !tx.no_beep => ms,
+                (Some(_), _) => 0, // an end tone output, on a no-beep channel: none
+                (None, true) => ROGER_MS,
+                (None, false) => 0,
+            };
+            let tail = if tx.dcs_tx { SUBTONE_TAIL_MS } else { 0 };
+            t.wrapping_add(tone + tail)
+        };
+        if end == t {
             self.tx_finish(t);
+            return;
+        }
+        if let Some(x) = self.tx.as_mut() {
+            x.end_at = Some(end);
+        }
+        if tx.dmr {
+            // the phase goes tx_voice -> tx_ending: the radio publishes call.ms now (dmr_call.c:2448-2450)
+            self.call.phase_ms = t.wrapping_sub(self.call.start);
         }
     }
 
-    /// radio_sm.c:6141-6146: state `tx`, `last_tx_ms` the start, `tx_deny` none. In DMR the call view is our own
-    /// call from the start: src our ID, dst the target, group = !private (dmr_call.c:1398-1407), and `call.ms` runs
-    /// until the transmission ends (dmr_call.c:2063-2066).
-    fn tx_start(&mut self, t: u32, hz: u32, rx_hz: u32, why: TxWhy, end_at: Option<u32>) {
-        let dmr = self.is_dmr();
+    /// The transmitter armed for channel `c`: keyed at once, or after a talk permit (`permit_until`).
+    fn tx_arm(
+        &mut self,
+        t: u32,
+        c: &Chan,
+        why: TxWhy,
+        end_at: Option<u32>,
+        permit_until: Option<u32>,
+    ) {
         let (dst, private) = self.target().unwrap_or((0, false));
-        self.tx_log.push(TxEvent { hz, ms: 0 });
         self.tx = Some(Tx {
             start: t,
-            rx_hz,
-            log: self.tx_log.len() - 1,
+            permit_until,
+            hz: c.tx_hz,
+            rx_hz: c.rx_hz,
+            no_beep: c.no_beep,
+            dcs_tx: c.dcs_tx,
+            log: usize::MAX,
             why,
-            dmr,
+            dmr: self.is_dmr(),
             dst,
             group: !private,
             end_at,
         });
+        self.denied = None;
+        if permit_until.is_none() {
+            self.key_up(t);
+        }
+    }
+
+    /// RF on. radio_sm.c:3011-3016 (DMR), 7723-7772 `fm_key`: state `tx`, `last_tx_ms`, `tx_deny` none. In DMR the
+    /// call view is our own call from key-up: src our ID, dst the target, group = !private (dmr_call.c:1715-1732
+    /// `tx_start_voice`, which also counts `tx_calls`), and `call.ms` runs until the transmission ends
+    /// (dmr_call.c:2445-2446).
+    fn key_up(&mut self, t: u32) {
+        let own = self.own_id;
+        let tx = self.tx.as_mut().expect("armed");
+        tx.permit_until = None;
+        tx.start = t;
+        self.tx_log.push(TxEvent { hz: tx.hz, ms: 0 });
+        tx.log = self.tx_log.len() - 1;
+        let (why, dmr, dst, group) = (tx.why, tx.dmr, tx.dst, tx.group);
         self.last_tx_ms = if t != 0 { t } else { 1 };
         self.tx_auto = why == TxWhy::Auto;
-        self.denied = None;
         if dmr && why == TxWhy::Ptt {
             self.tx_calls += 1;
             self.call = CallView {
-                src: self.own_id,
+                src: own,
                 dst,
-                group: !private,
+                group,
                 start: t,
                 active: true,
                 played: false,
+                phase_ms: 0,
             };
         }
     }
@@ -808,9 +1010,27 @@ impl Live {
         if !self.key_tx(hz) {
             return false;
         }
-        let rx = self.chan().map_or(hz, |c| c.rx_hz);
+        let mut c = self.chan().cloned().unwrap_or(Chan {
+            number: 0,
+            name: String::new(),
+            rx_hz: hz,
+            tx_hz: hz,
+            dmr: false,
+            rx_only: false,
+            wide: false,
+            no_beep: true,
+            dcs_tx: false,
+            power: 0,
+            color_code: 0,
+            ts: 1,
+            contact: 0,
+            rx_list: 0,
+            target: None,
+            listen: Vec::new(),
+        });
+        c.tx_hz = hz;
         self.end_reception(t);
-        self.tx_start(t, hz, rx, TxWhy::Auto, Some(t.wrapping_add(ms)));
+        self.tx_arm(t, &c, TxWhy::Auto, Some(t.wrapping_add(ms)), None);
         true
     }
 
@@ -822,7 +1042,7 @@ impl Live {
         self.tx_log[tx.log].ms = len;
         self.tx_end = Some(t);
         if tx.dmr && tx.why == TxWhy::Ptt {
-            // call.ms back to 0, src / dst kept (radio_sm.c:1913-1928 copies them only while not idle)
+            // call.ms back to 0, src / dst kept (radio_sm.c:2686-2703 copies them only while not idle)
             self.call.active = false;
             if let Some(p) = self.parrot
                 && p.answer
@@ -853,7 +1073,7 @@ impl Live {
 
     // ---- the receiver ----
 
-    /// A call in progress ends when we key up (radio_sm.c:6092 `end_reception`).
+    /// A call in progress ends when we key up (radio_sm.c:7891 `end_reception`).
     fn end_reception(&mut self, t: u32) {
         if let Some(i) = self.rx {
             self.rx_end(i, t);
@@ -861,7 +1081,7 @@ impl Live {
         }
     }
 
-    /// dmr_call.c:551-555 `own_echo` and :557-564 `rx_accept`.
+    /// dmr_call.c:585-589 `own_echo` and :591-598 `rx_accept`.
     fn accepts(&self, c: &AirCall, t: u32) -> bool {
         let echo = c.src == self.own_id
             && (self.transmitting()
@@ -893,7 +1113,7 @@ impl Live {
             self.air[i].state = AirState::Deferred;
             return;
         }
-        // dmr_call.c:602-690 `rx_lc`: a new call; played when accepted
+        // dmr_call.c:643-750 `rx_lc`: a new call; played when accepted
         let played = self.accepts(&c, t);
         self.rx_calls += 1;
         if played {
@@ -909,6 +1129,7 @@ impl Live {
             start: t,
             active: true,
             played,
+            phase_ms: 0,
         };
         self.air[i].state = AirState::Heard;
         self.rx = Some(i);
@@ -921,7 +1142,7 @@ impl Live {
         self.air[i].state = AirState::Gone;
     }
 
-    /// dmr_call.c:568-589 `rx_end`: a PLAYED call's caller goes to `last.*`, stamped with the end time.
+    /// dmr_call.c:602-630 `rx_end`: a PLAYED call's caller goes to `last.*`, stamped with the end time.
     fn rx_end(&mut self, i: usize, t: u32) {
         if self.rx != Some(i) {
             return;
@@ -935,7 +1156,7 @@ impl Live {
 
     // ---- KEY (0x06) ----
 
-    /// debuglink.c:366-382 `cmd_key`, input_task.c:287-419.
+    /// debuglink.c:379-395 `cmd_key`, input_task.c:287-419.
     pub(crate) fn key(&mut self, now: u32, p: &[u8]) -> u8 {
         let st = match p {
             [0, action, gesture, value, ..] => {
@@ -956,7 +1177,7 @@ impl Live {
     }
 
     fn key_ready(&self, now: u32) -> bool {
-        // input_engine.h:80-83: nothing held, and the gap since the release
+        // input_engine.h:81-84: nothing held, and the gap since the release
         self.key.is_none()
             && self
                 .key_released
@@ -1007,7 +1228,7 @@ impl Live {
     }
 
     /// What holding key `k` for `hold` ms gives: PRESS on release under the long threshold, else LONG at it and, for a
-    /// repeating key, a REPEAT every 120 ms after (input_engine.h; ui_app.c:1111-1140 steps once per event).
+    /// repeating key, a REPEAT every 120 ms after (input_engine.h; ui_app.c:1181-1210 steps once per event).
     fn hold_event(k: &(u32, u8, u8, bool, bool), hold: u32) -> (u8, bool, u32) {
         if hold < LONG_MS {
             (k.1, false, 1)
@@ -1033,7 +1254,7 @@ impl Live {
             if gesture != G_DOWN || value == 0 {
                 return ST_BAD_ARG;
             }
-            // the channel knob steps the channel on Home whatever the arrows do (ui_app.c:1121-1123, :931-937)
+            // the channel knob steps the channel on Home whatever the arrows do (ui_app.c:1191-1193, :1001-1007)
             let steps = u32::from(value.unsigned_abs()).min(8);
             self.ui_nav(if value > 0 { ACT_UP } else { ACT_DOWN }, steps);
             return ST_OK;
@@ -1107,8 +1328,8 @@ impl Live {
         self.inject_keys(now, 1 << k.0, hold, ev)
     }
 
-    /// What the UI does with an event (ui_app.c). Long BACK: Home from anywhere (:2141-2145). On Home the arrows step
-    /// the channel (:1111-1140, the default Up/Down setting); elsewhere they move the menu.
+    /// What the UI does with an event (ui_app.c). Long BACK: Home from anywhere (:2577-2581). On Home the arrows step
+    /// the channel (:1181-1210, the default Up/Down setting); elsewhere they move the menu.
     fn ui_event(&mut self, t: u32, action: u8, long: bool, steps: u32) {
         match action {
             ACT_BACK if long => self.go_home(),
@@ -1129,7 +1350,7 @@ impl Live {
 
     fn ui_nav(&mut self, action: u8, steps: u32) {
         if self.screen == "home" {
-            // ui_app.c:907-915 nav_dir: up +1, down -1; radio_req_channel_step
+            // ui_app.c:977-985 nav_dir: up +1, down -1; radio_req_channel_step
             let dir: i8 = if action == ACT_UP { 1 } else { -1 };
             for _ in 0..steps {
                 self.channel_step(dir);
@@ -1157,7 +1378,7 @@ impl Live {
 
     // ---- PTT (0x07) ----
 
-    /// debuglink.c:384-399 `cmd_ptt`: length 1 or 3; max 0 or over 10 s is 10 s; the reply carries the time-out.
+    /// debuglink.c:397-414 `cmd_ptt`: length 1 or 3; max 0 or over 10 s is 10 s; the reply carries the time-out.
     pub(crate) fn ptt(&mut self, now: u32, p: &[u8]) -> Vec<u8> {
         if p.len() != 1 && p.len() != 3 {
             return vec![ST_BAD_ARG];
@@ -1196,9 +1417,9 @@ impl Live {
             .is_some_and(|l| now.wrapping_sub(l) < RADIO_OP_GAP_MS)
     }
 
-    /// debuglink.c:451-597 `cmd_radio`.
+    /// debuglink.c:464-612 `cmd_radio`.
     pub(crate) fn radio(&mut self, now: u32, p: &[u8]) -> u8 {
-        // debuglink.h:112-120 `debuglink_is_feature_op`
+        // debuglink.h:120-127 `debuglink_is_feature_op`
         let feature = matches!(p.first(), Some(20..=24 | 26 | 29..=43));
         let st = if feature {
             if self.op_gap(now) {
@@ -1206,7 +1427,7 @@ impl Live {
             }
             self.feature_op(now, p[0], &p[1..])
         } else {
-            // the core ops' argument lengths (debuglink.c:453-463, with CONFIG_NET_PPP)
+            // the core ops' argument lengths (debuglink.c:466-475, with CONFIG_NET_PPP)
             const ARG_LEN: [usize; 29] = [
                 0, 1, 2, 2, 1, 4, 1, 1, 1, 1, 4, 1, 0, 0, 0, 4, 2, 0, 0, 3, 0, 0, 0, 0, 0, 1, 0, 5,
                 1,
@@ -1230,7 +1451,7 @@ impl Live {
     }
 
     fn core_op(&mut self, op: u8, a: &[u8]) -> u8 {
-        // radio_sm.c:7480 "no retuning while transmitting": the request is taken, and dropped
+        // radio_sm.c:10468 "no retuning while transmitting": the request is taken, and dropped
         let busy = self.transmitting();
         match op {
             1 if !busy => {
@@ -1240,21 +1461,21 @@ impl Live {
                 }
             }
             2 if !busy => {
-                // radio_sm.c:7538-7550
+                // radio_sm.c:10529-10541
                 let pos = usize::from(u16::from_le_bytes([a[0], a[1]]));
                 if pos < self.zones.get(self.zone).map_or(0, |z| z.chans.len()) {
                     self.set_pos(self.zone, pos);
                 }
             }
             3 if !busy => {
-                // radio_sm.c:7551-7565
+                // radio_sm.c:10542-10556
                 let z = usize::from(u16::from_le_bytes([a[0], a[1]]));
                 if self.zones.get(z).is_some_and(|z| !z.chans.is_empty()) {
                     self.set_pos(z, 0);
                 }
             }
             7 => {
-                // radio_sm.c:7692-7706: wraps
+                // radio_sm.c:10693-10707: wraps
                 let n = POWER_NAMES.len() as i32;
                 self.power = (i32::from(self.power) + i32::from(a[0] as i8)).rem_euclid(n) as u8;
             }
@@ -1290,6 +1511,9 @@ impl Live {
     fn set_pos(&mut self, zone: usize, pos: usize) {
         self.zone = zone;
         self.pos = pos;
+        // set_channel sets activity_reset (radio_sm.c:1351-1361), and tune clears the last heard call
+        // (radio_sm.c:1152-1162, dmr_call.c:2384-2391 `dmr_call_clear_last_heard`)
+        self.last = None;
         // a new channel: temporary changes and a manual talk target end (debuglink.md 3.8 "Ops 15-18 last until the
         // channel changes")
         self.target_override = None;
@@ -1307,7 +1531,7 @@ impl Live {
         self.set_pos(self.zone, p);
     }
 
-    /// debuglink_view_radio.c:286-530 `debuglink_radio_feature_op`.
+    /// debuglink_view_radio.c:294- `debuglink_radio_feature_op`.
     fn feature_op(&mut self, now: u32, op: u8, a: &[u8]) -> u8 {
         match op {
             20 => {
@@ -1363,7 +1587,7 @@ impl Live {
             },
             31 => {
                 if a.len() < 3
-                    || (a[0] != 0xFF && a[0] > 3)
+                    || (a[0] != 0xFF && a[0] > 5) // RADIO_MODE_M17 (debuglink_view_radio.c:400)
                     || (a[1] != 0xFF && a[1] > 15)
                     || a[2] > 2
                 {
@@ -1390,7 +1614,7 @@ impl Live {
                 _ => ST_BAD_ARG,
             },
             35 => {
-                // debuglink_view_radio.c:508-520, tx_limit.c:13-26
+                // debuglink_view_radio.c:543-555, tx_limit.c:13-26
                 if a.len() < 2
                     || usize::from(a[1]) > TX_LIMIT_MAX
                     || a.len() != 2 + 4 * usize::from(a[1])
@@ -1501,8 +1725,13 @@ impl Live {
         self.fence.clone()
     }
 
-    pub(crate) fn tx_log(&self) -> Vec<TxEvent> {
-        self.tx_log.clone()
+    /// The TX log, the transmission on air now with its time so far.
+    pub(crate) fn tx_log(&self, now: u32) -> Vec<TxEvent> {
+        let mut log = self.tx_log.clone();
+        if let Some(tx) = self.tx.as_ref().filter(|t| t.permit_until.is_none()) {
+            log[tx.log].ms = now.wrapping_sub(tx.start);
+        }
+        log
     }
 
     pub(crate) fn refused(&self) -> u32 {
@@ -1584,7 +1813,7 @@ impl Live {
                 line(&mut t, "aprs.msg_pending", self.pending.aprs_msg_pending);
             }
             33 => {
-                // debuglink_view.c:566, :581
+                // debuglink_view.c:582, :597
                 if self.voice_capture {
                     line(&mut t, "vcap.built", 1);
                     line(&mut t, "vcap.want", self.vcap_want);
@@ -1600,8 +1829,12 @@ impl Live {
     }
 
     fn state_key(&self) -> &'static str {
-        // debuglink_view.c:56-60 state_key
-        if self.transmitting() {
+        // debuglink_view.c:56-60 state_key; an FM talk permit has not set the state yet (radio_sm.c:7945-7951)
+        if self
+            .tx
+            .as_ref()
+            .is_some_and(|t| t.dmr || t.permit_until.is_none())
+        {
             "tx"
         } else if self.denied.is_some() {
             "tx_denied"
@@ -1612,7 +1845,7 @@ impl Live {
         }
     }
 
-    /// debuglink_view.c:84-161 `core_section` (the keys the sim models).
+    /// debuglink_view.c:84-168 `core_section` (the keys the sim models).
     fn core_section(&self, t: &mut String, now: u32) {
         let c = self.chan();
         line(t, "view", VIEW_VERSION);
@@ -1664,7 +1897,7 @@ impl Live {
         line(t, "serial", self.serial);
     }
 
-    /// debuglink_view.c:163-184 `channel_section`.
+    /// debuglink_view.c:170-200 `channel_section`.
     fn channel_section(&self, t: &mut String) {
         let c = self.chan();
         line(t, "ch.name", clean(c.map_or("", |c| &c.name)));
@@ -1695,8 +1928,14 @@ impl Live {
     fn dmr_state(&self) -> (&'static str, &'static str) {
         // debuglink_view_dmr.c:16-28 dmr_state_key, phase_key
         if let Some(tx) = &self.tx {
-            if !tx.dmr || tx.why != TxWhy::Ptt {
+            if !tx.dmr {
+                return ("idle", "idle"); // FM: the DMR stack is not running
+            }
+            if tx.why != TxWhy::Ptt {
                 return ("tx_data", "tx_data");
+            }
+            if tx.permit_until.is_some() {
+                return ("tx_permit", "tx_permit");
             }
             return if tx.end_at.is_some() {
                 ("tx_ending", "tx_ending")
@@ -1738,6 +1977,24 @@ impl Live {
 
     /// debuglink_view_dmr.c:128-150 (part 1): `call.*` every read, `call.ms` 0 when idle, then `last.*`, `last.ms`
     /// last.
+    /// `call.ms` as the radio publishes it, not as it runs. The view copies the call stack's view only when its
+    /// serial moved (radio_sm.c:2642-2649 `dmr_publish`), and the stack bumps the serial on a phase change or when
+    /// `call_ms / 1000` changes (dmr_call.c:2448-2463; an RSSI move of 2 dB or more too, :1288-1292, which the
+    /// sim's fixed RSSI never makes). So a call reads `call.ms=0` (no call, to `dm32_proto::view`) for its first
+    /// second, then steps once a second; a phase change inside it (our release) publishes the exact value.
+    fn call_ms_published(&self, now: u32) -> u32 {
+        let c = &self.call;
+        if !c.active {
+            return 0;
+        }
+        let e = now.wrapping_sub(c.start);
+        if e / 1000 > c.phase_ms / 1000 {
+            e / 1000 * 1000
+        } else {
+            c.phase_ms
+        }
+    }
+
     fn dmr_call_section(&self, t: &mut String, now: u32) {
         let c = &self.call;
         line(t, "call.src", c.src);
@@ -1745,15 +2002,7 @@ impl Live {
         line(t, "call.group", u8::from(c.group));
         line(t, "call.to_us", u8::from(!c.group && c.dst == self.own_id));
         line(t, "call.rssi_dbm", if self.rx.is_some() { -80 } else { 0 });
-        line(
-            t,
-            "call.ms",
-            if c.active {
-                now.wrapping_sub(c.start)
-            } else {
-                0
-            },
-        );
+        line(t, "call.ms", self.call_ms_published(now));
         let (ls, ld, lg, lms) = self.last.unwrap_or((0, 0, false, 0));
         line(t, "last.src", ls);
         line(t, "last.dst", ld);
@@ -1761,7 +2010,7 @@ impl Live {
         line(t, "last.ms", lms);
     }
 
-    /// debuglink_view_dmr.c:151-170 (part 2).
+    /// debuglink_view_dmr.c:151-189 (part 2).
     fn dmr_stats_section(&self, t: &mut String) {
         line(t, "call.rx_calls", self.rx_calls);
         line(t, "call.rx_calls_played", self.rx_played);
@@ -1770,7 +2019,7 @@ impl Live {
         line(t, "call.tx_denied", self.tx_denied);
     }
 
-    /// debuglink_view.c:355-392 `link_section`.
+    /// debuglink_view.c:369-414 `link_section`.
     fn link_section(&self, t: &mut String, now: u32) {
         line(t, "uptime_ms", now);
         line(t, "ui.screen", clean(&self.screen));
@@ -1785,7 +2034,7 @@ impl Live {
         line(t, "input.injected", format!("0x{inj:08x}"));
     }
 
-    /// debuglink_view_radio.c:129-140.
+    /// debuglink_view_radio.c:133-150.
     fn features_section(&self, t: &mut String) {
         line(t, "scan.built", 1);
         line(t, "scan", self.scan);

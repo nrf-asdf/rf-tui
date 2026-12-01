@@ -8,7 +8,7 @@ use std::time::Duration;
 use dm32_proto::debuglink::{Decoder, encode};
 use dm32_proto::transport::Transport;
 use dm32_proto::view::{self, Fence as ViewFence, read_section};
-use dm32_sim::{Fence, Parrot, Pending, SimConfig, SimHandle, SimRadio};
+use dm32_sim::{Fence, Parrot, Pending, SimConfig, SimHandle, SimRadio, TxTones};
 
 const CORPUS: &[u8] = include_bytes!("../../../conformance/codeplug/corpus.bin");
 const T: Duration = Duration::from_millis(200);
@@ -246,14 +246,18 @@ fn parrot_answers_after_delay_with_private_call_from_its_id() {
     h.advance(300);
     assert!(view::read_dmr_call_view(&mut r, T).unwrap().call.is_none());
     assert_eq!(view::read_dmr_stats(&mut r, T).unwrap().rx_calls_played, 0);
-    // the answer: a private call from the parrot's ID to ours
+    // the answer: a private call from the parrot's ID to ours. In its first second call.ms is still the 0 the radio
+    // published at its start (dmr_publish copies only on a new serial), which reads as no call
     h.advance(600);
+    assert_eq!(core(&mut r).state, "rx");
+    assert!(view::read_dmr_call_view(&mut r, T).unwrap().call.is_none());
+    h.advance(1000);
     let c = view::read_dmr_call_view(&mut r, T)
         .unwrap()
         .call
         .expect("the parrot answers");
     assert_eq!((c.src, c.dst, c.group), (91, OWN_ID, false));
-    assert_eq!(core(&mut r).state, "rx");
+    assert_eq!(c.ms % 1000, 0, "published on whole seconds: {c:?}");
     h.advance(tx_ms + 100);
     let v = view::read_dmr_call_view(&mut r, T).unwrap();
     assert!(v.call.is_none());
@@ -519,4 +523,183 @@ fn features_follow_the_build() {
     );
     assert_eq!(op(&mut r, &h, &[33, 1]), 4);
     assert_eq!(op(&mut r, &h, &[41, 4]), OK);
+}
+
+/// The DMR channels of zone 1 "Digital": 7 "DMR TS1" (TG91), 8 "DMR TS2". FM zone 0: 1 "Simplex 1", 3 "DCS Normal".
+fn tx_ms(h: &SimHandle) -> Vec<u32> {
+    h.tx_log().iter().map(|e| e.ms).collect()
+}
+
+#[test]
+fn a_channel_change_clears_the_last_heard_call() {
+    let (mut r, h) = radio();
+    to_dmr(&mut r, &h);
+    h.inject_call(1_234_567, 91, 1500);
+    h.advance(1700);
+    assert_eq!(
+        view::read_dmr_call_view(&mut r, T)
+            .unwrap()
+            .last
+            .unwrap()
+            .src,
+        1_234_567
+    );
+    // set_channel -> activity_reset -> dmr_call_clear_last_heard (radio_sm.c:1152-1162, :1351-1361)
+    assert_eq!(op(&mut r, &h, &[1, 1]), OK);
+    assert_eq!(h.channel(), 8);
+    assert!(view::read_dmr_call_view(&mut r, T).unwrap().last.is_none());
+    // a zone / position request is a channel change too, even to the same channel
+    h.inject_call(1_234_567, OWN_ID, 1500);
+    h.advance(1700);
+    assert!(view::read_dmr_call_view(&mut r, T).unwrap().last.is_some());
+    assert_eq!(op(&mut r, &h, &[2, 1, 0]), OK);
+    assert!(view::read_dmr_call_view(&mut r, T).unwrap().last.is_none());
+}
+
+#[test]
+fn a_call_is_invisible_in_call_ms_for_its_first_second() {
+    let (mut r, h) = radio();
+    to_dmr(&mut r, &h);
+    h.inject_call(1_234_567, 91, 5000);
+    h.advance(300);
+    assert_eq!(core(&mut r).state, "rx", "the radio is receiving");
+    assert!(
+        view::read_dmr_call_view(&mut r, T).unwrap().call.is_none(),
+        "call.ms published 0 at the call's start"
+    );
+    h.advance(800);
+    let c = view::read_dmr_call_view(&mut r, T).unwrap().call.unwrap();
+    assert_eq!((c.src, c.ms), (1_234_567, 1000));
+    h.advance(400);
+    assert_eq!(
+        view::read_dmr_call_view(&mut r, T)
+            .unwrap()
+            .call
+            .unwrap()
+            .ms,
+        1000,
+        "steps once a second"
+    );
+    h.advance(600);
+    assert_eq!(
+        view::read_dmr_call_view(&mut r, T)
+            .unwrap()
+            .call
+            .unwrap()
+            .ms,
+        2000
+    );
+}
+
+#[test]
+fn dmr_talk_permit_delays_key_up_and_a_release_in_it_never_keys() {
+    let (mut r, h) = radio();
+    to_dmr(&mut r, &h);
+    // the default: talk permit on, 160 ms of permit tone before the over keys
+    assert_eq!(ptt(&mut r, true, 3000).0, OK);
+    assert_eq!(core(&mut r).state, "tx");
+    assert_eq!(view::read_dmr(&mut r, T).unwrap().state, "tx_permit");
+    assert!(h.tx_log().is_empty(), "not on air during the permit");
+    h.advance(200);
+    assert_eq!(h.tx_log().len(), 1);
+    assert_eq!(ptt(&mut r, false, 10000).0, OK);
+    h.advance(1000);
+    // let go inside the permit: never keyed
+    assert_eq!(ptt(&mut r, true, 3000).0, OK);
+    assert_eq!(ptt(&mut r, false, 10000).0, OK);
+    h.advance(500);
+    assert_eq!(h.tx_log().len(), 1);
+    assert_eq!(core(&mut r).state, "idle");
+}
+
+#[test]
+fn a_dmr_end_tone_holds_the_over_up_to_three_superframes() {
+    for (tone, holds) in [(None, 0), (Some(500), 2), (Some(900), 3), (Some(5000), 3)] {
+        let (mut r, h) = radio();
+        to_dmr(&mut r, &h);
+        h.set_tx_tones(TxTones {
+            dmr_permit_ms: None,
+            dmr_end_tone_ms: tone,
+            ..TxTones::default()
+        });
+        assert_eq!(ptt(&mut r, true, 3000).0, OK);
+        h.advance(650);
+        assert_eq!(ptt(&mut r, false, 10000).0, OK);
+        h.advance(2000);
+        let ms = tx_ms(&h);
+        assert_eq!(ms.len(), 1);
+        // released at 650 + a few ms of real time: the boundary at 720, then a hold per superframe
+        assert_eq!(ms[0], 720 + 360 * holds, "tone {tone:?}: {ms:?}");
+    }
+    // the PTT time-out bounds the line, not the RF: 1000 ms of PTT, 1440+ on air with an end tone
+    let (mut r, h) = radio();
+    to_dmr(&mut r, &h);
+    h.set_tx_tones(TxTones {
+        dmr_permit_ms: None,
+        dmr_end_tone_ms: Some(900),
+        ..TxTones::default()
+    });
+    assert_eq!(ptt(&mut r, true, 1000).0, OK);
+    h.advance(3000);
+    assert!(!h.ptt_down());
+    assert!(tx_ms(&h)[0] > 2000, "{:?}", tx_ms(&h));
+}
+
+#[test]
+fn fm_roger_dcs_tail_and_permit_keep_or_delay_the_carrier() {
+    // a DCS channel: 300 ms of tail after release, whatever the settings
+    let (mut r, h) = radio();
+    assert_eq!(op(&mut r, &h, &[2, 2, 0]), OK);
+    assert_eq!(h.channel(), 3);
+    assert_eq!(ptt(&mut r, true, 3000).0, OK);
+    h.advance(500);
+    assert_eq!(ptt(&mut r, false, 10000).0, OK);
+    assert_eq!(core(&mut r).state, "tx", "the tail is still on air");
+    h.advance(1000);
+    let ms = tx_ms(&h)[0];
+    assert!((800..900).contains(&ms), "{ms}");
+
+    // the roger beep: 200 ms more; with the DCS tail, 500
+    h.set_tx_tones(TxTones {
+        fm_roger: true,
+        ..TxTones::default()
+    });
+    assert_eq!(ptt(&mut r, true, 3000).0, OK);
+    h.advance(500);
+    assert_eq!(ptt(&mut r, false, 10000).0, OK);
+    h.advance(1000);
+    let ms = tx_ms(&h)[1];
+    assert!((1000..1100).contains(&ms), "{ms}");
+
+    // an FM talk permit: not keyed (and not `tx`) until it has played
+    let (mut r, h) = radio();
+    h.set_tx_tones(TxTones {
+        fm_permit_ms: Some(300),
+        ..TxTones::default()
+    });
+    assert_eq!(ptt(&mut r, true, 3000).0, OK);
+    assert_eq!(core(&mut r).state, "idle");
+    assert!(h.tx_log().is_empty());
+    h.advance(350);
+    assert_eq!(core(&mut r).state, "tx");
+    assert_eq!(h.tx_log().len(), 1);
+    assert_eq!(ptt(&mut r, false, 10000).0, OK);
+}
+
+#[test]
+fn tx_log_grows_on_air_and_a_restart_closes_it() {
+    let (mut r, h) = radio();
+    assert_eq!(ptt(&mut r, true, 5000).0, OK);
+    h.advance(500);
+    let ms = tx_ms(&h)[0];
+    assert!((500..600).contains(&ms), "grows while on air: {ms}");
+    h.advance(500);
+    assert!(tx_ms(&h)[0] >= 1000);
+    h.restart();
+    let cut = tx_ms(&h)[0];
+    assert!((1000..1100).contains(&cut), "{cut}");
+    h.advance(2000);
+    assert_eq!(tx_ms(&h), vec![cut], "closed at the restart");
+    assert!(!h.ptt_down());
+    let _ = &mut r;
 }

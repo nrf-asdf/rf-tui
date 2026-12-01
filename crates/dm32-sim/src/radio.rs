@@ -23,7 +23,7 @@ use dm32_proto::transport::Transport;
 use crate::flash::{Flash, FlashMap};
 use crate::image::synthetic_image;
 use crate::journal::{PowerCut, Storage, StorageStats};
-use crate::live::{Fence, Live, Parrot, Pending, TxEvent};
+use crate::live::{Fence, Live, Parrot, Pending, TxEvent, TxTones};
 use crate::shim::{CPS_STALL_MS, CpsStats, Engine};
 use crate::vfo::VfoSettings;
 
@@ -398,13 +398,11 @@ impl Sim {
     /// A restart: `hal_millis` from 0, the storage replayed and the shim started afresh ([`Sim::boot`]), the live
     /// side's RAM state cleared (the TX fence back to off).
     fn restart(&mut self) {
-        self.live();
+        let now = self.now_ms();
+        self.live().restart(now);
         self.clock_us = 0;
         self.out.clear();
         self.boot();
-        if let Some(l) = &mut self.live {
-            l.restart();
-        }
     }
 
     fn io_dead(&self) -> bool {
@@ -557,7 +555,7 @@ impl Sim {
                 }
             }
             0x09 if self.cfg.firmware_cps => self.get_view(cmd, seq, &p),
-            // the live commands (debuglink.c:366-399, :451-597; live.rs)
+            // the live commands (build/current debuglink.c:379-414, :464-612; live.rs)
             0x06 if self.cfg.firmware_cps => {
                 let now = self.now_ms();
                 let st = self.live().key(now, &p);
@@ -871,7 +869,7 @@ impl Sim {
             }
             _ => {} // sections the sim does not model: the name line only
         }
-        // debuglink.c cmd_get_view: a section that outgrows the reply (VERSION `reply_max=1024`, less the 6-byte head
+        // debuglink.c:432-450 cmd_get_view: a section that outgrows the reply (VERSION `reply_max=1024`, less the 6-byte head
         // and 16 kept for the mark) loses its last lines and ends with `truncated=1`
         const TEXT_MAX: usize = 1024 - 6 - 16;
         if t.len() > TEXT_MAX {
@@ -1063,7 +1061,15 @@ impl SimHandle {
 
     /// Every keying of the transmitter over the sim's life, restarts included: frequency and time on air.
     pub fn tx_log(&self) -> Vec<TxEvent> {
-        self.sim().live().tx_log()
+        let mut s = self.sim();
+        let now = s.now_ms();
+        s.live().tx_log(now)
+    }
+
+    /// The radio's transmit tone settings (talk permits, end tones, the roger beep): what delays key-up or keeps the
+    /// transmitter on after PTT is let go. Defaults: the firmware's.
+    pub fn set_tx_tones(&self, t: TxTones) {
+        self.sim().live().tones = t;
     }
 
     /// `txlim.refused`: keyings the fence refused since the last start.

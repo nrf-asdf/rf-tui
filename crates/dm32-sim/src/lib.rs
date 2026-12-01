@@ -15,7 +15,7 @@ pub mod vfo;
 pub use flash::FlashMap;
 pub use image::synthetic_image;
 pub use journal::{JournalStep, PowerCut, StorageStats};
-pub use live::{Fence, Parrot, Pending, TxEvent};
+pub use live::{Fence, Parrot, Pending, TxEvent, TxTones};
 pub use radio::{Faults, SimConfig, SimHandle, SimRadio, StorageModel};
 pub use shim::CpsStats;
 pub use vfo::VfoSettings;
