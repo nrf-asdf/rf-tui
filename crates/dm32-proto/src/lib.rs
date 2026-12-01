@@ -21,3 +21,4 @@ pub mod storage;
 pub mod testutil;
 pub mod transport;
 pub mod version;
+pub mod view;
