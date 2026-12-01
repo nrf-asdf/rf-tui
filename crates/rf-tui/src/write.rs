@@ -67,6 +67,13 @@
 //! `58 02`, so it is never skipped on a write: [`verify`] is the only way to the [`Verified`] token, and [`close`]
 //! (`C 5`) takes one.
 //!
+//! # The DMR ID database
+//!
+//! `iddb write` (`gates::iddb`) uses the same sector writer, through [`write_runs_until`], which asks a stop function
+//! (Ctrl-C) before each sector and never inside one ([`FailClass::Stopped`]), and its own verify,
+//! [`verify_pages_with`]: every byte of each written page compared, since a database page holds nothing the radio
+//! keeps for itself. The write ranges above are the codeplug's and do not apply there.
+//!
 //! # What not sending `C 5` does and does not do
 //!
 //! On a failed write or verify `C 5` is not sent, as in the web app (editor/app.js `writeChosen`: write, verify,
@@ -143,6 +150,9 @@ pub enum FailClass {
     /// (more than 10 s between frames: the host stalled), so the radio dropped the pending sector too. Inferred from
     /// the guard's `NoPendingSector`, which assumes that expiry (see `classify`). Not retried.
     SessionExpired,
+    /// The caller asked to stop (Ctrl-C) before this sector: nothing of it was sent. Checked between sectors only, so
+    /// every earlier sector is committed whole.
+    Stopped,
 }
 
 impl fmt::Display for FailClass {
@@ -157,6 +167,7 @@ impl fmt::Display for FailClass {
             FailClass::SessionExpired => {
                 "the radio's session expired mid-sector (the host was stalled); write it again"
             }
+            FailClass::Stopped => "stopped (Ctrl-C) before this sector was sent",
         })
     }
 }
@@ -365,13 +376,35 @@ fn send_sector<T: Transport>(
 pub fn write_runs_with<T: Transport>(
     guard: &mut WriteGuard<T>,
     runs: &[Run],
+    progress: impl FnMut(Progress),
+    pacing: &mut Pacing<'_>,
+) -> Result<WriteReport, WriteError> {
+    write_runs_until(guard, runs, progress, pacing, &mut || false)
+}
+
+/// [`write_runs_with`], asking `stop` before each sector (the first included): when it says yes, nothing more is
+/// sent and the write ends with [`FailClass::Stopped`] naming the sector not sent. Never inside a sector.
+pub fn write_runs_until<T: Transport>(
+    guard: &mut WriteGuard<T>,
+    runs: &[Run],
     mut progress: impl FnMut(Progress),
     pacing: &mut Pacing<'_>,
+    stop: &mut dyn FnMut() -> bool,
 ) -> Result<WriteReport, WriteError> {
     let plan = frame_plan(runs)?;
     let bytes_total: usize = plan.iter().map(|(_, _, n)| n).sum();
     let mut report = WriteReport::default();
     for (i, (sector, frames, n)) in plan.iter().enumerate() {
+        if stop() {
+            return Err(WriteError {
+                class: FailClass::Stopped,
+                sector: *sector,
+                last_committed: report.sectors.last().copied(),
+                step: None,
+                detail: "Ctrl-C".into(),
+                nothing_committed: i == 0,
+            });
+        }
         let at_prepare = |e: &GuardError| matches!(classify(e).1, Some(Step::Prepare { .. }));
         // `earlier`: every attempt before this one at this sector failed at its X 1
         let fail = |e: &GuardError, report: &WriteReport, earlier: bool| {
@@ -453,7 +486,7 @@ pub fn verify_with<T: Transport>(
             });
         }
     }
-    let mut reader = CpsReader::new(guard, timing);
+    let mut expected = Vec::new();
     for sector in sectors(runs) {
         let (lo, hi) = (sector as usize, (sector + SECTOR) as usize);
         let Some(base) = have.bytes().get(lo..hi) else {
@@ -464,11 +497,29 @@ pub fn verify_with<T: Transport>(
                 ),
             });
         };
-        let mut expected = base.to_vec();
+        let mut e = base.to_vec();
         for r in runs.iter().filter(|r| r.addr - r.addr % SECTOR == sector) {
             let at = (r.addr - sector) as usize;
-            expected[at..at + r.bytes.len()].copy_from_slice(&r.bytes);
+            e[at..at + r.bytes.len()].copy_from_slice(&r.bytes);
         }
+        expected.push((sector, e));
+    }
+    read_back(guard, &expected, timing, |a| {
+        ranges.iter().any(|&(s, e)| (s..e).contains(&(a as usize)))
+    })
+}
+
+/// Read every sector of `expected` back whole (`R 1`, 4096 bytes at its start) and compare the bytes at the image
+/// addresses `compared` takes. The first difference is the error.
+fn read_back<T: Transport>(
+    guard: &mut WriteGuard<T>,
+    expected: &[(u32, Vec<u8>)],
+    timing: CpsTiming,
+    compared: impl Fn(u32) -> bool,
+) -> Result<Verified, VerifyError> {
+    let mut reader = CpsReader::new(guard, timing);
+    for (sector, want) in expected {
+        let sector = *sector;
         let got = reader
             .read_range(
                 1,
@@ -481,23 +532,43 @@ pub fn verify_with<T: Transport>(
                 addr: sector,
                 failure: VerifyFailure::Unreadable(e.to_string()),
             })?;
-        if got.len() != SECTOR as usize {
+        if got.len() != SECTOR as usize || want.len() != SECTOR as usize {
             return Err(VerifyError {
                 addr: sector + got.len() as u32,
                 failure: VerifyFailure::Unreadable("the read-back came short".into()),
             });
         }
-        for a in lo..hi {
-            let compared = ranges.iter().any(|&(s, e)| (s..e).contains(&a));
-            if compared && got[a - lo] != expected[a - lo] {
+        for (i, (g, w)) in got.iter().zip(want).enumerate() {
+            let a = sector + i as u32;
+            if compared(a) && g != w {
                 return Err(VerifyError {
-                    addr: a as u32,
+                    addr: a,
                     failure: VerifyFailure::Mismatch,
                 });
             }
         }
     }
     Ok(Verified { _sealed: () })
+}
+
+/// The DMR ID database's verify: every page of `pages` (image address, what it must hold now) read back whole and
+/// compared byte for byte, all 4096 (a database page has no bytes the radio keeps for itself). No pages: nothing
+/// read, [`Verified`]. A page address not on a 4 KB boundary is [`VerifyFailure::BadRun`], nothing read.
+pub fn verify_pages_with<T: Transport>(
+    guard: &mut WriteGuard<T>,
+    pages: &[(u32, Vec<u8>)],
+    timing: CpsTiming,
+) -> Result<Verified, VerifyError> {
+    if let Some((a, _)) = pages
+        .iter()
+        .find(|(a, p)| !a.is_multiple_of(SECTOR) || p.len() != SECTOR as usize)
+    {
+        return Err(VerifyError {
+            addr: *a,
+            failure: VerifyFailure::BadRun,
+        });
+    }
+    read_back(guard, pages, timing, |_| true)
 }
 
 /// `C 5`: end the session; the radio re-reads its codeplug. Only after a verify passed.

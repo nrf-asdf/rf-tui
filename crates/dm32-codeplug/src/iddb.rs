@@ -24,7 +24,7 @@ use std::collections::HashMap;
 use unicode_normalization::UnicodeNormalization;
 
 mod radioid;
-pub use radioid::{CsvError, records_from_radioid_csv};
+pub use radioid::{CsvError, records_from_radioid_csv, records_from_radioid_csv_in};
 
 /// A database page, and a flash block.
 pub const PAGE: usize = 4096;

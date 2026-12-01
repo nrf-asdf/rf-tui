@@ -40,9 +40,10 @@
 //!
 //! # What makes the permit hard to mint
 //!
-//! The one `GatesPassed` is `Passed`, private to this file, and the one place it is built is `permit`, which takes
-//! one token per gate (the gates' result types, also private here). Outside this file nothing can build a token, a
-//! `Passed` or a permit. Inside it, nothing enforces that a token is built only by its gate: that is this file's own
+//! The one `GatesPassed` is `Passed`, private to this file, and the two places it is built are `permit`, which takes
+//! one token per gate (the gates' result types, also private here), and `permit_iddb`, which takes the DMR ID
+//! database's (`iddb write`: stage 4's tokens where they apply, and its own from the child module [`iddb`], visible
+//! only to it and this file). Outside this file and that child nothing can build a token, a `Passed` or a permit. Inside it, nothing enforces that a token is built only by its gate: that is this file's own
 //! discipline, held by review and by `dm32-proto/tests/permit_callers.rs` (no other file mints a permit or
 //! implements `GatesPassed`). Where each token is built:
 //!
@@ -100,6 +101,8 @@ use crate::codeplug_cmd::{EXIT_ENCODE_REFUSED, classify_file, read_regions, refu
 use crate::compat::{Access, access_for, describe};
 use crate::safe_write::{CommitOps, create_partial, exists_message, finalize, hex, partial_path};
 use crate::write::{Pacing, WriteFailure, close, verify_with, write_verify_close};
+
+pub mod iddb;
 
 /// `--yes` refused (on a real port without `DM32_ALLOW_SCRIPTED_WRITE=1`), or another flag that cannot be met.
 pub const EXIT_USAGE: i32 = 2;
@@ -253,13 +256,18 @@ pub fn default_backup_dir() -> Option<PathBuf> {
 
 /// `DIR/codeplug-before-write-YYYYMMDDTHHMMSSZ.bin`, UTC.
 pub fn default_backup_path(dir: &Path, now: std::time::SystemTime) -> PathBuf {
+    stamped_path(dir, "codeplug-before-write", now)
+}
+
+/// `DIR/STEM-YYYYMMDDTHHMMSSZ.bin`, UTC.
+fn stamped_path(dir: &Path, stem: &str, now: std::time::SystemTime) -> PathBuf {
     let secs = now
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let (days, rem) = (secs / 86_400, secs % 86_400);
     let (y, m, d) = civil_from_days(days as i64);
     dir.join(format!(
-        "codeplug-before-write-{y:04}{m:02}{d:02}T{:02}{:02}{:02}Z.bin",
+        "{stem}-{y:04}{m:02}{d:02}T{:02}{:02}{:02}Z.bin",
         rem / 3600,
         rem / 60 % 60,
         rem % 60
@@ -328,7 +336,7 @@ struct Passed {
 #[allow(unsafe_code)]
 unsafe impl GatesPassed for Passed {}
 
-/// Every gate passed: the write permit. The only call of `WritePermit::new` in the workspace.
+/// Every gate passed: the write permit. With [`permit_iddb`], the only calls of `WritePermit::new` in the workspace.
 #[allow(clippy::too_many_arguments)] // one token per gate, which is the point
 fn permit(
     _gate1_encoded: &Checked,
@@ -337,6 +345,23 @@ fn permit(
     _gate4_fresh: &Fresh,
     _gate5_merged: Merged,
     _gate6_planned: &Planned,
+    _gate7_backed_up: BackedUp,
+    _gate8_confirmed: Confirmed,
+) -> WritePermit {
+    WritePermit::new(Passed { _sealed: () })
+}
+
+/// The DMR ID database's permit (`iddb write`, [`iddb`]): stage 4's gates with the database's own tokens where the
+/// codeplug's do not apply. Gate 1 (`encode_checked`) and gate 5 (the settings-area merge) have no database
+/// counterpart (the file is checked, placed and planned in gates 3b and 6; a database write never sends a codeplug
+/// sector, which the guard enforces); gate 3b is the radio's `openfw_end` from CODEPLUG INFO. The other call of
+/// `WritePermit::new` in the workspace, in this file as `permit_callers.rs` requires.
+fn permit_iddb(
+    _gate2_identified: Identified,
+    _gate3_storage: StorageOk,
+    _gate3b_room: &iddb::Room,
+    _gate4_fresh: &iddb::Fresh,
+    _gate6_planned: &iddb::Planned,
     _gate7_backed_up: BackedUp,
     _gate8_confirmed: Confirmed,
 ) -> WritePermit {
@@ -466,6 +491,63 @@ pub fn touch_refusal(sector: u32) -> Option<String> {
     None
 }
 
+/// The flags a scripted write needs, before the port is opened: `--expect-plan` is 64 hex digits, and `--yes` on a
+/// real port needs `DM32_ALLOW_SCRIPTED_WRITE=1` and `--expect-plan`. `Err`: the exit code, the reason written.
+fn check_scripted<T: Simulated>(
+    expect_plan: Option<&str>,
+    yes: bool,
+    dry_run: bool,
+    allow_scripted: bool,
+    err: &mut dyn Write,
+) -> Result<(), i32> {
+    if let Some(h) = expect_plan
+        && !(h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        let _ = writeln!(
+            err,
+            "--expect-plan takes the 64 hex digits of a plan hash, as a dry run prints it"
+        );
+        return Err(EXIT_USAGE);
+    }
+    if yes && !dry_run && !T::SIMULATED && !(allow_scripted && expect_plan.is_some()) {
+        let _ = writeln!(
+            err,
+            "--yes skips the typed confirmation and is for the simulated radio only; on a real port it needs \
+             {ALLOW_SCRIPTED_WRITE}=1 in the environment and --expect-plan with the hash a dry run showed. Nothing \
+             was sent"
+        );
+        return Err(EXIT_USAGE);
+    }
+    Ok(())
+}
+
+/// The backup's path (`--backup`, else `DIR/STEM-<UTC stamp>.bin` in the default directory), checked free, its
+/// `.partial` too: never overwritten.
+fn backup_target(
+    given: Option<&Path>,
+    dir: Option<&Path>,
+    stem: &str,
+    err: &mut dyn Write,
+) -> Result<PathBuf, i32> {
+    let backup = match (given, dir) {
+        (Some(p), _) => p.to_path_buf(),
+        (None, Some(d)) => stamped_path(d, stem, std::time::SystemTime::now()),
+        (None, None) => {
+            return Err(refuse(
+                err,
+                "no place for the backup (no home directory): give --backup PATH",
+            ));
+        }
+    };
+    for p in [backup.clone(), partial_path(&backup)] {
+        if p.symlink_metadata().is_ok() {
+            let _ = writeln!(err, "{}", exists_message(&p, true));
+            return Err(refuse(err, "the backup path is taken"));
+        }
+    }
+    Ok(backup)
+}
+
 /// `codeplug write`: the gates in order over the port `open` gives, then the write. Returns the exit code (see the
 /// module docs). `confirm` is where the typed answer is read from (the terminal; an empty reader is no answer).
 #[allow(clippy::too_many_arguments)]
@@ -479,27 +561,14 @@ pub fn run_write_with<T: Transport + Simulated>(
     err: &mut dyn Write,
 ) -> i32 {
     // --- before the port is opened ---
-    if let Some(h) = &req.expect_plan
-        && !(h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
-    {
-        let _ = writeln!(
-            err,
-            "--expect-plan takes the 64 hex digits of a plan hash, as a dry run prints it"
-        );
-        return EXIT_USAGE;
-    }
-    if req.yes
-        && !req.dry_run
-        && !T::SIMULATED
-        && !(req.allow_scripted && req.expect_plan.is_some())
-    {
-        let _ = writeln!(
-            err,
-            "--yes skips the typed confirmation and is for the simulated radio only; on a real port it needs \
-             {ALLOW_SCRIPTED_WRITE}=1 in the environment and --expect-plan with the hash a dry run showed. Nothing \
-             was sent"
-        );
-        return EXIT_USAGE;
+    if let Err(c) = check_scripted::<T>(
+        req.expect_plan.as_deref(),
+        req.yes,
+        req.dry_run,
+        req.allow_scripted,
+        err,
+    ) {
+        return c;
     }
     if let WriteWhat::Touch(s) = req.what {
         if req.keep_identity {
@@ -510,22 +579,15 @@ pub fn run_write_with<T: Transport + Simulated>(
             return refuse(err, &format!("--touch: {why}"));
         }
     }
-    let backup = match (&req.backup, &env.backup_dir) {
-        (Some(p), _) => p.clone(),
-        (None, Some(d)) => default_backup_path(d, std::time::SystemTime::now()),
-        (None, None) => {
-            return refuse(
-                err,
-                "no place for the backup (no home directory): give --backup PATH",
-            );
-        }
+    let backup = match backup_target(
+        req.backup.as_deref(),
+        env.backup_dir.as_deref(),
+        "codeplug-before-write",
+        err,
+    ) {
+        Ok(p) => p,
+        Err(c) => return c,
     };
-    for p in [backup.clone(), partial_path(&backup)] {
-        if p.symlink_metadata().is_ok() {
-            let _ = writeln!(err, "{}", exists_message(&p, true));
-            return refuse(err, "the backup path is taken");
-        }
-    }
     let file_model = match &req.what {
         WriteWhat::File(p) => match load_file(p, err) {
             Ok(m) => Some(m),
@@ -1150,6 +1212,19 @@ fn gate_backup(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<BackedUp, i32> {
+    save_backup(f.have.bytes(), path, ops, out, err)?;
+    Ok(BackedUp)
+}
+
+/// `bytes` saved at `path` through the safe writer (its directory made 0700 if missing; the file 0600; never
+/// overwritten), its size and SHA-256 said. A failure refuses (exit 3): nothing has been sent.
+fn save_backup(
+    bytes: &[u8],
+    path: &Path,
+    ops: &CommitOps,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<(), i32> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty())
         && !dir.exists()
     {
@@ -1164,7 +1239,6 @@ fn gate_backup(
             ));
         }
     }
-    let bytes = f.have.bytes();
     let partial = partial_path(path);
     let mut file = match create_partial(&partial) {
         Ok(file) => file,
@@ -1207,7 +1281,7 @@ fn gate_backup(
         bytes.len(),
         hex(&Sha256::digest(bytes))
     );
-    Ok(BackedUp)
+    Ok(())
 }
 
 /// What the confirmation shows besides the plan.
@@ -1231,8 +1305,13 @@ fn sectors_of(p: &Planned) -> usize {
 /// run as `R`, its address and length (u32 LE each) and its bytes, in order; for `--touch`, `T` and the sector (u32
 /// LE). The same radio, holding the same codeplug, with the same file and flags, gives the same hash.
 pub fn plan_hash_of(uid: &[u32; 3], runs: &[Run], touch: Option<u32>) -> String {
+    hash_runs(b"dm32-tui plan v1\n", uid, runs, touch)
+}
+
+/// [`plan_hash_of`] under another first line (`domain`), so a database plan's hash can never equal a codeplug plan's.
+fn hash_runs(domain: &[u8], uid: &[u32; 3], runs: &[Run], touch: Option<u32>) -> String {
     let mut h = Sha256::new();
-    h.update(b"dm32-tui plan v1\n");
+    h.update(domain);
     for w in uid {
         h.update(w.to_le_bytes());
     }

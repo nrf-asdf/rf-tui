@@ -41,7 +41,16 @@ impl std::error::Error for CsvError {}
 const COLUMNS: [&str; 4] = ["RADIO_ID", "CALLSIGN", "FIRST_NAME", "CITY"];
 
 /// The records of a RadioID `user.csv`, in file order (the encoder sorts them).
-pub fn records_from_radioid_csv(mut r: impl Read) -> Result<Vec<Record>, CsvError> {
+pub fn records_from_radioid_csv(r: impl Read) -> Result<Vec<Record>, CsvError> {
+    records_from_radioid_csv_in(r, None)
+}
+
+/// [`records_from_radioid_csv`], keeping only the IDs whose first row's COUNTRY is one of `countries` (compared
+/// trimmed and without case). `None`: every row. The first row of each ID is the one that counts, filter or not.
+pub fn records_from_radioid_csv_in(
+    mut r: impl Read,
+    countries: Option<&[String]>,
+) -> Result<Vec<Record>, CsvError> {
     let mut bytes = Vec::new();
     r.read_to_end(&mut bytes).map_err(CsvError::Io)?;
     let text = String::from_utf8(bytes).map_err(|_| CsvError::NotUtf8)?;
@@ -54,6 +63,17 @@ pub fn records_from_radioid_csv(mut r: impl Read) -> Result<Vec<Record>, CsvErro
             .position(|h| h.trim() == *name)
             .ok_or(CsvError::MissingColumn(name))?;
     }
+    let country = match countries {
+        Some(_) => Some(
+            header
+                .iter()
+                .position(|h| h.trim() == "COUNTRY")
+                .ok_or(CsvError::MissingColumn("COUNTRY"))?,
+        ),
+        None => None,
+    };
+    let wanted: Option<Vec<String>> =
+        countries.map(|c| c.iter().map(|s| s.trim().to_lowercase()).collect());
     let mut seen = HashSet::new();
     let mut out = Vec::with_capacity(body.len());
     for (k, row) in body.iter().enumerate() {
@@ -65,6 +85,12 @@ pub fn records_from_radioid_csv(mut r: impl Read) -> Result<Vec<Record>, CsvErro
             .ok_or(CsvError::BadId { row: k + 2 })?;
         if !seen.insert(id) {
             continue;
+        }
+        if let (Some(c), Some(w)) = (country, &wanted) {
+            let here = row.get(c).map_or("", |s| s.trim()).to_lowercase();
+            if !w.contains(&here) {
+                continue;
+            }
         }
         let text = [field(1), field(2), field(3)]
             .into_iter()

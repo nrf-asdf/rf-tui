@@ -79,6 +79,42 @@ impl Simulated for NotSim {
     const SIMULATED: bool = false;
 }
 
+/// Any port (a [`Shared`] one, say) claiming to be a real one: what `--yes` must refuse.
+pub struct NotSimPort<P: Transport>(pub P);
+
+impl<P: Transport> Transport for NotSimPort<P> {
+    fn write_all(&mut self, b: &[u8]) -> std::io::Result<()> {
+        self.0.write_all(b)
+    }
+    fn read(&mut self, buf: &mut [u8], timeout: Duration) -> std::io::Result<usize> {
+        self.0.read(buf, timeout)
+    }
+}
+
+impl<P: Transport> Simulated for NotSimPort<P> {
+    const SIMULATED: bool = false;
+}
+
+/// The sim with every `C 5` turned into a `C 7` on the way (answered `-`, does nothing): a session end that never
+/// comes, so the radio's DMR ID reader keeps the header it cached before the write.
+pub struct DropC5(pub SimRadio);
+
+impl Transport for DropC5 {
+    fn write_all(&mut self, b: &[u8]) -> std::io::Result<()> {
+        if b.starts_with(&[0x43, 0x05]) {
+            return self.0.write_all(&[0x43, 0x07]);
+        }
+        self.0.write_all(b)
+    }
+    fn read(&mut self, buf: &mut [u8], timeout: Duration) -> std::io::Result<usize> {
+        self.0.read(buf, timeout)
+    }
+}
+
+impl Simulated for DropC5 {
+    const SIMULATED: bool = true;
+}
+
 /// One simulated radio that several commands run against in turn, as one cable would: each [`Shared::port`] is a fresh
 /// transport over the same radio (a re-run after a power cut or a failure), with its own hook.
 pub struct Shared {

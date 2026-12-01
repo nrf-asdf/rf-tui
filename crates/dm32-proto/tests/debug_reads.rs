@@ -4,7 +4,10 @@ use common::reply;
 use dm32_proto::chip::{ChipFamily, parse_info_chip};
 use dm32_proto::debuglink::{Status, encode};
 use dm32_proto::guard::{ReadOnlyGuard, allowed, stream_hazard};
-use dm32_proto::iddb::{CMD_IDDB, Lookup, LookupError, iddb_lookup, parse_lookup};
+use dm32_proto::iddb::{
+    CMD_CODEPLUG, CMD_IDDB, InfoError, Lookup, LookupError, codeplug_info, iddb_lookup, parse_info,
+    parse_lookup,
+};
 use dm32_proto::memory::ReadError;
 use dm32_proto::session::{DebugLink, LinkError};
 use dm32_proto::storage::Region;
@@ -428,4 +431,93 @@ fn iddb_lookup_skips_a_seq_whose_crc_is_a_hazard() {
     let mut ro = ReadOnlyGuard::new(t);
     let l = iddb_lookup(&mut DebugLink::new(&mut ro, T), id).unwrap();
     assert!(!l.found);
+}
+
+// --- CODEPLUG op 0 INFO (debuglink.md 3.20, cps-fast.md 3.1): the radio's openfw_end ---
+
+/// The reply after the status byte, as cps_fast.c `op_info` builds it for a DM-32 (no staging area).
+fn info_body(end_off: u32, eeprom: u32) -> Vec<u8> {
+    let mut b = vec![1, 2];
+    b.extend_from_slice(&4096u16.to_le_bytes());
+    b.extend_from_slice(&[16, 61]);
+    b.extend_from_slice(&1000u16.to_le_bytes());
+    for v in [0x1_0000u32, 0x2_0000, end_off, eeprom] {
+        b.extend_from_slice(&v.to_le_bytes());
+    }
+    b.extend_from_slice(&0u16.to_le_bytes());
+    b
+}
+
+#[test]
+fn codeplug_info_frame_parse_and_openfw_end() {
+    assert_eq!(CMD_CODEPLUG, 0x1C);
+    let req = encode(0x1C, 0x41, &[0]).unwrap();
+    assert!(stream_hazard(&req).is_none());
+    assert!(allowed(&req), "CODEPLUG INFO is on the read-only allowlist");
+    let mut t = ScriptedTransport::new();
+    t.realtime();
+    let mut body = vec![0];
+    body.extend(info_body(0x80_0000, 0x70_0000));
+    t.on(&req, &reply(0x9C, 0x41, &body));
+    let mut ro = ReadOnlyGuard::new(t);
+    let i = codeplug_info(&mut DebugLink::new(&mut ro, T)).unwrap();
+    assert_eq!(i.openfw_eeprom, 0x70_0000);
+    assert_eq!(i.openfw_end_phys(), 0xF0_0000);
+    assert!(i.flash_writable);
+}
+
+#[test]
+fn codeplug_info_allowlist_takes_only_op_0() {
+    for p in [&[][..], &[1], &[3, 0], &[0, 0], &[6], &[9], &[7]] {
+        assert!(!allowed(&encode(0x1C, 0x41, p).unwrap()), "{p:02X?}");
+    }
+    // seq 0x58 then the length's `01`: X 1 past the first byte. Never on the allowlist, whatever the command
+    assert!(!allowed(&encode(0x1C, 0x58, &[0]).unwrap()));
+}
+
+#[test]
+fn codeplug_info_parse_refuses_what_it_does_not_know() {
+    assert!(matches!(
+        parse_info(&info_body(0x80_0000, 0x70_0000)[..25]),
+        Err(InfoError::Malformed(_))
+    ));
+    let mut v2 = info_body(0x80_0000, 0x70_0000);
+    v2[0] = 2;
+    assert!(matches!(parse_info(&v2), Err(InfoError::Malformed(_))));
+    let mut block = info_body(0x80_0000, 0x70_0000);
+    block[3] = 0x20; // 8192
+    assert!(matches!(parse_info(&block), Err(InfoError::Malformed(_))));
+    // an end that overflows the address space
+    assert!(matches!(
+        parse_info(&info_body(0xFFFF_0000, 0x70_0000)),
+        Err(InfoError::Malformed(_))
+    ));
+}
+
+/// A radio built without the fast protocol answers status 4: INFO unavailable, said as such.
+#[test]
+fn codeplug_info_unavailable() {
+    let req = encode(0x1C, 0x41, &[0]).unwrap();
+    let mut t = ScriptedTransport::new();
+    t.realtime();
+    t.on(&req, &reply(0x9C, 0x41, &[4]));
+    let mut ro = ReadOnlyGuard::new(t);
+    let e = codeplug_info(&mut DebugLink::new(&mut ro, T)).unwrap_err();
+    assert!(matches!(e, InfoError::Read(_)), "{e}");
+}
+
+/// The seq is chosen as for IDDB: the next one whose frame holds no hazard.
+#[test]
+fn codeplug_info_skips_a_hazard_seq() {
+    // seq 0x58 is followed by the length's low byte 01: `58 01`
+    let mut t = ScriptedTransport::new();
+    t.realtime();
+    let req = encode(0x1C, 0x59, &[0]).unwrap();
+    assert!(stream_hazard(&req).is_none());
+    let mut body = vec![0];
+    body.extend(info_body(0x80_0000, 0x70_0000));
+    t.on(&req, &reply(0x9C, 0x59, &body));
+    let mut ro = ReadOnlyGuard::new(t);
+    let i = codeplug_info(&mut DebugLink::new(&mut ro, T).with_seq(0x58)).unwrap();
+    assert_eq!(i.openfw_end_phys(), 0xF0_0000);
 }

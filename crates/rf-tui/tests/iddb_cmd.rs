@@ -1,0 +1,861 @@
+//! `rf-tui iddb build | show | lookup | write` against the firmware-faithful sim, through the library entries (the
+//! code the binary runs, with the sim's radio as the port), and `build` through the binary. Synthetic users only:
+//! never RadioID data.
+//!
+//! Every refusal is checked from the sim's own records: no `X` and no `C 5` reached it.
+
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+use dm32_codeplug::iddb::{self, AREA1, AREA1_SIZE, AREA2, PAGE, Record};
+use dm32_proto::cps::CpsTiming;
+use dm32_proto::guard::ReadOnlyGuard;
+use dm32_proto::iddb::iddb_lookup;
+use dm32_proto::identify::Timing;
+use dm32_proto::session::DebugLink;
+use dm32_proto::transport::Transport;
+use dm32_sim::{SimConfig, SimHandle, SimRadio};
+use rf_tui::gates::iddb::{
+    EXIT_LOOKUP_MISMATCH, IddbEnv, IddbWriteRequest, NO_DATABASE_NOW, run_iddb_write_with,
+};
+use rf_tui::gates::{EXIT_REFUSED, EXIT_USAGE, EXIT_WRITE_FAILED, Simulated, WriteEnv};
+use rf_tui::iddb_cmd::{LinkEnv, Source, run_lookup_with, run_show_with};
+use rf_tui::safe_write::CommitOps;
+use rf_tui::write::Pacing;
+
+#[path = "common/sim_ports.rs"]
+mod sim_ports;
+use sim_ports::{DropC5, NotSim, NotSimPort, Shared};
+
+const BASE: u32 = 0x70_0000;
+const BIN: &str = env!("CARGO_BIN_EXE_rf-tui");
+
+fn scratch(name: &str) -> PathBuf {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let d = std::env::temp_dir().join(format!("dm32-iddb-{}-{n}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+/// Synthetic users (never RadioID data): IDs from `first`, a few repeated names and towns.
+fn users(n: u32, first: u32) -> Vec<Record> {
+    let names = ["Alice", "Bob", "Carol", "Dave", "Erin"];
+    let towns = ["Springfield", "Shelbyville", "Ogdenville"];
+    (0..n)
+        .map(|i| Record {
+            id: first + i * 7,
+            text: format!(
+                "ZZ{}T{} {} {}",
+                i % 10,
+                i,
+                names[(i % 5) as usize],
+                towns[(i % 3) as usize]
+            ),
+        })
+        .collect()
+}
+
+/// A synthetic `user.csv`, RadioID's columns, `country` for every row.
+fn csv(recs: &[Record], country: &str) -> String {
+    let mut s = String::from("RADIO_ID,CALLSIGN,FIRST_NAME,LAST_NAME,CITY,STATE,COUNTRY\n");
+    for r in recs {
+        let mut p = r.text.split(' ');
+        let (c, f, t) = (p.next().unwrap(), p.next().unwrap(), p.next().unwrap());
+        s.push_str(&format!("{},{c},{f},Lastname,{t},State,{country}\n", r.id));
+    }
+    s
+}
+
+/// The database file `iddb build` writes for `recs`: the pages, offset 0 first.
+fn db_file(dir: &Path, recs: &[Record]) -> PathBuf {
+    let db = iddb::encode_c(recs).unwrap();
+    let p = dir.join("users.iddb");
+    std::fs::write(&p, db.pages.concat()).unwrap();
+    p
+}
+
+/// Image address of database page `p`.
+fn page_addr(p: usize) -> u32 {
+    let off = (p * PAGE) as u32;
+    if off < AREA1_SIZE {
+        AREA1 + off
+    } else {
+        AREA2 + off - AREA1_SIZE
+    }
+}
+
+fn link() -> LinkEnv {
+    LinkEnv {
+        identify: Timing {
+            reply: Duration::from_millis(300),
+            stock_gap: Duration::from_millis(50),
+        },
+        link_timeout: Duration::from_millis(500),
+    }
+}
+
+/// The test environment: short timeouts, no real waits, large reads, `stop` after `stop_after` page writes.
+fn env(stop_after: Option<usize>) -> IddbEnv<'static> {
+    let mut n = 0usize;
+    IddbEnv {
+        write: WriteEnv {
+            identify: link().identify,
+            link_timeout: link().link_timeout,
+            read: CpsTiming {
+                reply: Duration::from_millis(500),
+                retry_waits: [Duration::from_millis(5); 4],
+            },
+            reply_timeout: Duration::from_millis(300),
+            pacing: Pacing {
+                delay: Box::new(|_| {}),
+            },
+            commit_ops: CommitOps::real(),
+            backup_dir: None,
+        },
+        read_chunk: 32768,
+        arm_stop: Box::new(|| Ok(())),
+        stop: Box::new(move || {
+            n += 1;
+            stop_after.is_some_and(|k| n > k)
+        }),
+    }
+}
+
+fn req(file: &Path, backup: &Path) -> IddbWriteRequest {
+    IddbWriteRequest {
+        file: file.to_path_buf(),
+        backup: Some(backup.to_path_buf()),
+        dry_run: false,
+        yes: true,
+        allow_scripted: false,
+        expect_plan: None,
+    }
+}
+
+struct Done {
+    code: i32,
+    out: String,
+    err: String,
+}
+
+impl Done {
+    fn text(&self) -> String {
+        format!(
+            "exit {}\n--- out\n{}--- err\n{}",
+            self.code, self.out, self.err
+        )
+    }
+}
+
+fn write_on<T: Transport + Simulated>(t: T, r: &IddbWriteRequest, e: &mut IddbEnv<'_>) -> Done {
+    let (mut o, mut er) = (Vec::new(), Vec::new());
+    let mut confirm = Cursor::new(Vec::new());
+    let code = run_iddb_write_with(
+        move |_| Ok(ReadOnlyGuard::new(t)),
+        "sim",
+        r,
+        e,
+        &mut confirm,
+        &mut o,
+        &mut er,
+    );
+    Done {
+        code,
+        out: String::from_utf8(o).unwrap(),
+        err: String::from_utf8(er).unwrap(),
+    }
+}
+
+fn write(cfg: SimConfig, r: &IddbWriteRequest) -> (Done, SimHandle) {
+    let radio = SimRadio::new(cfg);
+    let h = radio.handle();
+    (write_on(radio, r, &mut env(None)), h)
+}
+
+fn show<T: Transport>(t: T, src: &Source, samples: usize) -> Done {
+    let (mut o, mut e) = (Vec::new(), Vec::new());
+    let code = run_show_with(
+        move |_| Ok(ReadOnlyGuard::new(t)),
+        src,
+        samples,
+        &link(),
+        &mut o,
+        &mut e,
+    );
+    Done {
+        code,
+        out: String::from_utf8(o).unwrap(),
+        err: String::from_utf8(e).unwrap(),
+    }
+}
+
+fn lookup<T: Transport>(t: T, ids: &[u32]) -> Done {
+    let (mut o, mut e) = (Vec::new(), Vec::new());
+    let code = run_lookup_with(
+        move |_| Ok(ReadOnlyGuard::new(t)),
+        "sim",
+        ids,
+        &link(),
+        &mut o,
+        &mut e,
+    );
+    Done {
+        code,
+        out: String::from_utf8(o).unwrap(),
+        err: String::from_utf8(e).unwrap(),
+    }
+}
+
+/// The sectors (physical) of the `X 1` requests that reached the radio, in order.
+fn x1_sectors(h: &SimHandle) -> Vec<u32> {
+    h.written()
+        .iter()
+        .filter(|w| w.len() == 5 && w[0] == b'X' && w[1] == 1)
+        .map(|w| u32::from_be_bytes([0, w[2], w[3], w[4]]) * 4096)
+        .collect()
+}
+
+/// Write requests (`X` or `C 5`) that reached the radio.
+fn writes(h: &SimHandle) -> usize {
+    h.written()
+        .iter()
+        .filter(|w| w.first() == Some(&b'X') || w.starts_with(&[0x43, 0x05]))
+        .count()
+}
+
+fn assert_nothing_sent(d: &Done, h: &SimHandle) {
+    assert_eq!(writes(h), 0, "{}", d.text());
+    assert_eq!(h.x_requests(), 0, "{}", d.text());
+}
+
+/// The plan hash a dry run prints.
+fn hash_of(d: &Done) -> String {
+    d.out
+        .lines()
+        .find_map(|l| l.strip_prefix("plan hash: "))
+        .unwrap_or_else(|| panic!("no plan hash:\n{}", d.text()))
+        .to_string()
+}
+
+/// Whether a request is an IDDB debug frame.
+fn is_iddb(w: &[u8]) -> bool {
+    w.len() > 3 && w[..3] == [0xA5, 0x5A, 0x1F]
+}
+
+// --- build ---
+
+#[test]
+fn build_reports_counts_and_size() {
+    let d = scratch("build");
+    let mut recs = users(300, 3_100_001);
+    recs.extend(users(200, 2_340_001));
+    let input = d.join("user.csv");
+    // NZ for the first 300, AU for the rest; one duplicate ID (the first row kept)
+    let mut text = csv(&recs[..300], "Germany");
+    text.push_str(&csv(&recs[300..], "Australia").replacen(
+        "RADIO_ID,CALLSIGN,FIRST_NAME,LAST_NAME,CITY,STATE,COUNTRY\n",
+        "",
+        1,
+    ));
+    text.push_str(&format!("{},DUP,Dup,X,Town,S,Germany\n", recs[0].id));
+    std::fs::write(&input, text).unwrap();
+
+    let out = d.join("world.iddb");
+    let o = Command::new(BIN)
+        .args(["iddb", "build", "--csv"])
+        .arg(&input)
+        .arg("--out")
+        .arg(&out)
+        .output()
+        .unwrap();
+    let so = String::from_utf8_lossy(&o.stdout);
+    assert!(
+        o.status.success(),
+        "{so}\n{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let want = iddb::encode_c(&recs).unwrap();
+    let bytes = std::fs::read(&out).unwrap();
+    assert_eq!(
+        bytes,
+        want.pages.concat(),
+        "the file is the database's pages, nothing else"
+    );
+    assert!(so.contains("500 users"), "{so}");
+    assert!(
+        so.contains(&format!(
+            "{} pages, {} bytes",
+            want.pages.len(),
+            want.size()
+        )),
+        "{so}"
+    );
+    assert!(!so.contains("ZZ0T0"), "no user's text in the report: {so}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&out).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    // never overwrites
+    let again = Command::new(BIN)
+        .args(["iddb", "build", "--csv"])
+        .arg(&input)
+        .arg("--out")
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert_eq!(again.status.code(), Some(3));
+
+    // --countries: only those rows; --openfw-end: the fit
+    let nz = d.join("nz.iddb");
+    let o = Command::new(BIN)
+        .args([
+            "iddb",
+            "build",
+            "--countries",
+            "germany",
+            "--openfw-end",
+            "0xF00000",
+            "--csv",
+        ])
+        .arg(&input)
+        .arg("--out")
+        .arg(&nz)
+        .output()
+        .unwrap();
+    let so = String::from_utf8_lossy(&o.stdout);
+    assert!(o.status.success(), "{so}");
+    assert_eq!(
+        std::fs::read(&nz).unwrap(),
+        iddb::encode_c(&recs[..300]).unwrap().pages.concat()
+    );
+    assert!(so.contains("300 users"), "{so}");
+    assert!(so.contains("fits"), "{so}");
+    assert!(so.contains("of 1896 pages"), "{so}");
+
+    // too big for the given openfw_end (area 1 and one page): refused with the count that fits, no file
+    let many = d.join("many.csv");
+    std::fs::write(&many, csv(&users(30_000, 1_000_001), "Utopia")).unwrap();
+    let small = d.join("small.iddb");
+    let o = Command::new(BIN)
+        .args(["iddb", "build", "--openfw-end", "0x7D9000", "--csv"])
+        .arg(&many)
+        .arg("--out")
+        .arg(&small)
+        .output()
+        .unwrap();
+    let se = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(3), "{se}");
+    assert!(se.contains("users (the lowest IDs) would fit"), "{se}");
+    assert!(!small.exists() && !d.join("small.iddb.partial").exists());
+}
+
+// --- show and lookup ---
+
+#[test]
+fn show_reports_format_n_and_none() {
+    let d = scratch("show");
+    // no database
+    let radio = SimRadio::new(SimConfig::firmware_dm32());
+    let h = radio.handle();
+    let done = show(radio, &Source::Port("sim".into()), 0);
+    assert_eq!(done.code, 0, "{}", done.text());
+    assert!(done.out.contains("no database"), "{}", done.text());
+    assert_eq!(writes(&h), 0);
+
+    // format N, three records (iddb-compact.md 3: `Id`, 'N', record size + 0x4A, count)
+    let radio = SimRadio::new(SimConfig::firmware_dm32());
+    let h = radio.handle();
+    let mut page = vec![0xFFu8; PAGE];
+    page[..12].copy_from_slice(&[b'I', b'd', b'N', 27 + 0x4A, b'0', b'0', b'1', 0, 3, 0, 0, 0]);
+    h.poke(BASE + AREA1, &page);
+    let done = show(radio, &Source::Port("sim".into()), 0);
+    assert_eq!(done.code, 0, "{}", done.text());
+    assert!(done.out.contains("format N, 3 records"), "{}", done.text());
+
+    // a file: format, records, pages; samples only when asked
+    let recs = users(50, 3_100_001);
+    let f = db_file(&d, &recs);
+    let done = show(
+        SimRadio::new(SimConfig::firmware_dm32()),
+        &Source::File(f.clone()),
+        0,
+    );
+    assert_eq!(done.code, 0, "{}", done.text());
+    let pages = iddb::encode_c(&recs).unwrap().pages.len();
+    assert!(
+        done.out
+            .contains(&format!("format C, 50 records, {pages} pages")),
+        "{}",
+        done.text()
+    );
+    assert!(!done.out.contains("ZZ0T0"), "{}", done.text());
+    let done = show(
+        SimRadio::new(SimConfig::firmware_dm32()),
+        &Source::File(f),
+        2,
+    );
+    assert!(
+        done.out.contains("3100001 ZZ0T0 Alice Springfield"),
+        "{}",
+        done.text()
+    );
+}
+
+#[test]
+fn lookup_answers_found_not_found_and_hazard_ids() {
+    let recs = users(50, 3_100_001);
+    let radio = SimRadio::new(SimConfig::firmware_dm32());
+    let h = radio.handle();
+    for (a, p) in iddb::place(&iddb::encode_c(&recs).unwrap(), 0xF0_0000).unwrap() {
+        h.poke(BASE + a, &p);
+    }
+    let done = lookup(radio, &[3_100_008, 3_100_002, 0x0031_0158]);
+    assert_eq!(done.code, 0, "{}", done.text());
+    assert!(done.out.contains("format C, 50 records"), "{}", done.text());
+    assert!(
+        done.out.contains("3100008: ZZ1T1 Bob Shelbyville"),
+        "{}",
+        done.text()
+    );
+    assert!(done.out.contains("3100002: not found"), "{}", done.text());
+    assert!(
+        done.out.contains("3211608: can't be asked"),
+        "{}",
+        done.text()
+    );
+    assert_eq!(writes(&h), 0);
+}
+
+// --- write: refusals ---
+
+#[test]
+fn too_big_refused_nothing_sent() {
+    let d = scratch("big");
+    let recs = users(30_000, 1_000_001);
+    let f = db_file(&d, &recs);
+    let pages = std::fs::read(&f).unwrap().len() / PAGE;
+    assert!(
+        pages > 65,
+        "{pages} pages: the test needs more than the room"
+    );
+    let mut cfg = SimConfig::firmware_dm32();
+    cfg.flash_map.as_mut().unwrap().openfw_end = 0x7D_9000; // room: area 1 and one page
+    let backup = d.join("backup.iddb");
+    let (done, h) = write(cfg, &req(&f, &backup));
+    assert_eq!(done.code, EXIT_REFUSED, "{}", done.text());
+    assert!(
+        done.err.contains("users (the lowest IDs) would fit"),
+        "{}",
+        done.text()
+    );
+    let fit: usize = done
+        .err
+        .split_whitespace()
+        .zip(done.err.split_whitespace().skip(1))
+        .find_map(|(n, w)| (w == "users").then(|| n.parse().ok()).flatten())
+        .unwrap_or_else(|| panic!("{}", done.text()));
+    assert!(fit > 0 && fit < 30_000);
+    assert!(iddb::encode_c(&recs[..fit]).unwrap().size() <= 65 * PAGE);
+    assert_nothing_sent(&done, &h);
+    assert!(!backup.exists());
+}
+
+#[test]
+fn openfw_end_comes_from_info_and_bad_info_refuses() {
+    let d = scratch("info");
+    let f = db_file(&d, &users(50, 3_100_001));
+    // no CODEPLUG INFO (a build without the fast protocol: status 4)
+    let mut cfg = SimConfig::firmware_dm32();
+    cfg.cps_fast = false;
+    let (done, h) = write(cfg, &req(&f, &d.join("b1")));
+    assert_eq!(done.code, EXIT_REFUSED, "{}", done.text());
+    assert!(done.err.contains("CODEPLUG INFO"), "{}", done.text());
+    assert_nothing_sent(&done, &h);
+    // past the native codeplug, and not on a page boundary
+    for end in [0xF0_1000u32, 0xEF_F800] {
+        let mut cfg = SimConfig::firmware_dm32();
+        cfg.flash_map.as_mut().unwrap().openfw_end = end;
+        let (done, h) = write(cfg, &req(&f, &d.join(format!("b{end:x}"))));
+        assert_eq!(done.code, EXIT_REFUSED, "{}", done.text());
+        assert!(
+            done.err.contains(&format!("0x{end:06X}")),
+            "{}",
+            done.text()
+        );
+        assert_nothing_sent(&done, &h);
+    }
+    // the INFO request is the one CODEPLUG frame sent: op 0
+    let radio = SimRadio::new(SimConfig::firmware_dm32());
+    let h = radio.handle();
+    let mut r = req(&f, &d.join("b-dry"));
+    r.dry_run = true;
+    let done = write_on(radio, &r, &mut env(None));
+    assert_eq!(done.code, 0, "{}", done.text());
+    let cp: Vec<Vec<u8>> = h
+        .written()
+        .into_iter()
+        .filter(|w| w.len() > 3 && w[..3] == [0xA5, 0x5A, 0x1C])
+        .collect();
+    assert_eq!(cp.len(), 1);
+    assert_eq!(&cp[0][4..7], &[1, 0, 0], "payload [0]");
+    assert!(done.out.contains("openfw_end 0xF00000"), "{}", done.text());
+}
+
+#[test]
+fn unframable_page_is_named_and_refused() {
+    let d = scratch("hazard");
+    let db = iddb::encode_c(&users(3_000, 3_100_001)).unwrap();
+    assert!(db.pages.len() > 5);
+    let mut pages = db.pages.clone();
+    // page 5 is image 0x55000 (physical 0x755000): a hazard pair `58 01` at bytes 0x800..0x802 forces a frame to
+    // start at physical 0x755801, whose address bytes `58 01` are a hazard themselves
+    pages[5][0x800] = 0x58;
+    pages[5][0x801] = 0x01;
+    let f = d.join("bad.iddb");
+    std::fs::write(&f, pages.concat()).unwrap();
+    let mut r = req(&f, &d.join("backup"));
+    r.dry_run = true;
+    let (done, h) = write(SimConfig::firmware_dm32(), &r);
+    assert_eq!(done.code, EXIT_REFUSED, "{}", done.text());
+    assert!(done.err.contains("page 5 "), "{}", done.text());
+    assert_nothing_sent(&done, &h);
+}
+
+#[test]
+fn scripted_write_needs_hash_and_env() {
+    let d = scratch("yes");
+    let f = db_file(&d, &users(50, 3_100_001));
+    let radio = SimRadio::new(SimConfig::firmware_dm32());
+    let h = radio.handle();
+    let done = write_on(NotSim(radio), &req(&f, &d.join("b0")), &mut env(None));
+    assert_eq!(done.code, EXIT_USAGE, "{}", done.text());
+    assert!(
+        done.err.contains("DM32_ALLOW_SCRIPTED_WRITE=1"),
+        "{}",
+        done.text()
+    );
+    assert!(h.written().is_empty());
+    // the variable alone is not enough
+    let mut r = req(&f, &d.join("b1"));
+    r.allow_scripted = true;
+    let radio = SimRadio::new(SimConfig::firmware_dm32());
+    let h = radio.handle();
+    let done = write_on(NotSim(radio), &r, &mut env(None));
+    assert_eq!(done.code, EXIT_USAGE, "{}", done.text());
+    assert!(h.written().is_empty());
+
+    // a dry run's hash: another hash is refused, nothing sent; that one writes
+    let shared = Shared::new(SimConfig::firmware_dm32());
+    let mut dry = req(&f, &d.join("b2"));
+    dry.dry_run = true;
+    dry.yes = false;
+    let done = write_on(shared.port(|_, _| {}), &dry, &mut env(None));
+    assert_eq!(done.code, 0, "{}", done.text());
+    let hash = hash_of(&done);
+    r.backup = Some(d.join("b3"));
+    r.expect_plan = Some("0".repeat(64));
+    let done = write_on(NotSimPort(shared.port(|_, _| {})), &r, &mut env(None));
+    assert_eq!(done.code, EXIT_REFUSED, "{}", done.text());
+    assert!(
+        done.err.contains(&format!("the plan's hash is {hash}")),
+        "{}",
+        done.text()
+    );
+    assert_nothing_sent(&done, &shared.h);
+    r.backup = Some(d.join("b4"));
+    r.expect_plan = Some(hash);
+    let done = write_on(NotSimPort(shared.port(|_, _| {})), &r, &mut env(None));
+    assert_eq!(done.code, 0, "{}", done.text());
+    assert!(shared.h.x_requests() > 0);
+}
+
+// --- write: the plan, the backup, the order ---
+
+#[test]
+fn dry_run_plan_and_hash() {
+    let d = scratch("dry");
+    let recs = users(200, 3_100_001);
+    let f = db_file(&d, &recs);
+    let n = std::fs::read(&f).unwrap().len() / PAGE;
+    let shared = Shared::new(SimConfig::firmware_dm32());
+    let mut r = req(&f, &d.join("b0"));
+    r.dry_run = true;
+    let first = write_on(shared.port(|_, _| {}), &r, &mut env(None));
+    assert_eq!(first.code, 0, "{}", first.text());
+    assert_nothing_sent(&first, &shared.h);
+    // the radio's database now, the new one, every page and the order
+    assert!(
+        first.out.contains("the radio holds: no database"),
+        "{}",
+        first.text()
+    );
+    assert!(
+        first.out.contains("format C, 200 records"),
+        "{}",
+        first.text()
+    );
+    assert!(
+        first.out.contains(&format!("{} page writes", n + 1)),
+        "page 0 twice and every other page: {}",
+        first.text()
+    );
+    assert!(
+        first.out.contains("page 0 erased first"),
+        "{}",
+        first.text()
+    );
+    assert!(
+        first.out.contains("dry run: nothing was sent"),
+        "{}",
+        first.text()
+    );
+    // the same radio and file: the same hash; a backup each time
+    r.backup = Some(d.join("b1"));
+    let second = write_on(shared.port(|_, _| {}), &r, &mut env(None));
+    assert_eq!(hash_of(&first), hash_of(&second));
+    assert!(d.join("b0").exists() && d.join("b1").exists());
+    // another file: another hash
+    let g = d.join("other.iddb");
+    std::fs::write(
+        &g,
+        iddb::encode_c(&users(201, 3_100_001))
+            .unwrap()
+            .pages
+            .concat(),
+    )
+    .unwrap();
+    let mut r2 = req(&g, &d.join("b2"));
+    r2.dry_run = true;
+    let third = write_on(shared.port(|_, _| {}), &r2, &mut env(None));
+    assert_ne!(hash_of(&first), hash_of(&third));
+}
+
+#[test]
+fn backup_covers_database_areas() {
+    let d = scratch("backup");
+    // a database reaching into area 2, so the backup covers area 1 whole and area 2 up to the planned end
+    let recs = users(200, 3_100_001);
+    let db = iddb::encode_c(&recs).unwrap();
+    let mut pages = db.pages.clone();
+    pages.resize(66, [0xA5; PAGE]); // 64 pages of area 1, two of area 2
+    let f = d.join("big.iddb");
+    std::fs::write(&f, pages.concat()).unwrap();
+    let radio = SimRadio::new(SimConfig::firmware_dm32());
+    let h = radio.handle();
+    // something already there, so the backup is not just 0xFF
+    let old: Vec<u8> = (0..0x50000u32).map(|i| (i * 7 % 251) as u8).collect();
+    h.poke(BASE + AREA1, &old[..AREA1_SIZE as usize]);
+    h.poke(BASE + AREA2, &old[AREA1_SIZE as usize..]);
+    let before = h.flash();
+    let backup = d.join("backup.iddb");
+    let mut r = req(&f, &backup);
+    r.dry_run = true;
+    let done = write_on(radio, &r, &mut env(None));
+    assert_eq!(done.code, 0, "{}", done.text());
+    let b = std::fs::read(&backup).unwrap();
+    let mut want = before[(BASE + AREA1) as usize..(BASE + AREA1 + AREA1_SIZE) as usize].to_vec();
+    want.extend_from_slice(&before[(BASE + AREA2) as usize..(BASE + AREA2) as usize + 2 * PAGE]);
+    assert_eq!(b.len(), 66 * PAGE);
+    assert!(
+        b == want,
+        "the backup is area 1 and area 2 up to the planned end, as the radio held them"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&backup).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    // never overwritten
+    std::fs::write(d.join("taken"), b"keep me").unwrap();
+    let radio = SimRadio::new(SimConfig::firmware_dm32());
+    let h = radio.handle();
+    let done = write_on(radio, &req(&f, &d.join("taken")), &mut env(None));
+    assert_eq!(done.code, EXIT_REFUSED, "{}", done.text());
+    assert!(h.written().is_empty());
+    assert_eq!(std::fs::read(d.join("taken")).unwrap(), b"keep me");
+}
+
+#[test]
+fn write_order_page0_first_and_last() {
+    let d = scratch("order");
+    let recs = users(200, 3_100_001);
+    let f = db_file(&d, &recs);
+    let file = std::fs::read(&f).unwrap();
+    let n = file.len() / PAGE;
+    let radio = SimRadio::new(SimConfig::firmware_dm32());
+    let h = radio.handle();
+    // page 2 already holds what the file has: it is not written
+    h.poke(BASE + page_addr(2), &file[2 * PAGE..3 * PAGE]);
+    let before = h.flash();
+    let backup = d.join("backup");
+    let done = write_on(radio, &req(&f, &backup), &mut env(None));
+    assert_eq!(done.code, 0, "{}", done.text());
+    let p0 = BASE + AREA1;
+    let mut want = vec![p0];
+    want.extend((1..n).filter(|&p| p != 2).map(|p| BASE + page_addr(p)));
+    want.push(p0);
+    assert_eq!(x1_sectors(&h), want, "{}", done.text());
+    // the first page-0 write erases it: every X 2 before the second X 1 carries 0xFF only
+    let w = h.written();
+    let first_x1 = w
+        .iter()
+        .position(|w| w.len() == 5 && w[0] == b'X' && w[1] == 1)
+        .unwrap();
+    let second_x1 = first_x1
+        + 1
+        + w[first_x1 + 1..]
+            .iter()
+            .position(|w| w.len() == 5 && w[0] == b'X' && w[1] == 1)
+            .unwrap();
+    let merges: Vec<&Vec<u8>> = w[first_x1..second_x1]
+        .iter()
+        .filter(|w| w.len() > 8 && w[0] == b'X' && w[1] == 2)
+        .collect();
+    assert!(!merges.is_empty());
+    assert!(merges.iter().all(|m| m[8..].iter().all(|&b| b == 0xFF)));
+    // the radio holds the file now
+    let after = h.flash();
+    for p in 0..n {
+        let a = (BASE + page_addr(p)) as usize;
+        assert_eq!(
+            &after[a..a + PAGE],
+            &file[p * PAGE..(p + 1) * PAGE],
+            "page {p}"
+        );
+    }
+    // nothing outside the database pages written but the firmware's own journal (two sectors at 0x719000)
+    for (i, (a, b)) in before.iter().zip(&after).enumerate() {
+        let i = i as u32;
+        let in_db =
+            (0..n).any(|p| (BASE + page_addr(p)..BASE + page_addr(p) + PAGE as u32).contains(&i));
+        if !in_db && !(0x71_9000..0x71_B000).contains(&i) {
+            assert_eq!(a, b, "byte 0x{i:06X} changed");
+        }
+    }
+}
+
+#[test]
+fn c5_before_the_verify_lookup_and_progress_lines() {
+    let d = scratch("c5");
+    let recs = users(200, 3_100_001);
+    let f = db_file(&d, &recs);
+    let n = std::fs::read(&f).unwrap().len() / PAGE;
+    let radio = SimRadio::new(SimConfig::firmware_dm32());
+    let h = radio.handle();
+    let done = write_on(radio, &req(&f, &d.join("b")), &mut env(None));
+    assert_eq!(done.code, 0, "{}", done.text());
+    let w = h.written();
+    let first_x = w.iter().position(|w| w.first() == Some(&b'X')).unwrap();
+    let c5 = w
+        .iter()
+        .position(|w| w.starts_with(&[0x43, 0x05]))
+        .expect("C 5 sent");
+    // one lookup before the write: it caches the header, so a lookup after the write without C 5 sees the old one
+    assert!(
+        w[..first_x].iter().any(|w| is_iddb(w)),
+        "a lookup before the write"
+    );
+    assert!(
+        w[first_x..c5].iter().all(|w| !is_iddb(w)),
+        "no lookup during the write"
+    );
+    assert!(
+        w[c5..].iter().any(|w| is_iddb(w)),
+        "the verify lookup after C 5"
+    );
+    assert!(
+        done.out
+            .contains("the radio looks up: format C, 200 records"),
+        "{}",
+        done.text()
+    );
+    // progress: pages done/total, elapsed, ETA
+    let total = n + 1;
+    assert!(
+        done.err.contains(&format!("page writes 1/{total}"))
+            && done.err.contains(&format!("{total}/{total}")),
+        "{}",
+        done.text()
+    );
+    assert!(
+        done.err.contains("elapsed") && done.err.contains("left"),
+        "{}",
+        done.text()
+    );
+}
+
+/// A radio that does not refresh its header after the write (as if C 5 had not been sent): the lookup check fails
+/// rather than passing on the sim's kinder cache.
+#[test]
+fn a_lookup_that_does_not_show_the_database_is_reported() {
+    let d = scratch("stale");
+    let f = db_file(&d, &users(200, 3_100_001));
+    let radio = SimRadio::new(SimConfig::firmware_dm32());
+    let h = radio.handle();
+    // the radio's header cache refreshes at a session end that committed; drop the C 5 on the way
+    let done = write_on(DropC5(radio), &req(&f, &d.join("b")), &mut env(None));
+    assert_eq!(done.code, EXIT_LOOKUP_MISMATCH, "{}", done.text());
+    assert!(h.x_requests() > 0);
+}
+
+#[test]
+fn ctrl_c_mid_write_leaves_no_database_and_a_rerun_converges() {
+    let d = scratch("stop");
+    let old = users(100, 2_000_001);
+    let recs = users(200, 3_100_001);
+    let f = db_file(&d, &recs);
+    let shared = Shared::new(SimConfig::firmware_dm32());
+    for (a, p) in iddb::place(&iddb::encode_c(&old).unwrap(), 0xF0_0000).unwrap() {
+        shared.h.poke(BASE + a, &p);
+    }
+    // stop after the page-0 erase and one more page
+    let done = write_on(
+        shared.port(|_, _| {}),
+        &req(&f, &d.join("b0")),
+        &mut env(Some(2)),
+    );
+    assert_eq!(done.code, EXIT_WRITE_FAILED, "{}", done.text());
+    assert!(done.err.contains(NO_DATABASE_NOW), "{}", done.text());
+    assert!(done.err.contains("Ctrl-C"), "{}", done.text());
+    let flash = shared.h.flash();
+    let p0 = (BASE + AREA1) as usize;
+    assert!(
+        flash[p0..p0 + PAGE].iter().all(|&b| b == 0xFF),
+        "page 0 erased"
+    );
+    // the radio's session ends (10 s): it reads the header again and has no database
+    shared.h.advance(11_000);
+    let mut p = shared.port(|_, _| {});
+    let l = iddb_lookup(&mut DebugLink::new(&mut p, Duration::from_millis(500)), 0).unwrap();
+    assert_eq!((l.format, l.records), (0, 0), "no database");
+    // a re-run converges
+    let done = write_on(
+        shared.port(|_, _| {}),
+        &req(&f, &d.join("b1")),
+        &mut env(None),
+    );
+    assert_eq!(done.code, 0, "{}", done.text());
+    let done = write_on(
+        shared.port(|_, _| {}),
+        &req(&f, &d.join("b2")),
+        &mut env(None),
+    );
+    assert_eq!(done.code, 0, "{}", done.text());
+    assert!(
+        done.out.contains("the radio already holds this database"),
+        "{}",
+        done.text()
+    );
+}

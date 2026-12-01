@@ -84,6 +84,9 @@ const CMD_READ_MEM: u8 = 0x0C;
 const CMD_STORAGE: u8 = 0x0F;
 /// IDDB (debuglink_proto.h `DL_CMD_IDDB`; debuglink_iddb.c): looks one DMR ID up in the database, a pure read.
 const CMD_IDDB: u8 = crate::iddb::CMD_IDDB;
+/// CODEPLUG (debuglink_proto.h `DL_CMD_CODEPLUG`; cps_fast.c): the fast protocol. Op 0 (INFO, no arguments) only, a
+/// pure read (`op_info`); every other operation (BEGIN, BLOCK, DATA, COMMIT, ...) can write and is refused.
+const CMD_CODEPLUG: u8 = crate::iddb::CMD_CODEPLUG;
 const READ_MAX: u16 = 1000;
 const CPS_LEN_MAX: u16 = 32768;
 
@@ -102,6 +105,8 @@ fn debug_frame_allowed(b: &[u8]) -> bool {
         CMD_READ_MEM => p.len() == 6 && len_ok(&p[4..6]),
         // a u32 DMR ID; the ID is the caller's, so as for GET_VIEW never a frame with a hazard past its first byte
         CMD_IDDB => p.len() == 4 && cps::stream_hazard(b).is_none(),
+        // INFO and nothing else; the seq is the caller's, so never a frame with a hazard past its first byte
+        CMD_CODEPLUG => p == [0] && cps::stream_hazard(b).is_none(),
         CMD_STORAGE => match p.first() {
             Some(0) => p.len() == 1,
             Some(1) => p.len() == 7 && len_ok(&p[5..7]),
