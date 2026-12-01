@@ -451,6 +451,7 @@ fn print_evidence(
         match plan.audio {
             Audio::TestTone => "the DMR test tone",
             Audio::Mic => "the microphone (no test tone in this build)",
+            Audio::None => "none (nothing keys)",
         }
     );
     let refused = after

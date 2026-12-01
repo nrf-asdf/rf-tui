@@ -975,3 +975,86 @@ fn status_shows_the_build_features() {
         );
     }
 }
+
+// ---- dual watch / scan: control refused, status shows it ----
+
+/// Starts a scan behind the tool's back, as a hand on the keypad would (RADIO op 20: 1 zone, 3 dual watch).
+fn start_scan(r: &mut SimRadio, cmd: u8) {
+    let f = encode(RADIO, 0x21, &[20, cmd, 0, 0]).unwrap();
+    r.write_all(&f).unwrap();
+    let mut buf = [0u8; 64];
+    let _ = r.read(&mut buf, Duration::from_millis(50));
+}
+
+/// Every control command, refused with nothing sent while the radio scans.
+fn assert_all_refused(cmd: u8, needle: &str) {
+    let cases: &[&[&str]] = &[
+        &["zone", "2"],
+        &["zone", "--name", "Digital"],
+        &["channel", "2"],
+        &["vfo", "145.500"],
+        &["mode", "fm"],
+        &["power", "low"],
+        &["key", "up"],
+    ];
+    for args in cases {
+        let (mut r, h) = radio();
+        start_scan(&mut r, cmd);
+        let n = frames(&h).len();
+        let o = run(r, args);
+        assert_eq!(o.code, 3, "{args:?}: {}", o.err);
+        assert!(o.err.contains(needle), "{args:?}: {}", o.err);
+        assert!(o.err.contains("nothing was sent"), "{args:?}: {}", o.err);
+        let f = frames(&h);
+        assert!(
+            f[n..].iter().all(|x| !is_control(x) && !is_fence_block(x)),
+            "{args:?}: {:?}",
+            &f[n..]
+        );
+    }
+}
+
+#[test]
+fn control_refused_with_dual_watch_on() {
+    assert_all_refused(3, "dual watch is on (A ");
+}
+
+#[test]
+fn control_refused_with_zone_scan_running() {
+    assert_all_refused(1, "a zone scan is running");
+}
+
+#[test]
+fn status_shows_dual_watch_and_still_works() {
+    let (mut r, _h) = radio();
+    start_scan(&mut r, 3);
+    let o = run(r, &["status"]);
+    assert_eq!(o.code, 0, "{}", o.err);
+    assert!(o.out.contains("scan:     dual (A 0:0, B vfo)"), "{}", o.out);
+    let (mut r, _h) = radio();
+    start_scan(&mut r, 3);
+    let o = run(r, &["status", "--json"]);
+    let v: serde_json::Value = serde_json::from_str(o.out.trim()).unwrap();
+    assert_eq!(v["scan"]["state"], "dual", "{}", o.out);
+    assert_eq!(v["scan"]["dual"]["a"], "0:0", "{}", o.out);
+    assert_eq!(v["scan"]["dual"]["b"], "vfo", "{}", o.out);
+}
+
+#[test]
+fn status_shows_scan_off() {
+    let (r, _h) = radio();
+    let o = run(r, &["status"]);
+    assert!(o.out.contains("scan:     off"), "{}", o.out);
+    let (r, _h) = radio();
+    let o = run(r, &["status", "--json"]);
+    let v: serde_json::Value = serde_json::from_str(o.out.trim()).unwrap();
+    assert_eq!(v["scan"]["state"], "off", "{}", o.out);
+}
+
+#[test]
+fn watch_and_fence_status_work_during_dual_watch() {
+    let (mut r, _h) = radio();
+    start_scan(&mut r, 3);
+    let o = run(r, &["tx-fence", "status"]);
+    assert_eq!(o.code, 0, "{}{}", o.out, o.err);
+}

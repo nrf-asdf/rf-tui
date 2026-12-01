@@ -193,6 +193,8 @@ pub enum Audio {
     TestTone,
     /// The microphone: the build has no test tone.
     Mic,
+    /// None: the test never keys (the refused-PTT probe), so no audio is chosen and no tone is armed.
+    None,
 }
 
 /// What the frame does with the fence.
@@ -305,6 +307,10 @@ impl fmt::Display for TxPlan {
             Audio::Mic => writeln!(
                 f,
                 "  audio:       the microphone (this build has no DMR test tone): what the mic hears goes on air"
+            )?,
+            Audio::None => writeln!(
+                f,
+                "  audio:       none: the probe never keys (the fence stays blocking); no test tone is armed"
             )?,
         }
         writeln!(
@@ -893,21 +899,83 @@ pub fn key_up<T: Transport>(
     }
 }
 
-/// The `features` view shows no scan running (`scan=off`), or the build has none (`scan.built=0`).
-pub(crate) fn scan_off(t: &mut dyn Transport, timeout: Duration) -> Result<(), String> {
+/// What the `features` view says is scanning.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ScanState {
+    /// Nothing scanning, dual watch off (or the build has no scan).
+    Off,
+    /// `scan` is `zone`, `vfo` or `dual`.
+    Scanning(String),
+    /// Dual watch on: the two channels (`dual.a`, `dual.b`).
+    Dual { a: String, b: String },
+}
+
+impl ScanState {
+    /// Why a control command or a key-up must not go ahead; `None` when nothing is scanning.
+    pub(crate) fn refusal(&self) -> Option<String> {
+        match self {
+            ScanState::Off => None,
+            ScanState::Scanning(v) if v == "dual" => Some(
+                "dual watch is on: turn it off on the radio first (the radio alternates between two channels)"
+                    .into(),
+            ),
+            ScanState::Scanning(v) => Some(format!(
+                "a {v} scan is running (`scan={v}`, the radio is scanning): turn it off on the radio first"
+            )),
+            ScanState::Dual { a, b } => Some(format!(
+                "dual watch is on (A {a}, B {b}): turn it off on the radio first"
+            )),
+        }
+    }
+
+    /// One line for `live status`.
+    pub(crate) fn text(&self) -> String {
+        match self {
+            ScanState::Off => "off".into(),
+            ScanState::Scanning(v) => v.clone(),
+            ScanState::Dual { a, b } => format!("dual (A {a}, B {b})"),
+        }
+    }
+}
+
+/// Reads the scan state from the `features` view. A missing key is an error, never "off".
+pub(crate) fn scan_state(t: &mut dyn Transport, timeout: Duration) -> Result<ScanState, String> {
     let f = view::read_section(t, timeout, view::SECTION_FEATURES, "features")
         .map_err(|e| format!("reading the features view: {e}"))?;
     match f.get("scan.built") {
-        Some("0") => return Ok(()),
+        Some("0") => return Ok(ScanState::Off),
         Some("1") => {}
         v => return Err(format!("the features view has scan.built={v:?}")),
     }
-    match f.get("scan") {
-        Some("off") => Ok(()),
-        Some(v) => Err(format!(
-            "the radio is scanning (`scan={v}`): it could key on another channel's frequency"
+    let scan = f
+        .get("scan")
+        .ok_or("the features view has no `scan` key")?
+        .to_string();
+    let a = f
+        .get("dual.a")
+        .ok_or("the features view has no `dual.a` key")?
+        .to_string();
+    let b = f
+        .get("dual.b")
+        .ok_or("the features view has no `dual.b` key")?
+        .to_string();
+    if a != "-" {
+        return Ok(ScanState::Dual { a, b });
+    }
+    if scan == "off" {
+        Ok(ScanState::Off)
+    } else {
+        Ok(ScanState::Scanning(scan))
+    }
+}
+
+/// The `features` view shows no scan running (`scan=off`, dual watch off), or the build has none (`scan.built=0`).
+pub(crate) fn scan_off(t: &mut dyn Transport, timeout: Duration) -> Result<(), String> {
+    match scan_state(t, timeout)?.refusal() {
+        None => Ok(()),
+        Some(why) => Err(format!(
+            "{why}: the radio could key on another channel's frequency"
         )),
-        None => Err("the features view has no `scan` key".into()),
     }
 }
 

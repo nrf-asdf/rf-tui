@@ -284,7 +284,7 @@ fn probe<T: Transport>(
         hold_ms: PROBE_HOLD_MS,
         max_ms: PROBE_MAX_MS,
         keyups: 1,
-        audio: Audio::Mic,
+        audio: Audio::None,
         fence: PlanFence::StaysBlocking,
     };
     let stop = env.stop;

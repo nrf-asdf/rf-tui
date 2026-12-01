@@ -322,11 +322,36 @@ pub fn run_live_with<T: Transport>(
         Err(e) => return session_exit(e, false, err),
     };
     let timeout = env.timeout;
+    // a control command needs one channel to stay put: refused, with nothing sent, while the radio scans
+    if matches!(
+        cmd,
+        LiveCmd::Zone(_)
+            | LiveCmd::Channel(_)
+            | LiveCmd::Vfo(_)
+            | LiveCmd::Mode(_)
+            | LiveCmd::Power(_)
+            | LiveCmd::Key(_)
+    ) {
+        match crate::onair::scan_state(&mut port, timeout) {
+            Ok(st) => {
+                if let Some(why) = st.refusal() {
+                    return refuse(err, &why);
+                }
+            }
+            Err(e) => {
+                return refuse(
+                    err,
+                    &format!("could not tell whether the radio is scanning ({e})"),
+                );
+            }
+        }
+    }
     match cmd {
         LiveCmd::Status(a) => match read_status(&mut port, timeout) {
             Ok(s) => {
                 let build = view::read_build(&mut port, timeout).map_err(|e| e.to_string());
-                print_status(&s, &build, a.json, out);
+                let scan = crate::onair::scan_state(&mut port, timeout);
+                print_status(&s, &build, &scan, a.json, out);
                 0
             }
             Err(e) => {
@@ -1002,6 +1027,7 @@ fn key<T: Transport>(
 fn print_status(
     s: &LiveStatus,
     build: &Result<view::Build, String>,
+    scan: &Result<crate::onair::ScanState, String>,
     json: bool,
     out: &mut dyn Write,
 ) {
@@ -1027,6 +1053,14 @@ fn print_status(
             "cc": s.cc,
             "ts": s.ts,
             "screen": s.screen,
+            "scan": match scan {
+                Ok(crate::onair::ScanState::Off) => serde_json::json!({"state": "off"}),
+                Ok(crate::onair::ScanState::Scanning(v)) => serde_json::json!({"state": v}),
+                Ok(crate::onair::ScanState::Dual { a, b }) => {
+                    serde_json::json!({"state": "dual", "dual": {"a": a, "b": b}})
+                }
+                Err(e) => serde_json::json!({"error": e}),
+            },
             "uptime_ms": s.uptime_ms,
             "call": s.call.as_ref().map(call),
             "last": s.last.map(|l| serde_json::json!({"src": l.src, "dst": l.dst, "group": l.group,
@@ -1074,6 +1108,14 @@ fn print_status(
     let _ = writeln!(out, "state:    {}", s.state);
     let _ = writeln!(out, "tx fence: {}", fence_text(s.fence, s.refused));
     let _ = writeln!(out, "screen:   {}", s.screen);
+    match scan {
+        Ok(st) => {
+            let _ = writeln!(out, "scan:     {}", st.text());
+        }
+        Err(e) => {
+            let _ = writeln!(out, "scan:     could not be read ({e})");
+        }
+    }
     match build {
         Ok(b) => {
             let yes = |v: bool| if v { "yes" } else { "no" };

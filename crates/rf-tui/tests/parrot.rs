@@ -1280,6 +1280,15 @@ fn probe_refused_ptt_never_lifts_fence() {
         o.out
     );
     assert!(o.out.contains("transmitting seen: no"), "{}", o.out);
+    // the plan: the probe never keys, so it names no audio source and arms no tone
+    assert!(
+        o.out.contains(
+            "audio:       none: the probe never keys (the fence stays blocking); no test tone is armed"
+        ),
+        "{}",
+        o.out
+    );
+    assert!(!o.out.contains("what the mic hears"), "{}", o.out);
     assert_eq!(h.refused_tx(), before + 1);
     assert!(h.tx_log().is_empty(), "{:?}", h.tx_log());
     let f = frames(&h);

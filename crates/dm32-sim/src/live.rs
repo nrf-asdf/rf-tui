@@ -2103,8 +2103,14 @@ impl Live {
         line(t, "scan.built", 1);
         line(t, "scan", self.scan);
         line(t, "scan_phase", "listen");
-        line(t, "dual.a", "-");
-        line(t, "dual.b", "-");
+        // dual watch (op 20 command 3) shows its two channels: the current one and the VFO
+        if self.scan == "dual" {
+            line(t, "dual.a", format!("{}:{}", self.zone, self.pos));
+            line(t, "dual.b", "vfo");
+        } else {
+            line(t, "dual.a", "-");
+            line(t, "dual.b", "-");
+        }
     }
 
     /// debuglink_dmr_data.c:104-113.
