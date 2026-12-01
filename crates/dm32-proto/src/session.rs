@@ -47,6 +47,16 @@ impl<'t> DebugLink<'t> {
         self
     }
 
+    /// The seq the next request goes out with.
+    pub(crate) fn next_seq(&self) -> u8 {
+        self.seq
+    }
+
+    /// Send the next request with `seq` (a caller that chose a hazard-free one).
+    pub(crate) fn set_next_seq(&mut self, seq: u8) {
+        self.seq = seq;
+    }
+
     /// The underlying port, so a CPS reader can share it.
     pub fn transport(&mut self) -> &mut dyn Transport {
         &mut *self.t

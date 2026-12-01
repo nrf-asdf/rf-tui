@@ -9,6 +9,7 @@ pub mod cps;
 pub mod crc;
 pub mod debuglink;
 pub mod guard;
+pub mod iddb;
 pub mod identify;
 pub mod live;
 pub mod memory;
