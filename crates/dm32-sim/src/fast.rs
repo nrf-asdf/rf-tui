@@ -521,6 +521,16 @@ impl Sim {
             self.cfg.flash_map.as_ref().expect("checked by the caller"),
             self.fast.addr,
         );
+        // the fault `fail_fast_end_flash`: this END's rewrite fails (nothing written here), refused FLASH
+        if self
+            .cfg
+            .faults
+            .fail_fast_end_flash
+            .contains(&self.fast_ops[usize::from(OP_END)])
+        {
+            self.fast.drop_block();
+            return self.fast_refuse(R_FLASH);
+        }
         // :548 (staged mode's `stage_block` :545-546 is unreachable here)
         self.vfo_written(p, &block);
         let ok = match self.kv_commit(p, &block) {

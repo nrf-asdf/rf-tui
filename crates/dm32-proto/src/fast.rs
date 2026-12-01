@@ -110,7 +110,9 @@ pub const FAULT_GAP: Duration = Duration::from_millis(220);
 /// previous link's request with that seq (a lost answer arriving after its time-out) as the answer to its own. With
 /// the counter carried over, a new link's first seq is the clean seq after the previous link's last, so a late answer
 /// can only be matched by a request 256 seqs on. Each seq is still the first from the counter on whose frame holds no
-/// hazard pair ([`clean_frame`]).
+/// hazard pair ([`clean_frame`]). Two wires live on one port at the same time are unsafe: they now start adjacent (no
+/// longer 128 apart) and would take each other's answers; no caller does this (a guard's reads go through
+/// [`FastWriteGuard::reads`], which shares its wire).
 static NEXT_SEQ: AtomicU8 = AtomicU8::new(0x41);
 /// Passes over one block, the first included, before its last failure is returned.
 const ATTEMPTS: usize = 3;
@@ -813,7 +815,9 @@ fn prepare(addr: u32, b: &[u8; BLOCK]) -> Result<Prepared, FastError> {
     // and lands on a block the radio accepts (`block_ok`, cps_fast.c:153-165) writes these bytes there. The write's
     // SUMS verify of every planned block (rf-tui `write::verify_sums`, before COMMIT) then finds the planned block
     // unchanged and the write fails, uncommitted: rf-tui tests/fast_cmd.rs `wrong_address_caught_by_verify`. The
-    // block it landed on is not in the verify (it is outside the plan); the run's backup holds what it held.
+    // block it landed on is not in the verify (it is outside the plan). The radio bounds the address only by
+    // `block_ok` (any 4 KB block of the EEPROM or flash image clear of its own areas), not by this guard's purpose, so
+    // the run's backup holds that block's old bytes only if it lands inside the span the backup covers.
     let block_payload = |fmt: u8, len: usize| {
         let mut p = vec![Op::Block.byte()];
         p.extend_from_slice(&addr.to_le_bytes());

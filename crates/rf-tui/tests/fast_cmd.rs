@@ -988,7 +988,7 @@ fn iddb_a_failed_first_block_is_never_nothing_written() {
 fn fast_cut_message_is_accurate() {
     use dm32_sim::{Faults, JournalStep, PowerCut};
     use rf_tui::gates::iddb::{OLD_OR_NONE, OLD_OR_NONE_FAST};
-    assert!(!OLD_OR_NONE_FAST.contains("partly"));
+    assert!(OLD_OR_NONE_FAST.contains("Restart the radio"));
     let d = scratch("cutmsg");
     let old = db_pages(&users(300, 3_100_001));
     let new = db_pages(&users(400, 3_200_001));
@@ -999,7 +999,17 @@ fn fast_cut_message_is_accurate() {
         nth_sector: 1,
     };
     // (what, the faults from BEGIN on, page 0 erased)
-    let cases: [(&str, Faults, bool); 3] = [
+    let cases: [(&str, Faults, bool); 4] = [
+        (
+            // the sim writes nothing for it; on the radio the page may be partly erased until a restart, which the
+            // message must tell the user to do first
+            "END refused FLASH",
+            Faults {
+                fail_fast_end_flash: vec![1],
+                ..Faults::default()
+            },
+            false,
+        ),
         (
             "BLOCK refused",
             Faults {
@@ -1047,6 +1057,13 @@ fn fast_cut_message_is_accurate() {
             done.text()
         );
         assert!(!done.err.contains(OLD_OR_NONE), "{what}\n{}", done.text());
+        if what == "END refused FLASH" {
+            assert!(
+                done.err.contains("refused: FLASH"),
+                "{what}\n{}",
+                done.text()
+            );
+        }
         assert_eq!(radio.h.fast_requests(7), 0, "{what}: no COMMIT");
         assert_eq!(radio.h.powered(), !cut, "{what}: the cut happened");
         for when in ["while it runs", "after a restart"] {
@@ -1111,7 +1128,8 @@ fn dropped_byte_mid_window_is_caught() {
 /// A BLOCK whose address is corrupted on the line in a way the debug link's CRC-16 does not catch (1 in 65,536
 /// corruptions) writes the block's bytes to another block. The SUMS verify of the planned block catches it: the
 /// write fails, names the block, and does not COMMIT. (The other block it landed on is outside the plan and is not
-/// looked at by the verify: the backup holds it.)
+/// looked at by the verify. The radio bounds the address only by `block_ok`, not by the plan, so the run's backup
+/// holds that block's old bytes only if it lands inside the span the backup covers.)
 #[test]
 fn wrong_address_caught_by_verify() {
     let d = scratch("misaddr");

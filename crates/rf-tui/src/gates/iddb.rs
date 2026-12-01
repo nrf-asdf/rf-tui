@@ -876,16 +876,20 @@ pub const OLD_OR_NONE: &str = "no other page was sent. Page 0 may be as it was, 
      old header (a write frame cut short is still acknowledged): the radio has its old database (perhaps missing \
      records of its first page) or none. Run `rf-tui iddb write` again; it reads the radio afresh";
 
-/// [`OLD_OR_NONE`] on the fast path, where page 0 was sent over the fast protocol (cps_fast.c): there it is never
-/// partly erased. The radio decodes and checks a block whole and only then rewrites its sector, at END, in one
-/// journaled rewrite (`op_end` :528-559, `codeplug_kv_commit`, storage.c :471-514); a request cut short is not taken
-/// at all (the debug link's parser drops a frame that stalls, `DL_FRAME_TIMEOUT_MS`, and one filled out with later
-/// bytes fails its CRC-16); step 1's session holds no other block. A rewrite cut inside the radio (a FLASH refusal,
-/// a power cut) is finished by the journal's replay when the radio restarts (storage.c :216-246): page 0 erased.
-pub const OLD_OR_NONE_FAST: &str = "no other page was sent. Page 0 is whole, as it was or erased, never part of \
-     either: the radio rewrites a page in one step when its END arrives, and a request cut short on the line is not \
-     taken (a rewrite cut by a flash failure or a power cut is finished by the radio when it restarts). The radio has \
-     its old database or none. Run `rf-tui iddb write` again; it reads the radio afresh";
+/// [`OLD_OR_NONE`] on the fast path, where page 0 was sent over the fast protocol (cps_fast.c). A cut on the line
+/// can't leave page 0 part written there: the radio decodes and checks a block whole and only then rewrites its
+/// sector, at END, in one journaled rewrite (`op_end` :528-559, `codeplug_kv_commit`, storage.c :471-514); a request
+/// cut short is not taken at all (the debug link's parser drops a frame that stalls, `DL_FRAME_TIMEOUT_MS`, and one
+/// filled out with later bytes fails its CRC-16); step 1's session holds no other block. A failure inside the radio's
+/// rewrite can: `storage_sector_write` erases and programs the target after the journal's header, and an erase or
+/// compare that fails there is refused FLASH (cps_fast.c :551-553) with the sector partly erased, the old header
+/// perhaps intact, while the radio runs on. Only the journal's replay at the next boot (storage.c :216-246) finishes
+/// it, so the words tell the user to restart first. The same holds behind a lost END answer, and after a power cut.
+pub const OLD_OR_NONE_FAST: &str = "no other page was sent. A cut on the line can't leave page 0 part written: the \
+     radio rewrites a page in one step when its END arrives, and a request cut short is not taken. A flash failure \
+     inside the radio (a FLASH refusal, or one behind a lost answer) can leave it partly erased until the radio \
+     restarts, when it finishes the erase. Restart the radio, then run `rf-tui iddb write` again; it reads the radio \
+     afresh. After the restart page 0 is as it was or erased, and the radio has its old database or none";
 
 /// The write itself, 4.3's order, then `C 5`, then the lookup.
 fn write_database<T: Transport>(

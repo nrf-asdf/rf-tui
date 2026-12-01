@@ -110,6 +110,10 @@ pub struct Faults {
     /// `(n, addr)`: the nth BLOCK request is taken for image offset `addr` instead of its own, its frame otherwise
     /// intact: a corruption of the address that the debug link's CRC-16 did not catch. Tests only.
     pub misaddress_fast_block: Option<(u32, u32)>,
+    /// The listed nth END requests (1-based over the sim's life) fail their rewrite as a flash failure would: refused
+    /// FLASH (cps_fast.c :551-553). The sim writes nothing for them (a real flash failure can leave the sector partly
+    /// erased until the journal's replay at the next boot; the sim does not model that). Tests only.
+    pub fail_fast_end_flash: Vec<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -313,7 +317,7 @@ pub(crate) struct Sim {
     /// The fast protocol's engine (cps_fast.c): RAM.
     pub(crate) fast: FastEngine,
     /// CODEPLUG requests by op byte over the sim's life (the fast faults count them).
-    fast_ops: [u32; 256],
+    pub(crate) fast_ops: [u32; 256],
     /// Writes that carried CODEPLUG DATA frames (`drop_fast_window_byte` counts them).
     fast_data_writes: u32,
     /// The host link's dispatch state (hostlink.c:69-80, :326-352): `mode == HOSTLINK_CPS`, `last_byte_ms`,
