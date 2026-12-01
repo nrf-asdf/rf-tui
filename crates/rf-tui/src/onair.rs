@@ -25,7 +25,11 @@
 //!    one-frequency list (or, for the refused-PTT probe, read back still blocking: it never lifts), the test tone on
 //!    when the plan uses it, then the test's body ([`key_up`]: PTT down with `max_ms` = hold + 300, polling the
 //!    `core` view and the interrupt flag, until the hold ends).
-//! 6. **Cleanup, on every path out of step 5** (an error, a transport failure, Ctrl-C, a panic in the body): PTT
+//!    Ctrl-C (or SIGTERM / SIGHUP, the ctrlc crate's `termination`) after the word but before step 5 refuses with
+//!    nothing lifted.
+//! 6. **Cleanup, on every path out of step 5** (an error, a transport failure, Ctrl-C / SIGTERM / SIGHUP, a panic
+//!    in the body; a panic anywhere else in step 5 or in this cleanup is caught around the whole step, PTT up and
+//!    the fence blocked again (`emergency`), the fence confirmed, then the panic goes on): PTT
 //!    released first (one retry), then the fence re-blocked (one retry), then the test tone off, then the fence
 //!    confirmed blocking in the `core` view ([`ControlSession::ensure_fence`], which sets it again if it is not).
 //!    Re-blocking is never relied on to cut RF: the firmware checks the fence once, at DMR PTT down, so a keying it
@@ -46,7 +50,7 @@
 use std::any::Any;
 use std::fmt;
 use std::io::{BufRead, Write};
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -73,6 +77,8 @@ pub const PTT_MARGIN_MS: u32 = 300;
 pub const PTT_MAX_MS: u32 = 10_000;
 /// A timed transmission of the radio's own due within the test's window plus this refuses the test.
 pub const TIMER_MARGIN_MS: u32 = 10_000;
+/// How often the hold reads the `core` view.
+const HOLD_POLL: Duration = Duration::from_millis(250);
 /// The hold reads no view when less than this is left of it (a read takes the guard's 120 ms gap and the answer).
 const READ_ROOM: Duration = Duration::from_millis(150);
 /// The longest the hold loop sleeps before it looks at the interrupt flag again.
@@ -382,7 +388,16 @@ pub struct Evidence {
     pub cleanup: Cleanup,
 }
 
+/// What the output says when the test tone could not be turned off.
+pub const TONE_LEFT_ON: &str = "the DMR test tone could not be turned off: the radio is left sending the test tone in \
+place of the microphone on its next transmission. Power-cycle the radio before using it by hand";
+
 impl Evidence {
+    /// The tone-off request failed: the test cannot exit 0 (it exits 10, [`TONE_LEFT_ON`]).
+    pub fn tone_left_on(&self) -> bool {
+        matches!(self.cleanup.tone_off, Some(Err(_)))
+    }
+
     /// The `core` view showed the radio transmitting during the hold.
     pub fn saw_tx(&self) -> bool {
         self.states.iter().any(|s| s == "tx")
@@ -489,6 +504,7 @@ fn refused(what: impl fmt::Display) -> OnAirError {
 pub fn run_onair<T: Transport>(
     session: &mut ControlSession<T>,
     plan: &TxPlan,
+    stop: &dyn Fn() -> bool,
     confirm: impl FnOnce(&TxPlan) -> Result<OperatorOk, ConfirmError>,
     body: impl FnOnce(&mut TxGuard<T>) -> Result<Evidence, OnAirError>,
 ) -> Result<Evidence, OnAirError> {
@@ -501,10 +517,38 @@ pub fn run_onair<T: Transport>(
     let ok = confirm(&shown).map_err(OnAirError::NotConfirmed)?;
     recheck(session, &shown)?;
     session.ensure_fence().map_err(OnAirError::Session)?;
+    // Ctrl-C after the word (the handler is in place from then on): stop here, with nothing lifted
+    if stop() {
+        return Err(refused(
+            "interrupted (Ctrl-C) after the confirmation, before the TX fence was lifted: nothing was lifted or keyed",
+        ));
+    }
 
     let notes_before = session.reblock_reasons().len();
     let timeout = session.timeout();
-    let (why, mut ev) = session.transmit(permit(ok), |tx| transmit(tx, &shown, timeout, body));
+    let r = session.transmit(permit(ok), |tx| {
+        match catch_unwind(AssertUnwindSafe(|| transmit(tx, &shown, timeout, body))) {
+            Ok(done) => Ok(done),
+            // A panic in the frame's own steps (the fence, the tone) or in its cleanup: PTT up and the fence blocked
+            // again here, each attempt itself guarded, before the panic goes on.
+            Err(p) => Err((p, Box::new(emergency(tx)))),
+        }
+    });
+    let (why, mut ev) = match r {
+        Ok(done) => done,
+        Err((p, mut c)) => {
+            c.fence = Some(
+                catch_unwind(AssertUnwindSafe(|| session.ensure_fence()))
+                    .map_err(|q| format!("panicked: {}", panic_text(&*q)))
+                    .and_then(|r| r.map_err(|e| e.to_string())),
+            );
+            eprintln!(
+                "the on-air frame panicked ({}); before passing the panic on:\n{c}",
+                panic_text(&*p)
+            );
+            resume_unwind(p);
+        }
+    };
     let fence = session.ensure_fence().map_err(|e| e.to_string());
     ev.cleanup.reblock_notes = session.reblock_reasons()[notes_before..].to_vec();
     ev.cleanup.fence = Some(fence.clone());
@@ -587,6 +631,25 @@ fn transmit<T: Transport>(
     (why, ev)
 }
 
+/// After a panic in the transmit step: PTT up, then the fence blocked, then the tone off, each tried twice where
+/// the cleanup does, each guarded against a panic of its own.
+fn emergency<T: Transport>(tx: &mut TxGuard<T>) -> Cleanup {
+    fn guarded(f: impl FnOnce() -> Result<(), LiveError>) -> Result<(), String> {
+        catch_unwind(AssertUnwindSafe(f))
+            .map_err(|p| format!("panicked: {}", panic_text(&*p)))
+            .and_then(|r| r.map_err(|e| e.to_string()))
+    }
+    let released = guarded(|| tx.release()).or_else(|_| guarded(|| tx.release()));
+    let reblocked = guarded(|| tx.block_fence()).or_else(|_| guarded(|| tx.block_fence()));
+    let tone_off = guarded(|| tx.test_tone(false));
+    Cleanup {
+        released: Some(released),
+        reblocked: Some(reblocked),
+        tone_off: Some(tone_off),
+        ..Cleanup::default()
+    }
+}
+
 /// Step 6 (module docs), up to the view confirmation, which [`run_onair`] does with the session: PTT up first, then
 /// the fence blocked, then the tone off. Each tried even when the one before failed.
 fn cleanup<T: Transport>(tx: &mut TxGuard<T>, tone_sent: bool, ev: &mut Evidence) {
@@ -632,12 +695,12 @@ fn expect_fence(
     Ok(())
 }
 
-/// The key-up most tests make: PTT down with the plan's `max_ms`, held `hold_ms` while the `core` and `link` views
-/// are read in turn, back to back (each read waits out the guard's 120 ms gap, so about every 250 ms each): the fence
-/// must stay as the plan has it and the radio's clock must not go back (either means a restart), and each `link`
-/// read moves the clock anchor PTT up is timed from. `stop` (Ctrl-C) is looked at between reads, and every 20 ms
-/// in the last stretch, which has no room for a read. It does not release: [`run_onair`] does, right after it
-/// returns, on every path.
+/// The key-up most tests make. Right before it, the `core` view must show the radio idle and the `features` view
+/// no scan running (else no PTT, nothing keyed). Then PTT down with the plan's `max_ms`, held `hold_ms` while the
+/// `core` view is read about every 250 ms (the fence must stay as the plan has it: a restart clears it) and the
+/// `link` view about every second (the clock must not go back; each read moves the anchor PTT up is timed from);
+/// `stop` (Ctrl-C) is looked at every 20 ms. It does not release: [`run_onair`] does, right after it returns, on
+/// every path.
 pub fn key_up<T: Transport>(
     tx: &mut TxGuard<T>,
     plan: &TxPlan,
@@ -659,6 +722,15 @@ pub fn key_up<T: Transport>(
     match view::read_core(tx, timeout) {
         Ok(c) => {
             ev.refused_before = Some(c.refused);
+            if c.state != "idle" {
+                return Err(OnAirError::aborted(
+                    format!(
+                        "the radio is not idle right before key-up (state `{}`): PTT not sent",
+                        c.state
+                    ),
+                    ev,
+                ));
+            }
             ev.states.push(c.state);
         }
         Err(e) => {
@@ -667,6 +739,9 @@ pub fn key_up<T: Transport>(
                 ev,
             ));
         }
+    }
+    if let Err(e) = scan_off(tx, timeout) {
+        return Err(OnAirError::aborted(format!("{e}: PTT not sent"), ev));
     }
     ev.keyed = true;
     let down = Instant::now();
@@ -685,7 +760,8 @@ pub fn key_up<T: Transport>(
         }
     }
     let end = down + Duration::from_millis(u64::from(plan.hold_ms));
-    let mut link_next = false;
+    let mut last_read = Instant::now();
+    let mut polls = 0u32;
     loop {
         if stop() {
             ev.interrupted = true;
@@ -698,11 +774,36 @@ pub fn key_up<T: Transport>(
         if now >= end {
             return Ok(ev);
         }
-        if end - now <= READ_ROOM {
+        if now.duration_since(last_read) < HOLD_POLL || end - now <= READ_ROOM {
             std::thread::sleep(SLICE.min(end - now));
             continue;
         }
-        if link_next {
+        last_read = now;
+        polls += 1;
+        match view::read_core(tx, timeout) {
+            Ok(c) => {
+                if ev.states.last() != Some(&c.state) {
+                    ev.states.push(c.state.clone());
+                }
+                if c.fence != want {
+                    return Err(OnAirError::aborted(
+                        format!(
+                            "the TX fence changed during key-up (it reads {:?}, not {want:?}): the radio may have \
+                             restarted",
+                            c.fence
+                        ),
+                        ev,
+                    ));
+                }
+            }
+            Err(e) => {
+                return Err(OnAirError::aborted(
+                    format!("reading the core view during key-up: {e}"),
+                    ev,
+                ));
+            }
+        }
+        if polls.is_multiple_of(4) && end.saturating_duration_since(Instant::now()) > READ_ROOM {
             match view::read_link(tx, timeout) {
                 Ok(l) => {
                     if ev.clock.is_some_and(|(_, up)| l.uptime_ms < up) {
@@ -720,32 +821,25 @@ pub fn key_up<T: Transport>(
                     ));
                 }
             }
-        } else {
-            match view::read_core(tx, timeout) {
-                Ok(c) => {
-                    if ev.states.last() != Some(&c.state) {
-                        ev.states.push(c.state.clone());
-                    }
-                    if c.fence != want {
-                        return Err(OnAirError::aborted(
-                            format!(
-                                "the TX fence changed during key-up (it reads {:?}, not {want:?}): the radio may have \
-                                 restarted",
-                                c.fence
-                            ),
-                            ev,
-                        ));
-                    }
-                }
-                Err(e) => {
-                    return Err(OnAirError::aborted(
-                        format!("reading the core view during key-up: {e}"),
-                        ev,
-                    ));
-                }
-            }
         }
-        link_next = !link_next;
+    }
+}
+
+/// The `features` view shows no scan running (`scan=off`), or the build has none (`scan.built=0`).
+pub(crate) fn scan_off(t: &mut dyn Transport, timeout: Duration) -> Result<(), String> {
+    let f = view::read_section(t, timeout, view::SECTION_FEATURES, "features")
+        .map_err(|e| format!("reading the features view: {e}"))?;
+    match f.get("scan.built") {
+        Some("0") => return Ok(()),
+        Some("1") => {}
+        v => return Err(format!("the features view has scan.built={v:?}")),
+    }
+    match f.get("scan") {
+        Some("off") => Ok(()),
+        Some(v) => Err(format!(
+            "the radio is scanning (`scan={v}`): it could key on another channel's frequency"
+        )),
+        None => Err("the features view has no `scan` key".into()),
     }
 }
 
@@ -789,6 +883,8 @@ fn pre_checks<T: Transport>(s: &mut ControlSession<T>, plan: &TxPlan) -> Result<
     }
     let st = s.status().map_err(view_err)?;
     where_plan_says(s, &st, plan, false)?;
+    let timeout = s.timeout();
+    scan_off(s.port(), timeout).map_err(refused)?;
     if plan.audio == Audio::TestTone {
         let timeout = s.timeout();
         let f = view::read_features(s.port(), timeout).map_err(view_err)?;
@@ -805,6 +901,8 @@ fn pre_checks<T: Transport>(s: &mut ControlSession<T>, plan: &TxPlan) -> Result<
 fn recheck<T: Transport>(s: &mut ControlSession<T>, plan: &TxPlan) -> Result<(), OnAirError> {
     let st = s.status().map_err(view_err)?;
     where_plan_says(s, &st, plan, true)?;
+    let timeout = s.timeout();
+    scan_off(s.port(), timeout).map_err(refused)?;
     nothing_pending(s, plan)?;
     timers_clear(s, plan)
 }

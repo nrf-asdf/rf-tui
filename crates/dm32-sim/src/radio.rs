@@ -272,6 +272,9 @@ pub(crate) struct Sim {
     live: Option<Live>,
     /// When the virtual clock was last brought up to real time (see [`Sim::write_all`]).
     last_sync: Option<Instant>,
+    /// The last write was a debug frame on the real-time clock: an empty read then brings the clock up to real
+    /// time first ([`Sim::catch_up`]), so the host's idle time before a request's drain is not lost.
+    debug_clock: bool,
 }
 
 /// The modes a VERSION text's `features=` says the build runs, by `radio_mode_t` (FM, DMR, P25, NXDN, YSF, M17;
@@ -386,6 +389,7 @@ impl Sim {
             x_writes: 0,
             live: None,
             last_sync: None,
+            debug_clock: false,
         }
     }
 
@@ -744,9 +748,9 @@ impl Sim {
         if self.cfg.faults.silent || !self.powered {
             return Ok(());
         }
-        if let Some(d) = since.filter(|_| {
-            self.cfg.firmware_cps && self.cfg.debug_link && bytes.first() == Some(&0xA5)
-        }) {
+        self.debug_clock =
+            self.cfg.firmware_cps && self.cfg.debug_link && bytes.first() == Some(&0xA5);
+        if let Some(d) = since.filter(|_| self.debug_clock) {
             self.pass(u64::try_from(d.as_micros()).unwrap_or(u64::MAX));
         }
         if self.cfg.firmware_cps && !(bytes.first() == Some(&0xA5) && self.cfg.debug_link) {
@@ -773,6 +777,19 @@ impl Sim {
         self.cps_feed(&[]);
         let reply = std::mem::take(&mut self.reply);
         self.out.extend(reply);
+    }
+
+    /// On the debug link's real-time clock, the real time since the last sync passes on the radio now: the host may
+    /// have idled (a poll interval, a PTT hold) before this read, the drain each request starts with. Never ahead of
+    /// real time: only time that really passed since the clock was last brought up to it.
+    fn catch_up(&mut self) {
+        if !self.debug_clock {
+            return;
+        }
+        let real = Instant::now();
+        if let Some(t) = self.last_sync.replace(real) {
+            self.pass(u64::try_from(real.duration_since(t).as_micros()).unwrap_or(u64::MAX));
+        }
     }
 
     /// Whether an empty read waits (and so lets time pass on the radio).
@@ -913,6 +930,7 @@ impl Transport for SimRadio {
         // stall and the 10 s session). Really slept, at most 5 ms a call, and counted as exactly the time slept, so
         // a caller looping against a real deadline never runs the radio's clock ahead of real time.
         if !timeout.is_zero() && lock(&self.sim).read_waits() {
+            lock(&self.sim).catch_up();
             let t0 = Instant::now();
             std::thread::sleep(timeout.min(READ_WAIT_MAX));
             let us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);

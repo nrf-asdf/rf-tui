@@ -19,7 +19,9 @@ test-util = ["dm32-proto/test-util"]
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
-ctrlc = "3.5"
+# `termination`: SIGTERM and SIGHUP (a closed terminal, a dropped SSH session) take the same path as Ctrl-C during
+# an on-air test: PTT released, the fence re-blocked
+ctrlc = { version = "3.5", features = ["termination"] }
 dm32-codeplug = { path = "../dm32-codeplug" }
 dm32-proto = { path = "../dm32-proto" }
 dm32-sim = { path = "../dm32-sim" }

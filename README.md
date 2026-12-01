@@ -343,13 +343,20 @@ received and played the echo. Every test runs the same frame:
 4. Checked again after your answer, plus: no APRS beacon or ARS registration due within the test's window + 10 s.
 5. The TX fence lifted to the channel's TX frequency only (read back), the DMR test tone on (or the microphone, said
    in the plan, when the build has none), PTT down, held, with the `core` and `link` views read throughout.
-6. **On every way out** (done, an error, a lost cable, Ctrl-C, a fault): PTT released first, then the fence
-   re-blocked, then the test tone off, then the fence confirmed blocking in the radio's view. Each step is reported.
-   Re-blocking does not cut a DMR keying the radio already armed: releasing PTT does. If PTT up cannot be sent, the
-   radio's own PTT time-out ends the keying.
-7. With the fence blocking again, the radio's call view is read about every 250 ms for 10 s. **Pass** needs, on the
+6. **On every way out the program controls** (done, an error, a transport failure, Ctrl-C, SIGTERM or SIGHUP such
+   as a closed terminal or a dropped SSH session, a panic in the test): PTT released first, then the fence
+   re-blocked, then the test tone off, then the fence confirmed blocking in the radio's view. Each step is reported
+   (after a panic, on stderr before the panic goes on). Re-blocking does not cut a DMR keying the radio already
+   armed: releasing PTT does. A failed tone-off never exits 0 (10: the radio is left on the test tone).
+   **What it cannot cover:** if the process is killed outright (SIGKILL, the computer losing power) or the cable is
+   pulled, nothing more is sent: the radio's own PTT time-out (the hold + 300 ms) ends the keying, and the fence
+   stays open on the test frequency until the radio is power-cycled or a later `live` control command
+   re-blocks it (`live tx-fence status` shows it). Ctrl-C after you type the word but before the fence is lifted stops with nothing lifted
+   (exit 3).
+7. With the fence blocking again, the radio's call view is read about every 250 ms for 10 s (and 2 s more, so an
+   echo ending just too late is named as late). **Pass** needs, on the
    same channel with no restart: the played-call count up, a played call from the talk target (not the radio's own
-   ID) ending within 10 s of PTT up, heard for at least half the PTT time less 1 s (the radio shows a call only after
+   ID) ending within 10 s of PTT up, heard as one continuous call for at least half the PTT time less 1 s (the radio shows a call only after
    its first second; the length is timed by the host's own polls, never from our own transmission). A call from any
    other station is reported, never counted. The evidence is printed either way.
 

@@ -783,3 +783,28 @@ fn op31_mode_not_built_is_unavailable_and_changes_nothing() {
     assert_eq!(op(&mut r, &h, &[31, 0xFF, 3, 0]), 4);
     assert_eq!(op(&mut r, &h, &[31, 1, 0xFF, 0]), 4);
 }
+
+/// The host idles between requests (a poll interval, a PTT hold): that time passes on the radio too, as on hardware,
+/// even though each request first drains the line (an empty read). Never ahead of real time.
+#[test]
+fn host_idle_time_passes_on_the_radio() {
+    let (mut r, _h) = radio();
+    let a = view::read_link(&mut r, T).unwrap().uptime_ms;
+    let t0 = std::time::Instant::now();
+    std::thread::sleep(Duration::from_millis(300));
+    // the drain a DebugLink request starts with
+    let mut buf = [0u8; 16];
+    let _ = r.read(&mut buf, Duration::from_millis(5));
+    let b = view::read_link(&mut r, T).unwrap().uptime_ms;
+    let real = t0.elapsed().as_millis() as u64;
+    assert!(
+        b - a >= 290,
+        "the radio's clock moved {} ms over {real} ms of host time",
+        b - a
+    );
+    assert!(
+        b - a <= real + 20,
+        "ahead of real time: {} ms over {real} ms",
+        b - a
+    );
+}

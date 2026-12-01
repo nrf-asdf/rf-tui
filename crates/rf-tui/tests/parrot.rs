@@ -6,7 +6,9 @@
 //!
 //! Each run goes through the real command (`run_test_with`, the typed word given on a terminal the test vouches
 //! for), or, for the exit paths a command cannot reach on demand (a panic, Ctrl-C at a chosen moment), through
-//! `run_onair` with the test-only operator token.
+//! `run_onair` with the test-only operator token. Those (`mod frame`) need the `test-util` feature, as the guard tests
+//! in dm32-proto do: `cargo test --workspace --all-features` (what CI runs) includes them; a plain `cargo test` skips
+//! them.
 
 use std::cell::Cell;
 use std::io::{BufRead, Cursor};
@@ -41,6 +43,10 @@ enum Act {
     Lose,
     /// The radio gets them; the host's write still reports a failure (its answer is lost to the host).
     FailAfter,
+    /// The radio gets them, then the host panics (a bug in the frame's own steps).
+    PanicAfter,
+    /// The host panics before they are sent.
+    PanicBefore,
 }
 
 type Rule<'a> = Box<dyn FnMut(&(u8, Vec<u8>), &SimHandle) -> Act + 'a>;
@@ -87,6 +93,11 @@ impl Transport for Line<'_> {
                 self.r.write_all(b)?;
                 Err(lost())
             }
+            Act::PanicAfter => {
+                self.r.write_all(b)?;
+                panic!("injected panic after a frame was sent");
+            }
+            Act::PanicBefore => panic!("injected panic before a frame was sent"),
         }
     }
     fn read(&mut self, buf: &mut [u8], timeout: Duration) -> std::io::Result<usize> {
@@ -305,6 +316,9 @@ fn parrot_passes_on_echo() {
     assert!(o.out.contains("ms in the radio's call view"), "{}", o.out);
     assert!(o.err.contains("TX fence left blocking"), "{}", o.err);
     assert_released_then_reblocked(&h);
+    // the 2 s hold is ~2 s on air (from the 160 ms talk permit) plus the DMR tail, on the radio's clock
+    let ms = h.tx_log()[0].ms;
+    assert!((1700..=4100).contains(&ms), "on air {ms} ms");
     // the test tone around the key-up: on before PTT down, off after the re-block
     let f = frames(&h);
     let on = f.iter().position(|x| is_tone(x, 1)).expect("tone on");
@@ -392,15 +406,27 @@ fn late_echo_after_10s_fails() {
         id: TG,
         delay_ms: 400,
         answer: true,
-        late_ms: Some(9000),
+        // the 2 s over's echo starts 7.8 s after our tail ends and lasts as long: it ends ~10.5-11.3 s after PTT
+        // up, played and heard (listening runs 2 s past the window) but past the 10 s rule
+        late_ms: Some(7800),
     });
     let o = parrot(Line::new(&mut r), &[], "transmit\n");
     assert_eq!(o.code, 9, "{}", o.text());
     assert!(o.out.contains("parrot: FAIL"), "{}", o.out);
+    assert!(
+        o.out.contains("rx_calls_played 0 -> 1"),
+        "played: {}",
+        o.out
+    );
+    assert!(
+        o.out.contains("outside the 10 s after PTT up"),
+        "the window rule, not 'no call': {}",
+        o.out
+    );
     assert_released_then_reblocked(&h);
 }
 
-/// An echo from the talk target that is too short (here 1.5 s against a 4 s key-up: seen for at most 0.5 s, short
+/// An echo from the talk target that is too short (here 1.8 s against a 4 s key-up: seen for at most 0.8 s, short
 /// of half the PTT time less the 1 s publishing lag) is not a pass, though it was played.
 #[test]
 fn short_echo_fails_9() {
@@ -410,7 +436,12 @@ fn short_echo_fails_9() {
     let o = test_cmd(
         Line::with(&mut r, |f, h| {
             if is_release(f) && !released.replace(true) {
-                h.inject_call(TG, OWN_ID, 1500);
+                // 1 s after PTT up, clear of our own tail: on air 1.8 s, shown from its second 1 s on
+                let h2 = h.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(1000));
+                    h2.inject_call(TG, OWN_ID, 1800);
+                });
             }
             Act::Pass
         }),
@@ -421,11 +452,7 @@ fn short_echo_fails_9() {
     );
     assert_eq!(o.code, 9, "{}", o.text());
     assert!(o.out.contains("rx_calls_played 0 -> 1"), "{}", o.out);
-    assert!(
-        o.out.contains("short of 1000 ms") || o.out.contains("never seen"),
-        "{}",
-        o.out
-    );
+    assert!(o.out.contains("short of 1000 ms"), "{}", o.out);
 }
 
 /// Review focus 2: another station heard in the window (here, calling the radio privately right after our key-up)
@@ -771,6 +798,239 @@ fn help_is_honest() {
     }
 }
 
+/// The duration half of the rule, where it bites: a 3 s key-up needs the echo seen for at least 500 ms (half the
+/// PTT time less the 1 s lag), and a pass shows it was.
+#[test]
+fn parrot_passes_at_3_s_with_the_echo_long_enough() {
+    let (mut r, h) = dmr_radio();
+    echoing(&h);
+    let o = test_cmd(
+        Line::new(&mut r),
+        &["parrot", "--channel", "1", "--seconds", "3"],
+        "transmit\n",
+        (true, true),
+        &|| false,
+    );
+    assert_eq!(o.code, 0, "{}", o.text());
+    let heard: u64 = o
+        .out
+        .split("heard ")
+        .nth(1)
+        .and_then(|x| x.split(" ms").next())
+        .and_then(|x| x.parse().ok())
+        .unwrap_or_else(|| panic!("a measured length: {}", o.out));
+    assert!(heard >= 500, "seen {heard} ms, the rule needs 500");
+    // the 3 s over's echo is ~3 s; the radio shows it after its first second
+    assert!(heard >= 1500, "seen {heard} ms of a ~3 s echo");
+}
+
+/// Two separate calls from the target are two calls: the length is one call's, never the span of both.
+#[test]
+fn two_short_calls_are_not_one_long_echo() {
+    let (mut r, h) = dmr_radio();
+    silent_parrot(&h);
+    let released = Cell::new(false);
+    let o = test_cmd(
+        Line::with(&mut r, |f, h| {
+            if is_release(f) && !released.replace(true) {
+                // two 1.6 s calls from the target, 1.5 s apart, each shown for ~0.6 s: first to last sighting spans
+                // ~4 s. The first is to another ID (not played, so no `last.*` to end the listening early).
+                let h2 = h.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(1000));
+                    h2.inject_call(TG, 1111, 1600);
+                    std::thread::sleep(Duration::from_millis(3100));
+                    h2.inject_call(TG, OWN_ID, 1600);
+                });
+            }
+            Act::Pass
+        }),
+        &["parrot", "--channel", "1", "--seconds", "4"],
+        "transmit\n",
+        (true, true),
+        &|| false,
+    );
+    assert_eq!(o.code, 9, "{}", o.text());
+    assert!(o.out.contains("short of 1000 ms"), "{}", o.out);
+}
+
+#[test]
+fn panic_after_the_fence_is_lifted_reblocks_then_panics_on() {
+    let (mut r, h) = dmr_radio();
+    echoing(&h);
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        parrot(
+            Line::with(&mut r, |f, _| {
+                if is_fence_one(f) {
+                    Act::PanicAfter
+                } else {
+                    Act::Pass
+                }
+            }),
+            &[],
+            "transmit\n",
+        )
+    }));
+    assert!(r.is_err(), "the panic goes on");
+    assert!(
+        frames(&h).iter().any(is_fence_one),
+        "the fence had been lifted"
+    );
+    assert!(h.fence().block, "and is blocking again: {:?}", h.fence());
+    assert!(!h.ptt_down());
+    assert!(h.tx_log().is_empty());
+}
+
+#[test]
+fn panic_in_the_cleanup_still_releases_and_reblocks() {
+    let (mut r, h) = dmr_radio();
+    echoing(&h);
+    let first = Cell::new(true);
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        parrot(
+            Line::with(&mut r, |f, _| {
+                if is_release(f) && first.replace(false) {
+                    Act::PanicBefore
+                } else {
+                    Act::Pass
+                }
+            }),
+            &[],
+            "transmit\n",
+        )
+    }));
+    assert!(r.is_err(), "the panic goes on");
+    assert_released_then_reblocked(&h);
+}
+
+#[test]
+fn fence_lift_lost_on_the_line_keys_nothing() {
+    let (mut r, h) = dmr_radio();
+    echoing(&h);
+    let o = parrot(
+        Line::with(&mut r, |f, _| {
+            if is_fence_one(f) {
+                Act::Lose
+            } else {
+                Act::Pass
+            }
+        }),
+        &[],
+        "transmit\n",
+    );
+    assert_eq!(o.code, 10, "{}", o.text());
+    assert!(o.err.contains("lifting the TX fence"), "{}", o.err);
+    assert!(o.err.contains("nothing was keyed"), "{}", o.err);
+    assert!(!frames(&h).iter().any(is_ptt_down));
+    assert!(h.fence().block);
+}
+
+/// The lift sent, but the view does not read back a one-frequency list (here a restart cleared it): stopped
+/// before PTT, the fence set again and confirmed.
+#[test]
+fn fence_list_not_read_back_keys_nothing() {
+    let (mut r, h) = dmr_radio();
+    echoing(&h);
+    let lifted = Cell::new(false);
+    let o = parrot(
+        Line::with(&mut r, |f, h| {
+            // the first view read after the lift finds the radio restarted (the fence cleared)
+            if is_fence_one(f) {
+                lifted.set(true);
+            } else if f.0 == 0x09 && lifted.replace(false) {
+                h.restart();
+            }
+            Act::Pass
+        }),
+        &[],
+        "transmit\n",
+    );
+    assert_eq!(o.code, 10, "{}", o.text());
+    assert!(
+        o.err.contains("after lifting it to the test frequency"),
+        "{}",
+        o.err
+    );
+    assert!(!frames(&h).iter().any(is_ptt_down));
+    assert!(h.fence().block);
+    assert!(h.tx_log().is_empty());
+}
+
+#[test]
+fn tone_on_failing_keys_nothing() {
+    let (mut r, h) = dmr_radio();
+    echoing(&h);
+    let o = parrot(
+        Line::with(
+            &mut r,
+            |f, _| if is_tone(f, 1) { Act::Lose } else { Act::Pass },
+        ),
+        &[],
+        "transmit\n",
+    );
+    assert_eq!(o.code, 10, "{}", o.text());
+    assert!(o.err.contains("turning the test tone on"), "{}", o.err);
+    assert!(!frames(&h).iter().any(is_ptt_down));
+    assert!(h.fence().block);
+}
+
+/// The test tone could not be turned off: never exit 0, and the output says the radio is left on the test tone.
+#[test]
+fn tone_off_failing_is_not_exit_0() {
+    let (mut r, h) = dmr_radio();
+    echoing(&h);
+    let o = parrot(
+        Line::with(
+            &mut r,
+            |f, _| if is_tone(f, 0) { Act::Lose } else { Act::Pass },
+        ),
+        &[],
+        "transmit\n",
+    );
+    assert_eq!(o.code, 10, "{}", o.text());
+    assert!(o.out.contains("test tone off: FAILED"), "{}", o.out);
+    assert!(o.err.contains("left sending the test tone"), "{}", o.err);
+    assert_released_then_reblocked(&h);
+}
+
+/// Another station starts calling between the fence lift and the key-up: the radio is not idle, PTT is not sent.
+#[test]
+fn not_idle_at_key_up_is_not_keyed() {
+    let (mut r, h) = dmr_radio();
+    echoing(&h);
+    let o = parrot(
+        Line::with(&mut r, |f, h| {
+            if is_tone(f, 1) {
+                h.inject_call(1_234_567, OWN_ID, 4000);
+            }
+            Act::Pass
+        }),
+        &[],
+        "transmit\n",
+    );
+    assert_eq!(o.code, 10, "{}", o.text());
+    assert!(o.err.contains("not idle right before key-up"), "{}", o.err);
+    assert!(!frames(&h).iter().any(is_ptt_down));
+    assert!(h.fence().block);
+}
+
+/// A scan running (it could key on another frequency): refused before anything transmit-class.
+#[test]
+fn scanning_refuses_3() {
+    let (mut r, h) = dmr_radio();
+    echoing(&h);
+    // start a zone scan behind the guards' back (RADIO op 20, 1), as a hand on the keypad would
+    let f = dm32_proto::debuglink::encode(RADIO, 0x21, &[20, 1]).unwrap();
+    r.write_all(&f).unwrap();
+    let mut buf = [0u8; 64];
+    let _ = r.read(&mut buf, Duration::from_millis(50));
+    let n = frames(&h).len();
+    let o = parrot(Line::new(&mut r), &[], "transmit\n");
+    assert_eq!(o.code, 3, "{}", o.text());
+    assert!(o.err.contains("scanning"), "{}", o.err);
+    assert!(frames(&h)[n..].iter().all(|f| !is_tx_class(f)));
+}
+
 // ---- the refused-PTT probe (rung F) ----
 
 #[test]
@@ -834,7 +1094,6 @@ mod frame {
     use rf_tui::control::ControlSession;
     use rf_tui::onair::{Audio, Evidence, OnAirError, OperatorOk, PlanFence, key_up, run_onair};
     use std::cell::RefCell;
-    use std::rc::Rc;
 
     fn session<'a>(r: &'a mut SimRadio) -> ControlSession<Line<'a>> {
         ControlSession::open(ReadOnlyGuard::new(Line::new(r)), &Timing::default(), T).unwrap()
@@ -871,6 +1130,7 @@ mod frame {
         let ev = run_onair(
             &mut s,
             &p,
+            &|| false,
             |shown| {
                 *seen.borrow_mut() = Some(shown.clone());
                 Ok(OperatorOk::for_test())
@@ -894,19 +1154,40 @@ mod frame {
     /// Ctrl-C during the hold: the flag the wait loop polls ends it, through the same release / re-block path.
     #[test]
     fn interrupt_during_keyup_releases_and_reblocks() {
+        // the uninterrupted baseline: the same 2 s key-up, on air ~2 s plus its tail
+        let (mut r0, h0) = dmr_radio();
+        let p0 = plan(&mut r0);
+        let mut s0 = session(&mut r0);
+        run_onair(
+            &mut s0,
+            &p0,
+            &|| false,
+            |_| Ok(OperatorOk::for_test()),
+            |tx| key_up(tx, &p0, T, &|| false),
+        )
+        .unwrap();
+        drop(s0);
+        let baseline = h0.tx_log()[0].ms;
+        assert!((1700..=4100).contains(&baseline), "{baseline}");
+
         let (mut r, h) = dmr_radio();
         let p = plan(&mut r);
-        let start = Rc::new(Cell::new(None::<std::time::Instant>));
         let mut s = session(&mut r);
-        let st = Rc::clone(&start);
+        // Ctrl-C 600 ms after the radio's PTT went down
+        let hh = h.clone();
+        let since = Cell::new(None::<std::time::Instant>);
         let stop = move || {
-            let t0 = *st.get().get_or_insert_with(std::time::Instant::now);
-            st.set(Some(t0));
-            t0.elapsed() > Duration::from_millis(700)
+            if hh.ptt_down() && since.get().is_none() {
+                since.set(Some(std::time::Instant::now()));
+            }
+            since
+                .get()
+                .is_some_and(|t| t.elapsed() > Duration::from_millis(600))
         };
         let e = run_onair(
             &mut s,
             &p,
+            &|| false,
             |_| Ok(OperatorOk::for_test()),
             |tx| key_up(tx, &p, T, &stop),
         )
@@ -919,8 +1200,37 @@ mod frame {
         assert_eq!(e.exit_code(), 10);
         drop(s);
         assert_released_then_reblocked(&h);
-        // cut short: well under the 2 s hold
-        assert!(h.tx_log()[0].ms < 2000, "{:?}", h.tx_log());
+        // cut short against the baseline by most of the 1.4 s that was left
+        let cut = h.tx_log()[0].ms;
+        assert!(
+            cut + 900 < baseline,
+            "interrupted {cut} ms vs uninterrupted {baseline} ms"
+        );
+    }
+
+    /// Ctrl-C after the word but before the fence is lifted: refused (3), nothing lifted or keyed.
+    #[test]
+    fn interrupt_before_the_lift_lifts_nothing() {
+        let (mut r, h) = dmr_radio();
+        let p = plan(&mut r);
+        let n = frames(&h).len();
+        let mut s = session(&mut r);
+        let e = run_onair(
+            &mut s,
+            &p,
+            &|| true,
+            |_| Ok(OperatorOk::for_test()),
+            |_| panic!("the body must not run"),
+        )
+        .unwrap_err();
+        assert_eq!(e.exit_code(), 3, "{e}");
+        assert!(
+            e.to_string().contains("before the TX fence was lifted"),
+            "{e}"
+        );
+        drop(s);
+        assert!(frames(&h)[n..].iter().all(|f| !is_tx_class(f)));
+        assert!(h.fence().block);
     }
 
     /// A panic in the test's body after PTT down: caught, released, re-blocked, confirmed, reported.
@@ -932,6 +1242,7 @@ mod frame {
         let e = run_onair(
             &mut s,
             &p,
+            &|| false,
             |_| Ok(OperatorOk::for_test()),
             |tx| -> Result<Evidence, OnAirError> {
                 tx.ptt(true, 2300).unwrap();
@@ -956,6 +1267,7 @@ mod frame {
         let e = run_onair(
             &mut s,
             &p,
+            &|| false,
             |_| Ok(OperatorOk::for_test()),
             |_| Err(OnAirError::aborted("the body gave up", Evidence::default())),
         )
@@ -984,6 +1296,7 @@ mod frame {
         let e = run_onair(
             &mut s,
             &p,
+            &|| false,
             |_| Err(rf_tui::confirm::ConfirmError::Wrong("no".into())),
             |_| panic!("the body must not run"),
         )
@@ -1005,6 +1318,7 @@ mod frame {
         let e = run_onair(
             &mut s,
             &p,
+            &|| false,
             |_| Ok(OperatorOk::for_test()),
             |_| panic!("no body"),
         )

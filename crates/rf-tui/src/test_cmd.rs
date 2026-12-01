@@ -28,14 +28,20 @@ Exit codes:
   3  refused before anything was transmitted: the port, identify, stdin or stdout not a terminal, a channel that
      does not exist or is not DMR (parrot) or is receive-only, traffic of the radio's own pending or a beacon or
      registration due during the test, the power not settable to the lowest level, --compare without voice capture
-     and the test tone
+     and the test tone,
+     or Ctrl-C after the word but before the fence was lifted
   5  the typed answer was not `transmit`: nothing was transmitted
   8  the TX fence could not be confirmed blocking at the end (or at the start): it may be off. Check it with
      `rf-tui live tx-fence status`, or power-cycle the radio
   9  fail: the test transmitted, and the radio's evidence does not show a pass (the output says what was and was
      not heard)
  10  an error during the test, after the TX fence was lifted (a transport error, Ctrl-C, a fault): PTT was released
-     and the fence re-blocked and confirmed (the output says each step)
+     and the fence re-blocked and confirmed (the output says each step); also when the test tone could not be
+     turned off (the radio is left on it)
+
+Ctrl-C, SIGTERM and SIGHUP during a test release PTT and re-block the fence before the program stops. A kill it
+cannot catch (SIGKILL, power loss) or a pulled cable leaves the radio's own PTT time-out (the hold + 300 ms) to end
+the keying, and the fence open on the test frequency until a power cycle or a later `live` command.
 
 You type `transmit` at a terminal for every test: stdin and stdout must both be terminals, and there is no --yes,
 no environment variable and no scripted form. That guards against accidents (a script, a pipe, a pasted command),
@@ -271,6 +277,7 @@ fn probe<T: Transport>(
     let r = run_onair(
         s,
         &plan,
+        stop,
         |p| ask(p, env, out),
         |tx| key_up(tx, &plan, timeout, stop),
     );

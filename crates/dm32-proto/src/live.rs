@@ -396,7 +396,9 @@ pub fn debug_frame(cmd: u8, payload: &[u8], hint: u8) -> Result<(u8, Vec<u8>), L
             }
         }
     }
-    let (offset, pattern) = first.expect("256 tries");
+    // 256 tries each found a hazard, so `first` is set; no panic on this path either way (the on-air frame relies
+    // on nothing here unwinding)
+    let (offset, pattern) = first.unwrap_or((0, "a stream hazard"));
     Err(LiveError::StreamHazard { offset, pattern })
 }
 

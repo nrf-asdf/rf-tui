@@ -10,7 +10,8 @@
 //!   target, not the radio's own ID, ending (`last.ms`, the radio's clock) within 10 s of PTT up (by the radio's
 //!   clock, estimated from a `link` read during the hold).
 //! - **Long enough**: measured by the host, from its own poll timestamps (every ~250 ms) while `call.*` shows a call
-//!   from the talk target that is not from the radio's own ID. Never from `call.ms` (the radio publishes it in whole
+//!   from the talk target that is not from the radio's own ID: first to last sighting of ONE continuous call (a poll
+//!   without it, or its `last.*` entry, ends it; the longest such call counts). Never from `call.ms` (the radio publishes it in whole
 //!   seconds, 0 for a call's first second) and never from our own transmission (`call.*` shows it too, with our own
 //!   ID as the source). It must have been seen at least once and be at least half the PTT time less 1 s, the
 //!   publishing lag.
@@ -29,12 +30,14 @@ use crate::control::{ControlSession, Identified, LiveStatus, read_status};
 use crate::live_cmd::{LiveEnv, go_to_channel, where_text};
 use crate::onair::{
     Audio, EXIT_ABORTED, EXIT_FAIL, EXIT_PASS, EXIT_REFUSED, Evidence, OnAirError, PlanFence,
-    TxPlan, key_up, mhz, parrot_max_ms, run_onair,
+    TONE_LEFT_ON, TxPlan, key_up, mhz, parrot_max_ms, run_onair,
 };
 use crate::test_cmd::{ParrotArgs, ask, finish, open_session, report_error};
 
 /// The echo must end within this long after PTT up.
 pub const ECHO_WINDOW_MS: u64 = 10_000;
+/// Listening goes on this long past the window, so an echo that ends just too late is named as late.
+pub const LISTEN_GRACE_MS: u64 = 2000;
 /// The radio publishes a call in `call.*` only after its first second: the measured length may fall short by this.
 pub const PUBLISH_LAG_MS: u64 = 1000;
 /// Voice frames captured for `--compare` (RADIO op 41's maximum).
@@ -73,6 +76,8 @@ pub struct Heard {
     pub lasts: Vec<LastCall>,
     pub interrupted: bool,
     pub read_errors: Vec<String>,
+    /// The channel changed (or the radio restarted) while listening.
+    pub moved: Option<String>,
 }
 
 /// The radio when the judgement is made.
@@ -107,6 +112,9 @@ pub fn judge(
             where_text(b),
             where_text(a)
         ));
+    }
+    if let Some(m) = &heard.moved {
+        no.push(m.clone());
     }
     if a.uptime_ms < b.uptime_ms {
         no.push("the radio restarted during the test (its clock went back)".into());
@@ -174,9 +182,10 @@ fn read_before<T: Transport>(t: &mut T, timeout: Duration) -> Result<Before, Str
     })
 }
 
-/// After PTT up (the fence blocking again): `dmr_call` then `link`, back to back (each waits out the guard's 120 ms
-/// gap, so a `dmr_call` read about every 250 ms; `env.poll` is the floor), until 10 s after PTT up, or until the
-/// echo has ended and shows in `last.*`. The `link` read also catches a restart (the clock going back).
+/// After PTT up (the fence blocking again): `dmr_call` every `env.poll` until [`LISTEN_GRACE_MS`] past the 10 s
+/// window (so an echo ending just too late is seen and named as late, not missed), or until the echo has ended and
+/// shows in `last.*`. Every fourth poll also reads the status (the channel must not move, the clock must not go
+/// back). Each continuous run of sightings of the target in `call.*` is one call; the longest is the echo.
 fn listen<T: Transport>(
     s: &mut ControlSession<T>,
     plan: &TxPlan,
@@ -187,15 +196,26 @@ fn listen<T: Transport>(
     let timeout = s.timeout();
     let target = plan.target.map(|t| t.0);
     let own = before.own_id;
-    let deadline = released_at + Duration::from_millis(ECHO_WINDOW_MS);
+    let deadline = released_at + Duration::from_millis(ECHO_WINDOW_MS + LISTEN_GRACE_MS);
     let mut h = Heard::default();
     let mut last_at = before.status.last.map(|l| l.heard_at_ms);
-    let mut first_seen: Option<Instant> = None;
+    // the call being followed: (its first sighting, its record)
+    let mut cur: Option<(Instant, Followed)> = None;
+    let close = |cur: &mut Option<(Instant, Followed)>, h: &mut Heard| {
+        if let Some((_, f)) = cur.take()
+            && h.echo.is_none_or(|e| f.seen_ms > e.seen_ms)
+        {
+            h.echo = Some(f);
+        }
+    };
+    let b = &before.status;
     let mut errors = 0u32;
+    let mut polls = 0u32;
     let mut uptime: Option<u64> = None;
     loop {
         if (env.stop)() {
             h.interrupted = true;
+            close(&mut cur, &mut h);
             return h;
         }
         let began = Instant::now();
@@ -208,6 +228,7 @@ fn listen<T: Transport>(
                 errors += 1;
                 h.read_errors.push(e.to_string());
                 if errors >= MAX_READ_ERRORS {
+                    close(&mut cur, &mut h);
                     return h;
                 }
                 std::thread::sleep(env.poll);
@@ -215,28 +236,6 @@ fn listen<T: Transport>(
             }
         };
         let now = Instant::now();
-        if let Some(c) = v.call.filter(|c| !c.is_from(own)) {
-            if Some(c.src) == target {
-                let first = *first_seen.get_or_insert(now);
-                let e = h.echo.get_or_insert(Followed {
-                    src: c.src,
-                    dst: c.dst,
-                    group: c.group,
-                    polls: 0,
-                    seen_ms: 0,
-                    peak_rssi: None,
-                });
-                e.polls += 1;
-                e.seen_ms =
-                    u64::try_from(now.duration_since(first).as_millis()).unwrap_or(u64::MAX);
-                e.peak_rssi = match (e.peak_rssi, c.rssi_dbm) {
-                    (Some(a), Some(b)) => Some(a.max(b)),
-                    (a, b) => a.or(b),
-                };
-            } else if !h.others.contains(&(c.src, c.dst, c.group)) {
-                h.others.push((c.src, c.dst, c.group));
-            }
-        }
         let mut echo_ended = false;
         if let Some(l) = v.last
             && Some(l.heard_at_ms) != last_at
@@ -247,21 +246,71 @@ fn listen<T: Transport>(
             {
                 h.others.push((l.src, l.dst, l.group));
             }
-            echo_ended = Some(l.src) == target;
+            if Some(l.src) == target {
+                // the call being followed has ended
+                echo_ended = true;
+                close(&mut cur, &mut h);
+            }
         }
-        if now >= deadline || (echo_ended && v.call.is_none_or(|c| Some(c.src) != target)) {
+        match v.call.filter(|c| !c.is_from(own)) {
+            Some(c) if Some(c.src) == target => {
+                let (first, f) = cur.get_or_insert((
+                    now,
+                    Followed {
+                        src: c.src,
+                        dst: c.dst,
+                        group: c.group,
+                        polls: 0,
+                        seen_ms: 0,
+                        peak_rssi: None,
+                    },
+                ));
+                f.polls += 1;
+                f.seen_ms =
+                    u64::try_from(now.duration_since(*first).as_millis()).unwrap_or(u64::MAX);
+                f.peak_rssi = match (f.peak_rssi, c.rssi_dbm) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (a, b) => a.or(b),
+                };
+            }
+            other => {
+                close(&mut cur, &mut h);
+                if let Some(c) = other
+                    && !h.others.contains(&(c.src, c.dst, c.group))
+                {
+                    h.others.push((c.src, c.dst, c.group));
+                }
+            }
+        }
+        if now >= deadline || (echo_ended && cur.is_none()) {
+            close(&mut cur, &mut h);
             return h;
         }
-        match view::read_link(s.port(), timeout) {
-            Ok(l) => {
-                if uptime.is_some_and(|u| l.uptime_ms < u) {
-                    h.read_errors
-                        .push("the radio's clock went back while listening: it restarted".into());
-                    return h;
+        polls += 1;
+        if polls.is_multiple_of(4) {
+            match read_status(s.port(), timeout) {
+                Ok(st) => {
+                    if (st.zone_index, st.zone_pos, st.channel_number)
+                        != (b.zone_index, b.zone_pos, b.channel_number)
+                    {
+                        h.moved = Some(format!(
+                            "the radio moved to {} while listening",
+                            where_text(&st)
+                        ));
+                        close(&mut cur, &mut h);
+                        return h;
+                    }
+                    if uptime.is_some_and(|u| st.uptime_ms < u) {
+                        h.moved = Some(
+                            "the radio restarted while listening (its clock went back)".into(),
+                        );
+                        close(&mut cur, &mut h);
+                        return h;
+                    }
+                    uptime = Some(st.uptime_ms);
                 }
-                uptime = Some(l.uptime_ms);
+                Err(e) => h.read_errors.push(e.to_string()),
             }
-            Err(e) => h.read_errors.push(e.to_string()),
         }
         let left = env.poll.saturating_sub(began.elapsed());
         if !left.is_zero() {
@@ -512,6 +561,7 @@ fn run<T: Transport>(
     let r = run_onair(
         s,
         &plan,
+        stop,
         |p| ask(p, env, out),
         |tx| {
             let b = read_before(tx, timeout)
@@ -545,6 +595,10 @@ fn run<T: Transport>(
     print_evidence(out, &plan, &before, &ev, &heard, &after, &verdict);
     if a.compare {
         compare(s, out);
+    }
+    if ev.tone_left_on() {
+        let _ = writeln!(err, "{TONE_LEFT_ON}");
+        return EXIT_ABORTED;
     }
     if verdict.pass { EXIT_PASS } else { EXIT_FAIL }
 }
