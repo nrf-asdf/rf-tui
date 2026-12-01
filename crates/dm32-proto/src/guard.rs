@@ -410,7 +410,7 @@ fn sector_of(addr: u32) -> u32 {
 }
 
 /// An approved range: inside one editor region, clear of `KEEP_OUT`, inside one sector.
-fn check_range(addr: u32, len: u32) -> Result<(), GuardError> {
+pub(crate) fn check_range(addr: u32, len: u32) -> Result<(), GuardError> {
     let (a, end) = (u64::from(addr), u64::from(addr) + u64::from(len));
     if len == 0 || end > 1 << 32 {
         return Err(GuardError::BadRange { addr, len });

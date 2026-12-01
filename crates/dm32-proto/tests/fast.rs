@@ -4,18 +4,19 @@
 //! refusal mapping; the recovery of cps-fast.md 3.4 / 3.6. Against a scripted transport and a small fake of
 //! `cps_fast.c`'s direct mode (this file's `Engine`). SYNTHETIC blocks only.
 
+use dm32_codeplug::image::{EDITOR_REGIONS, KEEP_OUT};
 use dm32_proto::cps::stream_hazard;
 use dm32_proto::debuglink::{Decoder, encode};
 use dm32_proto::fast::{
-    CMD_CODEPLUG, DATA_MAX, FastError, FastLink, FastWriteGuard, Op, Purpose, Reason, WINDOW,
-    fast_info, fast_read_block, fast_status, fast_sums, plan_chunks, preflight,
+    CMD_CODEPLUG, DATA_MAX, FAULT_GAP, FastError, FastLink, FastWriteGuard, Op, Purpose, Reason,
+    WINDOW, fast_info, fast_read_block, fast_status, fast_sums, plan_chunks, preflight,
 };
 use dm32_proto::guard::{IddbArea, MIN_WRITE_GAP, ReadOnlyGuard, TestTransport, allowed};
 use dm32_proto::lz4::{BLANK_CRC, BLOCK, crc32, lz4_decode_block, lz4_encode_radio};
 use dm32_proto::testutil::{ScriptedTransport, TestGates};
 use dm32_proto::transport::Transport;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -118,6 +119,8 @@ struct Engine {
     block: Option<(u32, u8, u16, u32, Vec<u8>)>, // addr, format, length, crc, stream so far
     written: Vec<u32>,
     commits: usize,
+    /// The last session ended with a COMMIT (STATUS state 4).
+    done: bool,
     faults: Faults,
     requests: Vec<Vec<u8>>,        // every request payload, in order
     frames: Vec<Vec<u8>>,          // every request frame, as written
@@ -203,6 +206,7 @@ impl Engine {
                     return Self::refuse(6);
                 }
                 self.session = true;
+                self.done = false;
                 vec![0, 0, 0]
             }
             4 => {
@@ -255,22 +259,18 @@ impl Engine {
                 }
                 self.session = false;
                 self.commits += 1;
+                self.done = true;
                 vec![0]
             }
-            8 => vec![
-                0,
-                if self.block.is_some() {
-                    2
-                } else {
-                    u8::from(self.session)
-                },
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-            ],
+            8 => {
+                let state = match (self.block.is_some(), self.session, self.done) {
+                    (true, _, _) => 2,
+                    (false, true, _) => 1,
+                    (false, false, true) => 4,
+                    _ => 0,
+                };
+                vec![0, state, 0, 0, 0, 0, 0, 0]
+            }
             9 => {
                 self.session = false;
                 self.block = None;
@@ -354,10 +354,31 @@ impl Transport for Radio {
     }
 }
 
+/// The radio's own bytes for blocks wholly inside the plan's ranges (none of them is looked at).
+const BLANK: [u8; BLOCK] = [0xFF; BLOCK];
+
+/// A plan's ranges covering every editor byte of `blocks` (each editor region's part of the block, KEEP_OUT cut out),
+/// as stage 4's planner would hand them over for whole-block edits.
 fn codeplug(blocks: &[u32]) -> Purpose {
-    Purpose::Codeplug {
-        blocks: blocks.iter().copied().collect::<BTreeSet<u32>>(),
+    let mut ranges = Vec::new();
+    for &b in blocks {
+        for &(s, e) in &EDITOR_REGIONS {
+            let (lo, hi) = ((s as u32).max(b), (e as u32).min(b + 4096));
+            let mut cuts = vec![(lo, hi)];
+            for &(ks, ke) in &KEEP_OUT {
+                cuts = cuts
+                    .into_iter()
+                    .flat_map(|(a, z)| [(a, z.min(ks as u32)), (a.max(ke as u32), z)])
+                    .collect();
+            }
+            ranges.extend(
+                cuts.into_iter()
+                    .filter(|(a, z)| a < z)
+                    .map(|(a, z)| (a, z - a)),
+            );
+        }
     }
+    Purpose::Codeplug { ranges }
 }
 
 fn guard(r: &Radio, p: Purpose) -> FastWriteGuard<Radio> {
@@ -604,11 +625,11 @@ fn guard_refuses_blocks_outside_purpose() {
     let b = records(56, 40, 1);
     // a block the purpose doesn't hold, a misaligned one
     assert!(matches!(
-        g.preflight(&[(0x9000, &b, None)]),
+        g.preflight(&[(0x9000, &b, Some(&BLANK))]),
         Err(FastError::NotInPurpose { addr: 0x9000 })
     ));
     assert!(matches!(
-        g.preflight(&[(0x3010, &b, None)]),
+        g.preflight(&[(0x3010, &b, Some(&BLANK))]),
         Err(FastError::NotABlock { addr: 0x3010 })
     ));
     assert!(matches!(
@@ -616,16 +637,23 @@ fn guard_refuses_blocks_outside_purpose() {
         Err(FastError::NotPreflighted { addr: 0x3000 })
     ));
     assert!(r.0.borrow().requests.is_empty(), "nothing was sent");
-    // a codeplug purpose naming a block outside every editor region is refused when the guard is built
-    for bad in [0x1_0000u32, 0x1_2000, 0x3010, 0x7_0000] {
+    // a plan range stage 4's WriteGuard would refuse is refused when the guard is built: outside every editor
+    // region, overlapping KEEP_OUT, crossing a sector, empty
+    for bad in [
+        (0x1_0000u32, 16u32),
+        (0x7_0000, 16),
+        (0x6040, 0x10),
+        (0x3FF0, 0x20),
+        (0x3000, 0),
+    ] {
         assert!(
             FastWriteGuard::new_for_test(
                 ReadOnlyGuard::new(r.clone()),
                 TestGates,
-                codeplug(&[bad])
+                Purpose::Codeplug { ranges: vec![bad] }
             )
             .is_err(),
-            "0x{bad:X}"
+            "{bad:X?}"
         );
     }
     // the database purpose: database pages only, never a codeplug block
@@ -634,56 +662,77 @@ fn guard_refuses_blocks_outside_purpose() {
     };
     let mut d = guard(&r, Purpose::Iddb { area });
     let page = dm32_proto::guard::IDDB_AREA1_PHYS.start - 0x70_0000; // area 1's first page, image offset
-    d.preflight(&[(page, &b, None)]).unwrap();
+    d.preflight(&[(page, &b, Some(&BLANK))]).unwrap();
     for bad in [0x3000u32, 0x2_0000, 0x80_0000] {
         assert!(matches!(
-            d.preflight(&[(bad, &b, None)]),
+            d.preflight(&[(bad, &b, Some(&BLANK))]),
             Err(FastError::NotInPurpose { .. })
         ));
     }
     assert!(r.0.borrow().requests.is_empty());
 }
 
-/// Block 0x6000 holds KEEP_OUT (0x604B..0x6060) and bytes outside the editor regions (0x6060..0x7000): the radio's
-/// own bytes there must come with the block, equal to the fresh read's `have`, or it is refused, nothing sent.
+/// Only the plan's ranges may differ from the fresh read: an editor byte the plan didn't touch (one the radio may have
+/// changed since the image was read), KEEP_OUT, and bytes outside the editor regions must all be `have`'s, and
+/// `have` is required for every codeplug block. Each refusal sends nothing.
 #[test]
 fn keep_out_bytes_must_match_have() {
     let r = Radio::new();
     let have = records(24, 170, 9);
+    // the plan changes 0x6010..0x6020 and 0x3100..0x3110 only
+    let mut g = guard(
+        &r,
+        Purpose::Codeplug {
+            ranges: vec![(0x6010, 0x10), (0x3100, 0x10)],
+        },
+    );
     let mut want = have;
-    want[0x10] ^= 0xFF; // an editor byte: fine
-    let mut g = guard(&r, codeplug(&[0x6000, 0x3000]));
+    want[0x10..0x20].fill(0xAA); // inside the plan: fine
     assert!(matches!(
         g.preflight(&[(0x6000, &want, None)]),
         Err(FastError::HaveMissing { addr: 0x6000 })
     ));
-    let mut ko = want;
-    ko[0x4B] ^= 1; // KEEP_OUT's first byte
+    for (at, what) in [
+        (0x6020u32, "an editor byte the plan didn't change"),
+        (0x6000, "an editor byte before the range"),
+        (0x604B, "KEEP_OUT"),
+        (0x6800, "outside every editor region"),
+    ] {
+        let mut w = want;
+        w[(at - 0x6000) as usize] ^= 1;
+        let e = g.preflight(&[(0x6000, &w, Some(&have))]).unwrap_err();
+        assert!(
+            matches!(e, FastError::UnplannedByteChanged { addr: 0x6000, at: a } if a == at),
+            "{what}: {e}"
+        );
+    }
+    // a block wholly inside an editor region needs have too, and its unplanned bytes are checked the same way
+    let mut w3 = have;
+    w3[0x100] ^= 1; // 0x3100: planned
     assert!(matches!(
-        g.preflight(&[(0x6000, &ko, Some(&have))]),
-        Err(FastError::ProtectedByteChanged {
-            addr: 0x6000,
-            at: 0x604B
+        g.preflight(&[(0x3000, &w3, None)]),
+        Err(FastError::HaveMissing { addr: 0x3000 })
+    ));
+    let mut stale = w3;
+    stale[0x200] ^= 1; // 0x3200: a channel the radio changed after the read, which a stale image would revert
+    assert!(matches!(
+        g.preflight(&[(0x3000, &stale, Some(&have))]),
+        Err(FastError::UnplannedByteChanged {
+            addr: 0x3000,
+            at: 0x3200
         })
     ));
-    let mut outside = want;
-    outside[0x800] ^= 1; // 0x6800: outside every editor region
-    assert!(matches!(
-        g.preflight(&[(0x6000, &outside, Some(&have))]),
-        Err(FastError::ProtectedByteChanged {
-            addr: 0x6000,
-            at: 0x6800
-        })
-    ));
-    assert!(r.0.borrow().requests.is_empty());
-    // with them equal it goes, and a block wholly inside an editor region needs no have
-    g.preflight(&[(0x6000, &want, Some(&have)), (0x3000, &want, None)])
+    assert!(matches!(g.begin(), Err(FastError::NoPlan)));
+    assert!(r.0.borrow().requests.is_empty(), "nothing sent");
+    // with every unplanned byte the radio's, it goes
+    g.preflight(&[(0x6000, &want, Some(&have)), (0x3000, &w3, Some(&have))])
         .unwrap();
     g.begin().unwrap();
     g.write_block(0x6000).unwrap();
     g.write_block(0x3000).unwrap();
     g.commit().unwrap();
     assert_eq!(r.0.borrow().get(0x6000), want);
+    assert_eq!(r.0.borrow().get(0x3000), w3);
     assert_eq!(r.0.borrow().commits, 1);
 }
 
@@ -692,8 +741,11 @@ fn write_session_exact_frames() {
     let r = Radio::new();
     let mut g = guard(&r, codeplug(&[0x3000, 0x4000]));
     let b = records(56, 60, 4);
-    g.preflight(&[(0x3000, &b, None), (0x4000, &[0xFF; BLOCK], None)])
-        .unwrap();
+    g.preflight(&[
+        (0x3000, &b, Some(&BLANK)),
+        (0x4000, &[0xFF; BLOCK], Some(&BLANK)),
+    ])
+    .unwrap();
     g.begin().unwrap();
     g.write_block(0x3000).unwrap();
     g.write_block(0x4000).unwrap();
@@ -739,7 +791,7 @@ fn pipelining_limit() {
     let r = Radio::new();
     let mut g = guard(&r, codeplug(&[0x3000]));
     let b = random(3); // ~4.1 KB of stream: 68 DATA
-    g.preflight(&[(0x3000, &b, None)]).unwrap();
+    g.preflight(&[(0x3000, &b, Some(&BLANK))]).unwrap();
     g.begin().unwrap();
     g.write_block(0x3000).unwrap();
     let e = r.0.borrow();
@@ -764,7 +816,7 @@ fn lost_data_answer_resends_the_block_one_at_a_time() {
     r.drop_answer(5, 3);
     let mut g = guard(&r, codeplug(&[0x3000]));
     let b = records(80, 51, 5);
-    g.preflight(&[(0x3000, &b, None)]).unwrap();
+    g.preflight(&[(0x3000, &b, Some(&BLANK))]).unwrap();
     g.begin().unwrap();
     g.write_block(0x3000).unwrap();
     let ops = r.ops();
@@ -795,7 +847,7 @@ fn lost_end_answer_resends_the_block() {
     r.drop_answer(6, 1);
     let mut g = guard(&r, codeplug(&[0x3000]));
     let b = records(24, 100, 6);
-    g.preflight(&[(0x3000, &b, None)]).unwrap();
+    g.preflight(&[(0x3000, &b, Some(&BLANK))]).unwrap();
     g.begin().unwrap();
     g.write_block(0x3000).unwrap();
     let ops = r.ops();
@@ -814,7 +866,7 @@ fn unrecoverable_refusal_is_typed() {
     let r = Radio::new();
     let mut g = guard(&r, codeplug(&[0x3000]));
     let b = records(24, 100, 6);
-    g.preflight(&[(0x3000, &b, None)]).unwrap();
+    g.preflight(&[(0x3000, &b, Some(&BLANK))]).unwrap();
     // no BEGIN: refused here, nothing sent
     assert!(matches!(g.write_block(0x3000), Err(FastError::NoSession)));
     assert!(r.0.borrow().requests.is_empty());
@@ -843,7 +895,8 @@ fn begin_is_direct_only_and_staged_never_goes_out() {
         matches!(g.begin(), Err(FastError::NoPlan)),
         "BEGIN only after a preflight"
     );
-    g.preflight(&[(0x3000, &[0xFF; BLOCK], None)]).unwrap();
+    g.preflight(&[(0x3000, &[0xFF; BLOCK], Some(&BLANK))])
+        .unwrap();
     g.begin().unwrap();
     assert_eq!(r.0.borrow().requests, vec![vec![3, 0]]);
     // the raw path takes no write op, BEGIN staged included, and no other debug or CPS frame
@@ -932,7 +985,7 @@ fn hazard_in_stream_is_chunked_or_refused() {
     let r = Radio::new();
     let mut g = guard(&r, codeplug(&[0x3000]));
     assert!(matches!(
-        g.preflight(&[(0x3000, &blk, None)]),
+        g.preflight(&[(0x3000, &blk, Some(&BLANK))]),
         Err(FastError::Unframable { addr: 0x3000, .. })
     ));
     assert!(
@@ -961,7 +1014,7 @@ fn every_frame_of_a_session_is_hazard_free() {
     let plan: Vec<_> = addrs
         .iter()
         .zip(&blocks)
-        .map(|(&a, b)| (a, b, None))
+        .map(|(&a, b)| (a, b, Some(&BLANK)))
         .collect();
     g.preflight(&plan).unwrap();
     g.begin().unwrap();
@@ -1031,7 +1084,7 @@ fn fast_frames_wait_no_cps_gap() {
     let r = Radio::new();
     let mut g = guard(&r, codeplug(&[0x3000, 0x4000]));
     let b = records(56, 60, 4);
-    g.preflight(&[(0x3000, &b, None), (0x4000, &b, None)])
+    g.preflight(&[(0x3000, &b, Some(&BLANK)), (0x4000, &b, Some(&BLANK))])
         .unwrap();
     let t0 = Instant::now();
     g.begin().unwrap();
@@ -1065,5 +1118,60 @@ fn read_only_guard_keeps_the_gap_around_other_frames() {
     assert!(
         w[3] - w[2] >= MIN_WRITE_GAP,
         "any other frame after CODEPLUG waits"
+    );
+}
+
+/// COMMIT's answer lost: COMMIT again (repeat-safe, cps-fast.md 3.4); refused STATE as the session ended, STATUS
+/// says done.
+#[test]
+fn lost_commit_answer_is_resent_then_settled_by_status() {
+    let r = Radio::new();
+    r.drop_answer(7, 1);
+    let mut g = guard(&r, codeplug(&[0x3000]));
+    let b = records(24, 100, 6);
+    g.preflight(&[(0x3000, &b, Some(&BLANK))]).unwrap();
+    g.begin().unwrap();
+    g.write_block(0x3000).unwrap();
+    g.commit().unwrap();
+    let ops = r.ops();
+    assert_eq!(
+        &ops[ops.len() - 3..],
+        &[7, 7, 8],
+        "COMMIT, COMMIT again, STATUS: {ops:?}"
+    );
+    assert_eq!(r.0.borrow().commits, 1);
+}
+
+/// A verify read after a failed step waits out the fault gap (longer than the radio's 200 ms half-frame time-out)
+/// and drains first; reads through `reads` share the guard's seq counter, so they never reuse a recent seq.
+#[test]
+fn reads_after_a_failure_wait_and_share_the_seq_counter() {
+    assert!(FAULT_GAP > Duration::from_millis(200));
+    let r = Radio::new();
+    r.drop_answer(3, 1);
+    r.drop_answer(8, 1); // BEGIN unanswered, and the STATUS that would settle it
+    let mut g = guard(&r, codeplug(&[0x3000]));
+    g.preflight(&[(0x3000, &records(24, 50, 1), Some(&BLANK))])
+        .unwrap();
+    assert!(g.begin().is_err());
+    let sums = g.reads(|l| fast_sums(l, 0x3000, 1)).unwrap();
+    assert_eq!(sums.crcs, vec![BLANK_CRC]);
+    let e = r.0.borrow();
+    let (t_sums, _) = *e.writes.last().unwrap();
+    let (t_prev, _) = e.writes[e.writes.len() - 2];
+    assert!(
+        t_sums - t_prev >= FAULT_GAP,
+        "the read after a failure waited {:?}",
+        t_sums - t_prev
+    );
+    // seqs: every frame the guard and its reads sent has a distinct seq
+    let seqs: Vec<u8> = e.frames.iter().map(|f| f[3]).collect();
+    let mut uniq = seqs.clone();
+    uniq.sort_unstable();
+    uniq.dedup();
+    assert_eq!(uniq.len(), seqs.len(), "{seqs:02X?}");
+    assert!(
+        seqs[0] >= 0xC1,
+        "the guard's counter starts apart from FastLink's 0x41"
     );
 }

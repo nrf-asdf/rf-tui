@@ -42,22 +42,33 @@
 //!   (hostlink.c:602-604, hostlink.h:47; the shim's own session and pending sector at cps_openfw.c:697-700), debug
 //!   frames not counting.
 //!
-//! So the guard sends its frames with no gap, a DATA window of up to [`WINDOW`] in one write. It waits out
-//! [`MIN_WRITE_GAP`] only where the line may hold someone else's bytes: before its first frame (the port's last
-//! write may have been a CPS request: its 3 ms request boundary, and the shim's stall for any half-taken request),
-//! and after any failure (no answer, a refusal, a garbled reply: a fault may have handed bytes to the shim, which
-//! then holds them until its stall, and a frame sent meanwhile would be read as their continuation; harmless, by the
-//! above, but lost). [`crate::guard::ReadOnlyGuard`] likewise skips the gap between two consecutive CODEPLUG frames
-//! (both on the allowlist, so both hazard-checked), and keeps it before the first.
+//! So the guard sends its frames with no gap, a DATA window of up to [`WINDOW`] in one write. It waits only where
+//! the line may hold someone else's bytes, and drains the input after:
+//!
+//! - [`MIN_WRITE_GAP`] before its first frame: the port's last write may have been a CPS request (its 3 ms request
+//!   boundary, and the shim's 50 ms stall for any half-taken request).
+//! - [`FAULT_GAP`] (220 ms) after any failure (no answer, a refusal, a garbled reply), its reads through
+//!   [`Transport::write_all`] included. A fault may have left half a debug frame in the radio's parser, which waits
+//!   `DL_FRAME_TIMEOUT_MS` (200 ms, dl_frame.h:25) before dropping it: a frame sent sooner is taken as that frame's
+//!   payload. MIN_WRITE_GAP's 120 ms is shorter than that, hence the longer gap. Bytes a fault hands to the CPS shim
+//!   are held until its stall, and a frame sent meanwhile is read as their continuation. Both lose the frame (an
+//!   answer missing, then the recovery); neither can write, by the above.
+//! - After a fault in idle mode the stray bytes can also start another protocol: `E0` a hotspot trial
+//!   (hostlink.c:298), `C0` or `$` the KISS/NMEA TNC when the user turned it on (aprs_host.c:26-33), `7E` PPP where
+//!   built. None of them writes the flash; they cost liveness only (TNC mode holds the port until 30 s without a
+//!   byte of its own, hostlink.h:48, and our frames sent meanwhile go to it and are lost: the write fails and is
+//!   re-run).
+//!
+//! [`crate::guard::ReadOnlyGuard`] likewise skips the gap between two consecutive CODEPLUG frames (both on the
+//! allowlist, so both hazard-checked), and keeps it before the first.
 
 use crate::cps::stream_hazard;
 use crate::debuglink::{CMD_ERROR, Decoder, REPLY_BIT, Status, encode};
-use crate::guard::{IddbArea, MIN_WRITE_GAP, ReadOnlyGuard, WritePermit};
+use crate::guard::{IddbArea, MIN_WRITE_GAP, ReadOnlyGuard, WritePermit, check_range};
 use crate::lz4::{
     BLANK_CRC, BLOCK, Lz4Error, crc32, lz4_decode_block, lz4_encode_block, lz4_encode_radio,
 };
 use crate::transport::{Transport, drain_bounded};
-use dm32_codeplug::image::{EDITOR_REGIONS, KEEP_OUT};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io;
@@ -83,6 +94,13 @@ const BLOCK32: u32 = BLOCK as u32;
 pub const REPLY_TIMEOUT: Duration = Duration::from_millis(3000);
 /// How long a busy (3) answer is waited out, re-asking every 20 ms (tools/cps_fast.py `ok`).
 const BUSY_WAIT: Duration = Duration::from_secs(5);
+/// The quiet owed after a failure: longer than the debug link's half-frame time-out (`DL_FRAME_TIMEOUT_MS` 200 ms,
+/// dl_frame.h:25), so a frame cut by the fault has been dropped by the radio's parser before the next one starts
+/// (else its first bytes would be taken as the dropped frame's payload: lost, not harmful), and than the shim's
+/// 50 ms stall.
+pub const FAULT_GAP: Duration = Duration::from_millis(220);
+/// The guard's first seq: apart from [`FastLink`]'s (0x41), so the two counters don't meet for 128 requests.
+const GUARD_SEQ: u8 = 0xC1;
 /// Passes over one block, the first included, before its last failure is returned.
 const ATTEMPTS: usize = 3;
 
@@ -190,16 +208,14 @@ pub enum FastError {
     NotABlock { addr: u32 },
     #[error("block 0x{addr:05X} is not in this session's purpose")]
     NotInPurpose { addr: u32 },
-    #[error("block 0x{addr:05X} lies outside every region the editor writes")]
-    OutsideEditorRegions { addr: u32 },
     #[error(
-        "block 0x{addr:05X} holds bytes the editor never writes: the radio's own bytes (a fresh read) must come with it"
+        "block 0x{addr:05X}: the radio's own bytes (a fresh read) must come with a codeplug block"
     )]
     HaveMissing { addr: u32 },
     #[error(
-        "block 0x{addr:05X} would change 0x{at:05X}, a byte the editor never writes (KEEP_OUT or outside its regions)"
+        "block 0x{addr:05X} would change 0x{at:05X}, a byte outside the plan's ranges (the fresh read's byte must stay)"
     )]
-    ProtectedByteChanged { addr: u32, at: u32 },
+    UnplannedByteChanged { addr: u32, at: u32 },
     #[error(
         "block 0x{addr:05X} can't be sent safely over the debug link: its {frame} frame would hold bytes the radio's \
          CPS shim could read as a write or reboot, whatever the encoding. Change the data, or report it"
@@ -273,8 +289,12 @@ struct Wire {
 
 impl Wire {
     fn new(timeout: Duration) -> Self {
+        Self::starting(0x41, timeout)
+    }
+
+    fn starting(seq: u8, timeout: Duration) -> Self {
         Self {
-            seq: 0x41,
+            seq,
             dec: Decoder::new(),
             stash: BTreeMap::new(),
             timeout,
@@ -376,7 +396,9 @@ impl<'t> FastLink<'t> {
         }
     }
 
-    /// Start the seq counter at `seq` (each request takes the first clean seq from the counter on).
+    /// Start the seq counter at `seq` (each request takes the first clean seq from the counter on, and the counter
+    /// moves past it). Answers are matched by seq, so two counters on one port must not overlap: on a
+    /// [`FastWriteGuard`], read through [`FastWriteGuard::reads`], which shares the guard's counter.
     pub fn with_seq(mut self, seq: u8) -> Self {
         self.wire.seq = seq;
         self
@@ -782,25 +804,20 @@ pub fn preflight(blocks: &[(u32, &[u8; BLOCK])]) -> Result<(), FastError> {
 /// What a write session may write: whole 4 KB blocks, by image offset.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Purpose {
-    /// The codeplug blocks the gates planned. Each must overlap an editor region; every byte of a block outside the
-    /// editor regions or inside `KEEP_OUT` must be the radio's own (the fresh read's `have`).
-    Codeplug { blocks: BTreeSet<u32> },
+    /// The codeplug plan's ranges, `(image address, length)`: the same ranges stage 4's
+    /// [`crate::guard::WriteGuard::new`] takes, each checked the same way (inside one editor region, clear of
+    /// `KEEP_OUT`, inside one 4 KB sector). The session may write the blocks they lie in, and in those blocks may
+    /// change only the bytes inside the ranges: every other byte must equal the radio's own (the fresh read's
+    /// `have`, required for every codeplug block). So a stale image can't revert what the radio changed after the
+    /// read, outside the plan.
+    Codeplug { ranges: Vec<(u32, u32)> },
     /// The DMR ID database: every page of its two areas below `openfw_end` ([`IddbArea`]), nothing else.
     Iddb { area: IddbArea },
 }
 
 /// One block of a session's plan: its image offset, the 4096 bytes to write, and the radio's own bytes from a fresh
-/// read (required for a codeplug block holding bytes the editor never writes).
+/// read (required for every codeplug block; not looked at for the database).
 pub type PlannedBlock<'a> = (u32, &'a [u8; BLOCK], Option<&'a [u8; BLOCK]>);
-
-/// The image offsets in `[a, b)` that the editor never writes: outside every editor region, or inside `KEEP_OUT`.
-fn protected(a: u32, b: u32) -> impl Iterator<Item = u32> {
-    (a..b).filter(|&x| {
-        let x = x as usize;
-        !EDITOR_REGIONS.iter().any(|&(s, e)| (s..e).contains(&x))
-            || KEEP_OUT.iter().any(|&(s, e)| (s..e).contains(&x))
-    })
-}
 
 /// A permit-gated session of the fast protocol's writes, direct mode only.
 ///
@@ -812,7 +829,7 @@ fn protected(a: u32, b: u32) -> impl Iterator<Item = u32> {
 /// What it sends, and nothing else:
 ///
 /// - [`preflight`](Self::preflight) first, nothing sent: each block of the session is in the purpose, whole and
-///   aligned, its protected bytes are the radio's (codeplug), and it can be framed; the blocks are encoded and cut
+///   aligned, every byte outside the plan's ranges is the radio's (codeplug), and it can be framed; the blocks are encoded and cut
 ///   here, and only these encodings are ever sent.
 /// - [`begin`](Self::begin): BEGIN direct (`03 00`). Staged mode is never sent: the DM-32 has no staging area and the
 ///   guard has no way to ask for one.
@@ -821,17 +838,19 @@ fn protected(a: u32, b: u32) -> impl Iterator<Item = u32> {
 ///   cps-fast.md 3.4 / 3.6.
 /// - [`commit`](Self::commit), [`abort`](Self::abort), [`status`](Self::status).
 /// - Through [`Transport::write_all`]: INFO, SUMS, READ and STATUS only (the read allowlist's CODEPLUG frames), with
-///   no block open; no other debug-link or CPS frame while the guard exists.
+///   no block open, after any gap a failure owes; no other debug-link or CPS frame while the guard exists. Read
+///   through [`reads`](Self::reads), which shares the guard's seq counter.
 ///
 /// Every frame is hazard-free ([`stream_hazard`]); see the module docs for the (absent) gap between frames.
 pub struct FastWriteGuard<T: Transport> {
     inner: T,
     wire: Wire,
-    /// Wait out [`MIN_WRITE_GAP`] before the next frame (the first one, and after a failure).
-    regap: bool,
+    /// The quiet owed before the next frame: [`MIN_WRITE_GAP`] before the first, [`FAULT_GAP`] after a failure.
+    owed: Option<Duration>,
     last_write_end: Option<Instant>,
     blocks: BTreeSet<u32>,
-    codeplug: bool,
+    /// Codeplug: the plan's ranges (only their bytes may differ from `have`). `None`: the database.
+    ranges: Option<Vec<(u32, u32)>>,
     plan: BTreeMap<u32, Prepared>,
     session: bool,
     /// The open block and how many of its pieces went out and were answered.
@@ -856,7 +875,7 @@ impl<T: Transport> FastWriteGuard<T> {
     ///     let _ = dm32_proto::fast::FastWriteGuard::new_for_test(
     ///         p,
     ///         dm32_proto::testutil::TestGates,
-    ///         dm32_proto::fast::Purpose::Codeplug { blocks: Default::default() },
+    ///         dm32_proto::fast::Purpose::Codeplug { ranges: vec![] },
     ///     );
     /// }
     /// ```
@@ -873,29 +892,24 @@ impl<T: Transport> FastWriteGuard<T> {
     }
 
     fn build(port: ReadOnlyGuard<T>, purpose: Purpose) -> Result<Self, FastError> {
-        let (blocks, codeplug) = match purpose {
-            Purpose::Codeplug { blocks } => {
-                for &addr in &blocks {
-                    if !addr.is_multiple_of(BLOCK32) {
-                        return Err(FastError::NotABlock { addr });
-                    }
-                    let (a, b) = (addr as usize, addr as usize + BLOCK);
-                    if !EDITOR_REGIONS.iter().any(|&(s, e)| a < e && s < b) {
-                        return Err(FastError::OutsideEditorRegions { addr });
-                    }
+        let (blocks, ranges) = match purpose {
+            Purpose::Codeplug { ranges } => {
+                for &(addr, len) in &ranges {
+                    check_range(addr, len)?;
                 }
-                (blocks, true)
+                let blocks = ranges.iter().map(|&(a, _)| a - a % BLOCK32).collect();
+                (blocks, Some(ranges))
             }
-            Purpose::Iddb { area } => (area.pages()?.into_iter().collect(), false),
+            Purpose::Iddb { area } => (area.pages()?.into_iter().collect(), None),
         };
         let (inner, last_write_end) = port.into_parts();
         Ok(Self {
             inner,
-            wire: Wire::new(REPLY_TIMEOUT),
-            regap: true,
+            wire: Wire::starting(GUARD_SEQ, REPLY_TIMEOUT),
+            owed: Some(MIN_WRITE_GAP),
             last_write_end,
             blocks,
-            codeplug,
+            ranges,
             plan: BTreeMap::new(),
             session: false,
             open: None,
@@ -909,9 +923,10 @@ impl<T: Transport> FastWriteGuard<T> {
     }
 
     /// Check and prepare the session's blocks, nothing sent: each `(image offset, the 4096 bytes to write, the
-    /// radio's own bytes from a fresh read)`. `have` is required for a codeplug block holding a byte the editor never
-    /// writes (KEEP_OUT, or outside the editor regions), and each such byte must be `have`'s; it is not looked at
-    /// otherwise. Replaces any earlier plan; refused while a block is open. A refused plan leaves no plan.
+    /// radio's own bytes from a fresh read)`. For a codeplug block `have` is required, and every byte outside the
+    /// purpose's ranges (unplanned editor bytes, KEEP_OUT, bytes outside the editor regions) must equal it
+    /// ([`FastError::UnplannedByteChanged`]); for the database it is not looked at. Replaces any earlier plan; refused
+    /// while a block is open. A refused plan leaves no plan.
     pub fn preflight(&mut self, blocks: &[PlannedBlock<'_>]) -> Result<(), FastError> {
         if self.open.is_some() {
             return Err(FastError::BlockOpen);
@@ -925,15 +940,13 @@ impl<T: Transport> FastWriteGuard<T> {
             if !self.blocks.contains(&addr) {
                 return Err(FastError::NotInPurpose { addr });
             }
-            if self.codeplug {
-                let mut prot = protected(addr, addr + BLOCK32).peekable();
-                if prot.peek().is_some() {
-                    let have = have.ok_or(FastError::HaveMissing { addr })?;
-                    if let Some(at) =
-                        prot.find(|&x| b[(x - addr) as usize] != have[(x - addr) as usize])
-                    {
-                        return Err(FastError::ProtectedByteChanged { addr, at });
-                    }
+            if let Some(ranges) = &self.ranges {
+                let have = have.ok_or(FastError::HaveMissing { addr })?;
+                let planned = |x: u32| ranges.iter().any(|&(a, l)| x >= a && x - a < l);
+                if let Some(at) = (addr..addr + BLOCK32)
+                    .find(|&x| !planned(x) && b[(x - addr) as usize] != have[(x - addr) as usize])
+                {
+                    return Err(FastError::UnplannedByteChanged { addr, at });
                 }
             }
             if plan.insert(addr, prepare(addr, b)?).is_some() {
@@ -944,12 +957,11 @@ impl<T: Transport> FastWriteGuard<T> {
         Ok(())
     }
 
-    /// Writes `frames` (one write: a window goes out together) after any gap owed, and waits for their answers.
-    fn exchange(&mut self, frames: &[(u8, Vec<u8>)]) -> Result<Vec<Option<Answer>>, FastError> {
-        debug_assert!(frames.len() <= WINDOW);
-        if self.regap {
+    /// Waits out any quiet owed (from the last write), then drains the input and forgets half-read answers.
+    fn settle(&mut self) -> io::Result<()> {
+        if let Some(gap) = self.owed.take() {
             if let Some(t) = self.last_write_end {
-                let left = MIN_WRITE_GAP.saturating_sub(t.elapsed());
+                let left = gap.saturating_sub(t.elapsed());
                 if !left.is_zero() {
                     std::thread::sleep(left);
                 }
@@ -960,8 +972,33 @@ impl<T: Transport> FastWriteGuard<T> {
                 Duration::from_millis(100),
             )?;
             self.wire.reset();
-            self.regap = false;
         }
+        Ok(())
+    }
+
+    /// A failure owes the next frame [`FAULT_GAP`].
+    fn failed(&mut self) {
+        self.owed = Some(FAULT_GAP);
+    }
+
+    /// Run fast reads (SUMS, READ, STATUS: a write session's verify) on this guard's port with the guard's own seq
+    /// counter and reply decoder, so a late answer to one of the guard's requests is never taken as a read's (the
+    /// counter never reuses a recent seq). Use this rather than a separate [`FastLink`] over the guard, whose
+    /// counter would start apart from the guard's.
+    pub fn reads<R>(&mut self, f: impl FnOnce(&mut FastLink<'_>) -> R) -> R {
+        let timeout = self.wire.timeout;
+        let wire = std::mem::replace(&mut self.wire, Wire::new(timeout));
+        let mut link = FastLink { t: self, wire };
+        let r = f(&mut link);
+        let wire = link.wire;
+        self.wire = wire;
+        r
+    }
+
+    /// Writes `frames` (one write: a window goes out together) after any gap owed, and waits for their answers.
+    fn exchange(&mut self, frames: &[(u8, Vec<u8>)]) -> Result<Vec<Option<Answer>>, FastError> {
+        debug_assert!(frames.len() <= WINDOW);
+        self.settle()?;
         let mut bytes = Vec::new();
         for (_, f) in frames {
             // every frame was built by clean_frame; checked again here, where it leaves
@@ -991,7 +1028,7 @@ impl<T: Transport> FastWriteGuard<T> {
                 continue;
             }
             if r.is_err() {
-                self.regap = true;
+                self.failed();
             }
             return r;
         }
@@ -1059,14 +1096,14 @@ impl<T: Transport> FastWriteGuard<T> {
             match ok(Op::Data, a) {
                 Ok(d) if d.len() == 2 && usize::from(le16(&d)) == end => {}
                 Ok(_) => {
-                    self.regap = true;
+                    self.failed();
                     return Err(FastError::Malformed {
                         op: Op::Data,
                         what: "a received count other than the piece's end",
                     });
                 }
                 Err(e) => {
-                    self.regap = true;
+                    self.failed();
                     return Err(e);
                 }
             }
@@ -1140,8 +1177,8 @@ impl<T: Transport> FastWriteGuard<T> {
         r
     }
 
-    /// COMMIT: the direct session ends and the radio re-reads its codeplug. A lost answer is settled by STATUS
-    /// (state 4, done).
+    /// COMMIT: the direct session ends and the radio re-reads its codeplug. A lost answer: COMMIT again, then STATUS
+    /// (state 4, done) if that is refused STATE or unanswered.
     pub fn commit(&mut self) -> Result<(), FastError> {
         if !self.session {
             return Err(FastError::NoSession);
@@ -1150,14 +1187,24 @@ impl<T: Transport> FastWriteGuard<T> {
             return Err(FastError::BlockOpen);
         }
         let r = match self.one(Op::Commit, &[]) {
-            Err(FastError::NoAnswer { .. }) => {
-                let s = parse_status(&self.one(Op::Status, &[])?)?;
-                if s.state == 4 {
-                    Ok(())
-                } else {
-                    Err(FastError::NoAnswer { op: Op::Commit })
+            // COMMIT is safe to repeat (cps-fast.md 3.4): sent again; if the first had arrived the session is over
+            // and the second is refused STATE, so STATUS says whether it ended done (4)
+            Err(FastError::NoAnswer { .. }) => match self.one(Op::Commit, &[]) {
+                Ok(_) => Ok(()),
+                Err(FastError::NoAnswer { .. })
+                | Err(FastError::Refused {
+                    reason: Reason::State,
+                    ..
+                }) => {
+                    let s = parse_status(&self.one(Op::Status, &[])?)?;
+                    if s.state == 4 {
+                        Ok(())
+                    } else {
+                        Err(FastError::NoAnswer { op: Op::Commit })
+                    }
                 }
-            }
+                Err(e) => Err(e),
+            },
             r => r.map(drop),
         };
         self.session = false;
@@ -1211,6 +1258,8 @@ impl<T: Transport> Transport for FastWriteGuard<T> {
                 "refused by fast write guard: a block is open",
             ));
         }
+        // a failed step owes this frame its gap and drain too
+        self.settle()?;
         let r = self.inner.write_all(bytes);
         self.last_write_end = Some(Instant::now());
         r
