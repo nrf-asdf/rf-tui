@@ -73,7 +73,7 @@ use super::{
 };
 use crate::iddb_cmd::{check_openfw_end, describe, describe_file, file_reader, fit_of, page_addr};
 use crate::write::{
-    Pacing, VerifyError, VerifyFailure, WriteError, close, verify_pages_until, write_runs_until,
+    Pacing, VerifyError, VerifyFailure, WriteError, close, verify_pages_until, write_runs_noted,
 };
 
 /// Written, verified and closed, but the radio's own lookup does not show the database as written.
@@ -707,7 +707,18 @@ fn send<T: Transport>(
     stop: &mut dyn FnMut() -> bool,
     err: &mut dyn Write,
 ) -> Result<(), WriteError> {
-    write_runs_until(guard, runs, |p| clock.line(p.sector, err), pacing, stop).map(|_| ())
+    let err = std::cell::RefCell::new(err);
+    write_runs_noted(
+        guard,
+        runs,
+        |p| clock.line(p.sector, &mut **err.borrow_mut()),
+        pacing,
+        stop,
+        &mut |m| {
+            let _ = writeln!(err.borrow_mut(), "iddb write: {m}");
+        },
+    )
+    .map(|_| ())
 }
 
 /// Read `pages` back with progress lines (one first, then every [`READ_LINE_PAGES`]), Ctrl-C seen before each page.

@@ -443,6 +443,77 @@ fn a_write_stopped_at_its_first_x1_says_nothing_was_committed() {
     assert_eq!(h.commits(), 0);
 }
 
+/// `X 1` requests that reached the radio, and the `X 2` / `X 3` ones.
+fn x_counts(h: &SimHandle) -> (usize, usize, usize) {
+    let w = h.written();
+    let n = |b: u8| {
+        w.iter()
+            .filter(|w| w.first() == Some(&b'X') && w.get(1) == Some(&b))
+            .count()
+    };
+    (n(1), n(2), n(3))
+}
+
+/// A refused `X 1` (the radio's shared 4 KB buffer taken for a moment) is sent again after 250 ms, up to twice: one
+/// or two refusals in a row, and the write converges, each retry noted.
+#[test]
+fn a_refused_x1_is_retried_and_the_write_converges() {
+    for k in [1u32, 2] {
+        let d = scratch("x1retry");
+        let mut cfg = radio_cfg();
+        cfg.faults.refuse_next_x1 = k;
+        let (done, h) = run(
+            cfg,
+            &req(WriteWhat::File(hotspot_file(&d)), &d.join("backup.bin")),
+        );
+        assert_eq!(done.code, 0, "k={k}: {}", done.text());
+        assert_eq!(x_counts(&h), (k as usize + 1, 1, 1), "k={k}");
+        for i in 1..=k {
+            assert!(
+                done.err.contains(&format!(
+                    "the radio refused X 1 for sector 0x03000; retrying ({i}/2)"
+                )),
+                "k={k}: {}",
+                done.text()
+            );
+        }
+        assert_eq!(done.err.matches("retrying (").count(), k as usize);
+        assert_eq!(
+            &h.image()[0x37A1..0x37A7],
+            &[0x75, 0x27, 0x43, 0x00, 0x75, 0x27]
+        );
+        assert_eq!(h.reloads(), 1);
+    }
+}
+
+/// Three refusals in a row: the existing refusal, nothing committed, no `X 2` ever sent, and no further `X 1`.
+#[test]
+fn three_refused_x1s_stop_with_nothing_written() {
+    let d = scratch("x1three");
+    let mut cfg = radio_cfg();
+    cfg.faults.refuse_next_x1 = 3;
+    let (done, h) = run(
+        cfg,
+        &req(WriteWhat::File(hotspot_file(&d)), &d.join("backup.bin")),
+    );
+    assert_eq!(
+        done.code,
+        rf_tui::gates::EXIT_WRITE_FAILED,
+        "{}",
+        done.text()
+    );
+    assert!(done.err.contains("the radio refused"), "{}", done.text());
+    assert!(
+        done.err.contains(rf_tui::gates::NOTHING_COMMITTED),
+        "{}",
+        done.text()
+    );
+    assert_eq!(done.err.matches("retrying (").count(), 2);
+    assert_eq!(x_counts(&h), (3, 0, 0), "{}", done.text());
+    assert_eq!(h.commits(), 0);
+    assert_eq!(h.reloads(), 0);
+}
+
 // --- gate 1: encode_checked ---
 
 #[test]

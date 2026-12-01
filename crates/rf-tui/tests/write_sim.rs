@@ -455,8 +455,10 @@ fn refusal_on_the_nth_x_retries_after_200ms() {
             read_timing(),
         )
         .unwrap();
-        assert_eq!(report.retries, 1, "X {nth}");
-        assert_eq!(w.waits(), [Duration::from_millis(200)], "X {nth}");
+        // a refused X 1 is sent again after 250 ms (not a sector retry); a refused X 2 / X 3 is the sector retry
+        let (retries, wait) = if nth == 1 { (0, 250) } else { (1, 200) };
+        assert_eq!(report.retries, retries, "X {nth}");
+        assert_eq!(w.waits(), [Duration::from_millis(wait)], "X {nth}");
         assert_image(&h, &applied(&before, &runs), &format!("refused X {nth}"));
         assert_eq!(h.reloads(), 1);
     }
@@ -502,7 +504,11 @@ fn refused_twice_names_the_last_committed_sector() {
         "{m}"
     );
     assert!(m.contains("wholly old or wholly new"), "{m}");
-    assert_eq!(w.waits(), [Duration::from_millis(200)]);
+    // the refused X 1 is sent again twice, 250 ms apart, and then the refusal is final
+    assert_eq!(
+        w.waits(),
+        [Duration::from_millis(250), Duration::from_millis(250)]
+    );
     assert_eq!(h.commits(), 1);
     assert!(!c5_sent(&h));
 }
@@ -753,8 +759,11 @@ fn the_retrys_own_reply_lost_then_rerun_converges_on_its_retry() {
         read_timing(),
     )
     .unwrap();
-    assert_eq!(report.retries, 1, "the re-run's first X 1 was refused");
-    assert_eq!(w.waits(), [Duration::from_millis(200)]);
+    assert_eq!(
+        report.retries, 0,
+        "the re-run's first X 1 was refused, then sent again"
+    );
+    assert_eq!(w.waits(), [Duration::from_millis(250)]);
     assert_eq!((h.pending(), g.pending()), (None, None));
     assert_image(&h, &applied(&before, &runs), "re-run");
     assert_eq!(h.reloads(), 1);
