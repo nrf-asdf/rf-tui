@@ -1,6 +1,7 @@
-//! Who may mint a `WritePermit`: the source-level half of the permit's protection (the type-level half is in
-//! `guard.rs`'s docs). Scans every `.rs` file of every crate (`src`, `tests`, `examples`, `benches`, `build.rs`): all
-//! of them get dev-dependencies, so `test-util`, and all of them can open a port.
+//! Who may mint a `WritePermit`, a `ControlPermit` or a `TxPermit`: the source-level half of the permits'
+//! protection (the type-level half is in `guard.rs`'s and `live.rs`'s docs). Scans every `.rs` file of every crate
+//! (`src`, `tests`, `examples`, `benches`, `build.rs`): all of them get dev-dependencies, so `test-util`, and all of
+//! them can open a port.
 
 use std::path::{Path, PathBuf};
 
@@ -101,6 +102,103 @@ fn only_the_gate_module_implements_gates_passed() {
         assert_eq!(f, GATES, "{f} implements GatesPassed: only {GATES} may");
     }
     assert_eq!(users("GatesPassed for"), vec![GATES.to_string()]);
+}
+
+/// The live permission classes (`dm32-proto/src/live.rs`): who may mint each permit and implement its proof.
+const CONTROL: &str = "crates/rf-tui/src/control.rs";
+const ONAIR: &str = "crates/rf-tui/src/onair.rs";
+const LIVE: &str = "crates/dm32-proto/src/live.rs";
+
+/// Each needle and the files its code may appear in. A needle names a mint (`::new`) or an implementation of the
+/// proof trait (`<Trait> for`, which an `unsafe impl` and an `impl<..>` both contain).
+const LIVE_MINTS: [(&str, &[&str]); 4] = [
+    ("ControlPermit::new", &[CONTROL, LIVE]),
+    ("FenceConfirmed for", &[CONTROL]),
+    ("TxPermit::new", &[ONAIR, LIVE]),
+    ("OperatorConfirmed for", &[ONAIR]),
+];
+
+/// `(file, needle)` for each file in `files` whose code holds a needle outside its allowed files.
+fn live_mint_violations(files: &[(String, String)]) -> Vec<(String, &'static str)> {
+    let mut out = Vec::new();
+    for (needle, allowed) in LIVE_MINTS {
+        for (f, text) in files {
+            if code_has(text, needle) && !allowed.contains(&f.as_str()) {
+                out.push((f.clone(), needle));
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn only_the_control_and_onair_modules_mint_live_permits() {
+    let v = live_mint_violations(&sources());
+    assert!(
+        v.is_empty(),
+        "{v:?}: a ControlPermit is minted only in {CONTROL} (after the TX fence is confirmed), a TxPermit only in \
+         {ONAIR} (after the operator's typed confirmation)"
+    );
+}
+
+/// The scan is not vacuous before the two modules exist: a needle planted in a copy of the real sources, anywhere
+/// but its own module, fails it; the same needle in its own module does not.
+#[test]
+fn a_planted_live_mint_fails_the_scan() {
+    let real = sources();
+    let plants = [
+        (
+            "crates/rf-tui/src/live_cmd.rs",
+            "let p = ControlPermit::new(Fence);",
+        ),
+        (ONAIR, "let p = ControlPermit::new(Fence);"),
+        (
+            "crates/rf-tui/tests/live.rs",
+            "unsafe impl FenceConfirmed for Fence {}",
+        ),
+        (
+            "crates/dm32-sim/src/radio.rs",
+            "unsafe impl<T> dm32_proto::live::FenceConfirmed for W<T> {}",
+        ),
+        (CONTROL, "let t = TxPermit::new(Typed);"),
+        (
+            "crates/rf-tui/src/cli.rs",
+            "unsafe impl OperatorConfirmed for Typed {}",
+        ),
+        (
+            "crates/dm32-proto/tests/live_guard.rs",
+            "let t = dm32_proto::live::TxPermit::new(Typed);",
+        ),
+    ];
+    for (file, line) in plants {
+        let mut copy = real.clone();
+        copy.push((file.to_string(), format!("fn f() {{\n    {line}\n}}\n")));
+        assert!(
+            live_mint_violations(&copy).iter().any(|(f, _)| f == file),
+            "{line} planted in {file} passed the scan"
+        );
+    }
+    for (file, line) in [
+        (
+            CONTROL,
+            "unsafe impl FenceConfirmed for Fence {}\nlet p = ControlPermit::new(Fence);",
+        ),
+        (
+            ONAIR,
+            "unsafe impl OperatorConfirmed for Typed {}\nlet p = TxPermit::new(Typed);",
+        ),
+    ] {
+        let mut copy = real.clone();
+        copy.push((file.to_string(), line.to_string()));
+        assert!(live_mint_violations(&copy).is_empty(), "{file} may: {line}");
+    }
+    // a comment is not code
+    let mut copy = real;
+    copy.push((
+        "crates/rf-tui/src/x.rs".into(),
+        "// ControlPermit::new(Fence)".into(),
+    ));
+    assert!(live_mint_violations(&copy).is_empty());
 }
 
 #[test]
@@ -320,6 +418,10 @@ fn unsafe_code_lints_stay_in_place() {
         "crates/rf-tui/src/safe_write.rs",
         "crates/dm32-proto/src/guard.rs",
         GATES,
+        // the live permits' proof traits: declared in live.rs, implemented only in control.rs and onair.rs
+        LIVE,
+        CONTROL,
+        ONAIR,
     ];
     for f in users("allow(unsafe_code)")
         .into_iter()

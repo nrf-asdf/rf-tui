@@ -10,6 +10,7 @@ pub mod crc;
 pub mod debuglink;
 pub mod guard;
 pub mod identify;
+pub mod live;
 pub mod memory;
 pub mod ports;
 pub mod serial;
