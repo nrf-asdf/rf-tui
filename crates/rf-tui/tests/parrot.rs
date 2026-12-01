@@ -1122,6 +1122,96 @@ fn not_idle_at_key_up_is_not_keyed() {
     assert!(h.fence().block);
 }
 
+/// The radio restarts after the fence was lifted and before PTT down: the restart clears the fence (it would let
+/// any keying through) and reverts the test's low power. The read right before PTT sees the clock gone back:
+/// no key-up, the fence blocked again, exit 10.
+#[test]
+fn restart_between_lift_and_keyup_keys_nothing() {
+    let (mut r, h) = dmr_radio();
+    echoing(&h);
+    let once = Cell::new(false);
+    let o = parrot(
+        Line::with(&mut r, |f, h| {
+            if is_tone(f, 1) && !once.replace(true) {
+                h.restart();
+            }
+            Act::Pass
+        }),
+        &[],
+        "transmit\n",
+    );
+    assert_eq!(o.code, 10, "{}", o.text());
+    assert!(!frames(&h).iter().any(is_ptt_down), "{:?}", frames(&h));
+    assert!(h.tx_log().is_empty());
+    assert!(o.err.contains("restarted"), "{}", o.err);
+    assert!(o.err.contains("nothing was keyed"), "{}", o.err);
+    assert!(h.fence().block);
+}
+
+/// The power raised (by hand) after the fence was lifted and before PTT down: no key-up, exit 10.
+#[test]
+fn power_raised_before_keyup_keys_nothing() {
+    let (mut r, h) = dmr_radio();
+    echoing(&h);
+    let once = Cell::new(false);
+    let o = parrot(
+        Line::with(&mut r, |f, h| {
+            if is_tone(f, 1) && !once.replace(true) {
+                h.set_power(3);
+            }
+            Act::Pass
+        }),
+        &[],
+        "transmit\n",
+    );
+    assert_eq!(o.code, 10, "{}", o.text());
+    assert!(!frames(&h).iter().any(is_ptt_down));
+    assert!(h.tx_log().is_empty());
+    assert!(o.err.contains("power"), "{}", o.err);
+    assert!(h.fence().block);
+}
+
+/// The open-fence window holds only what must be read there: the starting counters (`dmr_stats`, the status, the
+/// own ID) are read before the fence is lifted; between the lift and PTT down only the fence read-back, the tone,
+/// `last.*` (`dmr_call`) and the pre-PTT reads (`features`, `link`, `core`).
+#[test]
+fn the_open_fence_window_reads_only_what_it_must() {
+    let (mut r, h) = dmr_radio();
+    echoing(&h);
+    let n = frames(&h).len();
+    let o = parrot(Line::new(&mut r), &[], "transmit\n");
+    assert_eq!(o.code, 0, "{}", o.text());
+    let f = frames(&h)[n..].to_vec();
+    let lift = f.iter().position(is_fence_one).expect("lifted");
+    let down = f.iter().position(is_ptt_down).expect("keyed");
+    let window: Vec<_> = f[lift + 1..down].to_vec();
+    let get = |x: &(u8, Vec<u8>)| x.0 == 0x09 && x.1.len() == 1;
+    let allowed = [
+        view::SECTION_CORE,
+        view::SECTION_DMR_CALL,
+        view::SECTION_LINK,
+        view::SECTION_FEATURES,
+    ];
+    for x in &window {
+        assert!(
+            is_tone(x, 1) || (get(x) && allowed.contains(&x.1[0])),
+            "{x:?} read with the fence open: {window:?}"
+        );
+    }
+    // the starting counters were read before the lift
+    assert!(
+        f[..lift]
+            .iter()
+            .any(|x| get(x) && x.1[0] == view::SECTION_DMR_STATS),
+        "{f:?}"
+    );
+    // and the idle read is the last thing before PTT down
+    assert_eq!(
+        window.last().map(|x| x.1.clone()),
+        Some(vec![view::SECTION_CORE])
+    );
+}
+
 /// A scan running (it could key on another frequency): refused before anything transmit-class.
 #[test]
 fn scanning_refuses_3() {
@@ -1243,7 +1333,7 @@ mod frame {
                 *seen.borrow_mut() = Some(shown.clone());
                 Ok(OperatorOk::for_test())
             },
-            |tx| key_up(tx, &p, T, &|| false),
+            |tx, armed| key_up(tx, armed, &p, T, &|| false),
         )
         .unwrap();
         let shown = seen.into_inner().unwrap();
@@ -1271,7 +1361,7 @@ mod frame {
             &p0,
             &|| false,
             |_| Ok(OperatorOk::for_test()),
-            |tx| key_up(tx, &p0, T, &|| false),
+            |tx, armed| key_up(tx, armed, &p0, T, &|| false),
         )
         .unwrap();
         drop(s0);
@@ -1297,7 +1387,7 @@ mod frame {
             &p,
             &|| false,
             |_| Ok(OperatorOk::for_test()),
-            |tx| key_up(tx, &p, T, &stop),
+            |tx, armed| key_up(tx, armed, &p, T, &stop),
         )
         .unwrap_err();
         let OnAirError::Aborted { why, evidence } = &e else {
@@ -1328,7 +1418,7 @@ mod frame {
             &p,
             &|| true,
             |_| Ok(OperatorOk::for_test()),
-            |_| panic!("the body must not run"),
+            |_, _| panic!("the body must not run"),
         )
         .unwrap_err();
         assert_eq!(e.exit_code(), 3, "{e}");
@@ -1352,7 +1442,7 @@ mod frame {
             &p,
             &|| false,
             |_| Ok(OperatorOk::for_test()),
-            |tx| -> Result<Evidence, OnAirError> {
+            |tx, _| -> Result<Evidence, OnAirError> {
                 tx.ptt(true, 2300).unwrap();
                 panic!("a bug in the test body");
             },
@@ -1377,7 +1467,7 @@ mod frame {
             &p,
             &|| false,
             |_| Ok(OperatorOk::for_test()),
-            |_| Err(OnAirError::aborted("the body gave up", Evidence::default())),
+            |_, _| Err(OnAirError::aborted("the body gave up", Evidence::default())),
         )
         .unwrap_err();
         let OnAirError::Aborted { evidence, .. } = &e else {
@@ -1395,6 +1485,36 @@ mod frame {
         assert!(!f.iter().any(is_ptt_down));
     }
 
+    /// The colour code or time slot changed while the operator read the plan: checked again after the answer, as
+    /// the power is. Refused (exit 3), nothing transmit-class sent.
+    #[test]
+    fn cc_or_ts_changed_after_the_answer_refuses() {
+        for (cc, ts) in [(7u8, 1u8), (1, 2)] {
+            let (mut r, h) = dmr_radio();
+            let p = plan(&mut r);
+            assert_eq!((p.cc, p.ts), (Some(1), Some(1)), "the corpus channel");
+            let n = frames(&h).len();
+            let mut s = session(&mut r);
+            let e = run_onair(
+                &mut s,
+                &p,
+                &|| false,
+                |_| {
+                    h.set_cc_ts(cc, ts);
+                    Ok(OperatorOk::for_test())
+                },
+                |_, _| panic!("never reached"),
+            )
+            .unwrap_err();
+            assert_eq!(e.exit_code(), 3, "{e}");
+            let t = e.to_string();
+            assert!(t.contains("colour code") || t.contains("time slot"), "{t}");
+            drop(s);
+            assert!(frames(&h)[n..].iter().all(|f| !is_tx_class(f)));
+            assert!(h.tx_log().is_empty());
+        }
+    }
+
     /// A refusal from the operator's side never reaches the transmit step.
     #[test]
     fn not_confirmed_sends_nothing_transmit_class() {
@@ -1406,7 +1526,7 @@ mod frame {
             &p,
             &|| false,
             |_| Err(rf_tui::confirm::ConfirmError::Wrong("no".into())),
-            |_| panic!("the body must not run"),
+            |_, _| panic!("the body must not run"),
         )
         .unwrap_err();
         assert_eq!(e.exit_code(), 5);
@@ -1428,7 +1548,7 @@ mod frame {
             &p,
             &|| false,
             |_| Ok(OperatorOk::for_test()),
-            |_| panic!("no body"),
+            |_, _| panic!("no body"),
         )
         .unwrap_err();
         assert_eq!(e.exit_code(), 3, "{e}");

@@ -51,7 +51,8 @@ const CAPTURE_FRAMES: u8 = 32;
 /// Failed `dmr_call` reads in a row before listening gives up.
 const MAX_READ_ERRORS: u32 = 5;
 
-/// The radio just before key-up.
+/// The radio before the test: the status and counters read before the fence was lifted, `status.last` read again
+/// right before key-up.
 #[derive(Debug, Clone)]
 pub struct Before {
     pub status: LiveStatus,
@@ -212,7 +213,7 @@ pub fn judge(
     }
 }
 
-fn read_before<T: Transport>(t: &mut T, timeout: Duration) -> Result<Before, String> {
+fn read_before(t: &mut dyn Transport, timeout: Duration) -> Result<Before, String> {
     let status = read_status(t, timeout)
         .map_err(|e| format!("reading the radio's view before key-up: {e}"))?;
     let stats = view::read_dmr_stats(t, timeout)
@@ -605,28 +606,45 @@ fn run<T: Transport>(
         );
         return EXIT_REFUSED;
     }
+    // The starting counters, read before anything is lifted (the open-fence window holds only what must be read
+    // there): the status, `dmr_stats` and the own ID. Only `last.*` is read again with the fence open, right before
+    // key-up, so a call that ends between the two is not taken for the echo.
+    let mut before = match read_before(s.port(), timeout) {
+        Ok(b) => b,
+        Err(e) => {
+            let _ = writeln!(err, "refused: {e}; nothing was transmitted");
+            return EXIT_REFUSED;
+        }
+    };
     let stop = env.stop;
-    let mut before: Option<Before> = None;
+    let mut last: Option<Option<LastCall>> = None;
     let r = run_onair(
         s,
         &plan,
         stop,
         |p| ask(p, env, out),
-        |tx| {
-            let b = read_before(tx, timeout)
-                .map_err(|e| OnAirError::aborted(e, Evidence::default()))?;
-            before = Some(b);
-            key_up(tx, &plan, timeout, stop)
+        |tx, armed| {
+            let l = view::read_dmr_call_view(tx, timeout)
+                .map_err(|e| {
+                    OnAirError::aborted(
+                        format!("reading dmr_call before key-up: {e}"),
+                        Evidence::default(),
+                    )
+                })?
+                .last;
+            last = Some(l);
+            key_up(tx, armed, &plan, timeout, stop)
         },
     );
     let ev = match r {
         Ok(ev) => ev,
         Err(e) => return report_error(&e, err),
     };
-    let (Some(before), Some(released_at)) = (before, ev.released_at) else {
+    let (Some(last), Some(released_at)) = (last, ev.released_at) else {
         let _ = writeln!(err, "internal: the test ran without its starting state");
         return EXIT_ABORTED;
     };
+    before.status.last = last;
     let heard = listen(s, &plan, &before, released_at, env);
     let after = match read_status(s.port(), timeout).and_then(|st| {
         view::read_dmr_stats(s.port(), timeout).map(|stats| After { status: st, stats })

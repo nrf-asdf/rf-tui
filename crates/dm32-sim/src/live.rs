@@ -384,7 +384,7 @@ pub(crate) struct Live {
     pub(crate) reloads: u32,
     zone: usize,
     pos: usize,
-    power: u8,
+    pub(crate) power: u8,
     mode_override: Option<u8>,
     target_override: Option<(u32, bool)>,
     monitor: bool,
@@ -625,6 +625,21 @@ impl Live {
     fn chan(&self) -> Option<&Chan> {
         let z = self.zones.get(self.zone)?;
         self.chans.get(*z.chans.get(self.pos)?)
+    }
+
+    /// The current channel's colour code and time slot changed (test setup: an edit by hand at the radio).
+    pub(crate) fn set_cc_ts(&mut self, cc: u8, ts: u8) {
+        let Some(&i) = self
+            .zones
+            .get(self.zone)
+            .and_then(|z| z.chans.get(self.pos))
+        else {
+            return;
+        };
+        if let Some(c) = self.chans.get_mut(i) {
+            c.color_code = cc;
+            c.ts = ts;
+        }
     }
 
     /// radio_sm.c:458-464 `channel_power`: the codeplug's level, or the board's default.

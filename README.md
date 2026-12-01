@@ -340,9 +340,13 @@ received and played the echo. Every test runs the same frame:
    tail after release), the number of key-ups, and that you are responsible for the transmission. You type
    `transmit` (stdin and stdout must be terminals; no `--yes`, no environment variable, no scripted form; this
    guards against accidents, not against a determined caller).
-4. Checked again after your answer, plus: no APRS beacon or ARS registration due within the test's window + 10 s.
+4. Checked again after your answer (the frequency, mode, colour code, time slot, talk target and the lowest power),
+   plus: no APRS beacon or ARS registration due within the test's window + 10 s.
 5. The TX fence lifted to the channel's TX frequency only (read back), the DMR test tone on (or the microphone, said
-   in the plan, when the build has none), PTT down, held, with the `core` and `link` views read throughout.
+   in the plan, when the build has none). Right before PTT down: no scan running, the radio's clock not gone back
+   since the last fence check (a restart clears the fence and reverts the test's low power), and, read last, the
+   radio idle with the fence as lifted and the power still the lowest; otherwise no PTT (exit 10). Then PTT down,
+   held, with the `core` and `link` views read throughout.
 6. **On every way out the program controls** (done, an error, a transport failure, Ctrl-C, SIGTERM or SIGHUP such
    as a closed terminal or a dropped SSH session, a panic in the test): PTT released first, then the fence
    re-blocked, then the test tone off, then the fence confirmed blocking in the radio's view. Each step is reported

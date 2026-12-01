@@ -20,11 +20,15 @@
 //!    time, the on-air bound, key-ups, and that the operator is responsible) and the **typed confirmation** is asked.
 //! 4. **Again, after the answer**: nothing pending, no timed transmission of the radio's own (`aprs.next_s`,
 //!    `data.ars_next_ms`; a roam survey shows as pending) due within the test's window + 10 s, the radio where the
-//!    plan says. Then the fence is checked blocking once more.
+//!    plan says (frequency, mode, colour code and time slot, talk target, the power still the lowest). Then the
+//!    fence is checked blocking once more.
 //! 5. **Transmit** ([`ControlSession::transmit`]): the fence lifted to the one frequency and read back as a
 //!    one-frequency list (or, for the refused-PTT probe, read back still blocking: it never lifts), the test tone on
-//!    when the plan uses it, then the test's body ([`key_up`]: PTT down with `max_ms` = hold + 300, polling the
-//!    `core` view and the interrupt flag, until the hold ends).
+//!    when the plan uses it, then the test's body ([`key_up`]). Right before PTT down, in this order: the `features`
+//!    view (no scan), the `link` view (the clock not gone back since the last fence check, [`Armed`]: a restart
+//!    clears the fence and reverts the test's low power), and last the `core` view (idle, the fence as the plan has
+//!    it, the power still the lowest). Any of those wrong: no PTT, the cleanup below, exit 10. Then PTT down with
+//!    `max_ms` = hold + 300, polling the `core` view and the interrupt flag, until the hold ends.
 //!    Ctrl-C (or SIGTERM / SIGHUP, the ctrlc crate's `termination`) after the word but before step 5 refuses with
 //!    nothing lifted.
 //! 6. **Cleanup, on every path out of step 5** (an error, a transport failure, Ctrl-C / SIGTERM / SIGHUP, a panic
@@ -142,6 +146,20 @@ unsafe impl OperatorConfirmed for Typed {}
 fn permit(ok: OperatorOk) -> TxPermit {
     drop(ok);
     TxPermit::new(Typed { _sealed: () })
+}
+
+/// What the body of a test is given with the transmit guard: the radio's clock at the last fence check before the
+/// lift ([`ControlSession::checked_uptime_ms`]). Built only by [`run_onair`], so [`key_up`] runs only inside it.
+#[derive(Debug)]
+pub struct Armed {
+    uptime_ms: u64,
+}
+
+impl Armed {
+    /// The radio's clock (`link` `uptime_ms`) at the last fence check before the lift.
+    pub fn uptime_ms(&self) -> u64 {
+        self.uptime_ms
+    }
 }
 
 // --- Ctrl-C ---
@@ -506,7 +524,7 @@ pub fn run_onair<T: Transport>(
     plan: &TxPlan,
     stop: &dyn Fn() -> bool,
     confirm: impl FnOnce(&TxPlan) -> Result<OperatorOk, ConfirmError>,
-    body: impl FnOnce(&mut TxGuard<T>) -> Result<Evidence, OnAirError>,
+    body: impl FnOnce(&mut TxGuard<T>, &Armed) -> Result<Evidence, OnAirError>,
 ) -> Result<Evidence, OnAirError> {
     pre_checks(session, plan)?;
     let power = set_lowest_power(session)?;
@@ -524,10 +542,15 @@ pub fn run_onair<T: Transport>(
         ));
     }
 
+    let armed = Armed {
+        uptime_ms: session.checked_uptime_ms(),
+    };
     let notes_before = session.reblock_reasons().len();
     let timeout = session.timeout();
     let r = session.transmit(permit(ok), |tx| {
-        match catch_unwind(AssertUnwindSafe(|| transmit(tx, &shown, timeout, body))) {
+        match catch_unwind(AssertUnwindSafe(|| {
+            transmit(tx, &shown, timeout, &armed, body)
+        })) {
             Ok(done) => Ok(done),
             // A panic in the frame's own steps (the fence, the tone) or in its cleanup: PTT up and the fence blocked
             // again here, each attempt itself guarded, before the panic goes on.
@@ -572,7 +595,8 @@ fn transmit<T: Transport>(
     tx: &mut TxGuard<T>,
     plan: &TxPlan,
     timeout: Duration,
-    body: impl FnOnce(&mut TxGuard<T>) -> Result<Evidence, OnAirError>,
+    armed: &Armed,
+    body: impl FnOnce(&mut TxGuard<T>, &Armed) -> Result<Evidence, OnAirError>,
 ) -> (Option<String>, Evidence) {
     let mut tone_sent = false;
     let r = (|| -> Result<Evidence, OnAirError> {
@@ -602,7 +626,7 @@ fn transmit<T: Transport>(
                 OnAirError::aborted(format!("turning the test tone on: {e}"), none())
             })?;
         }
-        match catch_unwind(AssertUnwindSafe(|| body(&mut *tx))) {
+        match catch_unwind(AssertUnwindSafe(|| body(&mut *tx, armed))) {
             Ok(r) => r,
             Err(p) => Err(OnAirError::aborted(
                 format!("the test panicked: {}", panic_text(&*p)),
@@ -695,14 +719,17 @@ fn expect_fence(
     Ok(())
 }
 
-/// The key-up most tests make. Right before it, the `core` view must show the radio idle and the `features` view
-/// no scan running (else no PTT, nothing keyed). Then PTT down with the plan's `max_ms`, held `hold_ms` while the
-/// `core` view is read about every 250 ms (the fence must stay as the plan has it: a restart clears it) and the
-/// `link` view about every second (the clock must not go back; each read moves the anchor PTT up is timed from);
-/// `stop` (Ctrl-C) is looked at every 20 ms. It does not release: [`run_onair`] does, right after it returns, on
-/// every path.
+/// The key-up most tests make. Right before it, in this order (the idle read last, nearest PTT down): the
+/// `features` view must show no scan running; the `link` view's clock must not have gone back since the last fence
+/// check (`armed`: a restart clears the fence and reverts the test's low power); and the `core` view must show the
+/// radio idle, the fence as the plan has it and the power at the lowest level, as the frame set it. Anything else:
+/// no PTT, nothing keyed. Then PTT down with the plan's `max_ms`, held `hold_ms` while the `core` view is read about
+/// every 250 ms (the fence must stay as the plan has it: a restart clears it) and the `link` view about every second
+/// (the clock must not go back; each read moves the anchor PTT up is timed from); `stop` (Ctrl-C) is looked at
+/// every 20 ms. It does not release: [`run_onair`] does, right after it returns, on every path.
 pub fn key_up<T: Transport>(
     tx: &mut TxGuard<T>,
+    armed: &Armed,
     plan: &TxPlan,
     timeout: Duration,
     stop: &dyn Fn() -> bool,
@@ -719,14 +746,58 @@ pub fn key_up<T: Transport>(
         PlanFence::OneFrequency => Fence::List(1),
         PlanFence::StaysBlocking => Fence::BlockAll,
     };
-    match view::read_core(tx, timeout) {
-        Ok(c) => {
+    if let Err(e) = scan_off(tx, timeout) {
+        return Err(OnAirError::aborted(format!("{e}: PTT not sent"), ev));
+    }
+    match view::read_link(tx, timeout) {
+        Ok(l) if l.uptime_ms < armed.uptime_ms => {
+            return Err(OnAirError::aborted(
+                format!(
+                    "the radio restarted after the last fence check (its clock went from {} ms back to {} ms): the \
+                     restart cleared the fence and the test's low power; PTT not sent",
+                    armed.uptime_ms, l.uptime_ms
+                ),
+                ev,
+            ));
+        }
+        Ok(_) => {}
+        Err(e) => {
+            return Err(OnAirError::aborted(
+                format!("reading the link view before key-up: {e}"),
+                ev,
+            ));
+        }
+    }
+    let core = view::read_section(tx, timeout, view::SECTION_CORE, "core")
+        .and_then(|cs| view::parse_core(&cs).map(|c| (c, cs.get("power").map(str::to_string))));
+    match core {
+        Ok((c, power)) => {
             ev.refused_before = Some(c.refused);
             if c.state != "idle" {
                 return Err(OnAirError::aborted(
                     format!(
                         "the radio is not idle right before key-up (state `{}`): PTT not sent",
                         c.state
+                    ),
+                    ev,
+                ));
+            }
+            if c.fence != want {
+                return Err(OnAirError::aborted(
+                    format!(
+                        "the TX fence reads {:?} right before key-up, not {want:?}: the radio may have restarted; \
+                         PTT not sent",
+                        c.fence
+                    ),
+                    ev,
+                ));
+            }
+            if power.as_deref() != Some("0") {
+                return Err(OnAirError::aborted(
+                    format!(
+                        "the power is not the lowest level right before key-up (`power={}`; the frame set it to 0): \
+                         PTT not sent",
+                        power.as_deref().unwrap_or("?")
                     ),
                     ev,
                 ));
@@ -739,9 +810,6 @@ pub fn key_up<T: Transport>(
                 ev,
             ));
         }
-    }
-    if let Err(e) = scan_off(tx, timeout) {
-        return Err(OnAirError::aborted(format!("{e}: PTT not sent"), ev));
     }
     ev.keyed = true;
     let down = Instant::now();
@@ -907,7 +975,8 @@ fn recheck<T: Transport>(s: &mut ControlSession<T>, plan: &TxPlan) -> Result<(),
     timers_clear(s, plan)
 }
 
-/// The radio idle, on a channel, at the plan's frequency, mode and talk target, the channel not RX-only.
+/// The radio idle, on a channel, at the plan's frequency, mode, colour code and time slot and talk target, the
+/// channel not RX-only (and, after the answer, the power still the lowest).
 fn where_plan_says<T: Transport>(
     s: &mut ControlSession<T>,
     st: &LiveStatus,
@@ -932,6 +1001,16 @@ fn where_plan_says<T: Transport>(
             st.mode,
             mhz(plan.hz),
             plan.mode
+        )));
+    }
+    if st.cc != plan.cc || st.ts != plan.ts {
+        let show = |v: Option<u32>| v.map_or("none".to_string(), |v| v.to_string());
+        return Err(refused(format!(
+            "the radio's colour code / time slot is {} / {}, the plan says {} / {}",
+            show(st.cc),
+            show(st.ts),
+            show(plan.cc),
+            show(plan.ts)
         )));
     }
     if low_power && st.power != 0 {

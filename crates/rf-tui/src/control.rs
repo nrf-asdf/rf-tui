@@ -287,13 +287,6 @@ impl<T: Transport> ControlSession<T> {
         Ok(self.g().key(action, gesture)?)
     }
 
-    /// The control guard, without the fence check: only for this crate's modules that check it themselves (the
-    /// on-air frame). Everything else goes through [`command`](Self::command) or [`key_if`](Self::key_if).
-    #[allow(dead_code)] // the on-air frame uses `transmit`; kept for this crate's own fence-checked callers
-    pub(crate) fn guard(&mut self) -> &mut ControlGuard<T> {
-        self.g()
-    }
-
     /// The on-air frame's way to transmit: the session's guard becomes a [`TxGuard`] with `permit` for `f`, and is
     /// a plain control guard again after it, on every path: `f` panicking included (the guard is put back, then the
     /// panic goes on). It does not release PTT or re-block the fence: `f` does (`onair::run_onair`), and the fence
@@ -314,6 +307,12 @@ impl<T: Transport> ControlSession<T> {
             Ok(r) => r,
             Err(p) => std::panic::resume_unwind(p),
         }
+    }
+
+    /// The radio's clock (`link` `uptime_ms`) at the last fence check that confirmed it blocking: a later reading
+    /// below it means the radio restarted since (the fence cleared, temporary settings such as the power reverted).
+    pub fn checked_uptime_ms(&self) -> u64 {
+        self.uptime_ms
     }
 
     /// Control requests handed to the guard so far (each sent, or possibly sent).

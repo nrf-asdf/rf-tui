@@ -1159,6 +1159,16 @@ impl SimHandle {
         self.sim().live().fence = f;
     }
 
+    /// The power level (0 the lowest) changed from outside this host's requests (by hand at the radio): test setup.
+    pub fn set_power(&self, level: u8) {
+        self.sim().live().power = level;
+    }
+
+    /// The current channel's colour code and time slot changed (by hand at the radio): test setup.
+    pub fn set_cc_ts(&self, cc: u8, ts: u8) {
+        self.sim().live().set_cc_ts(cc, ts);
+    }
+
     /// `cfg.listen.hear_all` (dmr_call.c:597): private calls to other IDs are played, and go to `last.*`.
     pub fn set_hear_all(&self, on: bool) {
         self.sim().live().hear_all = on;

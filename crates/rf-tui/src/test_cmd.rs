@@ -278,7 +278,7 @@ fn probe<T: Transport>(
         &plan,
         stop,
         |p| ask(p, env, out),
-        |tx| key_up(tx, &plan, timeout, stop),
+        |tx, armed| key_up(tx, armed, &plan, timeout, stop),
     );
     let ev = match r {
         Ok(ev) => ev,
