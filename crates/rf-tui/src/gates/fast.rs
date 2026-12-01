@@ -235,12 +235,27 @@ pub(super) fn write_codeplug<T: Transport>(
             }
         };
         if let Err(e) = commit_fast(&mut g, ok) {
+            if fp.x.is_empty() {
+                let _ = writeln!(
+                    err,
+                    "written and verified, but COMMIT failed ({e}); the radio loads the new codeplug when its \
+                     session ends (10 s) or it restarts"
+                );
+                return EXIT_CLOSE_FAILED;
+            }
+            // the X path's sectors are still due: the codeplug on the radio is part old, part new
+            let list: Vec<String> = fp.x.iter().map(|s| format!("0x{s:05X}")).collect();
             let _ = writeln!(
                 err,
-                "written and verified, but COMMIT failed ({e}); the radio loads the new codeplug when its session \
-                 ends (10 s) or it restarts"
+                "write (fast): COMMIT failed ({e}): the fast protocol's {} reached the radio (their CRC-32 checked), but the X \
+                 path's {} were not sent: {}",
+                plural(planned.len(), "block", "blocks"),
+                plural(fp.x.len(), "sector", "sectors"),
+                list.join(", ")
             );
-            return EXIT_CLOSE_FAILED;
+            let _ = writeln!(err, "{AFTER_FAILURE}");
+            bk(err);
+            return EXIT_WRITE_FAILED;
         }
     }
     let x_runs = &fp.x_runs;

@@ -1212,7 +1212,11 @@ impl<T: Transport> FastWriteGuard<T> {
             },
             r => r.map(drop),
         };
-        self.session = false;
+        // only a COMMIT known to have ended the session (answered, or STATUS done after a lost answer) ends it here:
+        // after any other failure the session may still be open, and `into_x_guard` stays refused
+        if r.is_ok() {
+            self.session = false;
+        }
         r
     }
 

@@ -20,8 +20,10 @@
 //! the dictionary. The 32-byte window (`next`, :189-203) fetches bytes ahead but only those consumed are ever looked
 //! at. So no byte after the last record's last token is read, and iddb-compact.md 3.4 says the same ("The rest of the
 //! page is 0xFF"); the host decoder ([`dm32_codeplug::iddb`] `compact_page`) and the web app's parse records the same
-//! way. A page is padded only when it is one of the header's record pages (from `first`, header bytes 6..8, below
-//! `size / 4096`), its records parse by those rules and end before byte 4095, and byte 4095 is 0xFF in the file:
+//! way. A page is padded only when it is a page the index lists, inside the header's record range (from `first`,
+//! header bytes 6..8, below `size / 4096`), in a file whose index, dictionary table and every dictionary string lie
+//! below `first` (so no read of those can land on the byte; [`record_pages`]), its records parse by those rules and
+//! end before byte 4095, and byte 4095 is 0xFF in the file:
 //! then byte 4095 becomes the first value from 0x00 up for which the block can be framed. Deterministic, so the same
 //! file always gives the same page, and the plan compares the radio with it: a re-run finds nothing to write. The
 //! page differs from the file in that byte only. Any other page (the header, the index, the dictionary, a format N
@@ -76,22 +78,17 @@ pub(super) enum Send {
 /// The file's pages and how each is sent, worked out when first asked (only pages the radio doesn't already hold).
 pub(super) struct Sends<'a> {
     pages: &'a [[u8; PAGE]],
-    /// The header's record pages, `first..end` (format C only).
-    records: Option<(usize, usize)>,
+    /// The record pages the index lists, each in the header's record range (`first..size/4096`), when no other
+    /// section the radio reads reaches past `first` (format C only; see [`record_pages`]).
+    records: Option<BTreeSet<usize>>,
     cache: RefCell<BTreeMap<usize, Send>>,
 }
 
 impl<'a> Sends<'a> {
     pub(super) fn new(pages: &'a [[u8; PAGE]]) -> Self {
-        let h = &pages[0];
-        let records = (&h[..5] == b"IdC\0\x01").then(|| {
-            let first = usize::from(u16::from_le_bytes([h[6], h[7]]));
-            let size = u32::from_le_bytes(h[12..16].try_into().expect("4 bytes")) as usize;
-            (first.max(1), (size / PAGE).min(pages.len()))
-        });
         Self {
             pages,
-            records,
+            records: record_pages(pages),
             cache: RefCell::new(BTreeMap::new()),
         }
     }
@@ -123,8 +120,7 @@ impl<'a> Sends<'a> {
 
     /// Record page `k` with byte 4095 set so its block can be framed (see the module docs), or `None`.
     fn pad(&self, k: usize) -> Option<[u8; PAGE]> {
-        let (first, end) = self.records?;
-        if !(first..end).contains(&k) {
+        if !self.records.as_ref()?.contains(&k) {
             return None;
         }
         let page = &self.pages[k];
@@ -150,6 +146,46 @@ impl<'a> Sends<'a> {
             _ => None,
         }
     }
+}
+
+/// The pages padding may touch: a format C header (iddb-compact.md 3.1), and every section the radio reads other
+/// than the record pages within the pages before `first`: the index (`index + 5 x entries`), the dictionary's table
+/// (`table + 3 x dict`) and every string it points to (its length byte and `ceil(6 x len / 8)` characters), so no
+/// read of a header, index or dictionary byte can land in a record page; then only the pages the index lists, inside
+/// `first..size/4096`. Anything else (a foreign file laid out otherwise, format N): `None`, no padding.
+fn record_pages(pages: &[[u8; PAGE]]) -> Option<BTreeSet<usize>> {
+    let h = &pages[0];
+    if &h[..5] != b"IdC\0\x01" {
+        return None;
+    }
+    let le = |b: &[u8]| b.iter().rev().fold(0usize, |a, &x| a << 8 | usize::from(x));
+    let byte = |off: usize| pages.get(off / PAGE).map(|p| p[off % PAGE]);
+    let first = le(&h[6..8]);
+    let size = le(&h[12..16]);
+    let (index, entries, dict) = (le(&h[16..20]), le(&h[20..22]), le(&h[22..24]));
+    let (table, strings) = (le(&h[24..28]), le(&h[28..32]));
+    let limit = first.checked_mul(PAGE)?;
+    if first == 0 || index + 5 * entries > limit || table + 3 * dict > limit || strings > limit {
+        return None;
+    }
+    for e in 0..dict {
+        let at = table + 3 * e;
+        let off = le(&[byte(at)?, byte(at + 1)?, byte(at + 2)?]);
+        let len = usize::from(byte(strings + off)?);
+        if strings + off + 1 + (6 * len).div_ceil(8) > limit {
+            return None;
+        }
+    }
+    let end = (size / PAGE).min(pages.len());
+    let mut out = BTreeSet::new();
+    for i in 0..entries {
+        let at = index + 5 * i;
+        let p = le(&[byte(at + 3)?, byte(at + 4)?]);
+        if (first..end).contains(&p) {
+            out.insert(p);
+        }
+    }
+    Some(out)
 }
 
 /// Where a format C record page's records end, read as the radio reads them (dmr_iddb.c `compact_lookup`, `token`):
@@ -327,8 +363,8 @@ impl<T: Transport> Link<T> {
 
 /// How a step failed.
 enum StepErr {
-    /// Nothing of this step reached the flash (a fast BEGIN or the first block refused, an X write refused at its
-    /// first `X 1`).
+    /// Nothing of this step reached the flash (the fast guard's preflight or BEGIN refused, an X write refused at
+    /// its first `X 1`).
     NothingWritten(String),
     Stopped,
     Failed(String),
@@ -373,7 +409,7 @@ fn step<T: Transport>(
             .map_err(|e| StepErr::NothingWritten(e.to_string()))?;
         g.begin()
             .map_err(|e| StepErr::NothingWritten(format!("BEGIN: {e}")))?;
-        for (k, (a, _)) in pages.iter().enumerate() {
+        for (a, _) in pages.iter() {
             if (env.stop)() {
                 let _ = g.abort();
                 return Err(StepErr::Stopped);
@@ -383,11 +419,10 @@ fn step<T: Transport>(
                 if matches!(g.status(), Ok(s) if s.state == 0) {
                     m.push_str(&format!("\n{SESSION_ENDED}"));
                 }
-                return Err(if k == 0 {
-                    StepErr::NothingWritten(m)
-                } else {
-                    StepErr::Failed(m)
-                });
+                // even the step's first block may have reached the flash once its BLOCK went out (a FLASH
+                // refusal at END comes after the sector was erased, cps_fast.c op_end; an END whose answer was lost
+                // may have written it): only a preflight or BEGIN failure is "nothing written"
+                return Err(StepErr::Failed(m));
             }
             *bytes += g.stream_len(*a).unwrap_or(0);
             clock.line(*a, err);
@@ -624,35 +659,61 @@ mod tests {
         assert_eq!(records_end(&q), None);
     }
 
-    /// A record page is padded at its last byte only, deterministically; any other page never is.
+    /// A header whose index lists pages 2 and 3 (`entries`), a one-entry dictionary, all in page 1.
+    fn hdr(entries: u16, string_off: u32) -> [[u8; PAGE]; 2] {
+        let mut h = [0xFFu8; PAGE];
+        h[..5].copy_from_slice(b"IdC\0\x01");
+        h[6..8].copy_from_slice(&2u16.to_le_bytes()); // records from page 2
+        h[12..16].copy_from_slice(&((4 * PAGE) as u32).to_le_bytes());
+        h[16..20].copy_from_slice(&(PAGE as u32).to_le_bytes()); // index
+        h[20..22].copy_from_slice(&entries.to_le_bytes());
+        h[22..24].copy_from_slice(&1u16.to_le_bytes()); // dictionary entries
+        h[24..28].copy_from_slice(&((PAGE + 64) as u32).to_le_bytes()); // table
+        h[28..32].copy_from_slice(&((PAGE + 128) as u32).to_le_bytes()); // strings
+        let mut p1 = [0xFFu8; PAGE];
+        p1[..10].copy_from_slice(&[1, 0, 0, 2, 0, 9, 0, 0, 3, 0]);
+        p1[64..67].copy_from_slice(&string_off.to_le_bytes()[..3]);
+        p1[128..130].copy_from_slice(&[1, 0x10]);
+        [h, p1]
+    }
+
+    /// A record page is padded at its last byte only, deterministically; any other page never is, nor any page of a
+    /// file whose header, index or dictionary would reach into the record pages.
     #[test]
     fn padding_only_for_record_pages_past_their_records() {
-        let mut hdr = [0xFFu8; PAGE];
-        hdr[..5].copy_from_slice(b"IdC\0\x01");
-        hdr[6..8].copy_from_slice(&2u16.to_le_bytes()); // records from page 2
-        hdr[12..16].copy_from_slice(&((4 * PAGE) as u32).to_le_bytes());
         let mut rec = [0xFFu8; PAGE];
         rec[..7].copy_from_slice(&[1, 0, 0x01, 0x05, 0xC0, 0xC0, 0xFF]);
-        let pages = [hdr, rec, rec, rec];
+        let [h, p1] = hdr(2, 0);
+        let pages = [h, p1, rec, rec];
         let s = Sends::new(&pages);
-        assert_eq!(s.records, Some((2, 4)));
+        assert_eq!(s.records, Some(BTreeSet::from([2, 3])));
         assert!(s.pad(1).is_none(), "page 1 is not a record page");
         let a = s.pad(2).expect("a record page with room");
         let b = Sends::new(&pages).pad(2).unwrap();
         assert_eq!(a, b, "deterministic");
         assert!((0..PAGE - 1).all(|i| a[i] == rec[i]));
         assert_ne!(a[PAGE - 1], 0xFF);
+        // a page the index does not list
+        let [h, p1] = hdr(1, 0);
+        let pages = [h, p1, rec, rec];
+        assert!(Sends::new(&pages).pad(2).is_some());
+        assert!(Sends::new(&pages).pad(3).is_none());
+        // an index running into the record pages
+        let [h, p1] = hdr(900, 0);
+        assert!(Sends::new(&[h, p1, rec, rec]).records.is_none());
+        // a dictionary string in a record page
+        let [h, p1] = hdr(2, (PAGE as u32) * 2 - 128 - PAGE as u32 + 4000);
+        assert!(Sends::new(&[h, p1, rec, rec]).records.is_none());
         // a page whose records run to its end can't be padded (1024 four-byte records)
         let mut full = [0x01u8; PAGE];
         full[0] = 0x00;
         full[1] = 0x04;
         full[PAGE - 1] = 0xFF;
-        let pages = [hdr, rec, full, rec];
-        assert!(Sends::new(&pages).pad(2).is_none());
+        let [h, p1] = hdr(2, 0);
+        assert!(Sends::new(&[h, p1, full, rec]).pad(2).is_none());
         // format N: never
-        let mut n = hdr;
-        n[2] = b'N';
-        let pages = [n, rec, rec, rec];
-        assert!(Sends::new(&pages).pad(2).is_none());
+        let [mut h, p1] = hdr(2, 0);
+        h[2] = b'N';
+        assert!(Sends::new(&[h, p1, rec, rec]).pad(2).is_none());
     }
 }

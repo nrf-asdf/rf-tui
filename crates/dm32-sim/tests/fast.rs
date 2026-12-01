@@ -1132,3 +1132,32 @@ fn pin_read_is_refused() {
     assert_eq!(cp(&mut r, &p), [REFUSED]);
     assert_eq!(cp(&mut r, &[10]), [REFUSED]);
 }
+
+/// A COMMIT that never reaches the radio (both frames lost on the line; STATUS then says the session is still open)
+/// fails, and the guard keeps the session: no X guard can be had over a session that is still running.
+#[test]
+fn a_failed_commit_keeps_the_session_and_refuses_the_x_guard() {
+    let (r, h) = fw();
+    let have: [u8; BLOCK] = stored(&h, 0x3000).try_into().unwrap();
+    let mut want = have;
+    want[0x100] ^= 0x5A;
+    h.set_faults(Faults {
+        drop_fast_frame: vec![(COMMIT, 1), (COMMIT, 2)],
+        ..Faults::default()
+    });
+    let mut g = FastWriteGuard::new_for_test(
+        ReadOnlyGuard::new(r),
+        TestGates,
+        Purpose::Codeplug {
+            ranges: vec![(0x3000, 0x1000)],
+        },
+    )
+    .unwrap()
+    .with_reply_timeout(Duration::from_millis(300));
+    g.preflight(&[(0x3000, &want, Some(&have))]).unwrap();
+    g.begin().unwrap();
+    g.write_block(0x3000).unwrap();
+    assert!(g.commit().is_err());
+    assert_eq!(h.fast_stats().state, 1, "the radio's session is still open");
+    assert!(g.into_x_guard().is_err(), "no X guard over an open session");
+}

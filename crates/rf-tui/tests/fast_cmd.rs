@@ -156,6 +156,18 @@ fn read_falls_back_without_cps_fast() {
     );
 }
 
+/// A radio that answers no debug link: the note says what failed, not that the features lack CPS_FAST.
+#[test]
+fn read_without_the_debug_link_says_why_it_takes_the_x_path() {
+    let d = scratch("readnodl");
+    let mut cfg = radio_cfg();
+    cfg.debug_link = false;
+    let done = read_on(SimRadio::new(cfg), &d.join("a.bin"), false);
+    assert_eq!(done.code, 0, "{}", done.text());
+    assert!(!done.err.contains("no CPS_FAST"), "{}", done.text());
+    assert!(done.err.contains("note: "), "{}", done.text());
+}
+
 // --- codeplug write ---
 
 fn env() -> WriteEnv<'static> {
@@ -860,4 +872,107 @@ fn world_iddb_timing_fast_vs_x() {
     }) {
         println!("{l}");
     }
+}
+
+/// The hazard file's plan: block 0x3000 fast, sector 0x7000 over the X path.
+fn hazard_file(d: &Path) -> PathBuf {
+    use dm32_codeplug::image::Image;
+    use dm32_codeplug::model::decode;
+    let mut m = decode(&Image::from_bytes(&corpus_at(F432775)));
+    m.general.boot_line2 = HAZARD_BOOT_TEXT.into();
+    let file = d.join("hazard.bin");
+    std::fs::write(&file, m.encode_in_place().unwrap().bytes()).unwrap();
+    file
+}
+
+/// The fast COMMIT fails (both COMMIT frames lost) with sectors still due over the X path: the write fails naming
+/// them, never "written and verified", and sends no X.
+#[test]
+fn a_failed_commit_with_x_sectors_due_fails_naming_them() {
+    let d = scratch("commitfail");
+    let file = hazard_file(&d);
+    let mut cfg = radio_cfg();
+    cfg.faults.drop_fast_frame = vec![(7, 1), (7, 2)];
+    let radio = Shared::new(cfg);
+    let done = write_on(radio.port(quiet), &req(&file, &d, false), &mut env());
+    assert_eq!(done.code, EXIT_WRITE_FAILED, "{}", done.text());
+    assert!(
+        !done.err.contains("written and verified"),
+        "{}",
+        done.text()
+    );
+    assert!(
+        !done.out.contains("written and verified"),
+        "{}",
+        done.text()
+    );
+    assert!(done.err.contains("not sent: 0x07000"), "{}", done.text());
+    assert!(
+        done.err.contains("the backup of what it held before"),
+        "{}",
+        done.text()
+    );
+    assert_eq!(radio.h.x_requests(), 0, "no X after a failed COMMIT");
+    // a re-run converges to what the X path alone gives
+    let done = write_on(radio.port(quiet), &req(&file, &d, false), &mut env());
+    assert_eq!(done.code, 0, "{}", done.text());
+    let x = Shared::new(radio_cfg());
+    assert_eq!(
+        write_on(x.port(quiet), &req(&file, &d, true), &mut env()).code,
+        0
+    );
+    assert!(no_journal(&radio.h.flash()) == no_journal(&x.h.flash()));
+}
+
+/// A step's first block failing after BEGIN may have reached the flash (a FLASH refusal at END comes after the sector
+/// was erased; an END whose answer was lost may have written it): never "nothing was written". In step 1 that is
+/// 5b's OLD_OR_NONE, in step 3 NONE_OR_NEW.
+#[test]
+fn iddb_a_failed_first_block_is_never_nothing_written() {
+    use rf_tui::gates::iddb::{NONE_OR_NEW, OLD_OR_NONE};
+    let d = scratch("first");
+    let old = db_pages(&users(300, 3_100_001));
+    let new = db_pages(&users(400, 3_200_001));
+    let file = db_file(&d, "new.iddb", &new);
+    let page0 = page_addr(0);
+    // step 1: page 0's erase refused once its session is open
+    let radio = radio_with_db(&old);
+    let done = iwrite(
+        radio.port(move |b, h| {
+            if fast_op(b) == Some(3) {
+                h.set_faults(dm32_sim::Faults {
+                    fast_refuse_blocks: vec![page0],
+                    ..Default::default()
+                });
+            }
+        }),
+        &ireq(&file, &d, false),
+    );
+    assert_eq!(done.code, EXIT_WRITE_FAILED, "{}", done.text());
+    assert!(done.err.contains(OLD_OR_NONE), "{}", done.text());
+    assert!(!done.err.contains("nothing was written"), "{}", done.text());
+    // step 3: page 0's final write refused at its BLOCK
+    let radio = radio_with_db(&old);
+    let mut begins = 0;
+    let done = iwrite(
+        radio.port(move |b, h| {
+            if fast_op(b) == Some(3) {
+                begins += 1;
+                if begins == 3 {
+                    h.set_faults(dm32_sim::Faults {
+                        fast_refuse_blocks: vec![page0],
+                        ..Default::default()
+                    });
+                }
+            }
+        }),
+        &ireq(&file, &d, false),
+    );
+    assert_eq!(done.code, EXIT_WRITE_FAILED, "{}", done.text());
+    assert!(done.err.contains(NONE_OR_NEW), "{}", done.text());
+    assert!(
+        !done.err.contains(rf_tui::gates::iddb::NO_DATABASE_NOW),
+        "{}",
+        done.text()
+    );
 }

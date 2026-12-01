@@ -527,6 +527,11 @@ pub fn run_iddb_write_with<T: Transport + Simulated>(
         Err(c) => return c,
     };
     let route = crate::fast_path::choose(t, &identified.features, req.cps, true, err);
+    if let crate::fast_path::Route::Fast(info) = &route
+        && let Err(e) = crate::fast_path::same_end(info, room_ok.openfw_end_phys)
+    {
+        return refuse(err, &e);
+    }
     let sends = route.is_fast().then(|| fast::Sends::new(&pages));
     // area 1 whole, and area 2 up to the file's end
     let n_read = pages.len().max(AREA1_SIZE as usize / PAGE);

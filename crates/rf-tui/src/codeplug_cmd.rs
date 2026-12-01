@@ -362,8 +362,23 @@ fn read_by_route(
         String::new()
     } else {
         match identify(t, &IdentifyTiming::default()) {
-            Ok(Firmware::OpenFw { version, .. }) => version.features.join(","),
-            _ => String::new(),
+            Ok(Firmware::OpenFw {
+                version,
+                via: dm32_proto::identify::Link::DebugLink,
+                ..
+            }) => version.features.join(","),
+            Ok(_) => {
+                let _ = writeln!(
+                    err,
+                    "note: the radio did not answer VERSION over the debug link (the fast protocol needs it): using the X \
+                     path"
+                );
+                return read_regions(t, timing, err);
+            }
+            Err(e) => {
+                let _ = writeln!(err, "note: identify failed ({e}): using the X path");
+                return read_regions(t, timing, err);
+            }
         }
     };
     match crate::fast_path::choose(t, &features, cps, false, err) {

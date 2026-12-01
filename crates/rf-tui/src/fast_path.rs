@@ -24,7 +24,7 @@ use dm32_proto::cps::DM32_FLASH_BASE;
 use dm32_proto::fast::{
     FastError, FastInfo, FastLink, REPLY_TIMEOUT, SUMS_MAX, fast_info, fast_read_block, fast_sums,
 };
-use dm32_proto::lz4::BLOCK;
+use dm32_proto::lz4::{BLANK_CRC, BLOCK};
 use dm32_proto::transport::Transport;
 
 /// The VERSION feature that says the radio answers CODEPLUG (config/features.mk: `CPS_OPENFW` with `DEBUGLINK`).
@@ -101,6 +101,19 @@ pub fn choose(
     Route::Fast(info)
 }
 
+/// The fast protocol's INFO must put `openfw_end` where the gates found it (`iddb write`'s gate 3b, from the same
+/// command's INFO earlier): a radio that answers otherwise now is refused before anything is sent.
+pub fn same_end(info: &FastInfo, openfw_end_phys: u32) -> Result<(), String> {
+    let end = u64::from(info.openfw_eeprom) + u64::from(info.end);
+    if end == u64::from(openfw_end_phys) {
+        Ok(())
+    } else {
+        Err(format!(
+            "the fast protocol's INFO puts openfw_end at 0x{end:06X}, not the 0x{openfw_end_phys:06X} read before"
+        ))
+    }
+}
+
 /// The 4 KB blocks (image offsets) holding any byte of the editor regions, in order.
 pub fn editor_blocks() -> Vec<u32> {
     let mut v: Vec<u32> = EDITOR_REGIONS
@@ -140,10 +153,18 @@ pub fn sums(
             ));
         }
         for (k, crc) in s.crcs.into_iter().enumerate() {
-            out.insert(
-                start + (k * BLOCK) as u32,
-                (crc, s.blank_mask & (1 << k) != 0),
-            );
+            let blank = s.blank_mask & (1 << k) != 0;
+            let a = start + (k * BLOCK) as u32;
+            if blank && crc != BLANK_CRC {
+                return Err((
+                    a,
+                    FastError::Malformed {
+                        op: dm32_proto::fast::Op::Sums,
+                        what: "a block marked blank whose CRC-32 is not the blank block's",
+                    },
+                ));
+            }
+            out.insert(a, (crc, blank));
         }
         i += n;
     }
@@ -296,5 +317,69 @@ impl Clock {
             self.done,
             self.secs()
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn info(eeprom: u32, end: u32) -> FastInfo {
+        FastInfo {
+            version: 1,
+            staging: false,
+            writable: true,
+            block: 4096,
+            sums_max: 16,
+            data_max: 61,
+            read_max: 1000,
+            ee_size: 0x10000,
+            flash_start: 0x20000,
+            end,
+            openfw_eeprom: eeprom,
+            stage_max: 0,
+        }
+    }
+
+    #[test]
+    fn openfw_end_must_be_the_one_read_before() {
+        assert!(same_end(&info(0x70_0000, 0x80_0000), 0xF0_0000).is_ok());
+        let e = same_end(&info(0x70_0000, 0x7F_F000), 0xF0_0000).unwrap_err();
+        assert!(e.contains("0xEFF000") && e.contains("0xF00000"), "{e}");
+    }
+
+    /// A transport answering one SUMS: block 0x3000 marked blank with `crc`.
+    struct OneSums(Vec<u8>);
+
+    impl Transport for OneSums {
+        fn write_all(&mut self, b: &[u8]) -> std::io::Result<()> {
+            let seq = b[3];
+            let crc: u32 = 0x1234_5678;
+            let mut p = vec![0u8];
+            p.extend(0x3000u32.to_le_bytes());
+            p.extend([1, 1, 0]);
+            p.extend(crc.to_le_bytes());
+            let mut f = vec![0xA5, 0x5A, 0x9C, seq];
+            f.extend((p.len() as u16).to_le_bytes());
+            f.extend(&p);
+            let c = dm32_proto::crc::crc16_ccitt_false(&f[2..]);
+            f.extend(c.to_le_bytes());
+            self.0.extend(f);
+            Ok(())
+        }
+        fn read(&mut self, buf: &mut [u8], _: std::time::Duration) -> std::io::Result<usize> {
+            let n = buf.len().min(self.0.len());
+            buf[..n].copy_from_slice(&self.0[..n]);
+            self.0.drain(..n);
+            Ok(n)
+        }
+    }
+
+    /// SUMS answering a block blank with a CRC other than the blank block's is refused, not taken as blank.
+    #[test]
+    fn a_blank_bit_must_come_with_the_blank_crc() {
+        let mut t = OneSums(Vec::new());
+        let r = sums(&mut FastLink::new(&mut t, REPLY_TIMEOUT), &[0x3000]);
+        assert!(matches!(r, Err((0x3000, FastError::Malformed { .. }))));
     }
 }
