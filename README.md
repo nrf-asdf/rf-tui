@@ -20,6 +20,7 @@ Upstream revisions are pinned in `UPSTREAM.lock`.
     rf-tui codeplug validate (--port PATH | --file FILE) [--json]
     rf-tui codeplug import-csv --file IMG --csv DIR|FILE... --out NEW.bin [--json] [--strict]
     rf-tui codeplug write --port PATH --file NEW.bin [--keep-identity] [--backup PATH] [--dry-run] [--replace-keys] [--yes --expect-plan SHA256]
+    rf-tui live status|channel|zone|vfo|mode|power|key|watch|tx-fence ... --port PATH   # see `live` below
 
 `--sim` only applies to the TUI; combining it with a subcommand is a usage error. In the
 TUI, `q` or Ctrl-C quits, `Esc` goes back, `r` refreshes the port list.
@@ -27,7 +28,8 @@ TUI, `q` or Ctrl-C quits, `Esc` goes back, `r` refreshes the port list.
 Every command but `codeplug write` is read-only towards the radio: the guard in `dm32-proto` refuses to send anything
 but identification and read requests, and every port is opened read-only, so these commands cannot change the radio.
 `codeplug import-csv` is offline: it reads a file and writes a new file. `codeplug write` is the one command that
-writes, and only after its eight gates have passed (see [`codeplug write`](#codeplug-write)).
+writes, and only after its eight gates have passed (see [`codeplug write`](#codeplug-write)). `live` changes what the
+radio is doing (never its stored settings or codeplug) and never transmits: see [`live`](#live).
 
 ### Exit codes (`identify`, `info`, `dump`, `codeplug`)
 
@@ -189,6 +191,7 @@ and reads nothing.
 ### `codeplug write`
 
     rf-tui codeplug write --port PATH --file NEW.bin [--keep-identity] [--backup PATH] [--dry-run] [--replace-keys] [--yes --expect-plan SHA256]
+    rf-tui live status|channel|zone|vfo|mode|power|key|watch|tx-fence ... --port PATH   # see `live` below
 
 Writes a full codeplug image (from `codeplug read`, or from `import-csv` on one) to the radio, sending only the
 bytes that differ from what the radio holds. Before anything is sent, in this order (the file is read and checked,
@@ -268,6 +271,50 @@ is caught by the re-read after the answer.
 | 7 | written and verified, but ending the session (`C 5`) failed: the radio loads the new codeplug when its session ends or it restarts |
 
 The same table is in `rf-tui codeplug write --help`.
+
+### `live`
+
+Live control over the debug link (open firmware, a firmware this build knows, a DM-32), never transmitting:
+
+    rf-tui live status --port PATH [--json]           # zone, channel, frequency, mode, CC / TS, power, TX fence, last call
+    rf-tui live channel (N | --name NAME) --port PATH  # N: the position in the current zone, 1 = the first
+    rf-tui live zone (N | --name NAME) --port PATH     # N: the zone's number, 1 = the first
+    rf-tui live vfo MHZ --port PATH                    # the VFO, on a frequency (e.g. 145.500)
+    rf-tui live mode fm|dmr [--cc N] [--ts 1|2] --port PATH   # temporary on a channel
+    rf-tui live power low|next --port PATH             # temporary on a channel
+    rf-tui live key up|down|back [--long] --port PATH  # home screen only
+    rf-tui live watch [--for SECS] [--json] --port PATH   # print received calls as they end
+    rf-tui live tx-fence status|off --port PATH
+
+**The TX fence.** While rf-tui controls the radio, the radio's test TX limit (RADIO op 35, RAM only) blocks every
+transmission, its own PTT included: a key press or a request can then never key the transmitter. Before its first
+control request a command sets the fence and reads the radio's `core` view back to confirm it; before every later
+request it checks the fence again (a restart clears it; the radio's clock going backwards also shows a restart) and
+sets it again or stops. **The fence stays blocking when the command ends**, so a crash or a pulled cable never leaves
+the radio able to transmit under scripted control. To transmit by hand again, run `rf-tui live tx-fence off` in
+your own terminal (type `transmit` when asked) or power-cycle the radio. `status`, `watch` and `tx-fence status`
+only read: they leave the fence as it is.
+
+`tx-fence off` needs stdin and stdout to be a terminal, and has no `--yes` and no environment variable. That guards
+against accidents (a script, a pipe, a pasted command), not against a determined caller. (In this build it stops
+after the confirmation: lifting the fence needs the transmit permission, which the on-air test module brings. Until
+then, power-cycle the radio to clear it.)
+
+`key` sends only up, down and back, and only while the radio shows its home screen (checked before the fence is set
+and again right before the key): no key press can reach a menu. `--name` matches the name the radio shows, case
+aside; the view names only the channel (or zone) on view, so a name search moves through the zone (or the zones)
+and, if nothing matches, puts the radio back where it was.
+
+| code | meaning |
+|------|---------|
+| 0 | done, and the radio's view shows it (read-only commands: read) |
+| 2 | usage error, or `tx-fence off` without a terminal on stdin and stdout |
+| 3 | refused before the request was sent: the port, identify, a channel or zone that does not exist, not the home screen (`key`); also a `--name` that matched nothing (after the search put the radio back) |
+| 5 | `tx-fence off`: the typed answer was not the word |
+| 6 | sent, but the radio refused it or its view does not show the effect |
+| 8 | the TX fence could not be set or confirmed blocking: no control command was sent |
+
+The same table is in `rf-tui live --help`.
 
 ### Read-only vs read & write
 

@@ -1,0 +1,557 @@
+//! `rf-tui live`: the TX fence held while the tool controls the radio, against the simulated radio.
+//!
+//! The codeplug is the synthetic conformance corpus (never a real one): zone 0 "Local FM" (channels 1-6, FM; 1
+//! "Simplex 1", 3 "DCS Normal"), zone 1 "Digital" (7 "DMR TS1" to TG91, 8 "DMR TS2"), own ID 9990001.
+
+use std::cell::Cell;
+use std::io::{BufRead, Cursor};
+use std::rc::Rc;
+use std::time::Duration;
+
+use clap::Parser;
+use dm32_proto::debuglink::{Decoder, encode};
+use dm32_proto::guard::ReadOnlyGuard;
+use dm32_proto::identify::Timing;
+use dm32_proto::serial::OpenError;
+use dm32_proto::transport::Transport;
+use dm32_proto::view::{self, Fence};
+use dm32_sim::{SimConfig, SimHandle, SimRadio};
+use rf_tui::confirm::{ConfirmError, Tty, typed_confirmation};
+use rf_tui::control::ControlSession;
+use rf_tui::live_cmd::{LiveCmd, LiveEnv, run_live_with};
+
+const CORPUS: &[u8] = include_bytes!("../../../conformance/codeplug/corpus.bin");
+const T: Duration = Duration::from_millis(400);
+
+const KEY: u8 = 0x06;
+const PTT: u8 = 0x07;
+const RADIO: u8 = 0x0A;
+
+fn radio() -> (SimRadio, SimHandle) {
+    let r = SimRadio::new(SimConfig::firmware_dm32().with_codeplug(CORPUS));
+    let h = r.handle();
+    (r, h)
+}
+
+#[derive(Parser)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: LiveCmd,
+}
+
+fn parse(args: &[&str]) -> LiveCmd {
+    let mut v = vec!["live"];
+    v.extend_from_slice(args);
+    v.extend_from_slice(&["--port", "sim"]);
+    Cli::try_parse_from(v).expect("parses").cmd
+}
+
+struct Run {
+    code: i32,
+    out: String,
+    err: String,
+}
+
+/// One `live` command over `t`, with stdin and stdout as given.
+fn run_on<T: Transport>(t: T, args: &[&str], input: &str, ttys: (bool, bool)) -> Run {
+    let cmd = parse(args);
+    let mut reader = Cursor::new(input.as_bytes().to_vec());
+    let mut env = LiveEnv {
+        timing: Timing::default(),
+        timeout: T,
+        input: Tty::new(&mut reader as &mut dyn BufRead, ttys.0),
+        stdout_tty: ttys.1,
+        poll: Duration::from_millis(250),
+    };
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = run_live_with(
+        |_| Ok::<_, OpenError>(ReadOnlyGuard::new(t)),
+        &cmd,
+        &mut env,
+        &mut out,
+        &mut err,
+    );
+    Run {
+        code,
+        out: String::from_utf8(out).unwrap(),
+        err: String::from_utf8(err).unwrap(),
+    }
+}
+
+fn run(r: SimRadio, args: &[&str]) -> Run {
+    run_on(r, args, "", (false, false))
+}
+
+/// The debug frames written to the sim: (cmd, payload).
+fn frames(h: &SimHandle) -> Vec<(u8, Vec<u8>)> {
+    h.written()
+        .into_iter()
+        .filter(|w| w.len() >= 8 && w[..2] == [0xA5, 0x5A])
+        .map(|w| {
+            let n = usize::from(u16::from_le_bytes([w[4], w[5]]));
+            (w[2], w[6..6 + n].to_vec())
+        })
+        .collect()
+}
+
+fn is_fence_block(f: &(u8, Vec<u8>)) -> bool {
+    f.0 == RADIO && f.1 == [35, 1, 0]
+}
+
+/// KEY, PTT, and every RADIO op but the block-all fence.
+fn is_control(f: &(u8, Vec<u8>)) -> bool {
+    f.0 == KEY || f.0 == PTT || (f.0 == RADIO && !is_fence_block(f))
+}
+
+fn core_key(r: &mut dyn Transport, k: &str) -> String {
+    view::read_section(r, T, view::SECTION_CORE, "core")
+        .unwrap()
+        .get(k)
+        .unwrap_or_else(|| panic!("core has {k}"))
+        .to_string()
+}
+
+#[test]
+fn open_blocks_and_confirms_fence() {
+    let (r, h) = radio();
+    assert!(!h.fence().block);
+    let mut s = ControlSession::open(ReadOnlyGuard::new(r), &Timing::default(), T)
+        .unwrap_or_else(|e| panic!("open: {e}"));
+    assert!(
+        h.fence().block,
+        "the fence is blocking once the session is open"
+    );
+    assert_eq!(s.status().unwrap().fence, Fence::BlockAll);
+    // the block-all fence went out before any control frame, and was read back in the core view
+    let f = frames(&h);
+    let block = f.iter().position(is_fence_block).expect("fence sent");
+    assert!(f[..block].iter().all(|x| !is_control(x)));
+    assert!(
+        f[block + 1..]
+            .iter()
+            .any(|x| x.0 == 0x09 && x.1 == [view::SECTION_CORE]),
+        "the core view read back after the fence"
+    );
+}
+
+/// A radio that restarts (clearing the fence) whenever a view is read after a fence frame: the fence can never be
+/// confirmed.
+struct RestartsAfterFence {
+    inner: SimRadio,
+    h: SimHandle,
+    fenced: bool,
+}
+
+impl Transport for RestartsAfterFence {
+    fn write_all(&mut self, b: &[u8]) -> std::io::Result<()> {
+        if b.len() > 8 && b[2] == RADIO && b[6] == 35 {
+            self.fenced = true;
+        } else if self.fenced && b.len() > 6 && b[2] == 0x09 {
+            self.h.restart();
+            self.fenced = false;
+        }
+        self.inner.write_all(b)
+    }
+    fn read(&mut self, buf: &mut [u8], timeout: Duration) -> std::io::Result<usize> {
+        self.inner.read(buf, timeout)
+    }
+}
+
+#[test]
+fn fence_unconfirmable_exits_8_sends_no_control() {
+    let (r, h) = radio();
+    let t = RestartsAfterFence {
+        inner: r,
+        h: h.clone(),
+        fenced: false,
+    };
+    let o = run_on(t, &["channel", "2"], "", (false, false));
+    assert_eq!(o.code, 8, "{}", o.err);
+    assert!(o.err.contains("fence"), "{}", o.err);
+    let f = frames(&h);
+    assert!(f.iter().any(is_fence_block), "the fence was tried");
+    assert!(
+        f.iter().all(|x| !is_control(x)),
+        "no control frame: {:?}",
+        f.iter().filter(|x| is_control(x)).collect::<Vec<_>>()
+    );
+    assert_eq!(h.channel(), 1);
+}
+
+#[test]
+fn restart_mid_session_reblocks_before_next_command() {
+    let (r, h) = radio();
+    let mut s = ControlSession::open(ReadOnlyGuard::new(r), &Timing::default(), T).unwrap();
+    s.ensure_fence().unwrap();
+    h.restart();
+    assert!(!h.fence().block, "a restart clears the fence");
+    let before = frames(&h).len();
+    s.ensure_fence().unwrap();
+    assert!(h.fence().block, "re-blocked");
+    s.guard()
+        .radio(dm32_proto::live::RadioOp::ChannelStep(1))
+        .unwrap();
+    let after = frames(&h)[before..].to_vec();
+    let block = after.iter().position(is_fence_block).expect("re-blocked");
+    let step = after.iter().position(is_control).expect("the step");
+    assert!(block < step, "the fence went out before the next command");
+    // and the re-block was read back before the step
+    assert!(
+        after[block + 1..step]
+            .iter()
+            .any(|x| x.0 == 0x09 && x.1 == [view::SECTION_CORE])
+    );
+    assert_eq!(s.reblocks(), 1);
+}
+
+/// A radio that, once armed, restarts before the next request and is fenced again by someone else at once: the view
+/// reads blocking, only the clock going backwards shows the restart.
+struct RestartsAndReblocks {
+    inner: SimRadio,
+    h: SimHandle,
+    arm: Rc<Cell<bool>>,
+}
+
+impl Transport for RestartsAndReblocks {
+    fn write_all(&mut self, b: &[u8]) -> std::io::Result<()> {
+        if self.arm.replace(false) {
+            self.h.restart();
+            self.inner
+                .write_all(&encode(RADIO, 0x10, &[35, 1, 0]).unwrap())?;
+            let mut d = Decoder::new();
+            let mut buf = [0u8; 256];
+            while d.next_frame().is_none() {
+                let n = self.inner.read(&mut buf, T)?;
+                assert!(n > 0, "the glitch's fence answered");
+                d.feed(&buf[..n]);
+            }
+        }
+        self.inner.write_all(b)
+    }
+    fn read(&mut self, buf: &mut [u8], timeout: Duration) -> std::io::Result<usize> {
+        self.inner.read(buf, timeout)
+    }
+}
+
+#[test]
+fn restart_seen_only_in_the_clock_still_reblocks() {
+    let (r, h) = radio();
+    let arm = Rc::new(Cell::new(false));
+    let t = RestartsAndReblocks {
+        inner: r,
+        h: h.clone(),
+        arm: arm.clone(),
+    };
+    let mut s = ControlSession::open(ReadOnlyGuard::new(t), &Timing::default(), T).unwrap();
+    h.advance(5000);
+    s.ensure_fence().unwrap();
+    arm.set(true);
+    let before = frames(&h).len();
+    s.ensure_fence().unwrap();
+    let blocks = frames(&h)[before..]
+        .iter()
+        .filter(|f| is_fence_block(f))
+        .count();
+    assert_eq!(blocks, 2, "the glitch's and the session's own re-block");
+    assert_eq!(s.reblocks(), 1);
+    assert!(h.fence().block);
+}
+
+#[test]
+fn key_refused_off_home_screen() {
+    let (r, h) = radio();
+    h.set_screen("menu");
+    let o = run(r, &["key", "down"]);
+    assert_eq!(o.code, 3, "{}", o.err);
+    assert!(o.err.contains("menu"), "the screen is named: {}", o.err);
+    let f = frames(&h);
+    assert!(f.iter().all(|x| !is_control(x)), "no control frame");
+    assert!(!f.iter().any(is_fence_block), "nothing sent at all");
+    assert_eq!(h.channel(), 1);
+}
+
+#[test]
+fn key_on_home_screen_moves_the_channel() {
+    let (r, h) = radio();
+    let o = run(r, &["key", "up"]);
+    assert_eq!(o.code, 0, "{}{}", o.out, o.err);
+    assert_eq!(h.channel(), 2);
+    assert!(h.fence().block);
+}
+
+#[test]
+fn channel_by_name_confirmed_in_view() {
+    let (r, h) = radio();
+    let o = run(r, &["channel", "--name", "DCS Normal"]);
+    assert_eq!(o.code, 0, "{}{}", o.out, o.err);
+    assert_eq!(h.channel(), 3);
+    assert!(o.out.contains("DCS Normal"), "{}", o.out);
+    assert!(h.fence().block);
+}
+
+#[test]
+fn channel_by_position_and_unknown_channel() {
+    let (r, h) = radio();
+    let o = run(r, &["channel", "2"]);
+    assert_eq!(o.code, 0, "{}{}", o.out, o.err);
+    assert_eq!(h.channel(), 2);
+
+    // past the end of the zone: refused before anything is sent
+    let (r, h) = radio();
+    let o = run(r, &["channel", "99"]);
+    assert_eq!(o.code, 3, "{}", o.err);
+    let f = frames(&h);
+    assert!(!f.iter().any(is_fence_block) && f.iter().all(|x| !is_control(x)));
+}
+
+#[test]
+fn zone_by_name_confirmed_in_view() {
+    let (r, h) = radio();
+    let o = run(r, &["zone", "--name", "Digital"]);
+    assert_eq!(o.code, 0, "{}{}", o.out, o.err);
+    assert_eq!(h.zone(), 1);
+    assert_eq!(h.channel(), 7);
+}
+
+#[test]
+fn unknown_name_puts_the_radio_back() {
+    let (mut r, h) = radio();
+    let o = run_on(Borrowed(&mut r), &["channel", "3"], "", (false, false));
+    assert_eq!(o.code, 0, "{}", o.err);
+    for args in [
+        ["channel", "--name", "No Such"],
+        ["zone", "--name", "No Such"],
+    ] {
+        let o = run_on(Borrowed(&mut r), &args, "", (false, false));
+        assert_eq!(o.code, 3, "{args:?}: {}", o.err);
+        assert!(o.err.contains("No Such"), "{}", o.err);
+        assert_eq!(
+            (h.zone(), h.channel()),
+            (0, 3),
+            "{args:?}: back where it started"
+        );
+        assert!(h.fence().block);
+    }
+}
+
+#[test]
+fn exit_leaves_fence_blocking_and_says_how_to_clear() {
+    let (r, h) = radio();
+    let o = run(r, &["channel", "2"]);
+    assert_eq!(o.code, 0, "{}", o.err);
+    assert!(h.fence().block, "still blocking after the command");
+    assert!(o.err.contains("rf-tui live tx-fence off"), "{}", o.err);
+    assert!(o.err.contains("power"), "{}", o.err);
+}
+
+#[test]
+fn power_low_is_seen_in_the_view() {
+    let (mut r, _h) = radio();
+    assert_ne!(core_key(&mut r, "power"), "0");
+    let o = run_on(Borrowed(&mut r), &["power", "low"], "", (false, false));
+    assert_eq!(o.code, 0, "{}{}", o.out, o.err);
+    assert_eq!(core_key(&mut r, "power"), "0");
+}
+
+#[test]
+fn tx_fence_status_is_read_only() {
+    let (r, h) = radio();
+    let o = run(r, &["tx-fence", "status"]);
+    assert_eq!(o.code, 0, "{}", o.err);
+    assert!(o.out.contains("off"), "{}", o.out);
+    assert!(
+        frames(&h)
+            .iter()
+            .all(|x| !is_control(x) && !is_fence_block(x))
+    );
+}
+
+#[test]
+fn tx_fence_off_needs_tty() {
+    let (mut r, h) = radio();
+    let o = run_on(Borrowed(&mut r), &["channel", "2"], "", (false, false));
+    assert_eq!(o.code, 0, "{}", o.err);
+    assert!(h.fence().block);
+    let n = h.written().len();
+    // stdin piped; stdout piped; both: the typed word on stdin counts for nothing
+    for ttys in [(false, true), (true, false), (false, false)] {
+        let o = run_on(Borrowed(&mut r), &["tx-fence", "off"], "transmit\n", ttys);
+        assert_eq!(o.code, 2, "{ttys:?}: {}", o.err);
+        assert!(o.err.contains("terminal"), "{}", o.err);
+    }
+    assert_eq!(h.written().len(), n, "nothing sent, the port not even used");
+    assert!(h.fence().block, "still blocking");
+}
+
+#[test]
+fn tx_fence_off_help_is_honest() {
+    use clap::CommandFactory;
+    let mut c = Cli::command();
+    let fence = c.find_subcommand_mut("tx-fence").unwrap();
+    let off = fence.find_subcommand_mut("off").unwrap();
+    let help = off.render_long_help().to_string();
+    assert!(help.contains("accidents"), "{help}");
+    assert!(help.contains("determined"), "{help}");
+}
+
+#[test]
+fn tx_fence_off_with_typed_word() {
+    let confirm = |input: &str, ttys: (bool, bool)| {
+        let mut out = Vec::new();
+        let r = typed_confirmation(
+            "transmit",
+            &mut Tty::new(Cursor::new(input.as_bytes().to_vec()), ttys.0),
+            &mut Tty::new(&mut out, ttys.1),
+        );
+        (r, String::from_utf8(out).unwrap())
+    };
+    let (r, prompt) = confirm("transmit\n", (true, true));
+    assert!(r.is_ok(), "{r:?}");
+    assert!(prompt.contains("`transmit`"), "{prompt}");
+    assert!(matches!(confirm("  transmit  \n", (true, true)).0, Ok(())));
+    assert!(matches!(
+        confirm("Transmit\n", (true, true)).0,
+        Err(ConfirmError::Wrong(_))
+    ));
+    assert!(matches!(
+        confirm("yes\n", (true, true)).0,
+        Err(ConfirmError::Wrong(_))
+    ));
+    assert!(matches!(
+        confirm("", (true, true)).0,
+        Err(ConfirmError::NoAnswer)
+    ));
+    // not a terminal on either side: refused before the prompt, the input never read
+    for ttys in [(false, true), (true, false)] {
+        let (r, prompt) = confirm("transmit\n", ttys);
+        assert!(matches!(r, Err(ConfirmError::NotATerminal(_))), "{r:?}");
+        assert!(prompt.is_empty());
+    }
+}
+
+#[test]
+fn tx_fence_off_typed_wrong_word_exits_5_fence_kept() {
+    let (mut r, h) = radio();
+    // blocked, as a control command leaves it
+    let o = run_on(Borrowed(&mut r), &["channel", "2"], "", (false, false));
+    assert_eq!(o.code, 0, "{}", o.err);
+    assert!(h.fence().block);
+    let n = frames(&h).len();
+    let o = run_on(
+        Borrowed(&mut r),
+        &["tx-fence", "off"],
+        "nope\n",
+        (true, true),
+    );
+    assert_eq!(o.code, 5, "{}", o.err);
+    assert!(h.fence().block, "still blocking");
+    assert!(
+        frames(&h)[n..]
+            .iter()
+            .all(|x| !is_control(x) && !is_fence_block(x))
+    );
+}
+
+#[test]
+fn watch_prints_calls() {
+    let (mut r, h) = radio();
+    // to the DMR zone first (a control command), then watch the same radio
+    let o = run_on(
+        Borrowed(&mut r),
+        &["zone", "--name", "Digital"],
+        "",
+        (false, false),
+    );
+    assert_eq!(o.code, 0, "{}", o.err);
+    let n = frames(&h).len();
+    h.inject_call(1_234_567, 91, 2500);
+    let o = run_on(
+        WallClock::new(&mut r, &h),
+        &["watch", "--for", "4"],
+        "",
+        (false, false),
+    );
+    assert_eq!(o.code, 0, "{}", o.err);
+    assert!(o.out.contains("src=1234567"), "{}", o.out);
+    assert!(o.out.contains("dst=91"), "{}", o.out);
+    assert!(o.out.contains("group"), "{}", o.out);
+    // watching sends no control frame and does not touch the fence
+    assert!(
+        frames(&h)[n..]
+            .iter()
+            .all(|x| !is_control(x) && !is_fence_block(x))
+    );
+
+    // a call too short to show in `call.*` (published in whole seconds) is still printed, from `last.*`
+    let mut w = WallClock::new(&mut r, &h);
+    w.call_at_poll = Some((2, 7_654_321, 91, 600));
+    let o = run_on(w, &["watch", "--for", "3", "--json"], "", (false, false));
+    assert_eq!(o.code, 0, "{}", o.err);
+    let line = o
+        .out
+        .lines()
+        .next()
+        .unwrap_or_else(|| panic!("a call: {}", o.err));
+    let v: serde_json::Value = serde_json::from_str(line).unwrap();
+    assert_eq!(v["src"], 7_654_321);
+    assert_eq!(v["group"], true);
+    assert!(
+        v["ms"].is_null(),
+        "no duration for a call seen only once it ended: {v}"
+    );
+}
+
+/// The sim's clock moves only when told: this moves it by the real time between requests, so a call injected
+/// now runs while `watch` polls in real time.
+struct WallClock<'a> {
+    inner: &'a mut SimRadio,
+    h: SimHandle,
+    at: std::time::Instant,
+    /// Before the nth `dmr_call` read, another station calls: (n, src, dst, ms).
+    call_at_poll: Option<(u32, u32, u32, u32)>,
+    polls: u32,
+}
+
+impl<'a> WallClock<'a> {
+    fn new(inner: &'a mut SimRadio, h: &SimHandle) -> Self {
+        Self {
+            inner,
+            h: h.clone(),
+            at: std::time::Instant::now(),
+            call_at_poll: None,
+            polls: 0,
+        }
+    }
+}
+
+impl Transport for WallClock<'_> {
+    fn write_all(&mut self, b: &[u8]) -> std::io::Result<()> {
+        let ms = self.at.elapsed().as_millis() as u32;
+        self.at = std::time::Instant::now();
+        self.h.advance(ms);
+        if b.len() > 7 && b[2] == 0x09 && b[6] == view::SECTION_DMR_CALL {
+            self.polls += 1;
+            if let Some((n, src, dst, ms)) = self.call_at_poll
+                && n == self.polls
+            {
+                self.h.inject_call(src, dst, ms);
+            }
+        }
+        self.inner.write_all(b)
+    }
+    fn read(&mut self, buf: &mut [u8], timeout: Duration) -> std::io::Result<usize> {
+        self.inner.read(buf, timeout)
+    }
+}
+
+/// A second command on the same simulated radio.
+struct Borrowed<'a>(&'a mut SimRadio);
+
+impl Transport for Borrowed<'_> {
+    fn write_all(&mut self, b: &[u8]) -> std::io::Result<()> {
+        self.0.write_all(b)
+    }
+    fn read(&mut self, buf: &mut [u8], timeout: Duration) -> std::io::Result<usize> {
+        self.0.read(buf, timeout)
+    }
+}

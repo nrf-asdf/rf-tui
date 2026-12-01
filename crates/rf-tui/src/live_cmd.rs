@@ -1,0 +1,1161 @@
+//! `rf-tui live`: non-transmitting live control over the debug link, with the TX fence held (spec 5.2, 5.3).
+//!
+//! Read-only commands (`status`, `watch`, `tx-fence status`) identify the radio and read its views; they send no
+//! control frame and leave the fence as it is. Control commands (`channel`, `zone`, `vfo`, `mode`, `power`, `key`)
+//! check what they can before sending anything (the position exists, the radio is on the home screen), then open a
+//! [`ControlSession`] (the fence set to block every transmission and confirmed in the view), re-check the fence
+//! before every request, read the effect back from the view, and leave the fence blocking.
+
+use std::io::{BufRead, Write};
+use std::time::{Duration, Instant};
+
+use clap::{Args, Subcommand, ValueEnum};
+use dm32_proto::guard::ReadOnlyGuard;
+use dm32_proto::identify::Timing;
+use dm32_proto::live::{Gesture, KeyAction, LiveError, RadioOp};
+use dm32_proto::serial::{OpenError, open_readonly};
+use dm32_proto::transport::Transport;
+use dm32_proto::view::{self, Fence};
+
+use crate::confirm::{self, ConfirmError, Tty, typed_confirmation};
+use crate::control::{
+    ControlSession, Identified, LiveStatus, SessionError, identify_live, read_status,
+};
+
+/// Bad flags, or a confirmation asked for without a terminal.
+pub const EXIT_USAGE: i32 = 2;
+/// Refused before the request was sent: the port, identify, a position that does not exist, not the home screen.
+pub const EXIT_REFUSED: i32 = 3;
+/// `tx-fence off`: the typed answer was not the word.
+pub const EXIT_NOT_CONFIRMED: i32 = 5;
+/// Sent, but the radio refused it or its view does not show the effect.
+pub const EXIT_NOT_SEEN: i32 = 6;
+/// The TX fence could not be set or confirmed blocking: no control frame was sent.
+pub const EXIT_FENCE: i32 = 8;
+
+/// The word `tx-fence off` asks for.
+pub const FENCE_OFF_WORD: &str = "transmit";
+
+pub const LIVE_EXIT_CODES: &str = "\
+Exit codes:
+  0  done, and the radio's view shows it (read-only commands: read)
+  2  usage error, or tx-fence off without a terminal on stdin and stdout
+  3  refused before the request was sent: the port, identify (unknown firmware, not a DM-32), a channel or zone
+     that does not exist, the radio not on its home screen (key). A --name that matches nothing also exits 3:
+     the search moves through the zone (or the zones) and puts the radio back where it was
+  5  tx-fence off: the typed answer was not the word
+  6  sent, but the radio refused it or its view does not show the effect
+  8  the TX fence could not be set or confirmed blocking (or was lost and could not be set again): no control
+     command was sent
+
+While rf-tui controls the radio the TX fence blocks every transmission, the radio's own PTT included. It stays
+blocking after the command: clear it with `rf-tui live tx-fence off` in your own terminal, or power-cycle the
+radio.";
+
+const FENCE_OFF_ABOUT: &str = "\
+Lift the TX fence so the radio can transmit again.
+
+You type the word `transmit` at a terminal: stdin and stdout must both be a terminal, and there is no --yes and no
+environment variable. This guards against accidents (a script, a pipe, a pasted command), not against a determined
+caller, who can run anything under a pseudo-terminal. A power cycle also clears the fence.";
+
+#[derive(Args, Debug, Clone)]
+pub struct PortArg {
+    /// The radio's serial port.
+    #[arg(long)]
+    pub port: String,
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum LiveCmd {
+    /// Channel, zone, frequency, mode, CC / TS, RX / TX state, TX fence, last call heard. Read-only.
+    Status(StatusArgs),
+    /// Go to a channel of the current zone: by position (1 = the first) or by name.
+    Channel(SelectArgs),
+    /// Go to a zone: by number (1 = the first) or by name.
+    Zone(SelectArgs),
+    /// Go to the VFO on a frequency (MHz, e.g. 145.500).
+    Vfo(VfoArgs),
+    /// Mode (temporary on a channel), with DMR colour code and timeslot.
+    Mode(ModeArgs),
+    /// Power (temporary on a channel): the lowest level, or the next.
+    Power(PowerArgs),
+    /// A key press on the home screen: up, down or back only.
+    Key(KeyArgs),
+    /// Print received calls as they end: source, destination, duration, RSSI. Read-only.
+    Watch(WatchArgs),
+    /// The TX fence: show it, or lift it (typed confirmation).
+    #[command(subcommand)]
+    TxFence(FenceCmd),
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct StatusArgs {
+    #[command(flatten)]
+    pub port: PortArg,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct SelectArgs {
+    /// 1-based: the position in the zone (channel), or the zone's number (zone).
+    #[arg(required_unless_present = "name", conflicts_with = "name")]
+    pub n: Option<u32>,
+    /// The name, as the radio shows it (case does not count).
+    #[arg(long)]
+    pub name: Option<String>,
+    #[command(flatten)]
+    pub port: PortArg,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct VfoArgs {
+    /// MHz, at most six decimals.
+    #[arg(value_parser = parse_mhz)]
+    pub mhz: u32,
+    #[command(flatten)]
+    pub port: PortArg,
+}
+
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModeArg {
+    Fm,
+    Dmr,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct ModeArgs {
+    pub mode: ModeArg,
+    /// DMR colour code, 0-15.
+    #[arg(long, value_parser = clap::value_parser!(u8).range(0..=15))]
+    pub cc: Option<u8>,
+    /// DMR timeslot, 1 or 2.
+    #[arg(long, value_parser = clap::value_parser!(u8).range(1..=2))]
+    pub ts: Option<u8>,
+    #[command(flatten)]
+    pub port: PortArg,
+}
+
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PowerArg {
+    Low,
+    Next,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct PowerArgs {
+    pub level: PowerArg,
+    #[command(flatten)]
+    pub port: PortArg,
+}
+
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyArg {
+    Up,
+    Down,
+    Back,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct KeyArgs {
+    pub action: KeyArg,
+    /// A long press.
+    #[arg(long)]
+    pub long: bool,
+    #[command(flatten)]
+    pub port: PortArg,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct WatchArgs {
+    /// Stop after this many seconds (default: run until interrupted).
+    #[arg(long = "for")]
+    pub secs: Option<u64>,
+    #[arg(long)]
+    pub json: bool,
+    #[command(flatten)]
+    pub port: PortArg,
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum FenceCmd {
+    /// Show the TX fence. Read-only.
+    Status(PortArg),
+    #[command(
+        about = "Lift the TX fence (typed confirmation; guards against accidents, not a determined caller)"
+    )]
+    #[command(long_about = FENCE_OFF_ABOUT)]
+    Off(PortArg),
+}
+
+/// MHz as `145.5` or `145.500000`, to Hz without floating point.
+pub fn parse_mhz(s: &str) -> Result<u32, String> {
+    let bad = || format!("`{s}` is not a frequency in MHz (e.g. 145.500)");
+    let (int, frac) = s.split_once('.').unwrap_or((s, ""));
+    if int.is_empty()
+        || frac.len() > 6
+        || !int.bytes().all(|b| b.is_ascii_digit())
+        || !frac.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(bad());
+    }
+    let mhz: u64 = int.parse().map_err(|_| bad())?;
+    let frac: u64 = format!("{frac:0<6}").parse().map_err(|_| bad())?;
+    let hz = mhz
+        .checked_mul(1_000_000)
+        .and_then(|h| h.checked_add(frac))
+        .and_then(|h| u32::try_from(h).ok())
+        .filter(|h| *h > 0)
+        .ok_or_else(bad)?;
+    Ok(hz)
+}
+
+fn mhz(hz: u32) -> String {
+    format!("{}.{:06}", hz / 1_000_000, hz % 1_000_000)
+}
+
+/// What the commands need besides the port: identify's timing, the reply timeout, the terminal for `tx-fence off`
+/// and how often `watch` polls.
+pub struct LiveEnv<'a> {
+    pub timing: Timing,
+    pub timeout: Duration,
+    /// Standard input, and whether it is a terminal.
+    pub input: Tty<&'a mut dyn BufRead>,
+    /// Whether standard output (`out`) is a terminal.
+    pub stdout_tty: bool,
+    pub poll: Duration,
+}
+
+impl LiveCmd {
+    fn port(&self) -> &str {
+        match self {
+            LiveCmd::Status(a) => &a.port.port,
+            LiveCmd::Channel(a) | LiveCmd::Zone(a) => &a.port.port,
+            LiveCmd::Vfo(a) => &a.port.port,
+            LiveCmd::Mode(a) => &a.port.port,
+            LiveCmd::Power(a) => &a.port.port,
+            LiveCmd::Key(a) => &a.port.port,
+            LiveCmd::Watch(a) => &a.port.port,
+            LiveCmd::TxFence(FenceCmd::Status(p) | FenceCmd::Off(p)) => &p.port,
+        }
+    }
+}
+
+/// `live` on a real serial port.
+pub fn run(cmd: LiveCmd, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let mut stdin = confirm::stdin();
+    let tty = stdin.is_tty();
+    let mut env = LiveEnv {
+        timing: Timing::default(),
+        timeout: Duration::from_millis(1000),
+        input: Tty::new(stdin.get_mut() as &mut dyn BufRead, tty),
+        stdout_tty: confirm::stdout_is_tty(),
+        poll: Duration::from_millis(250),
+    };
+    run_live_with(open_readonly, &cmd, &mut env, out, err)
+}
+
+/// `live` over whatever `open` returns (the sim in tests). Returns the exit code ([`LIVE_EXIT_CODES`]).
+pub fn run_live_with<T: Transport>(
+    open: impl FnOnce(&str) -> Result<ReadOnlyGuard<T>, OpenError>,
+    cmd: &LiveCmd,
+    env: &mut LiveEnv<'_>,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    // flags that cannot be met, and the terminal check, before the port is opened
+    if let LiveCmd::Mode(a) = cmd
+        && a.mode == ModeArg::Fm
+        && (a.cc.is_some() || a.ts.is_some())
+    {
+        let _ = writeln!(err, "--cc and --ts are DMR settings: not with fm");
+        return EXIT_USAGE;
+    }
+    if let LiveCmd::TxFence(FenceCmd::Off(_)) = cmd {
+        let which = if !env.input.is_tty() {
+            Some("stdin")
+        } else if !env.stdout_tty {
+            Some("stdout")
+        } else {
+            None
+        };
+        if let Some(w) = which {
+            let _ = writeln!(
+                err,
+                "{}. Run `rf-tui live tx-fence off` yourself, in your own terminal. Nothing was sent",
+                ConfirmError::NotATerminal(w)
+            );
+            return EXIT_USAGE;
+        }
+    }
+    let mut port = match open(cmd.port()) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = writeln!(err, "{e}");
+            return EXIT_REFUSED;
+        }
+    };
+    let id = match identify_live(&mut port, &env.timing) {
+        Ok(id) => id,
+        Err(e) => return session_exit(e, false, err),
+    };
+    let timeout = env.timeout;
+    match cmd {
+        LiveCmd::Status(a) => match read_status(&mut port, timeout) {
+            Ok(s) => {
+                print_status(&s, a.json, out);
+                0
+            }
+            Err(e) => {
+                let _ = writeln!(err, "reading the radio's view: {e}");
+                EXIT_REFUSED
+            }
+        },
+        LiveCmd::Watch(a) => watch(&mut port, a, env, out, err),
+        LiveCmd::TxFence(FenceCmd::Status(_)) => match view::read_core(&mut port, timeout) {
+            Ok(c) => {
+                let _ = writeln!(out, "tx fence: {}", fence_text(c.fence, c.refused));
+                0
+            }
+            Err(e) => {
+                let _ = writeln!(err, "reading the core view: {e}");
+                EXIT_REFUSED
+            }
+        },
+        LiveCmd::TxFence(FenceCmd::Off(_)) => fence_off(&mut port, env, out, err),
+        LiveCmd::Channel(a) => channel(port, id, a, timeout, out, err),
+        LiveCmd::Zone(a) => zone(port, id, a, timeout, out, err),
+        LiveCmd::Vfo(a) => control(
+            port,
+            id,
+            timeout,
+            err,
+            |_, _| Ok(()),
+            |s, (), err| vfo(s, a.mhz, out, err),
+        ),
+        LiveCmd::Mode(a) => control(
+            port,
+            id,
+            timeout,
+            err,
+            |_, _| Ok(()),
+            |s, (), err| mode(s, a, out, err),
+        ),
+        LiveCmd::Power(a) => control(
+            port,
+            id,
+            timeout,
+            err,
+            |_, _| Ok(()),
+            |s, (), err| power(s, a.level, out, err),
+        ),
+        LiveCmd::Key(a) => key(port, id, a, timeout, out, err),
+    }
+}
+
+fn fence_text(f: Fence, refused: u32) -> String {
+    let r = format!("{refused} keyings refused since the radio started");
+    match f {
+        Fence::BlockAll => format!("blocking every transmission ({r})"),
+        Fence::Off => format!("off ({r})"),
+        Fence::List(n) => format!("open on {n} frequencies only ({r})"),
+    }
+}
+
+const FENCE_LEFT: &str = "TX fence left blocking: the radio will not transmit, its own PTT included, until you run \
+`rf-tui live tx-fence off` in your own terminal (it asks you to type a word) or power-cycle the radio.";
+
+/// The exit code for a session error, with its message. `sent`: a control request may have gone out.
+fn session_exit(e: SessionError, sent: bool, err: &mut dyn Write) -> i32 {
+    match e {
+        SessionError::Refused(w) => {
+            let _ = writeln!(err, "refused: {w}; nothing was sent");
+            EXIT_REFUSED
+        }
+        SessionError::FenceLost(w) => {
+            let _ = writeln!(
+                err,
+                "stopped: the TX fence could not be confirmed blocking ({w}); no control command was sent"
+            );
+            EXIT_FENCE
+        }
+        SessionError::Control(LiveError::Refused { guard, what }) => {
+            let _ = writeln!(
+                err,
+                "refused by the {guard} guard: {what}; that request was not sent"
+            );
+            EXIT_REFUSED
+        }
+        SessionError::Control(e) => {
+            let _ = writeln!(err, "the radio did not take the request: {e}");
+            EXIT_NOT_SEEN
+        }
+        SessionError::View(e) => {
+            let _ = writeln!(err, "reading the radio's view: {e}");
+            if sent { EXIT_NOT_SEEN } else { EXIT_REFUSED }
+        }
+    }
+}
+
+/// A control command: `pre` checks what it can with reads only (an `Err` exit code means nothing was sent), then
+/// the session opens (the fence blocking and confirmed) and `act` runs. Says the fence is left blocking.
+fn control<T: Transport, P>(
+    mut port: ReadOnlyGuard<T>,
+    id: Identified,
+    timeout: Duration,
+    err: &mut dyn Write,
+    pre: impl FnOnce(&mut dyn Transport, &mut dyn Write) -> Result<P, i32>,
+    act: impl FnOnce(&mut ControlSession<T>, P, &mut dyn Write) -> i32,
+) -> i32 {
+    let p = match pre(&mut port, err) {
+        Ok(p) => p,
+        Err(c) => return c,
+    };
+    let mut s = match ControlSession::open_identified(port, id, timeout) {
+        Ok(s) => s,
+        Err(e) => return session_exit(e, false, err),
+    };
+    let code = act(&mut s, p, err);
+    if s.reblocks() > 0 {
+        let _ = writeln!(
+            err,
+            "note: the radio restarted (the fence was found off) and the fence was set again {} time(s)",
+            s.reblocks()
+        );
+    }
+    if code != EXIT_FENCE {
+        let _ = writeln!(err, "{FENCE_LEFT}");
+    }
+    code
+}
+
+fn refuse(err: &mut dyn Write, what: &str) -> i32 {
+    let _ = writeln!(err, "refused: {what}; nothing was sent");
+    EXIT_REFUSED
+}
+
+fn status_or_refuse(
+    t: &mut dyn Transport,
+    timeout: Duration,
+    err: &mut dyn Write,
+) -> Result<LiveStatus, i32> {
+    read_status(t, timeout).map_err(|e| {
+        let _ = writeln!(err, "reading the radio's view: {e}; nothing was sent");
+        EXIT_REFUSED
+    })
+}
+
+/// Reads the status until `done` holds (the radio core takes requests from a queue), at most `tries` times.
+fn wait_for<T: Transport>(
+    s: &mut ControlSession<T>,
+    tries: u32,
+    done: impl Fn(&LiveStatus) -> bool,
+) -> Result<(bool, LiveStatus), SessionError> {
+    let mut st = s.status()?;
+    for _ in 1..tries {
+        if done(&st) {
+            return Ok((true, st));
+        }
+        st = s.status()?;
+    }
+    Ok((done(&st), st))
+}
+
+const TRIES: u32 = 6;
+
+fn where_text(s: &LiveStatus) -> String {
+    format!(
+        "zone {} `{}`, channel {}/{} `{}` (#{}), RX {} MHz",
+        s.zone_index + 1,
+        s.zone_name,
+        s.zone_pos + 1,
+        s.zone_size,
+        s.channel_name,
+        s.channel_number,
+        mhz(s.rx_hz)
+    )
+}
+
+fn not_seen(err: &mut dyn Write, what: &str, st: &LiveStatus) -> i32 {
+    let _ = writeln!(
+        err,
+        "sent, but the radio's view does not show it: {what}; the view shows {}",
+        where_text(st)
+    );
+    EXIT_NOT_SEEN
+}
+
+/// One request through the session (the fence checked first), then the view until `done`: `Ok((seen, view))`.
+fn request_and_poll<T: Transport>(
+    s: &mut ControlSession<T>,
+    op: RadioOp,
+    done: impl Fn(&LiveStatus) -> bool,
+    err: &mut dyn Write,
+) -> Result<(bool, LiveStatus), i32> {
+    if let Err(e) = s.command(|g| g.radio(op)) {
+        return Err(session_exit(e, true, err));
+    }
+    wait_for(s, TRIES, done).map_err(|e| session_exit(e, true, err))
+}
+
+/// [`request_and_poll`], with the view not showing `what` an error (exit 6).
+fn request_and_see<T: Transport>(
+    s: &mut ControlSession<T>,
+    op: RadioOp,
+    what: &str,
+    done: impl Fn(&LiveStatus) -> bool,
+    err: &mut dyn Write,
+) -> Result<LiveStatus, i32> {
+    match request_and_poll(s, op, done, err)? {
+        (true, st) => Ok(st),
+        (false, st) => Err(not_seen(err, what, &st)),
+    }
+}
+
+fn same_name(a: &str, b: &str) -> bool {
+    a.trim().eq_ignore_ascii_case(b.trim())
+}
+
+fn channel<T: Transport>(
+    port: ReadOnlyGuard<T>,
+    id: Identified,
+    a: &SelectArgs,
+    timeout: Duration,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    let pre = |t: &mut dyn Transport, err: &mut dyn Write| {
+        let st = status_or_refuse(t, timeout, err)?;
+        if st.vfo {
+            return Err(refuse(err, "the radio is in the VFO, not on a channel"));
+        }
+        if let Some(n) = a.n
+            && (n == 0 || n > st.zone_size)
+        {
+            return Err(refuse(
+                err,
+                &format!(
+                    "unknown channel: zone `{}` has {} channels, there is no position {n}",
+                    st.zone_name, st.zone_size
+                ),
+            ));
+        }
+        Ok(st)
+    };
+    control(port, id, timeout, err, pre, |s, start, err| {
+        if let Some(n) = a.n {
+            let p = n - 1;
+            return match request_and_see(
+                s,
+                RadioOp::ZonePos(p as u16),
+                &format!("position {n} in the zone"),
+                |st| st.zone_pos == p,
+                err,
+            ) {
+                Ok(st) => {
+                    let _ = writeln!(out, "{}", where_text(&st));
+                    0
+                }
+                Err(c) => c,
+            };
+        }
+        let name = a.name.as_deref().unwrap_or_default();
+        if same_name(&start.channel_name, name) {
+            let _ = writeln!(out, "{} (already there)", where_text(&start));
+            return 0;
+        }
+        // Walk the zone: the view names only the channel on view.
+        for p in (0..start.zone_size).filter(|p| *p != start.zone_pos) {
+            match request_and_see(
+                s,
+                RadioOp::ZonePos(p as u16),
+                &format!("position {} in the zone", p + 1),
+                |st| st.zone_pos == p,
+                err,
+            ) {
+                Ok(st) if same_name(&st.channel_name, name) => {
+                    let _ = writeln!(out, "{}", where_text(&st));
+                    return 0;
+                }
+                Ok(_) => {}
+                Err(c) => return c,
+            }
+        }
+        if let Err(c) = back_to(s, &start, false, err) {
+            return c;
+        }
+        let _ = writeln!(
+            err,
+            "unknown channel: no channel named `{name}` in zone `{}` (the search went through its {} channels and \
+             put the radio back on `{}`)",
+            start.zone_name, start.zone_size, start.channel_name
+        );
+        EXIT_REFUSED
+    })
+}
+
+/// Back to where `start` was (zone too when `zone`), confirmed in the view. `Err(code)` when that failed.
+fn back_to<T: Transport>(
+    s: &mut ControlSession<T>,
+    start: &LiveStatus,
+    zone: bool,
+    err: &mut dyn Write,
+) -> Result<i32, i32> {
+    if zone {
+        let z = start.zone_index;
+        request_and_see(
+            s,
+            RadioOp::Zone(z as u16),
+            "back to the starting zone",
+            |st| st.zone_index == z,
+            err,
+        )?;
+    }
+    let (z, p) = (start.zone_index, start.zone_pos);
+    request_and_see(
+        s,
+        RadioOp::ZonePos(p as u16),
+        "back to the starting channel",
+        |st| st.zone_index == z && st.zone_pos == p,
+        err,
+    )?;
+    Ok(0)
+}
+
+fn zone<T: Transport>(
+    port: ReadOnlyGuard<T>,
+    id: Identified,
+    a: &SelectArgs,
+    timeout: Duration,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    let pre = |t: &mut dyn Transport, err: &mut dyn Write| {
+        let st = status_or_refuse(t, timeout, err)?;
+        if st.vfo {
+            return Err(refuse(err, "the radio is in the VFO, not on a channel"));
+        }
+        if let Some(n) = a.n
+            && (n == 0 || n > st.zone_count)
+        {
+            return Err(refuse(
+                err,
+                &format!(
+                    "unknown zone: the radio has {} zones, there is no zone {n}",
+                    st.zone_count
+                ),
+            ));
+        }
+        Ok(st)
+    };
+    control(port, id, timeout, err, pre, |s, start, err| {
+        let go = |s: &mut ControlSession<T>, z: u32, err: &mut dyn Write| {
+            request_and_see(
+                s,
+                RadioOp::Zone(z as u16),
+                &format!("zone {}", z + 1),
+                |st| st.zone_index == z,
+                err,
+            )
+        };
+        if let Some(n) = a.n {
+            return match go(s, n - 1, err) {
+                Ok(st) => {
+                    let _ = writeln!(out, "{}", where_text(&st));
+                    0
+                }
+                Err(c) => c,
+            };
+        }
+        let name = a.name.as_deref().unwrap_or_default();
+        if same_name(&start.zone_name, name) {
+            let _ = writeln!(out, "{} (already there)", where_text(&start));
+            return 0;
+        }
+        // Walk the zones: the view names only the zone on view. The radio does not go to an empty zone; skip it.
+        for z in (0..start.zone_count).filter(|z| *z != start.zone_index) {
+            match request_and_poll(s, RadioOp::Zone(z as u16), |st| st.zone_index == z, err) {
+                Ok((true, st)) if same_name(&st.zone_name, name) => {
+                    let _ = writeln!(out, "{}", where_text(&st));
+                    return 0;
+                }
+                Ok(_) => {}
+                Err(c) => return c,
+            }
+        }
+        if let Err(c) = back_to(s, &start, true, err) {
+            return c;
+        }
+        let _ = writeln!(
+            err,
+            "unknown zone: no zone named `{name}` (the search went through the radio's {} zones and put it back on \
+             `{}`, `{}`)",
+            start.zone_count, start.zone_name, start.channel_name
+        );
+        EXIT_REFUSED
+    })
+}
+
+fn vfo<T: Transport>(
+    s: &mut ControlSession<T>,
+    hz: u32,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    if let Err(c) = request_and_see(s, RadioOp::Vfo(true), "the VFO on", |st| st.vfo, err) {
+        return c;
+    }
+    match request_and_see(
+        s,
+        RadioOp::VfoSet(hz),
+        &format!("the VFO on {} MHz", mhz(hz)),
+        |st| st.vfo && st.rx_hz == hz,
+        err,
+    ) {
+        Ok(st) => {
+            let _ = writeln!(
+                out,
+                "VFO, RX {} MHz, TX {} MHz",
+                mhz(st.rx_hz),
+                mhz(st.tx_hz)
+            );
+            0
+        }
+        Err(c) => c,
+    }
+}
+
+fn mode<T: Transport>(
+    s: &mut ControlSession<T>,
+    a: &ModeArgs,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    let (m, word) = match a.mode {
+        ModeArg::Fm => (0, "fm"),
+        ModeArg::Dmr => (1, "dmr"),
+    };
+    let op = RadioOp::Mode {
+        mode: m,
+        cc: a.cc.unwrap_or(0xFF),
+        ts: a.ts.unwrap_or(0),
+    };
+    let (cc, ts) = (a.cc.map(u32::from), a.ts.map(u32::from));
+    match request_and_see(
+        s,
+        op,
+        &format!("mode {word}"),
+        |st| {
+            st.mode == word
+                && cc.is_none_or(|c| st.cc == Some(c))
+                && ts.is_none_or(|t| st.ts == Some(t))
+        },
+        err,
+    ) {
+        Ok(st) => {
+            let _ = write!(out, "mode {}", st.mode);
+            if let (Some(c), Some(t)) = (st.cc, st.ts) {
+                let _ = write!(out, ", CC {c}, TS {t}");
+            }
+            let _ = writeln!(out);
+            0
+        }
+        Err(c) => c,
+    }
+}
+
+fn power<T: Transport>(
+    s: &mut ControlSession<T>,
+    level: PowerArg,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    let mut st = match s.status() {
+        Ok(st) => st,
+        Err(e) => return session_exit(e, false, err),
+    };
+    let count = st.power_count.max(1);
+    match level {
+        PowerArg::Next => {
+            let want = (st.power + 1) % count;
+            match request_and_see(
+                s,
+                RadioOp::Power(1),
+                "the next power level",
+                |x| x.power == want,
+                err,
+            ) {
+                Ok(x) => st = x,
+                Err(c) => return c,
+            }
+        }
+        PowerArg::Low => {
+            // one step at a time, each seen in the view (op 7 wraps)
+            for _ in 0..count {
+                if st.power == 0 {
+                    break;
+                }
+                let want = st.power - 1;
+                match request_and_see(
+                    s,
+                    RadioOp::Power(-1),
+                    "a lower power level",
+                    |x| x.power == want,
+                    err,
+                ) {
+                    Ok(x) => st = x,
+                    Err(c) => return c,
+                }
+            }
+            if st.power != 0 {
+                return not_seen(err, "the lowest power level", &st);
+            }
+        }
+    }
+    let _ = writeln!(out, "power {} ({} of {count})", st.power_name, st.power + 1);
+    0
+}
+
+fn key<T: Transport>(
+    port: ReadOnlyGuard<T>,
+    id: Identified,
+    a: &KeyArgs,
+    timeout: Duration,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    let home = |t: &mut dyn Transport, err: &mut dyn Write| -> Result<(), i32> {
+        match view::read_link(t, timeout) {
+            Ok(l) if l.screen == "home" => Ok(()),
+            Ok(l) => Err(refuse(
+                err,
+                &format!(
+                    "the radio is on screen `{}`, not home: a key is sent only on the home screen",
+                    l.screen
+                ),
+            )),
+            Err(e) => Err(refuse(err, &format!("reading the link view: {e}"))),
+        }
+    };
+    let pre = |t: &mut dyn Transport, err: &mut dyn Write| {
+        home(t, err)?;
+        status_or_refuse(t, timeout, err)
+    };
+    control(port, id, timeout, err, pre, |s, start, err| {
+        if let Err(e) = s.ensure_fence() {
+            return session_exit(e, false, err);
+        }
+        // the home screen, again, right before the key
+        if let Err(c) = home(s.port(), err) {
+            return c;
+        }
+        let action = match a.action {
+            KeyArg::Up => KeyAction::Up,
+            KeyArg::Down => KeyAction::Down,
+            KeyArg::Back => KeyAction::Back,
+        };
+        let g = if a.long {
+            Gesture::Long
+        } else {
+            Gesture::Press
+        };
+        if let Err(e) = s.guard().key(action, g) {
+            return session_exit(SessionError::Control(e), true, err);
+        }
+        // up and down move between channels on the home screen: see it when the zone has more than one
+        let moves = action != KeyAction::Back && !start.vfo && start.zone_size > 1;
+        let r = wait_for(s, TRIES, |st| {
+            !moves || st.zone_pos != start.zone_pos || st.zone_index != start.zone_index
+        });
+        match r {
+            Ok((true, st)) => {
+                let _ = writeln!(out, "key {:?} sent; {}", a.action, where_text(&st));
+                0
+            }
+            Ok((false, st)) => not_seen(err, "the channel to move", &st),
+            Err(e) => session_exit(e, true, err),
+        }
+    })
+}
+
+fn print_status(s: &LiveStatus, json: bool, out: &mut dyn Write) {
+    let fence = match s.fence {
+        Fence::BlockAll => "block".to_string(),
+        Fence::Off => "off".to_string(),
+        Fence::List(n) => format!("list:{n}"),
+    };
+    if json {
+        let call = |c: &view::Call| serde_json::json!({"src": c.src, "dst": c.dst, "group": c.group, "ms": c.ms, "rssi_dbm": c.rssi_dbm});
+        let v = serde_json::json!({
+            "state": s.state,
+            "fence": fence,
+            "fence_refused": s.refused,
+            "mode": s.mode,
+            "vfo": s.vfo,
+            "zone": {"number": s.zone_index + 1, "of": s.zone_count, "name": s.zone_name},
+            "channel": {"position": s.zone_pos + 1, "of": s.zone_size, "number": s.channel_number,
+                        "name": s.channel_name},
+            "rx_hz": s.rx_hz,
+            "tx_hz": s.tx_hz,
+            "power": {"level": s.power + 1, "of": s.power_count, "name": s.power_name},
+            "cc": s.cc,
+            "ts": s.ts,
+            "screen": s.screen,
+            "uptime_ms": s.uptime_ms,
+            "call": s.call.as_ref().map(call),
+            "last": s.last.map(|l| serde_json::json!({"src": l.src, "dst": l.dst, "group": l.group,
+                                                      "heard_at_ms": l.heard_at_ms})),
+        });
+        let _ = writeln!(out, "{v}");
+        return;
+    }
+    let _ = writeln!(
+        out,
+        "zone:     {}/{} {}",
+        s.zone_index + 1,
+        s.zone_count,
+        s.zone_name
+    );
+    if s.vfo {
+        let _ = writeln!(out, "channel:  VFO");
+    } else {
+        let _ = writeln!(
+            out,
+            "channel:  {}/{} {} (#{})",
+            s.zone_pos + 1,
+            s.zone_size,
+            s.channel_name,
+            s.channel_number
+        );
+    }
+    let _ = writeln!(out, "rx / tx:  {} / {} MHz", mhz(s.rx_hz), mhz(s.tx_hz));
+    let _ = write!(out, "mode:     {}", s.mode);
+    if let (Some(c), Some(t)) = (s.cc, s.ts) {
+        let _ = write!(out, ", CC {c}, TS {t}");
+    }
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "power:    {} ({} of {})",
+        s.power_name,
+        s.power + 1,
+        s.power_count
+    );
+    let _ = writeln!(out, "state:    {}", s.state);
+    let _ = writeln!(out, "tx fence: {}", fence_text(s.fence, s.refused));
+    let _ = writeln!(out, "screen:   {}", s.screen);
+    match (&s.call, &s.last) {
+        (Some(c), _) => {
+            let _ = writeln!(out, "call:     {} (now)", call_text(c.src, c.dst, c.group));
+        }
+        (None, Some(l)) => {
+            let _ = writeln!(out, "last:     {}", call_text(l.src, l.dst, l.group));
+        }
+        (None, None) => {
+            let _ = writeln!(out, "last:     none heard");
+        }
+    }
+}
+
+fn call_text(src: u32, dst: u32, group: bool) -> String {
+    format!(
+        "src={src} dst={dst} {}",
+        if group { "group" } else { "private" }
+    )
+}
+
+/// A received call being followed.
+#[derive(Debug, Clone, Copy)]
+struct Heard {
+    src: u32,
+    dst: u32,
+    group: bool,
+    first: Instant,
+    last: Instant,
+    max_ms: u32,
+    peak_rssi: Option<i32>,
+}
+
+impl Heard {
+    fn who(&self) -> (u32, u32, bool) {
+        (self.src, self.dst, self.group)
+    }
+
+    fn same(&self, src: u32, dst: u32, group: bool) -> bool {
+        (self.src, self.dst, self.group) == (src, dst, group)
+    }
+
+    /// The longer of the radio's `call.ms` (published in whole seconds) and the time this poll saw it.
+    fn ms(&self) -> u32 {
+        let seen =
+            u32::try_from(self.last.duration_since(self.first).as_millis()).unwrap_or(u32::MAX);
+        self.max_ms.max(seen)
+    }
+}
+
+/// One call: `(src, dst, group)`, its length (`None`: not known), its peak RSSI, still going.
+fn print_call(
+    out: &mut dyn Write,
+    json: bool,
+    (src, dst, group): (u32, u32, bool),
+    ms: Option<u32>,
+    rssi: Option<i32>,
+    ongoing: bool,
+) {
+    if json {
+        let v = serde_json::json!({"src": src, "dst": dst, "group": group, "ms": ms, "rssi_dbm": rssi,
+                                   "ongoing": ongoing});
+        let _ = writeln!(out, "{v}");
+    } else {
+        let _ = write!(out, "call {}", call_text(src, dst, group));
+        match ms {
+            Some(ms) => {
+                let _ = write!(out, " ms={ms}");
+            }
+            None => {
+                let _ = write!(out, " ms=? (under a second, seen only once it ended)");
+            }
+        }
+        if let Some(r) = rssi {
+            let _ = write!(out, " rssi={r}dBm");
+        }
+        if ongoing {
+            let _ = write!(out, " (still going)");
+        }
+        let _ = writeln!(out);
+    }
+    let _ = out.flush();
+}
+
+/// `watch`: polls `dmr_call` every `env.poll` and prints each received call once it ends (our own transmissions
+/// left out: `call.*` shows those too). A call too short for `call.*` to show (`call.ms` is published in whole
+/// seconds) still shows in `last.*` once it ends, without a duration.
+fn watch<T: Transport>(
+    port: &mut ReadOnlyGuard<T>,
+    a: &WatchArgs,
+    env: &LiveEnv<'_>,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    let timeout = env.timeout;
+    let own = view::read_dmr(port, timeout).ok().map(|d| d.own_id);
+    let deadline = a.secs.map(|s| Instant::now() + Duration::from_secs(s));
+    let mut cur: Option<Heard> = None;
+    let mut ended: Option<Heard> = None;
+    let mut last_at: Option<u32> = None;
+    let mut first = true;
+    loop {
+        let v = match view::read_dmr_call_view(port, timeout) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = writeln!(err, "reading the dmr_call view: {e}");
+                return EXIT_REFUSED;
+            }
+        };
+        let now = Instant::now();
+        match v.call.filter(|c| own != Some(c.src)) {
+            Some(c) => match &mut cur {
+                Some(h) if h.same(c.src, c.dst, c.group) => {
+                    h.last = now;
+                    h.max_ms = h.max_ms.max(c.ms);
+                    h.peak_rssi = match (h.peak_rssi, c.rssi_dbm) {
+                        (Some(a), Some(b)) => Some(a.max(b)),
+                        (a, b) => a.or(b),
+                    };
+                }
+                _ => {
+                    if let Some(h) = cur.take() {
+                        print_call(out, a.json, h.who(), Some(h.ms()), h.peak_rssi, false);
+                        ended = Some(h);
+                    }
+                    cur = Some(Heard {
+                        src: c.src,
+                        dst: c.dst,
+                        group: c.group,
+                        first: now,
+                        last: now,
+                        max_ms: c.ms,
+                        peak_rssi: c.rssi_dbm,
+                    });
+                }
+            },
+            None => {
+                if let Some(h) = cur.take() {
+                    print_call(out, a.json, h.who(), Some(h.ms()), h.peak_rssi, false);
+                    ended = Some(h);
+                }
+            }
+        }
+        let at = v.last.map(|l| l.heard_at_ms);
+        if first {
+            // a call heard before the watch started is not printed
+            last_at = at;
+            first = false;
+        } else if at != last_at {
+            last_at = at;
+            if let Some(l) = v.last {
+                let seen = ended.is_some_and(|h| h.same(l.src, l.dst, l.group))
+                    || cur.is_some_and(|h| h.same(l.src, l.dst, l.group));
+                if !seen && own != Some(l.src) {
+                    print_call(out, a.json, (l.src, l.dst, l.group), None, None, false);
+                }
+                ended = None;
+            }
+        }
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            if let Some(h) = cur {
+                print_call(out, a.json, h.who(), Some(h.ms()), h.peak_rssi, true);
+            }
+            return 0;
+        }
+        std::thread::sleep(env.poll);
+    }
+}
+
+/// `tx-fence off`: shows the fence, asks for the typed word, and (with the transmit permission) lifts it.
+fn fence_off<T: Transport>(
+    port: &mut ReadOnlyGuard<T>,
+    env: &mut LiveEnv<'_>,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    let core = match view::read_core(port, env.timeout) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = writeln!(err, "reading the core view: {e}; nothing was sent");
+            return EXIT_REFUSED;
+        }
+    };
+    let _ = writeln!(out, "tx fence: {}", fence_text(core.fence, core.refused));
+    if core.fence == Fence::Off {
+        let _ = writeln!(out, "nothing to lift: the radio may already transmit");
+        return 0;
+    }
+    let _ = writeln!(
+        out,
+        "Lifting the fence lets the radio transmit again: its own PTT, and anything it sends by itself. You, the \
+         operator, are responsible for what it transmits."
+    );
+    let mut o = Tty::new(out, env.stdout_tty);
+    match typed_confirmation(FENCE_OFF_WORD, &mut env.input, &mut o) {
+        Ok(()) => {}
+        Err(e @ ConfirmError::NotATerminal(_)) => {
+            let _ = writeln!(err, "{e}; nothing was sent");
+            return EXIT_USAGE;
+        }
+        Err(e) => {
+            let _ = writeln!(err, "{e}; nothing was sent, the fence is still on");
+            return EXIT_NOT_CONFIRMED;
+        }
+    }
+    // Lifting the fence is RADIO op 35 `[0, 0]`, which re-enables transmission: it is not on the control list and
+    // needs the transmit permission, which only the on-air module may grant (stage 5 Task 5). Until that lands this
+    // build cannot send it.
+    let _ = writeln!(
+        err,
+        "refused: this build cannot lift the fence (lifting it needs the transmit permission, which is not in this \
+         build yet); nothing was sent. Power-cycle the radio to clear it"
+    );
+    EXIT_REFUSED
+}
