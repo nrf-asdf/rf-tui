@@ -366,14 +366,25 @@ fn power_cut_at_every_journal_step_then_rerun_converges() {
     }
 }
 
+/// The sub-command byte of every `X` request that reached the radio, in order.
+fn xseq(h: &SimHandle) -> Vec<u8> {
+    h.written()
+        .iter()
+        .filter(|w| w.first() == Some(&b'X'))
+        .map(|w| w[1])
+        .collect()
+}
+
 /// A lost `X 1` or `X 2` reply: the radio still holds the sector pending. The retry's `X 1` is refused, which drops
-/// it (cps_openfw.c :413-417); the web app throws `write_refused` there and so do we. Both sides then hold nothing
-/// pending, and a re-run converges.
+/// it (cps_openfw.c :413-417); that refused `X 1` is sent again 250 ms later and taken, so the write converges in the
+/// same run: exactly one commit, and no `X 2` until an `X 1` was acknowledged.
 #[test]
-fn lost_x1_or_x2_reply_fails_refused_with_nothing_pending_then_rerun_converges() {
-    for (nth, step) in [
-        (1u32, Step::Prepare { sector: 0x3000 }),
-        (2, Step::Prepare { sector: 0x3000 }),
+fn lost_x1_or_x2_reply_converges_through_the_refused_x1_retry() {
+    for (nth, want) in [
+        // X 1 (reply lost), X 1 refused (pending), X 1, X 2, X 3
+        (1u32, vec![1u8, 1, 1, 2, 3]),
+        // X 1, X 2 (reply lost), X 1 refused (pending), X 1, X 2, X 3
+        (2, vec![1, 2, 1, 1, 2, 3]),
     ] {
         let mut c = SimConfig::firmware_dm32();
         c.faults.lose_reply_on_x = Some(nth);
@@ -382,29 +393,74 @@ fn lost_x1_or_x2_reply_fails_refused_with_nothing_pending_then_rerun_converges()
         let runs = hotspot();
         let mut g = guard(r, &runs);
         let w = Waits::new(&h);
-        let e = write_runs_with(&mut g, &runs, |_| {}, &mut w.pacing()).unwrap_err();
-        assert_eq!(e.class, FailClass::Refused, "X {nth}: {e}");
-        assert_eq!(e.step, Some(step), "X {nth}");
+        let report = write_verify_close(
+            &mut g,
+            &fresh(&h),
+            &runs,
+            |_| {},
+            &mut w.pacing(),
+            read_timing(),
+        )
+        .unwrap();
+        assert_eq!(xseq(&h), want, "X {nth}");
+        assert_eq!(report.retries, 1, "X {nth}");
         assert_eq!(
             w.waits(),
-            [Duration::from_millis(1500)],
-            "X {nth}: no answer waits 1500 ms"
+            [Duration::from_millis(1500), Duration::from_millis(250)],
+            "X {nth}: no answer waits 1500 ms, the refused X 1 250 ms"
         );
-        assert_eq!(
-            h.pending(),
-            None,
-            "X {nth}: the refused X 1 dropped the sector"
-        );
-        assert_eq!(g.pending(), None, "X {nth}: and the guard agrees");
-        assert_eq!(h.commits(), 0);
-        assert_image(&h, &before, "nothing committed");
-        assert!(
-            e.to_string().contains("no sector was confirmed committed"),
-            "{e}"
-        );
-        run_all(&mut g, &h, &runs).unwrap();
-        assert_image(&h, &applied(&before, &runs), &format!("X {nth} re-run"));
+        assert_eq!(h.commits(), 1, "X {nth}");
+        assert_eq!((h.pending(), g.pending()), (None, None), "X {nth}");
+        assert_eq!(h.reloads(), 1, "X {nth}");
+        assert_image(&h, &applied(&before, &runs), &format!("X {nth}"));
     }
+}
+
+/// The lost reply, then the retry's `X 1` refused three times in a row (the buffer taken meanwhile): the existing
+/// refusal, nothing committed, nothing pending, no `X 2` after the first attempt; a re-run converges.
+#[test]
+fn lost_x1_reply_then_three_refused_x1s_fails_refused_then_rerun_converges() {
+    let mut c = SimConfig::firmware_dm32();
+    c.faults.lose_reply_on_x = Some(1);
+    let (r, h) = fw(c);
+    let before = h.image();
+    let runs = hotspot();
+    let mut g = guard(r, &runs);
+    let w = Waits::new(&h);
+    let e = {
+        // the lost-reply X 1 executed; arm the three refusals once the 1500 ms wait begins
+        let log = std::cell::Cell::new(false);
+        let mut p = Pacing {
+            delay: Box::new(|d| {
+                w.log.borrow_mut().push(d);
+                h.advance(d.as_millis() as u32);
+                if !log.replace(true) {
+                    h.configure(|c| c.faults.refuse_next_x1 = 3);
+                }
+            }),
+        };
+        write_runs_with(&mut g, &runs, |_| {}, &mut p).unwrap_err()
+    };
+    assert_eq!(e.class, FailClass::Refused, "{e}");
+    assert_eq!(e.step, Some(Step::Prepare { sector: 0x3000 }));
+    assert_eq!(
+        xseq(&h),
+        [1, 1, 1, 1],
+        "no X 2 after the lost-reply attempt"
+    );
+    assert_eq!(
+        w.waits(),
+        [
+            Duration::from_millis(1500),
+            Duration::from_millis(250),
+            Duration::from_millis(250)
+        ]
+    );
+    assert_eq!((h.pending(), g.pending()), (None, None));
+    assert_eq!(h.commits(), 0);
+    assert_image(&h, &before, "nothing committed");
+    run_all(&mut g, &h, &runs).unwrap();
+    assert_image(&h, &applied(&before, &runs), "re-run");
 }
 
 /// A lost `X 3` reply: the commit happened, nothing is pending, so the retry's `X 1` is taken and the sector is sent
@@ -513,13 +569,18 @@ fn refused_twice_names_the_last_committed_sector() {
     assert!(!c5_sent(&h));
 }
 
-/// `2D` noise before an `X 1` or `X 2` reply: the step executed but reads as a refusal, the guard drops its pending
-/// sector, the retry's `X 1` is refused by the radio (which drops its own): a clear failure, both sides with nothing
-/// pending, then a re-run converges. Noise before an `X 3` reply (which committed) is an echo mismatch: the retry
-/// rewrites the sector and converges.
+/// `2D` noise before an `X 1` or `X 2` reply: the step executed but reads as a refusal and the guard drops its pending
+/// sector, so the radio, which still holds its own, refuses the next `X 1`; that refusal drops it and the `X 1` sent
+/// again after it is taken: the write converges in the same run, with exact `X` sequences. Noise before an `X 3`
+/// reply (which committed) is an echo mismatch: the retry rewrites the sector and converges.
 #[test]
 fn noise_before_a_reply() {
-    for nth in [1u32, 2] {
+    for (nth, want, waits) in [
+        // X 1 (noise: the sector retry, 200 ms), X 1 refused (pending), X 1 taken after 250 ms, X 2, X 3
+        (1u32, vec![1u8, 1, 1, 2, 3], vec![200u64, 250]),
+        // X 1, X 2 (noise), then the sector retry: X 1 refused (pending), X 1 taken, X 2, X 3
+        (2, vec![1, 2, 1, 1, 2, 3], vec![200, 250]),
+    ] {
         let mut c = SimConfig::firmware_dm32();
         c.faults.noise_before_x = Some((nth, vec![0x2D]));
         let (r, h) = fw(c);
@@ -527,10 +588,19 @@ fn noise_before_a_reply() {
         let runs = hotspot();
         let mut g = guard(r, &runs);
         let w = Waits::new(&h);
-        let e = write_runs_with(&mut g, &runs, |_| {}, &mut w.pacing()).unwrap_err();
-        assert_eq!(e.class, FailClass::Refused, "X {nth}: {e}");
+        write_runs_with(&mut g, &runs, |_| {}, &mut w.pacing()).unwrap();
+        assert_eq!(xseq(&h), want, "X {nth}");
+        assert_eq!(
+            w.waits(),
+            waits
+                .iter()
+                .map(|&m| Duration::from_millis(m))
+                .collect::<Vec<_>>(),
+            "X {nth}"
+        );
         assert_eq!((h.pending(), g.pending()), (None, None), "X {nth}");
-        assert_eq!(w.waits(), [Duration::from_millis(200)]);
+        assert_eq!(h.commits(), 1, "X {nth}");
+        let _ = &before;
         run_all(&mut g, &h, &runs).unwrap();
         assert_image(&h, &applied(&before, &runs), &format!("noise X {nth}"));
     }

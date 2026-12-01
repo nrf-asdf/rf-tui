@@ -743,37 +743,44 @@ fn s05_a_uid_swap_between_the_dry_run_and_the_scripted_write_is_refused_with_not
 #[test]
 fn s06_stream_noise_and_late_bytes_during_a_three_sector_write() {
     let fx = three_fx();
-    // (fault, fails): the nth X of three sectors (X 1, X 2, X 3 each: 1-3, 4-6, 7-9)
+    // (fault, fails, X requests the radio saw): the nth X of three sectors (X 1, X 2, X 3 each: 1-3, 4-6, 7-9; nine
+    // without a fault). Every case converges in the same write: a refused X 1 (the radio still held the sector) is sent
+    // again and taken.
     type Setup = fn(&mut Faults);
-    let cases: Vec<(&str, Setup, Option<&str>)> = vec![
+    let cases: Vec<(&str, Setup, Option<&str>, usize)> = vec![
         (
             "2D before the X 1 reply of sector 1",
             |f| f.noise_before_x = Some((1, vec![0x2D])),
-            Some("fail"),
+            None,
+            11,
         ),
         (
             "2D before the X 2 reply of sector 2",
             |f| f.noise_before_x = Some((5, vec![0x2D])),
-            Some("fail"),
+            None,
+            12,
         ),
         (
             "2D before the X 1 reply of sector 3",
             |f| f.noise_before_x = Some((7, vec![0x2D])),
-            Some("fail"),
+            None,
+            11,
         ),
         (
             "FC before the X 3 reply of sector 1",
             |f| f.noise_before_x = Some((3, vec![0xFC])),
             None,
+            12,
         ),
         (
             "FC before the X 3 reply of sector 2",
             |f| f.noise_before_x = Some((6, vec![0xFC])),
             None,
+            12,
         ),
     ];
     let mut jobs: Vec<(String, Box<dyn FnOnce() + Send + '_>)> = Vec::new();
-    for (what, setup_fault, how) in cases {
+    for (what, setup_fault, how, xs) in cases {
         let fx = &fx;
         jobs.push((
             what.to_string(),
@@ -800,6 +807,12 @@ fn s06_stream_noise_and_late_bytes_during_a_three_sector_write() {
                     }
                     other => {
                         assert_eq!(done.code, 0, "{what}\n{}", done.text());
+                        assert_eq!(
+                            radio.h.x_requests(),
+                            xs,
+                            "{what}: exact X requests\n{}",
+                            done.text()
+                        );
                         assert!(
                             done.out.contains("written and verified: 3 sectors"),
                             "{what}\n{}",
@@ -964,14 +977,16 @@ fn s07_a_host_stall_over_ten_seconds_is_session_expired_and_a_rerun_converges() 
 fn s08_lost_replies_on_x1_x2_x3_and_double_losses() {
     let fx = hotspot_fx();
     // (first lost X, further lost Xs, exit code, X requests the radio saw, X 3 commits it executed): X 1-3 are the first attempt,
-    // 4-6 the retry. A lost X 1 or X 2 reply leaves the sector pending, so the retry's X 1 is refused: 2 or 3 X
-    // requests, nothing committed. A lost X 3 reply was committed; its retry rewrites the identical sector (a skip, but still a commit: 2).
+    // 4-6 the retry. A lost X 1 or X 2 reply leaves the sector pending, so the retry's X 1 is refused; that refusal drops
+    // the sector and the X 1 sent again is taken, so the write converges within the run (one commit, no skip). A
+    // lost X 3 reply was committed; its retry rewrites the identical sector (a skip, but still a commit: 2). A second
+    // lost reply in the retry then fails the write.
     let cases: [(u32, &[u32], i32, usize, u32); 8] = [
-        (1, &[], 6, 2, 0),
-        (2, &[], 6, 3, 0),
+        (1, &[], 0, 5, 1),
+        (2, &[], 0, 6, 1),
         (3, &[], 0, 6, 2),
-        (1, &[4], 6, 2, 0),
-        (2, &[4], 6, 3, 0),
+        (1, &[4], 6, 4, 0),
+        (2, &[4], 6, 4, 0),
         (3, &[4], 6, 4, 1),
         (3, &[6], 6, 6, 2),
         (3, &[4, 6], 6, 4, 1),
@@ -1008,19 +1023,11 @@ fn s08_lost_replies_on_x1_x2_x3_and_double_losses() {
                     assert!(done.out.contains("1 retry"), "{what}\n{}", done.text());
                     assert_eq!(
                         radio.h.sector_skips(),
-                        1,
-                        "{what}: the retry rewrote the committed sector"
+                        u32::from(first == 3),
+                        "{what}: only a lost X 3 reply's retry rewrites a committed sector"
                     );
                     assert_converged_fast(&radio, &fx.file, &live, &what);
                 } else {
-                    let words = if first == 1 {
-                        NOTHING_COMMITTED
-                    } else {
-                        AFTER_FAILURE
-                    };
-                    if first == 1 || (first == 2 && more.is_empty()) {
-                        assert!(done.err.contains(words), "{what}\n{}", done.text());
-                    }
                     assert!(
                         done.err.contains(AFTER_FAILURE) || done.err.contains(NOTHING_COMMITTED),
                         "{what}\n{}",

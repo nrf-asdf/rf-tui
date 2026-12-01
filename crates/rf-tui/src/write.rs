@@ -22,11 +22,13 @@
 //!
 //! After a lost `X 1` or `X 2` reply the radio still holds the sector pending (the guard, not knowing, assumes it does
 //! not). The retry's `X 1` is then refused with `2D`, and that refusal drops the pending sector (cps_openfw.c
-//! :413-417). The web app does exactly this and stops there: its second `cpsWriteParts` returns false at `X 1` and it
-//! throws `write_refused` (it has no third try). So do we: the write fails with [`FailClass::Refused`] naming the
-//! sector, the radio and the guard both hold nothing pending, and a re-run (a fresh read and plan) converges. After a
-//! lost `X 3` reply the commit happened (or the radio lost power before it); with nothing pending the retry's `X 1` is
-//! taken and the sector is rewritten whole, so that case converges within the same write.
+//! :413-417). The web app stops there (its second `cpsWriteParts` returns false at `X 1` and it throws
+//! `write_refused`, with no third try). We do not: the retry's refused `X 1` is itself sent again (see below), and
+//! with nothing pending now it is taken, so that case converges within the same write. Only when that `X 1` is refused
+//! three times does the write fail with [`FailClass::Refused`] naming the sector, the radio and the guard both holding
+//! nothing pending, and a re-run (a fresh read and plan) converges. After a lost `X 3` reply the commit happened (or
+//! the radio lost power before it); with nothing pending the retry's `X 1` is taken and the sector is rewritten
+//! whole, so that case converges within the same write.
 //!
 //! # The `X 1` refusal retry
 //!
@@ -34,13 +36,13 @@
 //! storage buffer cannot be had (it is shared with the radio's own settings store and others: a transient), or when
 //! the flash read fails, and in every case it drops any pending sector *before* it refuses (cps_openfw.c `cmd_write`
 //! case 1). So after a refused `X 1` nothing is pending, and sending `X 1` again at once is safe. A 1,144-page ID
-//! database write stopped at page 41 on one such refusal. So the *first* attempt at a sector sends a refused `X 1`
-//! again after [`X1_RETRY_WAIT`], up to [`X1_RETRIES`] more times (three attempts), noting each ("the radio refused
+//! database write stopped at page 41 on one such refusal. So every attempt at a sector (the sector retry's too) sends a
+//! refused `X 1` again after [`X1_RETRY_WAIT`], up to [`X1_RETRIES`] more times (three attempts), noting each ("the radio refused
 //! `X 1` for sector ...; retrying (k/2)"). Only then is the refusal the fatal [`FailClass::Refused`], with no further
 //! sector retry (the refusals were already retried). No `X 2` goes out unless an `X 1` was acknowledged, and a refused
 //! `X 1` commits nothing, so `nothing_committed` is unchanged. `X 2`, `X 3` and `C 5` are not retried this way. The
-//! sector retry above (after a lost reply or a refused `X 2`/`X 3`) keeps its own single `X 1` attempt: there a
-//! refusal is the documented "radio still held the sector" outcome.
+//! sector retry above (after a lost reply or a refused `X 2`/`X 3`) gets the same three `X 1` attempts, which is what
+//! lets the "radio still held the sector" refusal after a lost reply converge.
 //!
 //! # Verify (transport.js `verify` :373-386, made stricter)
 //!
@@ -512,8 +514,16 @@ pub fn write_runs_noted<T: Transport>(
                     nothing_committed: i == 0 && first_at_prepare,
                 },
             )?;
-            send_sector(guard, *sector, frames, &mut report.frames, 0, pacing, note)
-                .map_err(|e| fail(&e, &report, first_at_prepare))?;
+            send_sector(
+                guard,
+                *sector,
+                frames,
+                &mut report.frames,
+                X1_RETRIES,
+                pacing,
+                note,
+            )
+            .map_err(|e| fail(&e, &report, first_at_prepare))?;
         }
         report.sectors.push(*sector);
         report.bytes += n;

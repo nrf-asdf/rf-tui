@@ -391,9 +391,10 @@ fn the_hotspot_edit_from_csv_to_radio() {
 fn a_failed_write_says_the_radio_loads_what_it_holds() {
     let d = scratch("fails");
     let mut cfg = radio_cfg();
-    // the X 2's reply is lost: the retry's X 1 is refused (the sector was pending), the write stops; the X 2 may
-    // have been taken, so nothing is claimed about what the radio holds
-    cfg.faults.lose_reply_on_x = Some(2);
+    // the X 3's reply is lost, and so is the retry's: both commits may have been taken, so nothing is claimed about
+    // what the radio holds
+    cfg.faults.lose_reply_on_x = Some(3);
+    cfg.faults.lose_replies_on_x = vec![6];
     let (done, h) = run(
         cfg,
         &req(WriteWhat::File(hotspot_file(&d)), &d.join("backup.bin")),
@@ -418,13 +419,38 @@ fn a_failed_write_says_the_radio_loads_what_it_holds() {
     assert_eq!(h.reloads(), 0, "no C 5 after a failed write");
 }
 
-/// A lost X 1 reply, then the retry's X 1 refused: the write stopped at X 1 on both attempts, so nothing was committed,
-/// and the message says so.
+/// A lost X 1 reply: the radio still holds the sector, the retry's X 1 is refused, and sent again, taken: the write
+/// converges with exact X sequence and notes.
+#[test]
+fn a_lost_x1_reply_converges_through_the_refused_x1_retry() {
+    let d = scratch("x1lost");
+    let mut cfg = radio_cfg();
+    cfg.faults.lose_reply_on_x = Some(1);
+    let (done, h) = run(
+        cfg,
+        &req(WriteWhat::File(hotspot_file(&d)), &d.join("backup.bin")),
+    );
+    assert_eq!(done.code, 0, "{}", done.text());
+    assert_eq!(x_counts(&h), (3, 1, 1), "{}", done.text());
+    assert!(
+        done.err
+            .contains("the radio refused X 1 for sector 0x03000; retrying (1/2)"),
+        "{}",
+        done.text()
+    );
+    assert_eq!(done.err.matches("retrying (").count(), 1);
+    assert_eq!(h.commits(), 1);
+    assert_eq!(h.reloads(), 1);
+}
+
+/// A lost X 1 reply, then the retry's X 1 refused on all three tries: the write stopped at X 1 on both attempts, so
+/// nothing was committed, and the message says so.
 #[test]
 fn a_write_stopped_at_its_first_x1_says_nothing_was_committed() {
     let d = scratch("x1");
     let mut cfg = radio_cfg();
     cfg.faults.lose_reply_on_x = Some(1);
+    cfg.faults.refuse_xs = vec![2, 3, 4];
     let (done, h) = run(
         cfg,
         &req(WriteWhat::File(hotspot_file(&d)), &d.join("backup.bin")),
@@ -440,6 +466,7 @@ fn a_write_stopped_at_its_first_x1_says_nothing_was_committed() {
         "{}",
         done.text()
     );
+    assert_eq!(x_counts(&h), (4, 0, 0), "{}", done.text());
     assert_eq!(h.commits(), 0);
 }
 
