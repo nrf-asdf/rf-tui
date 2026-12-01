@@ -1,0 +1,1221 @@
+//! The fast codeplug protocol (the firmware's `docs/spec/cps-fast.md`; `core/cps/cps_fast.c`): the debug link's
+//! CODEPLUG command (0x1C), whole 4 KB blocks as LZ4 streams, CRC-32 sums.
+//!
+//! - Reads ([`FastLink`], [`fast_info`], [`fast_sums`], [`fast_read_block`], [`fast_status`]): INFO, SUMS, READ and
+//!   STATUS only, each a pure read on the radio (`op_info`, `op_sums`, `op_read`, `op_status`), and on the read-only
+//!   allowlist ([`crate::guard::allowed`]) in exactly the shapes they take, hazard-checked.
+//! - Writes ([`FastWriteGuard`]): BEGIN (direct only), BLOCK, DATA, END, COMMIT, ABORT, STATUS, for a holder of a
+//!   stage 4 [`WritePermit`], and only for the whole blocks the session's [`Purpose`] names.
+//!
+//! # Stream safety
+//!
+//! Every frame either side of the guard sends is checked with [`stream_hazard`]: no `58 01`, `58 02`, `58 03` or
+//! `43 06` anywhere past its first byte (`A5`), header, seq and CRC included (see [`crate::guard`] for why). The seq
+//! is ours to choose, so each frame goes out with the first seq from the counter on whose frame is clean. A DATA
+//! frame also carries stream bytes and their offset, which no seq changes: [`plan_chunks`] cuts the stream so that
+//! no DATA holds a pair (a pair in the stream is split between two DATA) and no DATA starts at an offset whose own
+//! bytes form one (0x158, 0x258, 0x358, 0x643). A block's BLOCK frame carries its CRC-32 and stream length. When no
+//! encoding of a block can be framed that way it is refused by [`preflight`] / [`FastWriteGuard::preflight`] before
+//! BEGIN, with nothing sent ([`FastError::Unframable`]).
+//!
+//! # No 120 ms gap between fast frames
+//!
+//! [`MIN_WRITE_GAP`] exists because the CPS shim (cps_openfw.c) could re-read our bytes: a frame whose start is lost
+//! or that stalls is handed to the shim, which holds a short request for its 50 ms stall (`CPS_STALL_MS`,
+//! cps_openfw.h:19) and could join it to what comes next. Between fast frames the gap buys no safety and the firmware
+//! does not need it:
+//!
+//! - **Safety does not rest on timing.** Every frame starts with `A5` and holds no hazard pair past it, so the
+//!   concatenation of everything we send holds none at all: a pair across two frames ends in `A5`, which ends no
+//!   hazard. Whatever the shim is handed (a cut frame's tail, a held byte followed by our next frame, a request that
+//!   swallows bytes of the next frames, cps_openfw.c:525-576 `needed`), a request can only start at a pair of
+//!   adjacent bytes of that stream (or a held byte and the cleared `00` behind it, cps_openfw.c:632, 644, 647), and
+//!   none is a write or a reboot. This is the guard's argument ([`crate::guard`]), applied to the whole stream.
+//! - **No CPS session is opened by a fast session.** The host link hands bytes to the CPS shim only in
+//!   `dispatch_main` (hostlink.c:318-321), which is also the only place the mode becomes CPS; a debug frame is taken
+//!   by the side protocol (hostlink.c:260-292, 336-340) and the CODEPLUG handler (cps_fast.c:603-659) never calls
+//!   into the shim's request path (`cps_feed`), only `cps_openfw_vfo_overlay` / `cps_openfw_vfo_written`, which
+//!   touch no session. The shim's session is set only by its own `handle` (cps_openfw.c:588).
+//! - **A debug frame is recognised back to back.** In idle mode always (hostlink.c:287-288); in a CPS session right
+//!   after another side frame (`side_ended`, hostlink.c:332, 339-340) or after 3 ms of quiet with no CPS request
+//!   half taken (hostlink.c:331-332). A CPS session left by earlier traffic ends 10 s after its last CPS byte
+//!   (hostlink.c:602-604, hostlink.h:47; the shim's own session and pending sector at cps_openfw.c:697-700), debug
+//!   frames not counting.
+//!
+//! So the guard sends its frames with no gap, a DATA window of up to [`WINDOW`] in one write. It waits out
+//! [`MIN_WRITE_GAP`] only where the line may hold someone else's bytes: before its first frame (the port's last
+//! write may have been a CPS request: its 3 ms request boundary, and the shim's stall for any half-taken request),
+//! and after any failure (no answer, a refusal, a garbled reply: a fault may have handed bytes to the shim, which
+//! then holds them until its stall, and a frame sent meanwhile would be read as their continuation; harmless, by the
+//! above, but lost). [`crate::guard::ReadOnlyGuard`] likewise skips the gap between two consecutive CODEPLUG frames
+//! (both on the allowlist, so both hazard-checked), and keeps it before the first.
+
+use crate::cps::stream_hazard;
+use crate::debuglink::{CMD_ERROR, Decoder, REPLY_BIT, Status, encode};
+use crate::guard::{IddbArea, MIN_WRITE_GAP, ReadOnlyGuard, WritePermit};
+use crate::lz4::{
+    BLANK_CRC, BLOCK, Lz4Error, crc32, lz4_decode_block, lz4_encode_block, lz4_encode_radio,
+};
+use crate::transport::{Transport, drain_bounded};
+use dm32_codeplug::image::{EDITOR_REGIONS, KEEP_OUT};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::io;
+use std::time::{Duration, Instant};
+
+/// `DL_CMD_CODEPLUG` (debuglink_proto.h).
+pub const CMD_CODEPLUG: u8 = 0x1C;
+/// Stream bytes per DATA (`CPSF_DATA_MAX`, cps_fast.h:22).
+pub const DATA_MAX: usize = 61;
+/// DATA requests a host may send before reading their answers (cps-fast.md 3.6).
+pub const WINDOW: usize = 8;
+/// Blocks per SUMS (`CPSF_SUMS_MAX`).
+pub const SUMS_MAX: u8 = 16;
+/// Stream bytes per READ reply (`CPSF_READ_MAX`).
+pub const READ_MAX: usize = 1000;
+/// BLOCK formats (cps-fast.md 3): an LZ4 stream, or a blank block (no stream).
+pub const FMT_LZ4: u8 = 1;
+pub const FMT_BLANK: u8 = 2;
+/// The fast protocol's block, as an address step.
+const BLOCK32: u32 = BLOCK as u32;
+/// How long a request waits for its answer by default: END writes the flash through the journal (two sector
+/// rewrites, the erase alone up to 400 ms at worst, cps-fast.md 10).
+pub const REPLY_TIMEOUT: Duration = Duration::from_millis(3000);
+/// How long a busy (3) answer is waited out, re-asking every 20 ms (tools/cps_fast.py `ok`).
+const BUSY_WAIT: Duration = Duration::from_secs(5);
+/// Passes over one block, the first included, before its last failure is returned.
+const ATTEMPTS: usize = 3;
+
+/// The CODEPLUG operations (cps-fast.md 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Op {
+    Info,
+    Sums,
+    Read,
+    Begin,
+    Block,
+    Data,
+    End,
+    Commit,
+    Status,
+    Abort,
+}
+
+impl Op {
+    pub fn byte(self) -> u8 {
+        self as u8
+    }
+}
+
+/// A refusal's reason byte (cps-fast.md 6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reason {
+    Range,
+    Storage,
+    NoStaging,
+    StageFull,
+    StageBusy,
+    State,
+    Crc,
+    Stream,
+    Flash,
+    Other(u8),
+}
+
+impl Reason {
+    pub fn from_byte(b: u8) -> Self {
+        match b {
+            1 => Self::Range,
+            2 => Self::Storage,
+            3 => Self::NoStaging,
+            4 => Self::StageFull,
+            5 => Self::StageBusy,
+            6 => Self::State,
+            7 => Self::Crc,
+            8 => Self::Stream,
+            9 => Self::Flash,
+            n => Self::Other(n),
+        }
+    }
+}
+
+impl fmt::Display for Reason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Range => {
+                f.write_str("RANGE: a block outside the image, or touching the radio's own areas")
+            }
+            Self::Storage => f.write_str("STORAGE: the flash can't be written"),
+            Self::NoStaging => f.write_str("NO_STAGING: no staging area"),
+            Self::StageFull => f.write_str("STAGE_FULL: the staging area is full"),
+            Self::StageBusy => f.write_str("STAGE_BUSY: the staging area is taken"),
+            Self::State => {
+                f.write_str("STATE: an operation out of order (no session, or no block open)")
+            }
+            Self::Crc => f.write_str("CRC: the block decoded, but not to the CRC-32 BLOCK gave"),
+            Self::Stream => f.write_str("STREAM: a corrupt LZ4 stream or a gap in the offsets"),
+            Self::Flash => f.write_str("FLASH: a flash erase, program or read-back failed"),
+            Self::Other(n) => write!(f, "reason {n}"),
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum FastError {
+    #[error("CODEPLUG {op:?}: refused: {reason}")]
+    Refused { op: Op, reason: Reason },
+    /// Any status but OK and refused: 1 unknown command (firmware older than the protocol), 2 bad argument, 3 busy
+    /// (for longer than the busy wait), 4 unavailable (built without it).
+    #[error("CODEPLUG {op:?}: answered {status:?}")]
+    Status { op: Op, status: Status },
+    /// The radio could not decode our frame (an error frame: bad CRC, too long).
+    #[error("CODEPLUG {op:?}: the radio could not read the request ({status:?})")]
+    ErrorFrame { op: Op, status: Status },
+    #[error("CODEPLUG {op:?}: no answer")]
+    NoAnswer { op: Op },
+    #[error("CODEPLUG {op:?}: {what}")]
+    Malformed { op: Op, what: &'static str },
+    #[error("CODEPLUG: {what}")]
+    BadArgument { what: &'static str },
+    #[error("CODEPLUG {op:?}: no seq frames it without a stream hazard")]
+    StreamHazard { op: Op },
+    #[error("block 0x{addr:05X} changed on every read: try again")]
+    BlockChanged { addr: u32 },
+    #[error("block 0x{addr:05X}: the radio's stream does not decode: {source}")]
+    Decode { addr: u32, source: Lz4Error },
+    #[error("block 0x{addr:05X}: CRC-32 0x{got:08X}, the radio said 0x{want:08X}")]
+    CrcMismatch { addr: u32, want: u32, got: u32 },
+    // --- the write guard ---
+    #[error("0x{addr:05X} is not the start of a 4 KB block")]
+    NotABlock { addr: u32 },
+    #[error("block 0x{addr:05X} is not in this session's purpose")]
+    NotInPurpose { addr: u32 },
+    #[error("block 0x{addr:05X} lies outside every region the editor writes")]
+    OutsideEditorRegions { addr: u32 },
+    #[error(
+        "block 0x{addr:05X} holds bytes the editor never writes: the radio's own bytes (a fresh read) must come with it"
+    )]
+    HaveMissing { addr: u32 },
+    #[error(
+        "block 0x{addr:05X} would change 0x{at:05X}, a byte the editor never writes (KEEP_OUT or outside its regions)"
+    )]
+    ProtectedByteChanged { addr: u32, at: u32 },
+    #[error(
+        "block 0x{addr:05X} can't be sent safely over the debug link: its {frame} frame would hold bytes the radio's \
+         CPS shim could read as a write or reboot, whatever the encoding. Change the data, or report it"
+    )]
+    Unframable { addr: u32, frame: &'static str },
+    #[error("block 0x{addr:05X} is planned twice")]
+    Duplicate { addr: u32 },
+    #[error("block 0x{addr:05X} was not preflighted for this session")]
+    NotPreflighted { addr: u32 },
+    #[error("BEGIN only after a preflight of the session's blocks")]
+    NoPlan,
+    #[error("no write session: BEGIN first")]
+    NoSession,
+    #[error("a block is open: END it first")]
+    BlockOpen,
+    #[error("no block open: BLOCK first")]
+    NoBlock,
+    #[error(transparent)]
+    Purpose(#[from] crate::guard::GuardError),
+    #[error("CODEPLUG: I/O error: {0}")]
+    Io(#[from] io::Error),
+}
+
+// --- frames, seqs and answers ---
+
+fn le32(b: &[u8]) -> u32 {
+    u32::from_le_bytes(b[..4].try_into().expect("4 bytes"))
+}
+
+fn le16(b: &[u8]) -> u16 {
+    u16::from_le_bytes([b[0], b[1]])
+}
+
+/// The frame for `payload` with the first seq from `from` on (skipping `avoid`) whose frame holds no hazard.
+fn clean_frame(payload: &[u8], from: u8, avoid: &[u8]) -> Option<(u8, Vec<u8>)> {
+    (0..=255u8)
+        .map(|i| from.wrapping_add(i))
+        .filter(|s| !avoid.contains(s))
+        .map(|s| {
+            (
+                s,
+                encode(CMD_CODEPLUG, s, payload).expect("a CODEPLUG payload fits"),
+            )
+        })
+        .find(|(_, f)| stream_hazard(f).is_none())
+}
+
+/// Whether at least `need` seqs frame `payload` cleanly.
+fn clean_seqs(payload: &[u8], need: usize) -> bool {
+    (0..=255u8)
+        .filter(|&s| stream_hazard(&encode(CMD_CODEPLUG, s, payload).expect("fits")).is_none())
+        .take(need)
+        .count()
+        == need
+}
+
+/// One answer: its status byte and what follows it, or an error frame's status.
+enum Answer {
+    Reply(u8, Vec<u8>),
+    Error(u8),
+}
+
+/// What a link keeps between requests: the seq counter and the decoder (so a late answer read with an earlier one is
+/// not lost), and the reply time-out.
+struct Wire {
+    seq: u8,
+    dec: Decoder,
+    stash: BTreeMap<u8, Answer>,
+    timeout: Duration,
+}
+
+impl Wire {
+    fn new(timeout: Duration) -> Self {
+        Self {
+            seq: 0x41,
+            dec: Decoder::new(),
+            stash: BTreeMap::new(),
+            timeout,
+        }
+    }
+
+    /// The next request's frame: a clean seq from the counter on, not in `avoid`; the counter moves past it.
+    fn frame(&mut self, op: Op, payload: &[u8], avoid: &[u8]) -> Result<(u8, Vec<u8>), FastError> {
+        let (s, f) = clean_frame(payload, self.seq, avoid).ok_or(FastError::StreamHazard { op })?;
+        self.seq = s.wrapping_add(1);
+        Ok((s, f))
+    }
+
+    /// Wait for the answers to `seqs` (each request's seq, in the order sent). Each answer extends the deadline by
+    /// the time-out, as a window's answers stream in. `None` for an answer that never came.
+    fn collect(&mut self, t: &mut dyn Transport, seqs: &[u8]) -> io::Result<Vec<Option<Answer>>> {
+        let mut deadline = Instant::now() + self.timeout;
+        let mut buf = [0u8; 1100];
+        loop {
+            while let Some(f) = self.dec.next_frame() {
+                let Ok(f) = f else { continue };
+                if !seqs.contains(&f.seq) {
+                    continue; // a late answer to an earlier request
+                }
+                let a = if f.cmd == CMD_ERROR {
+                    Answer::Error(f.payload.first().copied().unwrap_or(0))
+                } else if f.cmd == CMD_CODEPLUG | REPLY_BIT && !f.payload.is_empty() {
+                    Answer::Reply(f.payload[0], f.payload[1..].to_vec())
+                } else {
+                    continue;
+                };
+                self.stash.insert(f.seq, a);
+                deadline = Instant::now() + self.timeout;
+            }
+            if seqs.iter().all(|s| self.stash.contains_key(s)) {
+                break;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            let n = t.read(&mut buf, left)?;
+            self.dec.feed(&buf[..n]);
+        }
+        Ok(seqs.iter().map(|s| self.stash.remove(s)).collect())
+    }
+
+    /// Forget whatever came that wasn't asked for (after a failure).
+    fn reset(&mut self) {
+        self.dec.reset();
+        self.stash.clear();
+    }
+}
+
+/// An answer as a result: OK's data, or the typed failure.
+fn ok(op: Op, a: Option<Answer>) -> Result<Vec<u8>, FastError> {
+    match a {
+        None => Err(FastError::NoAnswer { op }),
+        Some(Answer::Error(s)) => Err(FastError::ErrorFrame {
+            op,
+            status: Status::from_byte(s),
+        }),
+        Some(Answer::Reply(0, d)) => Ok(d),
+        Some(Answer::Reply(7, d)) => Err(FastError::Refused {
+            op,
+            reason: Reason::from_byte(d.first().copied().unwrap_or(0)),
+        }),
+        Some(Answer::Reply(s, _)) => Err(FastError::Status {
+            op,
+            status: Status::from_byte(s),
+        }),
+    }
+}
+
+fn is_busy(r: &Result<Vec<u8>, FastError>) -> bool {
+    matches!(
+        r,
+        Err(FastError::Status {
+            status: Status::Busy,
+            ..
+        })
+    )
+}
+
+// --- reads ---
+
+/// The read side of the fast protocol over any transport (normally a [`ReadOnlyGuard`], or a [`FastWriteGuard`]
+/// for a write session's verify): INFO, SUMS, READ, STATUS.
+pub struct FastLink<'t> {
+    t: &'t mut dyn Transport,
+    wire: Wire,
+}
+
+impl<'t> FastLink<'t> {
+    pub fn new(t: &'t mut dyn Transport, timeout: Duration) -> Self {
+        Self {
+            t,
+            wire: Wire::new(timeout),
+        }
+    }
+
+    /// Start the seq counter at `seq` (each request takes the first clean seq from the counter on).
+    pub fn with_seq(mut self, seq: u8) -> Self {
+        self.wire.seq = seq;
+        self
+    }
+
+    /// One read request and its answer's data. Every read op is stateless on the radio, so one that gets no answer is
+    /// asked again (three tries, as tools/cps_fast.py), and busy is waited out.
+    fn request(&mut self, op: Op, args: &[u8]) -> Result<Vec<u8>, FastError> {
+        let mut p = vec![op.byte()];
+        p.extend_from_slice(args);
+        let busy_until = Instant::now() + BUSY_WAIT;
+        let mut tries = 0;
+        loop {
+            let (s, f) = self.wire.frame(op, &p, &[])?;
+            self.t.write_all(&f)?;
+            let a = self.wire.collect(&mut *self.t, &[s])?.pop().flatten();
+            let r = ok(op, a);
+            if is_busy(&r) && Instant::now() < busy_until {
+                std::thread::sleep(Duration::from_millis(20));
+                continue;
+            }
+            tries += 1;
+            if matches!(r, Err(FastError::NoAnswer { .. })) && tries < ATTEMPTS {
+                self.wire.reset();
+                continue;
+            }
+            return r;
+        }
+    }
+}
+
+/// INFO (cps-fast.md 3.1): the radio's layout and limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FastInfo {
+    pub version: u8,
+    pub staging: bool,
+    pub writable: bool,
+    pub block: u16,
+    pub sums_max: u8,
+    pub data_max: u8,
+    pub read_max: u16,
+    pub ee_size: u32,
+    pub flash_start: u32,
+    pub end: u32,
+    pub openfw_eeprom: u32,
+    pub stage_max: u16,
+}
+
+pub fn fast_info(link: &mut FastLink<'_>) -> Result<FastInfo, FastError> {
+    let d = link.request(Op::Info, &[])?;
+    let bad = |what| Err(FastError::Malformed { op: Op::Info, what });
+    if d.len() != 26 {
+        return bad("not 26 bytes after the status");
+    }
+    let i = FastInfo {
+        version: d[0],
+        staging: d[1] & 1 != 0,
+        writable: d[1] & 2 != 0,
+        block: le16(&d[2..]),
+        sums_max: d[4],
+        data_max: d[5],
+        read_max: le16(&d[6..]),
+        ee_size: le32(&d[8..]),
+        flash_start: le32(&d[12..]),
+        end: le32(&d[16..]),
+        openfw_eeprom: le32(&d[20..]),
+        stage_max: le16(&d[24..]),
+    };
+    if i.version != 1 {
+        return bad("a protocol version other than 1");
+    }
+    if usize::from(i.block) != BLOCK {
+        return bad("a block size other than 4096");
+    }
+    // the limits this client sends by: a radio taking less would refuse our requests
+    if i.sums_max < SUMS_MAX
+        || usize::from(i.data_max) < DATA_MAX
+        || usize::from(i.read_max) < READ_MAX
+    {
+        return bad("limits below the protocol's (16 sums, 61 data, 1000 read)");
+    }
+    Ok(i)
+}
+
+/// SUMS (cps-fast.md 3.2): the CRC-32 of each of `count` blocks from `addr`, and which are blank.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sums {
+    pub addr: u32,
+    /// Bit i: block i is all 0xFF.
+    pub blank_mask: u16,
+    pub crcs: Vec<u32>,
+}
+
+pub fn fast_sums(link: &mut FastLink<'_>, addr: u32, count: u8) -> Result<Sums, FastError> {
+    if !(1..=SUMS_MAX).contains(&count) {
+        return Err(FastError::BadArgument {
+            what: "SUMS takes 1 to 16 blocks",
+        });
+    }
+    if !addr.is_multiple_of(BLOCK32) {
+        return Err(FastError::BadArgument {
+            what: "SUMS starts at a block",
+        });
+    }
+    let mut args = addr.to_le_bytes().to_vec();
+    args.push(count);
+    let d = link.request(Op::Sums, &args)?;
+    let n = usize::from(count);
+    if d.len() != 7 + 4 * n || le32(&d) != addr || d[4] != count {
+        return Err(FastError::Malformed {
+            op: Op::Sums,
+            what: "an answer for other blocks",
+        });
+    }
+    Ok(Sums {
+        addr,
+        blank_mask: le16(&d[5..]),
+        crcs: d[7..].chunks(4).map(le32).collect(),
+    })
+}
+
+/// STATUS (cps-fast.md 3.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FastStatus {
+    /// 0 idle, 1 a session between blocks, 2 a block open, 3 committing, 4 done, 5 failed.
+    pub state: u8,
+    pub mode: u8,
+    pub blocks: u16,
+    pub copied: u16,
+    pub reason: u8,
+}
+
+fn parse_status(d: &[u8]) -> Result<FastStatus, FastError> {
+    if d.len() != 7 {
+        return Err(FastError::Malformed {
+            op: Op::Status,
+            what: "not 7 bytes after the status",
+        });
+    }
+    Ok(FastStatus {
+        state: d[0],
+        mode: d[1],
+        blocks: le16(&d[2..]),
+        copied: le16(&d[4..]),
+        reason: d[6],
+    })
+}
+
+pub fn fast_status(link: &mut FastLink<'_>) -> Result<FastStatus, FastError> {
+    parse_status(&link.request(Op::Status, &[])?)
+}
+
+/// READ's payload for `addr` from `offset`, or the nearest offset below it that frames cleanly (an offset whose low
+/// bytes are `58 01..03` or `43 06` can't be asked for; reading from a few bytes earlier and dropping them can).
+fn read_args(addr: u32, offset: usize) -> (usize, Vec<u8>) {
+    let mut o = offset;
+    loop {
+        let mut a = addr.to_le_bytes().to_vec();
+        a.extend_from_slice(&(o as u16).to_le_bytes());
+        let mut p = vec![Op::Read.byte()];
+        p.extend_from_slice(&a);
+        if clean_seqs(&p, 1) || o == 0 {
+            return (o, a);
+        }
+        o -= 1;
+    }
+}
+
+/// READ (cps-fast.md 3.3) of one block: its stream in windows of up to 1000 bytes, decoded and checked against its
+/// CRC-32. A CRC or length that changes between two windows means the block changed meanwhile: it is read again from
+/// the start (three passes at most). A blank block comes back as 4096 bytes of 0xFF.
+pub fn fast_read_block(link: &mut FastLink<'_>, addr: u32) -> Result<[u8; BLOCK], FastError> {
+    if !addr.is_multiple_of(BLOCK32) {
+        return Err(FastError::BadArgument {
+            what: "READ takes a block",
+        });
+    }
+    let mut last = None;
+    'pass: for _ in 0..ATTEMPTS {
+        let mut stream = Vec::new();
+        let mut head: Option<(u8, u16, u32)> = None;
+        loop {
+            let (from, args) = read_args(addr, stream.len());
+            let d = link.request(Op::Read, &args)?;
+            if d.len() < 14 || le32(&d) != addr || usize::from(le16(&d[11..])) != from || d[13] != 0
+            {
+                return Err(FastError::Malformed {
+                    op: Op::Read,
+                    what: "an answer for another block or offset",
+                });
+            }
+            let h = (d[4], le16(&d[5..]), le32(&d[7..]));
+            if head.is_some_and(|x| x != h) {
+                last = Some(FastError::BlockChanged { addr });
+                continue 'pass;
+            }
+            head = Some(h);
+            let (fmt, total, crc) = h;
+            if fmt == FMT_BLANK {
+                if total != 0 || crc != BLANK_CRC {
+                    return Err(FastError::Malformed {
+                        op: Op::Read,
+                        what: "a blank block with a stream or not the blank CRC",
+                    });
+                }
+                return Ok([0xFF; BLOCK]);
+            }
+            if fmt != FMT_LZ4 {
+                return Err(FastError::Malformed {
+                    op: Op::Read,
+                    what: "a format other than LZ4 or blank",
+                });
+            }
+            let skip = stream.len() - from;
+            let win = &d[14..];
+            if win.len() <= skip || from + win.len() > usize::from(total) {
+                return Err(FastError::Malformed {
+                    op: Op::Read,
+                    what: "a window of the wrong size",
+                });
+            }
+            stream.extend_from_slice(&win[skip..]);
+            if stream.len() == usize::from(total) {
+                let data = lz4_decode_block(&stream)
+                    .map_err(|source| FastError::Decode { addr, source })?;
+                let got = crc32(&data);
+                if got == crc {
+                    return Ok(data);
+                }
+                last = Some(FastError::CrcMismatch {
+                    addr,
+                    want: crc,
+                    got,
+                });
+                continue 'pass;
+            }
+        }
+    }
+    Err(last.expect("every pass ends in a return or sets it"))
+}
+
+// --- chunking and preflight ---
+
+/// DATA's payload: op, offset, the stream bytes.
+fn data_payload(off: usize, bytes: &[u8]) -> Vec<u8> {
+    let mut p = Vec::with_capacity(3 + bytes.len());
+    p.push(Op::Data.byte());
+    p.extend_from_slice(&(off as u16).to_le_bytes());
+    p.extend_from_slice(bytes);
+    p
+}
+
+fn is_hazard(a: u8, b: u8) -> bool {
+    crate::cps::is_hazard(a, b)
+}
+
+/// Where to cut `stream` into DATA pieces: `(offset, length)` in order, each 1..=61 bytes, together the whole stream
+/// once, and each DATA frame clean for at least [`WINDOW`] seqs (so a window's eight distinct seqs always exist):
+/// no hazard pair inside a piece, no piece starting at an offset whose own bytes form one, and the CRC-16 avoidable
+/// by the seq. Longest pieces first. `None` when no cutting exists: a pair in the stream whose cut falls on such an
+/// offset.
+pub fn plan_chunks(stream: &[u8]) -> Option<Vec<(usize, usize)>> {
+    let l = stream.len();
+    if l == 0 {
+        return Some(Vec::new());
+    }
+    // next_haz[i]: the first h >= i with a hazard pair at (h, h+1)
+    let mut next_haz = vec![usize::MAX; l + 1];
+    for i in (0..l.saturating_sub(1)).rev() {
+        next_haz[i] = if is_hazard(stream[i], stream[i + 1]) {
+            i
+        } else {
+            next_haz[i + 1]
+        };
+    }
+    let start_ok = |o: usize| {
+        let b = (o as u16).to_le_bytes();
+        !is_hazard(b[0], b[1])
+    };
+    let far = |s: usize| (s + DATA_MAX).min(l).min(next_haz[s].saturating_add(1));
+    // Depth first, longest piece first; a start from which no cutting exists is remembered, so each start is
+    // explored once
+    let mut dead = vec![false; l + 1];
+    let next_end = |s: usize, below: usize, dead: &[bool]| {
+        (s + 1..below).rev().find(|&e| {
+            (e == l || (start_ok(e) && !dead[e]))
+                && clean_seqs(&data_payload(s, &stream[s..e]), WINDOW)
+        })
+    };
+    let mut path: Vec<(usize, usize)> = Vec::new();
+    let (mut s, mut below) = (0, far(0) + 1);
+    loop {
+        match next_end(s, below, &dead) {
+            Some(e) => {
+                path.push((s, e));
+                if e == l {
+                    return Some(path.into_iter().map(|(s, e)| (s, e - s)).collect());
+                }
+                s = e;
+                below = far(e) + 1;
+            }
+            None => {
+                dead[s] = true;
+                let (ps, pe) = path.pop()?;
+                s = ps;
+                below = pe;
+            }
+        }
+    }
+}
+
+/// One block made ready to send: its BLOCK payload and its stream cut into DATA pieces.
+#[derive(Debug, Clone)]
+struct Prepared {
+    block: Vec<u8>,
+    stream: Vec<u8>,
+    chunks: Vec<(usize, usize)>,
+}
+
+/// The stream encodings of a block, tried in turn: ours, the radio's, and all literals (one sequence); the same
+/// 4096 bytes each, at different stream offsets, so a cut that one can't make another may not need.
+fn encoding(b: &[u8; BLOCK], k: usize) -> Vec<u8> {
+    match k {
+        0 => lz4_encode_block(b),
+        1 => lz4_encode_radio(b),
+        _ => {
+            let mut lit = vec![0xF0];
+            let mut n = BLOCK - 15;
+            while n >= 255 {
+                lit.push(255);
+                n -= 255;
+            }
+            lit.push(n as u8);
+            lit.extend_from_slice(b);
+            lit
+        }
+    }
+}
+
+fn prepare(addr: u32, b: &[u8; BLOCK]) -> Result<Prepared, FastError> {
+    let crc = crc32(b);
+    let block_payload = |fmt: u8, len: usize| {
+        let mut p = vec![Op::Block.byte()];
+        p.extend_from_slice(&addr.to_le_bytes());
+        p.push(fmt);
+        p.extend_from_slice(&(len as u16).to_le_bytes());
+        p.extend_from_slice(&crc.to_le_bytes());
+        p
+    };
+    if b.iter().all(|&x| x == 0xFF) {
+        let p = block_payload(FMT_BLANK, 0);
+        if !clean_seqs(&p, 1) {
+            return Err(FastError::Unframable {
+                addr,
+                frame: "BLOCK",
+            });
+        }
+        return Ok(Prepared {
+            block: p,
+            stream: Vec::new(),
+            chunks: Vec::new(),
+        });
+    }
+    let mut frame = "BLOCK";
+    for stream in (0..3).map(|k| encoding(b, k)) {
+        // never trust an encoder with the radio's flash: the stream must decode, by the radio's rules, to the block
+        if lz4_decode_block(&stream).ok().as_ref() != Some(b) {
+            continue;
+        }
+        let p = block_payload(FMT_LZ4, stream.len());
+        if !clean_seqs(&p, 1) {
+            continue;
+        }
+        match plan_chunks(&stream) {
+            Some(chunks) => {
+                return Ok(Prepared {
+                    block: p,
+                    stream,
+                    chunks,
+                });
+            }
+            None => frame = "DATA",
+        }
+    }
+    Err(FastError::Unframable { addr, frame })
+}
+
+/// Whether every block can be sent with hazard-free frames: for the plan, before the backup and the confirmation (as
+/// [`crate::cps::preflight`] is for the X path). Nothing is sent. The guard checks again, with the purpose, in
+/// [`FastWriteGuard::preflight`].
+pub fn preflight(blocks: &[(u32, &[u8; BLOCK])]) -> Result<(), FastError> {
+    for &(addr, b) in blocks {
+        if !addr.is_multiple_of(BLOCK32) {
+            return Err(FastError::NotABlock { addr });
+        }
+        prepare(addr, b)?;
+    }
+    Ok(())
+}
+
+// --- the write guard ---
+
+/// What a write session may write: whole 4 KB blocks, by image offset.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Purpose {
+    /// The codeplug blocks the gates planned. Each must overlap an editor region; every byte of a block outside the
+    /// editor regions or inside `KEEP_OUT` must be the radio's own (the fresh read's `have`).
+    Codeplug { blocks: BTreeSet<u32> },
+    /// The DMR ID database: every page of its two areas below `openfw_end` ([`IddbArea`]), nothing else.
+    Iddb { area: IddbArea },
+}
+
+/// One block of a session's plan: its image offset, the 4096 bytes to write, and the radio's own bytes from a fresh
+/// read (required for a codeplug block holding bytes the editor never writes).
+pub type PlannedBlock<'a> = (u32, &'a [u8; BLOCK], Option<&'a [u8; BLOCK]>);
+
+/// The image offsets in `[a, b)` that the editor never writes: outside every editor region, or inside `KEEP_OUT`.
+fn protected(a: u32, b: u32) -> impl Iterator<Item = u32> {
+    (a..b).filter(|&x| {
+        let x = x as usize;
+        !EDITOR_REGIONS.iter().any(|&(s, e)| (s..e).contains(&x))
+            || KEEP_OUT.iter().any(|&(s, e)| (s..e).contains(&x))
+    })
+}
+
+/// A permit-gated session of the fast protocol's writes, direct mode only.
+///
+/// Built like [`crate::guard::WriteGuard`]: from the read-only guard of an already open port, and a [`WritePermit`]
+/// (one pass through the gates buys one guard, of any kind), with the session's [`Purpose`]. Tests build it with
+/// `new_for_test` (feature `test-util`): the test token and a [`crate::guard::TestTransport`] only, never a serial
+/// port; `tests/permit_callers.rs` holds both constructors in place.
+///
+/// What it sends, and nothing else:
+///
+/// - [`preflight`](Self::preflight) first, nothing sent: each block of the session is in the purpose, whole and
+///   aligned, its protected bytes are the radio's (codeplug), and it can be framed; the blocks are encoded and cut
+///   here, and only these encodings are ever sent.
+/// - [`begin`](Self::begin): BEGIN direct (`03 00`). Staged mode is never sent: the DM-32 has no staging area and the
+///   guard has no way to ask for one.
+/// - [`block`](Self::block), [`data`](Self::data), [`end`](Self::end): one preflighted block's BLOCK, its DATA in order
+///   (up to [`WINDOW`] at once), END. [`write_block`](Self::write_block) does all three with the recovery of
+///   cps-fast.md 3.4 / 3.6.
+/// - [`commit`](Self::commit), [`abort`](Self::abort), [`status`](Self::status).
+/// - Through [`Transport::write_all`]: INFO, SUMS, READ and STATUS only (the read allowlist's CODEPLUG frames), with
+///   no block open; no other debug-link or CPS frame while the guard exists.
+///
+/// Every frame is hazard-free ([`stream_hazard`]); see the module docs for the (absent) gap between frames.
+pub struct FastWriteGuard<T: Transport> {
+    inner: T,
+    wire: Wire,
+    /// Wait out [`MIN_WRITE_GAP`] before the next frame (the first one, and after a failure).
+    regap: bool,
+    last_write_end: Option<Instant>,
+    blocks: BTreeSet<u32>,
+    codeplug: bool,
+    plan: BTreeMap<u32, Prepared>,
+    session: bool,
+    /// The open block and how many of its pieces went out and were answered.
+    open: Option<(u32, usize)>,
+}
+
+impl<T: Transport> FastWriteGuard<T> {
+    pub fn new(
+        port: ReadOnlyGuard<T>,
+        permit: WritePermit,
+        purpose: Purpose,
+    ) -> Result<Self, FastError> {
+        drop(permit);
+        Self::build(port, purpose)
+    }
+
+    /// The tests' way in: no permit, the test token, and only a [`crate::guard::TestTransport`] (never a serial
+    /// port), with the same checks and the same guard. Feature `test-util` only.
+    ///
+    /// ```compile_fail
+    /// fn f(p: dm32_proto::guard::ReadOnlyGuard<dm32_proto::serial::SerialTransport>) {
+    ///     let _ = dm32_proto::fast::FastWriteGuard::new_for_test(
+    ///         p,
+    ///         dm32_proto::testutil::TestGates,
+    ///         dm32_proto::fast::Purpose::Codeplug { blocks: Default::default() },
+    ///     );
+    /// }
+    /// ```
+    #[cfg(feature = "test-util")]
+    pub fn new_for_test(
+        port: ReadOnlyGuard<T>,
+        _token: crate::testutil::TestGates,
+        purpose: Purpose,
+    ) -> Result<Self, FastError>
+    where
+        T: crate::guard::TestTransport,
+    {
+        Self::build(port, purpose)
+    }
+
+    fn build(port: ReadOnlyGuard<T>, purpose: Purpose) -> Result<Self, FastError> {
+        let (blocks, codeplug) = match purpose {
+            Purpose::Codeplug { blocks } => {
+                for &addr in &blocks {
+                    if !addr.is_multiple_of(BLOCK32) {
+                        return Err(FastError::NotABlock { addr });
+                    }
+                    let (a, b) = (addr as usize, addr as usize + BLOCK);
+                    if !EDITOR_REGIONS.iter().any(|&(s, e)| a < e && s < b) {
+                        return Err(FastError::OutsideEditorRegions { addr });
+                    }
+                }
+                (blocks, true)
+            }
+            Purpose::Iddb { area } => (area.pages()?.into_iter().collect(), false),
+        };
+        let (inner, last_write_end) = port.into_parts();
+        Ok(Self {
+            inner,
+            wire: Wire::new(REPLY_TIMEOUT),
+            regap: true,
+            last_write_end,
+            blocks,
+            codeplug,
+            plan: BTreeMap::new(),
+            session: false,
+            open: None,
+        })
+    }
+
+    /// How long each request waits for its answer.
+    pub fn with_reply_timeout(mut self, d: Duration) -> Self {
+        self.wire.timeout = d;
+        self
+    }
+
+    /// Check and prepare the session's blocks, nothing sent: each `(image offset, the 4096 bytes to write, the
+    /// radio's own bytes from a fresh read)`. `have` is required for a codeplug block holding a byte the editor never
+    /// writes (KEEP_OUT, or outside the editor regions), and each such byte must be `have`'s; it is not looked at
+    /// otherwise. Replaces any earlier plan; refused while a block is open. A refused plan leaves no plan.
+    pub fn preflight(&mut self, blocks: &[PlannedBlock<'_>]) -> Result<(), FastError> {
+        if self.open.is_some() {
+            return Err(FastError::BlockOpen);
+        }
+        self.plan.clear();
+        let mut plan = BTreeMap::new();
+        for &(addr, b, have) in blocks {
+            if !addr.is_multiple_of(BLOCK32) {
+                return Err(FastError::NotABlock { addr });
+            }
+            if !self.blocks.contains(&addr) {
+                return Err(FastError::NotInPurpose { addr });
+            }
+            if self.codeplug {
+                let mut prot = protected(addr, addr + BLOCK32).peekable();
+                if prot.peek().is_some() {
+                    let have = have.ok_or(FastError::HaveMissing { addr })?;
+                    if let Some(at) =
+                        prot.find(|&x| b[(x - addr) as usize] != have[(x - addr) as usize])
+                    {
+                        return Err(FastError::ProtectedByteChanged { addr, at });
+                    }
+                }
+            }
+            if plan.insert(addr, prepare(addr, b)?).is_some() {
+                return Err(FastError::Duplicate { addr });
+            }
+        }
+        self.plan = plan;
+        Ok(())
+    }
+
+    /// Writes `frames` (one write: a window goes out together) after any gap owed, and waits for their answers.
+    fn exchange(&mut self, frames: &[(u8, Vec<u8>)]) -> Result<Vec<Option<Answer>>, FastError> {
+        debug_assert!(frames.len() <= WINDOW);
+        if self.regap {
+            if let Some(t) = self.last_write_end {
+                let left = MIN_WRITE_GAP.saturating_sub(t.elapsed());
+                if !left.is_zero() {
+                    std::thread::sleep(left);
+                }
+            }
+            drain_bounded(
+                &mut self.inner,
+                Duration::from_millis(20),
+                Duration::from_millis(100),
+            )?;
+            self.wire.reset();
+            self.regap = false;
+        }
+        let mut bytes = Vec::new();
+        for (_, f) in frames {
+            // every frame was built by clean_frame; checked again here, where it leaves
+            if stream_hazard(f).is_some() {
+                return Err(FastError::StreamHazard { op: Op::Data });
+            }
+            bytes.extend_from_slice(f);
+        }
+        let r = self.inner.write_all(&bytes);
+        self.last_write_end = Some(Instant::now());
+        r?;
+        let seqs: Vec<u8> = frames.iter().map(|(s, _)| *s).collect();
+        Ok(self.wire.collect(&mut self.inner, &seqs)?)
+    }
+
+    /// One request alone, busy waited out; any failure owes the next frame a gap.
+    fn one(&mut self, op: Op, args: &[u8]) -> Result<Vec<u8>, FastError> {
+        let mut p = vec![op.byte()];
+        p.extend_from_slice(args);
+        let busy_until = Instant::now() + BUSY_WAIT;
+        loop {
+            let f = self.wire.frame(op, &p, &[])?;
+            let a = self.exchange(&[f])?.pop().flatten();
+            let r = ok(op, a);
+            if is_busy(&r) && Instant::now() < busy_until {
+                std::thread::sleep(Duration::from_millis(20));
+                continue;
+            }
+            if r.is_err() {
+                self.regap = true;
+            }
+            return r;
+        }
+    }
+
+    /// BEGIN, direct mode. Only after a [`preflight`](Self::preflight). A lost answer is settled by STATUS (a direct
+    /// session open is ours: the port has one owner).
+    pub fn begin(&mut self) -> Result<(), FastError> {
+        if self.plan.is_empty() {
+            return Err(FastError::NoPlan);
+        }
+        match self.one(Op::Begin, &[0]) {
+            Ok(_) => {}
+            Err(FastError::NoAnswer { .. }) => {
+                let s = parse_status(&self.one(Op::Status, &[])?)?;
+                if !(s.state == 1 && s.mode == 0) {
+                    return Err(FastError::NoAnswer { op: Op::Begin });
+                }
+            }
+            Err(e) => return Err(e),
+        }
+        self.session = true;
+        self.open = None;
+        Ok(())
+    }
+
+    /// BLOCK for a preflighted block: opens it (again, if it was open: the way to start a block over).
+    pub fn block(&mut self, addr: u32) -> Result<(), FastError> {
+        if !self.session {
+            return Err(FastError::NoSession);
+        }
+        let p = self
+            .plan
+            .get(&addr)
+            .ok_or(FastError::NotPreflighted { addr })?;
+        let args = p.block[1..].to_vec();
+        self.open = None;
+        self.one(Op::Block, &args)?;
+        self.open = Some((addr, 0));
+        Ok(())
+    }
+
+    /// The open block's next DATA pieces, up to `window` (1..=[`WINDOW`]) in one write, then their answers. Returns
+    /// how many stream bytes the radio has. Any piece unanswered, refused, or answered with a count other than its
+    /// own end fails the window ([`write_block`](Self::write_block) then sends the block again from BLOCK).
+    pub fn data(&mut self, window: usize) -> Result<usize, FastError> {
+        let (addr, next) = self.open.ok_or(FastError::NoBlock)?;
+        let p = &self.plan[&addr];
+        let n = window.clamp(1, WINDOW).min(p.chunks.len() - next);
+        if n == 0 {
+            return Ok(p.stream.len());
+        }
+        let (payloads, ends): (Vec<Vec<u8>>, Vec<usize>) = p.chunks[next..next + n]
+            .iter()
+            .map(|&(off, len)| (data_payload(off, &p.stream[off..off + len]), off + len))
+            .unzip();
+        let reached = *ends.last().expect("n > 0");
+        let mut frames: Vec<(u8, Vec<u8>)> = Vec::with_capacity(n);
+        for payload in &payloads {
+            let avoid: Vec<u8> = frames.iter().map(|(s, _)| *s).collect();
+            frames.push(self.wire.frame(Op::Data, payload, &avoid)?);
+        }
+        let answers = self.exchange(&frames)?;
+        for (a, end) in answers.into_iter().zip(ends) {
+            match ok(Op::Data, a) {
+                Ok(d) if d.len() == 2 && usize::from(le16(&d)) == end => {}
+                Ok(_) => {
+                    self.regap = true;
+                    return Err(FastError::Malformed {
+                        op: Op::Data,
+                        what: "a received count other than the piece's end",
+                    });
+                }
+                Err(e) => {
+                    self.regap = true;
+                    return Err(e);
+                }
+            }
+        }
+        self.open = Some((addr, next + n));
+        Ok(reached)
+    }
+
+    /// END: the radio decodes, checks the CRC-32 and writes the block. Only once every piece is answered.
+    pub fn end(&mut self) -> Result<(), FastError> {
+        let (addr, next) = self.open.ok_or(FastError::NoBlock)?;
+        if next != self.plan[&addr].chunks.len() {
+            return Err(FastError::BlockOpen);
+        }
+        self.open = None;
+        self.one(Op::End, &[]).map(drop)
+    }
+
+    /// One preflighted block: BLOCK, its DATA in windows of [`WINDOW`], END. A pass that goes wrong (a DATA answer
+    /// missing or refused, END refused STATE after its answer was lost, a CRC or stream refusal at END) is repeated
+    /// from BLOCK with one DATA at a time (cps-fast.md 3.6); every operation is safe to repeat (3.4). RANGE, STORAGE
+    /// and FLASH refusals, and a failure on the last of three passes, are returned.
+    pub fn write_block(&mut self, addr: u32) -> Result<(), FastError> {
+        if !self.plan.contains_key(&addr) {
+            return Err(FastError::NotPreflighted { addr });
+        }
+        if !self.session {
+            return Err(FastError::NoSession);
+        }
+        let mut window = WINDOW;
+        let mut last = None;
+        for _ in 0..ATTEMPTS {
+            match self.pass(addr, window) {
+                Ok(()) => return Ok(()),
+                Err(e) if !recoverable(&e) => return Err(e),
+                Err(e) => last = Some(e),
+            }
+            window = 1;
+        }
+        Err(last.expect("three passes failed"))
+    }
+
+    fn pass(&mut self, addr: u32, window: usize) -> Result<(), FastError> {
+        self.block_retry(addr)?;
+        while self
+            .open
+            .is_some_and(|(_, next)| next < self.plan[&addr].chunks.len())
+        {
+            self.data(window)?;
+        }
+        match self.end() {
+            Err(FastError::NoAnswer { .. }) => {
+                // the END may or may not have arrived: ask again. OK: it hadn't; STATE: it had and the block is
+                // written, or it wasn't and the block was dropped; either way the pass is repeated from BLOCK
+                self.open = None;
+                self.one(Op::End, &[]).map(drop)
+            }
+            r => r,
+        }
+    }
+
+    /// BLOCK, asked again when its answer is lost (BLOCK starts the block again, 3.4).
+    fn block_retry(&mut self, addr: u32) -> Result<(), FastError> {
+        let mut r = self.block(addr);
+        for _ in 1..ATTEMPTS {
+            if !matches!(r, Err(FastError::NoAnswer { .. })) {
+                break;
+            }
+            r = self.block(addr);
+        }
+        r
+    }
+
+    /// COMMIT: the direct session ends and the radio re-reads its codeplug. A lost answer is settled by STATUS
+    /// (state 4, done).
+    pub fn commit(&mut self) -> Result<(), FastError> {
+        if !self.session {
+            return Err(FastError::NoSession);
+        }
+        if self.open.is_some() {
+            return Err(FastError::BlockOpen);
+        }
+        let r = match self.one(Op::Commit, &[]) {
+            Err(FastError::NoAnswer { .. }) => {
+                let s = parse_status(&self.one(Op::Status, &[])?)?;
+                if s.state == 4 {
+                    Ok(())
+                } else {
+                    Err(FastError::NoAnswer { op: Op::Commit })
+                }
+            }
+            r => r.map(drop),
+        };
+        self.session = false;
+        r
+    }
+
+    /// ABORT: the session ends without a commit (a direct session that wrote blocks re-reads the codeplug).
+    pub fn abort(&mut self) -> Result<(), FastError> {
+        self.session = false;
+        self.open = None;
+        self.one(Op::Abort, &[]).map(drop)
+    }
+
+    pub fn status(&mut self) -> Result<FastStatus, FastError> {
+        parse_status(&self.one(Op::Status, &[])?)
+    }
+}
+
+/// Whether a pass's failure is one sending the block again can mend.
+fn recoverable(e: &FastError) -> bool {
+    match e {
+        FastError::NoAnswer { .. } | FastError::ErrorFrame { .. } | FastError::Malformed { .. } => {
+            true
+        }
+        // STATE at DATA or END: the block was dropped, or END's lost answer had written it; at BLOCK it means no
+        // session, which sending again does not mend
+        FastError::Refused { op, reason } => match reason {
+            Reason::State => matches!(op, Op::Data | Op::End),
+            Reason::Crc | Reason::Stream => true,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+impl<T: Transport> Transport for FastWriteGuard<T> {
+    /// INFO, SUMS, READ and STATUS only (the read allowlist's CODEPLUG frames, hazard-checked there), with no block
+    /// open. No other debug-link frame and no CPS byte while the guard exists.
+    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let fast_read = crate::guard::allowed(bytes)
+            && crate::guard::debug_parts(bytes).is_some_and(|(c, _)| c == CMD_CODEPLUG);
+        if !fast_read {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "refused by fast write guard: only the fast protocol's reads, and writes through its steps",
+            ));
+        }
+        if self.open.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "refused by fast write guard: a block is open",
+            ));
+        }
+        let r = self.inner.write_all(bytes);
+        self.last_write_end = Some(Instant::now());
+        r
+    }
+    fn read(&mut self, buf: &mut [u8], timeout: Duration) -> io::Result<usize> {
+        self.inner.read(buf, timeout)
+    }
+}

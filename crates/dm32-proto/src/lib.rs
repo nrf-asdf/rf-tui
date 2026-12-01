@@ -8,6 +8,7 @@ pub mod chip;
 pub mod cps;
 pub mod crc;
 pub mod debuglink;
+pub mod fast;
 pub mod guard;
 pub mod iddb;
 pub mod identify;
