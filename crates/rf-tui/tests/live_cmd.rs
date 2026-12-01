@@ -711,7 +711,8 @@ fn a_fence_lost_partway_through_a_walk_says_requests_were_sent() {
     let o = run_on(t, &["channel", "--name", "No Such"], "", (false, false));
     assert_eq!(o.code, 8, "{}", o.err);
     assert!(
-        o.err.contains("no further control command was sent"),
+        o.err
+            .contains("this request was not sent; earlier requests in this command were"),
         "{}",
         o.err
     );
@@ -728,6 +729,31 @@ fn a_fence_lost_partway_through_a_walk_says_requests_were_sent() {
         2,
         "no request after the fence was lost"
     );
+}
+
+#[test]
+fn a_fence_lost_on_the_second_request_says_the_first_was_sent() {
+    // exactly one request has gone out when the fence is lost
+    let (t, h, _) = Faulty::new(Faults {
+        hostile_after_op2: Some(1),
+        ..Faults::default()
+    });
+    let o = run_on(t, &["channel", "--name", "No Such"], "", (false, false));
+    assert_eq!(o.code, 8, "{}", o.err);
+    assert_eq!(
+        frames(&h)
+            .iter()
+            .filter(|x| x.0 == RADIO && x.1[0] == 2)
+            .count(),
+        1
+    );
+    assert!(
+        o.err
+            .contains("this request was not sent; earlier requests in this command were"),
+        "{}",
+        o.err
+    );
+    assert!(!o.err.contains("no control command was sent"), "{}", o.err);
 }
 
 #[test]

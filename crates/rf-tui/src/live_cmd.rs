@@ -45,8 +45,9 @@ Exit codes:
      the search moves through the zone (or the zones) and puts the radio back where it was
   5  tx-fence off: the typed answer was not the word
   6  sent, but the radio refused it or its view does not show the effect
-  8  the TX fence could not be set or confirmed blocking (or was lost and could not be set again): no further
-     control command was sent. 8 also when the command itself succeeded but the fence could not be confirmed
+  8  the TX fence could not be set or confirmed blocking (or was lost and could not be set again). Every control
+     command is sent only right after the fence was confirmed blocking, so none went out while it was not;
+     earlier ones in the same command may have (the output says so, and where a search left the radio). 8 also when the command itself succeeded but the fence could not be confirmed
      afterwards (the command's own outcome is printed first)
 
 While rf-tui controls the radio the TX fence blocks every transmission, the radio's own PTT included. It stays
@@ -379,7 +380,7 @@ fn session_exit(e: SessionError, sent: bool, err: &mut dyn Write) -> i32 {
                 err,
                 "stopped: the TX fence could not be confirmed blocking ({w}); {}",
                 if sent {
-                    "no further control command was sent (earlier ones in this command were)"
+                    "this request was not sent; earlier requests in this command were"
                 } else {
                     "no control command was sent"
                 }
@@ -517,7 +518,7 @@ fn request_and_poll<T: Transport>(
     err: &mut dyn Write,
 ) -> Result<(bool, LiveStatus), i32> {
     if let Err(e) = s.command(|g| g.radio(op)) {
-        let sent = s.commands_sent() > 1 || !matches!(e, SessionError::FenceLost(_));
+        let sent = s.commands_sent() > 0 || !matches!(e, SessionError::FenceLost(_));
         return Err(session_exit(e, sent, err));
     }
     wait_for(s, TRIES, done).map_err(|e| session_exit(e, true, err))
