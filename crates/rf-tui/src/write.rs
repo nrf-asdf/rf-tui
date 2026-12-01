@@ -111,7 +111,9 @@
 use dm32_codeplug::image::Image;
 use dm32_codeplug::plan::{Run, SECTOR, sectors, write_ranges};
 use dm32_proto::cps::{self, CpsReader, CpsTiming, DM32_FLASH_BASE, PreflightError, ProtoError};
+use dm32_proto::fast::{FastError, FastWriteGuard, fast_read_block};
 use dm32_proto::guard::{GuardError, Step, WriteGuard};
+use dm32_proto::lz4::{BLOCK, crc32};
 use dm32_proto::transport::{Transport, drain_bounded};
 use std::fmt;
 use std::time::Duration;
@@ -684,6 +686,57 @@ pub fn close<T: Transport>(
 ) -> Result<(), GuardError> {
     drop(verified);
     guard.close()
+}
+
+/// The fast protocol's verify: the CRC-32 of every block of `expected` (image offset, the 4096 bytes it must hold
+/// now) from SUMS, read through the guard ([`FastWriteGuard::reads`]), compared with the expected bytes' own. A block
+/// whose CRC differs is READ, and the first differing byte named ([`VerifyFailure::Mismatch`]); one that can't be read
+/// is named at its start. Every byte of the block is compared: a whole-block write sends every byte (the radio's own
+/// bytes outside the plan's ranges were the fresh read's, and the guard checked they are unchanged), and SUMS shows
+/// the live VFO A as the X path's read-back does. No blocks: nothing read, [`Verified`].
+pub fn verify_sums<T: Transport>(
+    guard: &mut FastWriteGuard<T>,
+    expected: &[(u32, &[u8; BLOCK])],
+) -> Result<Verified, VerifyError> {
+    let mut addrs: Vec<u32> = expected.iter().map(|&(a, _)| a).collect();
+    addrs.sort_unstable();
+    addrs.dedup();
+    let want: std::collections::BTreeMap<u32, &[u8; BLOCK]> = expected.iter().copied().collect();
+    guard.reads(|link| {
+        let sums = crate::fast_path::sums(link, &addrs).map_err(|(a, e)| VerifyError {
+            addr: a,
+            failure: VerifyFailure::Unreadable(e.to_string()),
+        })?;
+        for (&a, &(crc, _)) in &sums {
+            let w = want[&a];
+            if crc == crc32(w) {
+                continue;
+            }
+            let at = match fast_read_block(link, a) {
+                Ok(got) => got
+                    .iter()
+                    .zip(w.iter())
+                    .position(|(g, x)| g != x)
+                    .map_or(a, |i| a + i as u32),
+                Err(_) => a,
+            };
+            return Err(VerifyError {
+                addr: at,
+                failure: VerifyFailure::Mismatch,
+            });
+        }
+        Ok(Verified { _sealed: () })
+    })
+}
+
+/// COMMIT: the fast session ends and the radio re-reads its codeplug (and its database header). Only after a verify
+/// passed, as [`close`] is for `C 5`.
+pub fn commit_fast<T: Transport>(
+    guard: &mut FastWriteGuard<T>,
+    verified: Verified,
+) -> Result<(), FastError> {
+    drop(verified);
+    guard.commit()
 }
 
 /// Why [`write_verify_close`] stopped.

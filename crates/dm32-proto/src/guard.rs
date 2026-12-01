@@ -196,6 +196,16 @@ impl<T: Transport> ReadOnlyGuard<T> {
         (self.inner, self.last_write_end)
     }
 
+    /// For [`crate::fast::FastWriteGuard::into_x_guard`]: a port handed back with when it was last written, so the
+    /// gap carries over.
+    pub(crate) fn from_parts(inner: T, last_write_end: Option<Instant>) -> Self {
+        Self {
+            inner,
+            last_write_end,
+            last_fast: false,
+        }
+    }
+
     /// For [`crate::live::block_fence`]: the port and its last write time, borrowed.
     pub(crate) fn parts_mut(&mut self) -> (&mut T, &mut Option<Instant>) {
         (&mut self.inner, &mut self.last_write_end)
@@ -601,7 +611,7 @@ impl<T: Transport> WriteGuard<T> {
         Self::build_iddb(port, area)
     }
 
-    fn build_iddb(port: ReadOnlyGuard<T>, area: IddbArea) -> Result<Self, GuardError> {
+    pub(crate) fn build_iddb(port: ReadOnlyGuard<T>, area: IddbArea) -> Result<Self, GuardError> {
         let ranges: Vec<(u32, u32)> = area.pages()?.into_iter().map(|p| (p, SECTOR)).collect();
         Ok(Self {
             inner: port.inner,
@@ -613,7 +623,7 @@ impl<T: Transport> WriteGuard<T> {
         })
     }
 
-    fn build(port: ReadOnlyGuard<T>, ranges: &[(u32, u32)]) -> Result<Self, GuardError> {
+    pub(crate) fn build(port: ReadOnlyGuard<T>, ranges: &[(u32, u32)]) -> Result<Self, GuardError> {
         for &(addr, len) in ranges {
             check_range(addr, len)?;
         }

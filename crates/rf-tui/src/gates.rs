@@ -38,6 +38,14 @@
 //!
 //! Only then is the permit minted and the [`WriteGuard`] opened over the same port, with the plan's ranges.
 //!
+//! # The fast protocol (stage 5c)
+//!
+//! After gate 3 the path is chosen ([`crate::fast_path::choose`]: CPS_FAST in the features and a sane CODEPLUG INFO,
+//! unless `--cps`; `--touch` is X only). On the fast path gate 4 reads whole blocks (the same *have*), gate 6 is the
+//! same plan with each touched sector sent as one block, gate 8 re-reads the planned blocks by CRC-32, and the permit
+//! opens a [`dm32_proto::fast::FastWriteGuard`] instead, with the same ranges; see [`fast`]. The tokens, the permit and
+//! the plan hash are the ones above.
+//!
 //! # What makes the permit hard to mint
 //!
 //! The one `GatesPassed` is `Passed`, private to this file, and the two places it is built are `permit`, which takes
@@ -102,6 +110,7 @@ use crate::compat::{Access, access_for, describe};
 use crate::safe_write::{CommitOps, create_partial, exists_message, finalize, hex, partial_path};
 use crate::write::{Pacing, WriteFailure, close, verify_with, write_verify_close_noted};
 
+pub mod fast;
 pub mod iddb;
 
 /// `--yes` refused (on a real port without `DM32_ALLOW_SCRIPTED_WRITE=1`), or another flag that cannot be met.
@@ -209,7 +218,14 @@ pub struct WriteRequest {
     pub expect_plan: Option<String>,
     /// `--replace-keys`: a write may delete or replace keys the radio holds.
     pub replace_keys: bool,
+    /// `--cps`: the stage 4 X path even when the radio offers the fast protocol ([`crate::fast_path`]).
+    pub cps: bool,
 }
+
+/// What [`WriteEnv::keep_awake`] returns: held until the command returns, then dropped (which ends the assertion).
+pub type KeptAwake = Box<dyn std::any::Any>;
+/// [`WriteEnv::keep_awake`]'s type: told where to say what it did.
+pub type KeepAwake<'a> = Box<dyn FnMut(&mut dyn Write) -> KeptAwake + 'a>;
 
 /// Timings and waits: the defaults are the real ones; tests shorten them and move the sim's clock.
 pub struct WriteEnv<'a> {
@@ -222,6 +238,11 @@ pub struct WriteEnv<'a> {
     pub commit_ops: CommitOps,
     /// The directory a default backup goes in; `None`: refuse without `--backup`.
     pub backup_dir: Option<PathBuf>,
+    /// Called once, right after the confirmation, by a write that runs a radio session the host must keep alive (the
+    /// fast protocol's ends 10 s after the last request; `iddb write` on either path): keeps the computer awake,
+    /// saying so on the writer given. What it returns is held until the command returns. The default is
+    /// [`crate::awake::keep_awake`].
+    pub keep_awake: KeepAwake<'a>,
 }
 
 impl Default for WriteEnv<'_> {
@@ -234,6 +255,7 @@ impl Default for WriteEnv<'_> {
             pacing: Pacing::default(),
             commit_ops: CommitOps::real(),
             backup_dir: default_backup_dir(),
+            keep_awake: Box::new(|err| Box::new(crate::awake::keep_awake(err))),
         }
     }
 }
@@ -302,10 +324,12 @@ struct Identified {
 }
 /// Gate 3.
 struct StorageOk;
-/// Gate 4: the chip UID and *have*.
+/// Gate 4: the chip UID and *have*; on the fast path also every editor block whole, as read (the radio's own bytes
+/// outside the editor regions included: a whole-block write sends them back unchanged).
 struct Fresh {
     uid: [u32; 3],
     have: Image,
+    blocks: Option<std::collections::BTreeMap<u32, [u8; dm32_proto::lz4::BLOCK]>>,
 }
 /// Gate 5: the image to plan from, and what the confirmation must say.
 struct Merged {
@@ -313,10 +337,12 @@ struct Merged {
     keys: Vec<KeyChange>,
     bad_area: bool,
 }
-/// Gate 6: the runs, framable and preflighted (never empty), or a touch's one sector.
+/// Gate 6: the runs, framable and preflighted (never empty), or a touch's one sector; on the fast path, which blocks
+/// go over it and which (unframable there) over the X path.
 struct Planned {
     runs: Vec<Run>,
     touch: Option<u32>,
+    fast: Option<fast::FastPlan>,
 }
 /// Gate 7.
 struct BackedUp;
@@ -626,8 +652,13 @@ pub fn run_write_with<T: Transport + Simulated>(
         Ok(s) => s,
         Err(c) => return c,
     };
+    // the path: the fast protocol when the radio offers it (`--touch` is X 1 / X 3 only)
+    let route = match req.what {
+        WriteWhat::Touch(_) => crate::fast_path::Route::X,
+        WriteWhat::File(_) => crate::fast_path::choose(t, &identified.features, req.cps, true, err),
+    };
     // --- gate 4: chip UID and the fresh read ---
-    let fresh = match gate_fresh(t, env, err) {
+    let fresh = match gate_fresh(t, env, route.is_fast(), err) {
         Ok(f) => f,
         Err(c) => return c,
     };
@@ -662,6 +693,7 @@ pub fn run_write_with<T: Transport + Simulated>(
         WriteWhat::Touch(s) => Planned {
             runs: Vec::new(),
             touch: Some(s),
+            fast: None,
         },
         WriteWhat::File(_) => {
             let opts = PlanOpts {
@@ -762,8 +794,14 @@ pub fn run_write_with<T: Transport + Simulated>(
         }
         Err(e) => return refuse(err, &format!("cannot read the chip UID again: {e}")),
     }
+    // a fast session ends 10 s after its last request: the computer must not sleep from here to the end
+    let _awake = route.is_fast().then(|| (env.keep_awake)(err));
     // ... and must still hold what was read: every planned sector again, whole, through the same read path
-    if let Err(c) = recheck(t, &fresh.have, &planned, env.read, err) {
+    let rechecked = match &fresh.blocks {
+        Some(blocks) => fast::recheck(t, blocks, &planned, err),
+        None => recheck(t, &fresh.have, &planned, env.read, err),
+    };
+    if let Err(c) = rechecked {
         return c;
     }
     let confirmed = Confirmed;
@@ -780,9 +818,14 @@ pub fn run_write_with<T: Transport + Simulated>(
     let have = fresh.have.clone();
     let touch = planned.touch;
     let runs = planned.runs.clone();
+    let fast_plan = planned.fast.clone();
+    let blocks = fresh.blocks.clone();
     let p = permit(
         &checked, identified, storage, &fresh, merged, &planned, backed_up, confirmed,
     );
+    if let (Some(fp), Some(blocks)) = (fast_plan, blocks) {
+        return fast::write_codeplug(ro, p, &ranges, &blocks, &have, &fp, env, &backup, out, err);
+    }
     let mut guard = match WriteGuard::new(ro, p, &ranges) {
         Ok(g) => g.with_reply_timeout(env.reply_timeout),
         Err(e) => return refuse(err, &format!("the write guard refused the plan: {e}")),
@@ -1103,21 +1146,29 @@ fn read_have(t: &mut dyn Transport, env: &WriteEnv<'_>, err: &mut dyn Write) -> 
 fn gate_fresh(
     t: &mut dyn Transport,
     env: &WriteEnv<'_>,
+    fast: bool,
     err: &mut dyn Write,
 ) -> Result<Fresh, i32> {
     let uid = |t: &mut dyn Transport, err: &mut dyn Write| {
         uid_of(t, env.link_timeout)
             .map_err(|e| refuse(err, &format!("cannot read the chip UID: {e}")))
     };
+    let read = |t: &mut dyn Transport, err: &mut dyn Write| {
+        if fast {
+            fast::read_have(t, err).map(|(h, b)| (h, Some(b)))
+        } else {
+            read_have(t, env, err).map(|h| (h, None))
+        }
+    };
     let before = uid(t, err)?;
-    let mut have = read_have(t, env, err)?;
+    let (mut have, mut blocks) = read(t, err)?;
     let mut now = uid(t, err)?;
     if now != before {
         let _ = writeln!(
             err,
             "the chip UID changed during the read (another radio on the cable?): reading again"
         );
-        have = read_have(t, env, err)?;
+        (have, blocks) = read(t, err)?;
         let again = uid(t, err)?;
         if again != now {
             return Err(refuse(
@@ -1127,7 +1178,11 @@ fn gate_fresh(
         }
         now = again;
     }
-    Ok(Fresh { uid: now, have })
+    Ok(Fresh {
+        uid: now,
+        have,
+        blocks,
+    })
 }
 
 fn gate_merge(
@@ -1206,11 +1261,21 @@ fn gate_plan(
     }
     let runs = with_vfo_window(runs, &want);
     let runs = cps::make_framable(&runs, &f.have);
-    let pairs: Vec<(u32, &[u8])> = runs.iter().map(|r| (r.addr, &r.bytes[..])).collect();
+    // on the fast path the X path frames only the blocks the fast protocol can't
+    let fast = f.blocks.as_ref().map(|b| fast::plan(b, &runs));
+    let x_runs: Vec<&Run> = match &fast {
+        Some(fp) => runs.iter().filter(|r| fp.is_x(r.addr)).collect(),
+        None => runs.iter().collect(),
+    };
+    let pairs: Vec<(u32, &[u8])> = x_runs.iter().map(|r| (r.addr, &r.bytes[..])).collect();
     if let Err(e) = cps::preflight(&pairs) {
         return Err(refuse(err, &e.to_string()));
     }
-    Ok(Some(Planned { runs, touch: None }))
+    Ok(Some(Planned {
+        runs,
+        touch: None,
+        fast,
+    }))
 }
 
 fn gate_backup(
@@ -1568,11 +1633,17 @@ fn print_plan(p: &Planned, m: &Merged, sh: &Shown<'_>, out: &mut dyn Write) {
                     );
                 }
             }
-            let _ = writeln!(
-                out,
-                "estimated time: about {:.1} s (about 0.85 s for a one-sector edit, about 1.8 KB/s for a large write)",
-                estimate_secs(secs.len(), bytes)
-            );
+            match &p.fast {
+                None => {
+                    let _ = writeln!(
+                        out,
+                        "estimated time: about {:.1} s (about 0.85 s for a one-sector edit, about 1.8 KB/s for a large \
+                         write)",
+                        estimate_secs(secs.len(), bytes)
+                    );
+                }
+                Some(fp) => fp.print(out),
+            }
         }
     }
     let _ = writeln!(out, "plan hash: {}", sh.hash);

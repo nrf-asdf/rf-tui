@@ -235,10 +235,10 @@ fn env() -> IddbEnv<'static> {
             },
             commit_ops: CommitOps::real(),
             backup_dir: None,
+            keep_awake: Box::new(|_| Box::new(())),
         },
         read_chunk: 32768,
         arm_stop: Box::new(|| Ok(())),
-        keep_awake: Box::new(|_| Box::new(())),
         stop: Box::new(|| false),
     }
 }
@@ -259,6 +259,8 @@ fn wreq(file: &Path, d: &Path) -> IddbWriteRequest {
         yes: true,
         allow_scripted: false,
         expect_plan: None,
+        // these are the X path's tests: tests/fast_cmd.rs has the fast path's
+        cps: true,
     }
 }
 

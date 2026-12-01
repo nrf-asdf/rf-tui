@@ -64,7 +64,7 @@
 
 use crate::cps::stream_hazard;
 use crate::debuglink::{CMD_ERROR, Decoder, REPLY_BIT, Status, encode};
-use crate::guard::{IddbArea, MIN_WRITE_GAP, ReadOnlyGuard, WritePermit, check_range};
+use crate::guard::{IddbArea, MIN_WRITE_GAP, ReadOnlyGuard, WriteGuard, WritePermit, check_range};
 use crate::lz4::{
     BLANK_CRC, BLOCK, Lz4Error, crc32, lz4_decode_block, lz4_encode_block, lz4_encode_radio,
 };
@@ -837,6 +837,8 @@ pub type PlannedBlock<'a> = (u32, &'a [u8; BLOCK], Option<&'a [u8; BLOCK]>);
 ///   (up to [`WINDOW`] at once), END. [`write_block`](Self::write_block) does all three with the recovery of
 ///   cps-fast.md 3.4 / 3.6.
 /// - [`commit`](Self::commit), [`abort`](Self::abort), [`status`](Self::status).
+/// - [`into_x_guard`](Self::into_x_guard): with no session open, the same session's purpose as a stage 4
+///   [`WriteGuard`] (no second permit), for the blocks no encoding frames and for reads the fast guard doesn't send.
 /// - Through [`Transport::write_all`]: INFO, SUMS, READ and STATUS only (the read allowlist's CODEPLUG frames), with
 ///   no block open, after any gap a failure owes; no other debug-link or CPS frame while the guard exists. Read
 ///   through [`reads`](Self::reads), which shares the guard's seq counter.
@@ -851,6 +853,8 @@ pub struct FastWriteGuard<T: Transport> {
     blocks: BTreeSet<u32>,
     /// Codeplug: the plan's ranges (only their bytes may differ from `have`). `None`: the database.
     ranges: Option<Vec<(u32, u32)>>,
+    /// The database: its area. `None`: a codeplug session.
+    area: Option<IddbArea>,
     plan: BTreeMap<u32, Prepared>,
     session: bool,
     /// The open block and how many of its pieces went out and were answered.
@@ -892,15 +896,15 @@ impl<T: Transport> FastWriteGuard<T> {
     }
 
     fn build(port: ReadOnlyGuard<T>, purpose: Purpose) -> Result<Self, FastError> {
-        let (blocks, ranges) = match purpose {
+        let (blocks, ranges, area) = match purpose {
             Purpose::Codeplug { ranges } => {
                 for &(addr, len) in &ranges {
                     check_range(addr, len)?;
                 }
                 let blocks = ranges.iter().map(|&(a, _)| a - a % BLOCK32).collect();
-                (blocks, Some(ranges))
+                (blocks, Some(ranges), None)
             }
-            Purpose::Iddb { area } => (area.pages()?.into_iter().collect(), None),
+            Purpose::Iddb { area } => (area.pages()?.into_iter().collect(), None, Some(area)),
         };
         let (inner, last_write_end) = port.into_parts();
         Ok(Self {
@@ -910,6 +914,7 @@ impl<T: Transport> FastWriteGuard<T> {
             last_write_end,
             blocks,
             ranges,
+            area,
             plan: BTreeMap::new(),
             session: false,
             open: None,
@@ -1220,6 +1225,39 @@ impl<T: Transport> FastWriteGuard<T> {
 
     pub fn status(&mut self) -> Result<FastStatus, FastError> {
         parse_status(&self.one(Op::Status, &[])?)
+    }
+
+    /// The stream bytes a preflighted block sends (0 for a blank block), for the caller's progress and timing.
+    pub fn stream_len(&self, addr: u32) -> Option<usize> {
+        self.plan.get(&addr).map(|p| p.stream.len())
+    }
+
+    /// The same write session on the X path: a stage 4 [`WriteGuard`] over this guard's port with exactly this guard's
+    /// purpose (codeplug: the plan's ranges, checked again as [`WriteGuard::new`] checks them; the database: its
+    /// area, as [`WriteGuard::new_iddb`]), for the blocks no encoding lets the fast protocol frame
+    /// ([`FastError::Unframable`]) and for the database's lookups after the write. No permit is minted or taken: the
+    /// one this guard was built with bought one write session, and this is that session going on in the other
+    /// protocol, its bound unchanged. One way only: the X guard cannot become a fast one again.
+    ///
+    /// Only with no session open (after COMMIT or ABORT, or before BEGIN): else the guard comes back unchanged as the
+    /// error. Any quiet a failure owes is waited out and the input drained first; the X guard then keeps
+    /// [`MIN_WRITE_GAP`] from this guard's last frame.
+    #[allow(clippy::result_large_err)] // the guard itself, handed back
+    pub fn into_x_guard(mut self) -> Result<WriteGuard<T>, Self> {
+        if self.session || self.open.is_some() {
+            return Err(self);
+        }
+        if self.settle().is_err() {
+            return Err(self);
+        }
+        let port = ReadOnlyGuard::from_parts(self.inner, self.last_write_end);
+        let built = match (self.area, self.ranges) {
+            (Some(area), _) => WriteGuard::build_iddb(port, area),
+            (None, Some(ranges)) => WriteGuard::build(port, &ranges),
+            (None, None) => unreachable!("a guard has a purpose"),
+        };
+        // the purpose was checked when this guard was built, by the same checks
+        Ok(built.expect("the purpose passed the same checks when the fast guard was built"))
     }
 }
 

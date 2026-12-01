@@ -51,12 +51,22 @@ fn partial(p: &Path) -> PathBuf {
 }
 
 fn read(cfg: SimConfig, out: &Path) -> (i32, String, String) {
+    read_path(cfg, out, false)
+}
+
+/// `codeplug read --cps`: the X path's own faults (an `R` refused, an I/O error after some `R`s).
+fn read_x(cfg: SimConfig, out: &Path) -> (i32, String, String) {
+    read_path(cfg, out, true)
+}
+
+fn read_path(cfg: SimConfig, out: &Path, cps: bool) -> (i32, String, String) {
     let (mut o, mut e) = (Vec::new(), Vec::new());
     let code = run_read_with(
         move |_| Ok(Box::new(SimRadio::new(cfg)) as Box<dyn Transport>),
         "fake",
         out,
         CpsTiming::fast(),
+        cps,
         &CommitOps::real(),
         &mut o,
         &mut e,
@@ -152,7 +162,7 @@ fn read_interrupted_saves_nothing() {
     let mut cfg = SimConfig::firmware_dm32().with_codeplug(CORPUS);
     // Regions 1 (0x80..0x6060) read fine; region 2 starts at 0x7500 and is refused.
     cfg.faults.refuse_area1_from = Some(DM32_PHYS_BASE + 0x7500);
-    let (code, _, err) = read(cfg, &f);
+    let (code, _, err) = read_x(cfg, &f);
     assert_eq!(code, 3, "{err}");
     assert!(!f.exists(), "out must not exist after a failure");
     assert!(err.contains("0x707500"), "address missing: {err}");
@@ -167,7 +177,7 @@ fn read_io_error_saves_nothing() {
     let f = scratch("readio").join("cp.bin");
     let mut cfg = SimConfig::firmware_dm32().with_codeplug(CORPUS);
     cfg.faults.io_error_after_reads = Some(2);
-    let (code, _, err) = read(cfg, &f);
+    let (code, _, err) = read_x(cfg, &f);
     assert_eq!(code, 3, "{err}");
     assert!(!f.exists());
     assert!(!partial(&f).exists());
@@ -446,6 +456,7 @@ fn commit_failure_keeps_complete_partial() {
         "fake",
         &f,
         CpsTiming::fast(),
+        false,
         &ops,
         &mut o,
         &mut e,
@@ -495,6 +506,7 @@ fn read_with_ops(name: &str, ops: &CommitOps, pre: impl FnOnce(&Path)) -> (i32, 
         "fake",
         &f,
         CpsTiming::fast(),
+        false,
         ops,
         &mut o,
         &mut e,
@@ -618,6 +630,7 @@ fn partial_is_created_only_after_the_read_succeeded() {
         "fake",
         &f,
         CpsTiming::fast(),
+        false,
         &CommitOps::real(),
         &mut o,
         &mut e,

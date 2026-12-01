@@ -116,10 +116,10 @@ fn env(stop_after: Option<usize>) -> IddbEnv<'static> {
             },
             commit_ops: CommitOps::real(),
             backup_dir: None,
+            keep_awake: Box::new(|_| Box::new(())),
         },
         read_chunk: 32768,
         arm_stop: Box::new(|| Ok(())),
-        keep_awake: Box::new(|_| Box::new(())),
         stop: Box::new(move || {
             n += 1;
             stop_after.is_some_and(|k| n > k)
@@ -135,6 +135,8 @@ fn req(file: &Path, backup: &Path) -> IddbWriteRequest {
         yes: true,
         allow_scripted: false,
         expect_plan: None,
+        // these are the X path's tests: tests/fast_cmd.rs has the fast path's
+        cps: true,
     }
 }
 
@@ -1119,7 +1121,7 @@ fn kept_awake_from_the_confirmation_on_only() {
                 self.0.set(true);
             }
         }
-        e.keep_awake = Box::new(move |err| {
+        e.write.keep_awake = Box::new(move |err| {
             let _ = writeln!(err, "AWAKE");
             c.borrow_mut().push(hh.x_requests());
             Box::new(Held(Rc::clone(&dd)))

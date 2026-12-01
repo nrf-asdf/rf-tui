@@ -633,6 +633,33 @@ fn the_fast_write_guard_is_built_with_a_permit_or_the_test_token() {
     );
 }
 
+/// The fast guard's one way to a stage 4 `WriteGuard` (the X path for blocks the fast protocol can't frame) mints no
+/// permit and keeps the purpose: it consumes the fast guard and builds the X guard with the same ranges or area,
+/// through `WriteGuard`'s private builders, which nothing else outside guard.rs calls.
+#[test]
+fn the_fast_guard_becomes_an_x_guard_only_with_its_own_purpose() {
+    let all = sources();
+    let fast = flat(&all.iter().find(|(f, _)| f == FAST).expect("fast.rs").1);
+    assert!(fast.contains("pub fn into_x_guard(mut self) -> Result<WriteGuard<T>, Self> {"));
+    assert!(fast.contains("(Some(area), _) => WriteGuard::build_iddb(port, area),"));
+    assert!(fast.contains("(None, Some(ranges)) => WriteGuard::build(port, &ranges),"));
+    assert_eq!(fast.matches("WriteGuard::build").count(), 2);
+    for needle in [
+        "WriteGuard::build(",
+        "WriteGuard::build_iddb(",
+        "ReadOnlyGuard::from_parts(",
+    ] {
+        for f in users(needle) {
+            assert!(
+                f == FAST
+                    || f == "crates/dm32-proto/src/guard.rs"
+                    || f == "crates/dm32-proto/tests/permit_callers.rs",
+                "{f} calls {needle}"
+            );
+        }
+    }
+}
+
 #[test]
 fn the_scan_sees_outside_src() {
     // the rule above is only as good as the walk: it must reach tests/ (and so examples/ and benches/)

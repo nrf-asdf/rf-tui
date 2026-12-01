@@ -125,6 +125,7 @@ struct Engine {
     requests: Vec<Vec<u8>>,        // every request payload, in order
     frames: Vec<Vec<u8>>,          // every request frame, as written
     writes: Vec<(Instant, usize)>, // each write_all: when, and how many frames it held
+    raw: Vec<Vec<u8>>,             // each write_all's bytes, as written (CPS bytes included)
     dec: Decoder,
     out: Vec<u8>,
     /// Lengths of the answers queued in `out` and not yet wholly read, and how much of the first was read.
@@ -305,6 +306,7 @@ impl Transport for Radio {
     fn write_all(&mut self, bytes: &[u8]) -> std::io::Result<()> {
         let mut e = self.0.borrow_mut();
         let before = e.unread.len();
+        e.raw.push(bytes.to_vec());
         e.dec.feed(bytes);
         let mut n = 0;
         while let Some(f) = e.dec.next_frame() {
@@ -1174,4 +1176,47 @@ fn reads_after_a_failure_wait_and_share_the_seq_counter() {
         seqs[0] >= 0xC1,
         "the guard's counter starts apart from FastLink's 0x41"
     );
+}
+
+/// The blocks a fast session can't frame go on the X path in the same gated run: the fast guard becomes a stage 4
+/// `WriteGuard` with exactly its own purpose (no second permit), only with no session open, after any fault gap.
+#[test]
+fn into_x_guard_keeps_the_purpose_and_needs_no_session() {
+    let r = Radio::new();
+    let mut g = guard(&r, codeplug(&[0x3000]));
+    g.preflight(&[(0x3000, &records(24, 50, 1), Some(&BLANK))])
+        .unwrap();
+    g.begin().unwrap();
+    // a session open: refused, the guard handed back as it was
+    let mut g = match g.into_x_guard() {
+        Ok(_) => panic!("converted with a session open"),
+        Err(g) => g,
+    };
+    g.write_block(0x3000).unwrap();
+    g.commit().unwrap();
+    let mut x = g.into_x_guard().ok().expect("no session: converted");
+    // the codeplug purpose: a sector outside the plan's ranges is refused, nothing sent
+    let before = r.0.borrow().raw.len();
+    assert!(matches!(
+        x.prepare(0x4000),
+        Err(dm32_proto::guard::GuardError::SectorNotApproved { sector: 0x4000 })
+    ));
+    assert_eq!(r.0.borrow().raw.len(), before, "nothing sent");
+    // the planned sector: X 1 goes out (the fake radio does not answer CPS)
+    assert!(x.prepare(0x3000).is_err());
+    let raw = r.0.borrow().raw.clone();
+    assert_eq!(raw.len(), before + 1);
+    assert_eq!(&raw[before][..2], b"X\x01");
+    // the database purpose: database pages only
+    let area = IddbArea {
+        openfw_end_phys: 0xF0_0000,
+    };
+    let mut x = guard(&r, Purpose::Iddb { area })
+        .into_x_guard()
+        .ok()
+        .expect("no session");
+    assert!(matches!(
+        x.prepare(0x3000),
+        Err(dm32_proto::guard::GuardError::SectorNotApproved { sector: 0x3000 })
+    ));
 }

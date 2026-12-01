@@ -77,6 +77,7 @@ fn env() -> WriteEnv<'static> {
         },
         commit_ops: CommitOps::real(),
         backup_dir: None,
+        keep_awake: Box::new(|_| Box::new(())),
     }
 }
 
@@ -90,6 +91,8 @@ fn req(file: &Path, backup: &Path) -> WriteRequest {
         allow_scripted: false,
         expect_plan: None,
         replace_keys: false,
+        // these are the stage 4 X path's tests: tests/fast_cmd.rs has the fast path's
+        cps: true,
     }
 }
 
@@ -233,6 +236,7 @@ fn read_to(radio: &Shared, path: &Path) {
         "sim",
         path,
         CpsTiming::fast(),
+        false,
         &CommitOps::real(),
         &mut o,
         &mut e,

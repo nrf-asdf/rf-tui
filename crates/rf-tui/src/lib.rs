@@ -12,6 +12,7 @@ pub mod compat;
 pub mod confirm;
 pub mod control;
 pub mod dump;
+pub mod fast_path;
 pub mod gates;
 pub mod iddb_cmd;
 pub mod live_cmd;

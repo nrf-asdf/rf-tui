@@ -71,6 +71,8 @@ use super::{
     EXIT_WRITE_FAILED, Simulated, WriteEnv, backup_target, check_scripted, estimate_secs,
     gate_identify, gate_storage, hash_runs, plural, refuse, save_backup, uid_of,
 };
+mod fast;
+
 use crate::iddb_cmd::{check_openfw_end, describe, describe_file, file_reader, fit_of, page_addr};
 use crate::write::{
     Pacing, VerifyError, VerifyFailure, WriteError, close, verify_pages_until, write_runs_noted,
@@ -111,12 +113,11 @@ pub struct IddbWriteRequest {
     pub yes: bool,
     pub allow_scripted: bool,
     pub expect_plan: Option<String>,
+    /// `--cps`: the X path even when the radio offers the fast protocol ([`crate::fast_path`]).
+    pub cps: bool,
 }
 
-/// What [`IddbEnv::keep_awake`] returns: held until the command returns, then dropped (which ends the assertion).
-pub type KeptAwake = Box<dyn std::any::Any>;
-/// [`IddbEnv::keep_awake`]'s type: told where to say what it did.
-pub type KeepAwake<'a> = Box<dyn FnMut(&mut dyn Write) -> KeptAwake + 'a>;
+pub use super::{KeepAwake, KeptAwake};
 
 /// Timings, waits and Ctrl-C: the defaults are the real ones.
 pub struct IddbEnv<'a> {
@@ -128,10 +129,6 @@ pub struct IddbEnv<'a> {
     pub arm_stop: Box<dyn FnMut() -> Result<(), String> + 'a>,
     /// Asked before each page write: true stops the write there.
     pub stop: Box<dyn FnMut() -> bool + 'a>,
-    /// Called once, right after the confirmation (before the chip UID and the planned pages are read again and the
-    /// write): keeps the computer awake (a sleep over 10 s ends the radio's session), saying so on the writer given.
-    /// What it returns is held until the command returns. The default is [`crate::awake::keep_awake`].
-    pub keep_awake: KeepAwake<'a>,
 }
 
 impl Default for IddbEnv<'_> {
@@ -144,7 +141,6 @@ impl Default for IddbEnv<'_> {
             read_chunk: READ_CHUNK,
             arm_stop: Box::new(crate::onair::install_interrupt_handler),
             stop: Box::new(crate::onair::interrupted),
-            keep_awake: Box::new(|err| Box::new(crate::awake::keep_awake(err))),
         }
     }
 }
@@ -162,9 +158,11 @@ pub(super) struct Fresh {
     have: Vec<u8>,
     current: Option<Lookup>,
 }
-/// Gate 6: the runs in write order (page 0 erased, the changed pages, page 0), never empty.
+/// Gate 6: the runs in write order (page 0 erased, the changed pages, page 0), never empty; on the fast path, which
+/// runs (by index) go over the X path, and how many pages are padded.
 pub(super) struct Planned {
     runs: Vec<Run>,
+    fast: Option<(std::collections::BTreeSet<usize>, usize)>,
 }
 
 // --- the gates ---
@@ -282,9 +280,15 @@ fn read_space(
 fn gate_fresh(
     t: &mut dyn Transport,
     n: usize,
+    sends: Option<&fast::Sends<'_>>,
     env: &IddbEnv<'_>,
     err: &mut dyn Write,
 ) -> Result<Fresh, i32> {
+    let read_space =
+        |t: &mut dyn Transport, n: usize, env: &IddbEnv<'_>, err: &mut dyn Write| match sends {
+            Some(s) => fast::read_space(t, n, s, err),
+            None => read_space(t, n, env, err),
+        };
     let timeout = env.write.link_timeout;
     let uid = |t: &mut dyn Transport, err: &mut dyn Write| {
         uid_of(t, timeout).map_err(|e| refuse(err, &format!("cannot read the chip UID: {e}")))
@@ -316,7 +320,43 @@ fn gate_fresh(
 }
 
 /// `Ok(None)`: the radio already holds every page of the file.
-fn gate_plan(f: &Fresh, pages: &[[u8; PAGE]], err: &mut dyn Write) -> Result<Option<Planned>, i32> {
+fn gate_plan(
+    f: &Fresh,
+    pages: &[[u8; PAGE]],
+    sends: Option<&fast::Sends<'_>>,
+    err: &mut dyn Write,
+) -> Result<Option<Planned>, i32> {
+    if let Some(s) = sends {
+        let Some(fp) = fast::plan(&f.have, s) else {
+            return Ok(None);
+        };
+        // the X path's pages are framed as 5b frames them
+        let bad: Vec<String> =
+            fp.x.iter()
+                .filter_map(|&i| {
+                    let r = &fp.runs[i];
+                    merge_frames(r.addr, &r.bytes)
+                        .err()
+                        .map(|e| format!("page {} (image 0x{:05X}): {e}", page_of(r.addr), r.addr))
+                })
+                .collect();
+        if !bad.is_empty() {
+            for b in &bad {
+                let _ = writeln!(err, "unframable on either path: {b}");
+            }
+            return Err(refuse(
+                err,
+                &format!(
+                    "{} can't be sent safely over the fast protocol or the CPS shim",
+                    plural(bad.len(), "page", "pages")
+                ),
+            ));
+        }
+        return Ok(Some(Planned {
+            runs: fp.runs,
+            fast: Some((fp.x, fp.padded)),
+        }));
+    }
     let held = |p: usize| &f.have[p * PAGE..(p + 1) * PAGE];
     let changed: Vec<usize> = (1..pages.len())
         .filter(|&p| held(p) != &pages[p][..])
@@ -357,7 +397,7 @@ fn gate_plan(f: &Fresh, pages: &[[u8; PAGE]], err: &mut dyn Write) -> Result<Opt
             ),
         ));
     }
-    Ok(Some(Planned { runs }))
+    Ok(Some(Planned { runs, fast: None }))
 }
 
 /// Database page number of a page's image address.
@@ -486,9 +526,11 @@ pub fn run_iddb_write_with<T: Transport + Simulated>(
         Ok(r) => r,
         Err(c) => return c,
     };
+    let route = crate::fast_path::choose(t, &identified.features, req.cps, true, err);
+    let sends = route.is_fast().then(|| fast::Sends::new(&pages));
     // area 1 whole, and area 2 up to the file's end
     let n_read = pages.len().max(AREA1_SIZE as usize / PAGE);
-    let fresh = match gate_fresh(t, n_read, env, err) {
+    let fresh = match gate_fresh(t, n_read, sends.as_ref(), env, err) {
         Ok(f) => f,
         Err(c) => return c,
     };
@@ -512,7 +554,7 @@ pub fn run_iddb_write_with<T: Transport + Simulated>(
             "note: the file is not a format C database the radio would read; after the write the radio shows {new_what}"
         );
     }
-    let planned = match gate_plan(&fresh, &pages, err) {
+    let planned = match gate_plan(&fresh, &pages, sends.as_ref(), err) {
         Ok(Some(p)) => p,
         Ok(None) => {
             let _ = writeln!(
@@ -532,7 +574,19 @@ pub fn run_iddb_write_with<T: Transport + Simulated>(
     let hash = hash_runs(HASH_DOMAIN, &fresh.uid, &planned.runs, None);
     let bytes: usize = planned.runs.iter().map(|r| r.bytes.len()).sum();
     let reads = 2 * (n_writes - 1) * PAGE; // the re-read after the confirmation, and the read-back
-    let secs = estimate_secs(n_writes, bytes) + reads as f64 / 10_000.0;
+    let secs = match &planned.fast {
+        None => estimate_secs(n_writes, bytes) + reads as f64 / 10_000.0,
+        // about 0.35 s a block on the fast protocol, its verify and re-read a few SUMS; the X path's pages as 5b's
+        Some((x, _)) => {
+            0.5 + 0.35 * (n_writes - x.len()) as f64
+                + if x.is_empty() {
+                    0.0
+                } else {
+                    estimate_secs(x.len(), x.len() * PAGE)
+                        + 2.0 * (x.len() * PAGE) as f64 / 10_000.0
+                }
+        }
+    };
     let _ = writeln!(
         out,
         "radio: {} (UID ...{:04X})",
@@ -546,6 +600,35 @@ pub fn run_iddb_write_with<T: Transport + Simulated>(
         n_writes - 2,
         pages.len() - 1
     );
+    if let Some((x, padded)) = &planned.fast {
+        let _ = writeln!(
+            out,
+            "path: the fast protocol, {} (three sessions, each verified by CRC-32 before its COMMIT)",
+            plural(n_writes - x.len(), "block", "blocks")
+        );
+        if *padded > 0 {
+            let _ = writeln!(
+                out,
+                "  {} padded: the last byte of a record page, which the radio's reader never reads, set so its frame \
+                 can be sent safely",
+                plural(*padded, "page", "pages")
+            );
+        }
+        if !x.is_empty() {
+            let list: Vec<String> = x
+                .iter()
+                .map(|&i| format!("page {}", page_of(planned.runs[i].addr)))
+                .collect();
+            let _ = writeln!(
+                out,
+                "  {} over the X path (the fast protocol can't frame {}), after the fast session of its step; \
+                 everything after it too: {}",
+                plural(x.len(), "page write", "page writes"),
+                if x.len() == 1 { "it" } else { "them" },
+                list.join(", ")
+            );
+        }
+    }
     let _ = writeln!(
         out,
         "about {} to write and read back (the radio's real link; Ctrl-C between pages stops it)",
@@ -608,7 +691,7 @@ pub fn run_iddb_write_with<T: Transport + Simulated>(
         }
     }
     // from here to the end the computer must not sleep: held until this returns
-    let _awake = (env.keep_awake)(err);
+    let _awake = (env.write.keep_awake)(err);
     match uid_of(t, env.write.link_timeout) {
         Ok(u) if u == fresh.uid => {}
         Ok(_) => {
@@ -619,7 +702,11 @@ pub fn run_iddb_write_with<T: Transport + Simulated>(
         }
         Err(e) => return refuse(err, &format!("cannot read the chip UID again: {e}")),
     }
-    if let Err(c) = recheck(t, &fresh, &planned, env, err) {
+    let rechecked = match &planned.fast {
+        Some(_) => fast::recheck(t, &fresh.have, &planned.runs, err),
+        None => recheck(t, &fresh, &planned, env, err),
+    };
+    if let Err(c) = rechecked {
         return c;
     }
     let confirmed = Confirmed;
@@ -629,9 +716,22 @@ pub fn run_iddb_write_with<T: Transport + Simulated>(
         openfw_end_phys: room_ok.openfw_end_phys,
     };
     let runs = planned.runs.clone();
+    let fast_x = planned.fast.as_ref().map(|(x, _)| x.clone());
     let p = super::permit_iddb(
         identified, storage, &room_ok, &fresh, &planned, backed_up, confirmed,
     );
+    let check = Check {
+        file: &file_bytes,
+        count: new_count,
+        format: new_format,
+        openfw_end_phys: area.openfw_end_phys,
+    };
+    if let Some(x) = fast_x {
+        if let Err(e) = (env.arm_stop)() {
+            return refuse(err, &e);
+        }
+        return fast::write_database(ro, p, area, &runs, &x, env, &check, &backup, out, err);
+    }
     let mut guard = match WriteGuard::new_iddb(ro, p, area) {
         Ok(g) => g.with_reply_timeout(env.write.reply_timeout),
         Err(e) => {
@@ -644,12 +744,6 @@ pub fn run_iddb_write_with<T: Transport + Simulated>(
     if let Err(e) = (env.arm_stop)() {
         return refuse(err, &e);
     }
-    let check = Check {
-        file: &file_bytes,
-        count: new_count,
-        format: new_format,
-        openfw_end_phys: area.openfw_end_phys,
-    };
     write_database(&mut guard, &runs, env, &check, &backup, out, err)
 }
 
@@ -688,13 +782,17 @@ impl Clock {
         let left = writes_left + self.read_pages as f64 * READ_PAGE_SECS;
         let _ = writeln!(
             err,
-            "iddb write: page writes {}/{} (page {}), {} elapsed, about {} left (with the read-back of {} pages)",
+            "iddb write: page writes {}/{} (page {}), {} elapsed, about {} left{}",
             self.done,
             self.total,
             page_of(sector),
             mmss(el as u64),
             mmss(left as u64),
-            self.read_pages
+            if self.read_pages == 0 {
+                String::new()
+            } else {
+                format!(" (with the read-back of {} pages)", self.read_pages)
+            }
         );
     }
 }
