@@ -942,23 +942,29 @@ impl ScanState {
 pub(crate) fn scan_state(t: &mut dyn Transport, timeout: Duration) -> Result<ScanState, String> {
     let f = view::read_section(t, timeout, view::SECTION_FEATURES, "features")
         .map_err(|e| format!("reading the features view: {e}"))?;
-    match f.get("scan.built") {
-        Some("0") => return Ok(ScanState::Off),
-        Some("1") => {}
+    let built = match f.get("scan.built") {
+        Some("0") => false,
+        Some("1") => true,
         v => return Err(format!("the features view has scan.built={v:?}")),
-    }
-    let scan = f
-        .get("scan")
-        .ok_or("the features view has no `scan` key")?
-        .to_string();
-    let a = f
-        .get("dual.a")
-        .ok_or("the features view has no `dual.a` key")?
-        .to_string();
-    let b = f
-        .get("dual.b")
-        .ok_or("the features view has no `dual.b` key")?
-        .to_string();
+    };
+    // dual watch is built separately (`dual.built`) and its keys are printed whatever `scan.built` says: always read
+    // them, a missing one is an error unless the build says it has no dual watch
+    let dual_unbuilt = f.get("dual.built") == Some("0");
+    let a = match f.get("dual.a") {
+        Some(v) => v.to_string(),
+        None if dual_unbuilt => "-".into(),
+        None => return Err("the features view has no `dual.a` key".into()),
+    };
+    let b = match f.get("dual.b") {
+        Some(v) => v.to_string(),
+        None if dual_unbuilt => "-".into(),
+        None => return Err("the features view has no `dual.b` key".into()),
+    };
+    let scan = match f.get("scan") {
+        Some(v) => v.to_string(),
+        None if !built => "off".into(),
+        None => return Err("the features view has no `scan` key".into()),
+    };
     if a != "-" {
         return Ok(ScanState::Dual { a, b });
     }

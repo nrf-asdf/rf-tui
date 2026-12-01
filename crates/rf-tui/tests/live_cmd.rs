@@ -1057,4 +1057,20 @@ fn watch_and_fence_status_work_during_dual_watch() {
     start_scan(&mut r, 3);
     let o = run(r, &["tx-fence", "status"]);
     assert_eq!(o.code, 0, "{}{}", o.out, o.err);
+    let (mut r, _h) = radio();
+    start_scan(&mut r, 3);
+    let o = run(r, &["watch", "--for", "1"]);
+    assert_eq!(o.code, 0, "{}{}", o.out, o.err);
+}
+
+#[test]
+fn dual_watch_refused_even_when_scan_is_not_built() {
+    let (mut r, h) = radio();
+    start_scan(&mut r, 3);
+    h.set_scan_unbuilt(true);
+    let n = frames(&h).len();
+    let o = run(r, &["channel", "2"]);
+    assert_eq!(o.code, 3, "{}", o.err);
+    assert!(o.err.contains("dual watch is on (A "), "{}", o.err);
+    assert!(frames(&h)[n..].iter().all(|x| !is_control(x)));
 }

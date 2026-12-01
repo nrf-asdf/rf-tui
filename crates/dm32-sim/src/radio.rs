@@ -1191,6 +1191,11 @@ impl SimHandle {
         l.voice_capture = voice_capture;
     }
 
+    /// Test hook: the features view says `scan.built=0` (dual watch is reported regardless, as the firmware does).
+    pub fn set_scan_unbuilt(&self, on: bool) {
+        self.sim().live().scan_unbuilt = on;
+    }
+
     /// Deny beeps the radio gave (a refused keying, a refused tone burst).
     pub fn deny_beeps(&self) -> u32 {
         self.sim().live().deny_beeps

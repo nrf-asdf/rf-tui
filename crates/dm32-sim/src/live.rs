@@ -432,6 +432,8 @@ pub(crate) struct Live {
     aprs_due: Option<u32>,
     pub(crate) test_tone: bool,
     pub(crate) voice_capture: bool,
+    /// Test hook: `scan.built=0` (a build without the scanner) while dual watch can still be active.
+    pub(crate) scan_unbuilt: bool,
     /// The modes the build runs, by `radio_mode_t` (0 FM, 1 DMR, 2 P25, 3 NXDN, 4 YSF, 5 M17), from VERSION's
     /// `features=` (`build_modes_now` lists a mode only where the board runs it, build_info.c:239-268).
     pub(crate) modes: [bool; 6],
@@ -565,6 +567,7 @@ impl Live {
             aprs_due: None,
             test_tone: true,
             voice_capture: false,
+            scan_unbuilt: false,
             modes: [true, true, false, false, false, false],
             voice_test: false,
             vcap_want: 0,
@@ -2100,7 +2103,7 @@ impl Live {
 
     /// debuglink_view_radio.c:133-150.
     fn features_section(&self, t: &mut String) {
-        line(t, "scan.built", 1);
+        line(t, "scan.built", u8::from(!self.scan_unbuilt));
         line(t, "scan", self.scan);
         line(t, "scan_phase", "listen");
         // dual watch (op 20 command 3) shows its two channels: the current one and the VFO
