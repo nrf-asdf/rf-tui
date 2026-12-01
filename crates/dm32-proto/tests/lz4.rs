@@ -153,6 +153,57 @@ fn end_rules_hold(s: &[u8]) -> bool {
     }
 }
 
+/// The property set: `count` seeded blocks of mixed shapes (random, low-entropy alphabets, 0xFF with noise, copies of
+/// random spans, constant tails of 0..=39 bytes, periodic data up to the end), to hold the end rules and round trips
+/// beyond the fixed set
+fn property_blocks(count: usize) -> Vec<[u8; BLOCK]> {
+    let mut r = Rng(0x5EED_1234);
+    (0..count)
+        .map(|k| {
+            let mut b = [0u8; BLOCK];
+            match k % 6 {
+                0 => b.iter_mut().for_each(|x| *x = r.byte()),
+                1 => {
+                    let alpha = 1 + (r.next() % 4) as u8;
+                    b.iter_mut().for_each(|x| *x = r.byte() % alpha);
+                }
+                2 => {
+                    b.fill(0xFF);
+                    for _ in 0..(r.next() % 64) {
+                        let i = (r.next() % BLOCK as u64) as usize;
+                        b[i] = r.byte();
+                    }
+                }
+                3 => {
+                    b.iter_mut().for_each(|x| *x = r.byte());
+                    for _ in 0..(1 + r.next() % 40) {
+                        let len = 4 + (r.next() % 200) as usize;
+                        let from = (r.next() % (BLOCK - len) as u64) as usize;
+                        let to = (r.next() % (BLOCK - len) as u64) as usize;
+                        b.copy_within(from..from + len, to);
+                    }
+                }
+                4 => {
+                    b.iter_mut().for_each(|x| *x = r.byte());
+                    let tail = (r.next() % 40) as usize;
+                    let v = r.byte();
+                    b[BLOCK - tail..].fill(v);
+                }
+                _ => {
+                    let period = 1 + (r.next() % 90) as usize;
+                    let start = BLOCK - 13 - (r.next() % 600) as usize;
+                    b.iter_mut().for_each(|x| *x = r.byte());
+                    let pat: Vec<u8> = (0..period).map(|_| r.byte()).collect();
+                    for (i, x) in b[start..].iter_mut().enumerate() {
+                        *x = pat[i % period];
+                    }
+                }
+            }
+            b
+        })
+        .collect()
+}
+
 // --- CRC-32 ---
 
 #[test]
@@ -185,6 +236,26 @@ fn round_trip_on_the_synthetic_set() {
         let r = lz4_encode_radio(&b);
         assert_eq!(lz4_decode_block(&r).as_ref(), Ok(&b), "{name} (radio)");
         assert!(end_rules_hold(&r), "{name} (radio)");
+    }
+}
+
+#[test]
+fn property_end_rules_and_round_trips_on_seeded_blocks() {
+    for (k, b) in property_blocks(600).iter().enumerate() {
+        let (ours, radio) = (lz4_encode_block(b), lz4_encode_radio(b));
+        for (who, s) in [("ours", &ours), ("radio", &radio)] {
+            assert!(
+                end_rules_hold(s),
+                "block {k} ({who}): a match breaks the end rules"
+            );
+            assert_eq!(lz4_decode_block(s).as_ref(), Ok(b), "block {k} ({who})");
+        }
+        assert!(
+            ours.len() <= radio.len(),
+            "block {k}: {} > {}",
+            ours.len(),
+            radio.len()
+        );
     }
 }
 
@@ -630,6 +701,16 @@ fn stream_corpus() -> Vec<Vec<u8>> {
                 x[j] = r.byte();
                 v.push(x);
             }
+        }
+    }
+    // a sample of the property set, both encoders, whole and with a byte flipped
+    for b in property_blocks(600).iter().step_by(10) {
+        for s in [lz4_encode_block(b), lz4_encode_radio(b)] {
+            let mut x = s.clone();
+            let i = (r.next() % x.len() as u64) as usize;
+            x[i] ^= 1 << (r.next() % 8);
+            v.push(s);
+            v.push(x);
         }
     }
     for n in [1usize, 2, 5, 64, 300, 4128] {
