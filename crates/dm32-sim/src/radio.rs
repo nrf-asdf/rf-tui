@@ -274,6 +274,16 @@ pub(crate) struct Sim {
     last_sync: Option<Instant>,
 }
 
+/// The modes a VERSION text's `features=` says the build runs, by `radio_mode_t` (FM, DMR, P25, NXDN, YSF, M17;
+/// build_info.c:239-268 `build_modes_now`, :49-58).
+fn built_modes(version_text: &str) -> [bool; 6] {
+    let f: Vec<&str> = version_text
+        .lines()
+        .find_map(|l| l.strip_prefix("features="))
+        .map_or(Vec::new(), |f| f.split(',').collect());
+    ["FM", "DMR", "P25", "NXDN", "YSF", "M17"].map(|m| f.contains(&m))
+}
+
 /// The simulated radio: a [`Transport`].
 pub struct SimRadio {
     sim: Arc<Mutex<Sim>>,
@@ -387,7 +397,11 @@ impl Sim {
         match &mut self.live {
             Some(l) if l.reloads == self.reloads => {}
             Some(l) => l.reload(&self.flash.data[span], self.reloads),
-            None => self.live = Some(Live::new(&self.flash.data[span], self.reloads)),
+            None => {
+                let mut l = Live::new(&self.flash.data[span], self.reloads);
+                l.modes = built_modes(&self.cfg.version_text);
+                self.live = Some(l);
+            }
         }
         let now = self.now_ms();
         let l = self.live.as_mut().expect("built above");
@@ -1127,6 +1141,7 @@ impl SimHandle {
         let mut s = self.sim();
         let l = s.live();
         l.test_tone = test_tone;
+        l.modes[1] = test_tone;
         l.voice_capture = voice_capture;
     }
 

@@ -73,6 +73,10 @@ const ARS_TX_MS: u32 = 300;
 const EMERGENCY_TX_MS: u32 = 1000;
 /// dmr_call.h:190 `DMR_CALL_TX_TAIL_HOLDS`.
 const TX_TAIL_HOLDS: u32 = 3;
+/// dmr_call.h:67 `DMR_CALL_TX_MAX_INFLIGHT`, dmr_call.h:44 `DMR_CALL_TX_TERMINATORS`, dmr_call.c:42 `VOICE_PERIOD_MS`.
+const TX_MAX_INFLIGHT: u32 = 4;
+const TX_TERMINATORS: u32 = 1;
+const BURST_MS: u32 = 60;
 /// sigtone.h:19 `SIG_AIR_END_GUARD_MS`, sigtone.h:22 `SIG_MAX_MS`.
 const SIG_AIR_END_GUARD_MS: u32 = 100;
 const SIG_MAX_MS: u32 = 900;
@@ -156,8 +160,10 @@ impl Fence {
 
 /// One keying of the transmitter: where, and its time on air in ms, RF time, tails included (the DMR over held for
 /// an end tone, the FM roger and DCS tail). `ms` grows while the transmission is on, and a transmission cut by a
-/// restart ends there. PTT's `max_ms` bounds the PTT LINE, not this: a DMR over can stay on air up to
-/// `(1 + DMR_CALL_TX_TAIL_HOLDS)` superframes (about 1.4 s) after the line drops.
+/// restart ends there. PTT's `max_ms` bounds the PTT LINE, not this: a DMR over can stay on air after the line
+/// drops up to `(1 + DMR_CALL_TX_TAIL_HOLDS)` superframes plus `(DMR_CALL_TX_MAX_INFLIGHT +
+/// DMR_CALL_TX_TERMINATORS)` bursts, 4 x 360 + 5 x 60 = 1740 ms; an FM carrier up to its end tone plus the 300 ms DCS
+/// tail.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TxEvent {
     pub hz: u32,
@@ -304,6 +310,9 @@ enum TxWhy {
 struct Tx {
     /// Key-up: RF on (after a talk permit).
     start: u32,
+    /// The radio core's `tx_start_ms` (`tx_elapsed_ms` counts from it): PTT down in DMR, set before the permit
+    /// (radio_sm.c:3011-3016); key-up in FM (`fm_key`, radio_sm.c:7723-7741).
+    elapsed_from: u32,
     /// Waiting for the talk permit to play: not on air until this time (DMR: radio state `tx`, DMR phase
     /// `tx_permit`; FM: the radio core has not keyed yet).
     permit_until: Option<u32>,
@@ -420,6 +429,9 @@ pub(crate) struct Live {
     aprs_due: Option<u32>,
     pub(crate) test_tone: bool,
     pub(crate) voice_capture: bool,
+    /// The modes the build runs, by `radio_mode_t` (0 FM, 1 DMR, 2 P25, 3 NXDN, 4 YSF, 5 M17), from VERSION's
+    /// `features=` (`build_modes_now` lists a mode only where the board runs it, build_info.c:239-268).
+    pub(crate) modes: [bool; 6],
     voice_test: bool,
     vcap_want: u8,
     serial: u32,
@@ -549,6 +561,7 @@ impl Live {
             aprs_due: None,
             test_tone: true,
             voice_capture: false,
+            modes: [true, true, false, false, false, false],
             voice_test: false,
             vcap_want: 0,
             serial: 0,
@@ -599,6 +612,7 @@ impl Live {
         fresh.test_tone = self.test_tone;
         fresh.voice_capture = self.voice_capture;
         fresh.tones = self.tones;
+        fresh.modes = self.modes;
         fresh.power = fresh.channel_power();
         *self = fresh;
     }
@@ -860,31 +874,31 @@ impl Live {
                 .fm_permit_ms
                 .map(|ms| ms.clamp(PERMIT_HOLD_MIN_MS, PERMIT_HOLD_MAX_MS))
         };
-        match permit {
-            Some(ms) => self.tx_arm(t, &c, TxWhy::Ptt, None, Some(t.wrapping_add(ms))),
-            None => {
-                if self.key_tx(c.tx_hz) {
-                    self.tx_arm(t, &c, TxWhy::Ptt, None, None);
-                }
-            }
+        // DMR arms the keying through the TX limit once, at PTT down and before its permit (radio_sm.c:2999-3006
+        // `dmr_ptt_down`); FM keys (fm_key -> key_rf) only once its permit has played
+        if (dmr || permit.is_none()) && !self.key_tx(c.tx_hz) {
+            return;
         }
+        self.tx_arm(t, &c, TxWhy::Ptt, None, permit.map(|ms| t.wrapping_add(ms)));
     }
 
-    /// The talk permit has played: FM checks again (radio_sm.c:7774-7788, uncounted) and keys; DMR keys
-    /// (dmr_call.c:1964-1982 `tx_start_voice`). Every keying through the TX limit (radio_sm.c:1731-1748 `key_rf`).
+    /// The talk permit has played. DMR: the stack keys (dmr_call.c:1964-1982 -> `tx_start_voice`) with no TX limit
+    /// check: the keying was armed at PTT down, and a limit set since does not reach an armed keying (the only checks
+    /// are radio_sm.c:1740 `key_rf` and :1817 `tx_check`; tx_limit.c:13-26 only changes the list). FM: checks again
+    /// (radio_sm.c:7774-7788, uncounted), then `fm_key` -> `key_rf` (radio_sm.c:1731-1748, counted).
     fn permit_done(&mut self, t: u32) {
         let Some(tx) = self.tx.take() else {
             return;
         };
-        if !tx.dmr
-            && let Some(why) = self.tx_check(false)
-        {
-            self.deny(why);
-            return;
-        }
-        if !self.key_tx(tx.hz) {
-            self.deny(if tx.dmr { "refused" } else { "inhibit" });
-            return;
+        if !tx.dmr {
+            if let Some(why) = self.tx_check(false) {
+                self.deny(why);
+                return;
+            }
+            if !self.key_tx(tx.hz) {
+                self.deny("refused");
+                return;
+            }
         }
         self.tx = Some(tx);
         self.key_up(t);
@@ -923,7 +937,11 @@ impl Live {
                     holds += 1;
                 }
             }
-            end
+            // At that boundary the stack queues the terminator after the bursts already queued ahead of the air
+            // (dmr_call.c:1546-1547 -> `tx_terminate` :1409-1420): the air carries up to DMR_CALL_TX_MAX_INFLIGHT
+            // bursts and DMR_CALL_TX_TERMINATORS more (dmr_call.h:44, 67), a burst per VOICE_PERIOD_MS
+            // (dmr_call.c:42). The sim takes the worst case, the queue full.
+            end.wrapping_add((TX_MAX_INFLIGHT + TX_TERMINATORS) * BURST_MS)
         } else {
             let tone = match (tones.fm_end_tone_ms, tones.fm_roger) {
                 (Some(ms), _) if !tx.no_beep => ms,
@@ -959,6 +977,7 @@ impl Live {
         let (dst, private) = self.target().unwrap_or((0, false));
         self.tx = Some(Tx {
             start: t,
+            elapsed_from: t,
             permit_until,
             hz: c.tx_hz,
             rx_hz: c.rx_hz,
@@ -972,6 +991,10 @@ impl Live {
             end_at,
         });
         self.denied = None;
+        if self.tx.as_ref().is_some_and(|x| x.dmr) {
+            self.last_tx_ms = if t != 0 { t } else { 1 }; // radio_sm.c:3013
+            self.tx_auto = why == TxWhy::Auto;
+        }
         if permit_until.is_none() {
             self.key_up(t);
         }
@@ -989,8 +1012,11 @@ impl Live {
         self.tx_log.push(TxEvent { hz: tx.hz, ms: 0 });
         tx.log = self.tx_log.len() - 1;
         let (why, dmr, dst, group) = (tx.why, tx.dmr, tx.dst, tx.group);
-        self.last_tx_ms = if t != 0 { t } else { 1 };
-        self.tx_auto = why == TxWhy::Auto;
+        if !dmr {
+            tx.elapsed_from = t;
+            self.last_tx_ms = if t != 0 { t } else { 1 };
+            self.tx_auto = why == TxWhy::Auto;
+        }
         if dmr && why == TxWhy::Ptt {
             self.tx_calls += 1;
             self.call = CallView {
@@ -1593,6 +1619,12 @@ impl Live {
                 {
                     return ST_BAD_ARG;
                 }
+                // debuglink_view_radio.c:403-408: a mode the build lacks, or CC / slot without DMR: UNAVAILABLE,
+                // and nothing changes
+                let built = |m: u8| self.modes.get(usize::from(m)).copied().unwrap_or(false);
+                if (a[0] != 0xFF && !built(a[0])) || ((a[1] != 0xFF || a[2] != 0) && !built(1)) {
+                    return ST_UNAVAILABLE;
+                }
                 if a[0] != 0xFF {
                     self.mode_override = Some(a[0]);
                 }
@@ -1887,7 +1919,11 @@ impl Live {
             u8::from(self.power != self.channel_power() || self.mode_override.is_some()),
         );
         line(t, "monitor", u8::from(self.monitor));
-        let elapsed = self.tx.as_ref().map_or(0, |x| now.wrapping_sub(x.start));
+        let elapsed = self
+            .tx
+            .as_ref()
+            .filter(|x| x.dmr || x.permit_until.is_none())
+            .map_or(0, |x| now.wrapping_sub(x.elapsed_from));
         line(t, "tx_elapsed_ms", elapsed);
         line(t, "last_tx_ms", self.last_tx_ms);
         line(t, "tx_auto", u8::from(self.tx_auto));
@@ -1978,10 +2014,13 @@ impl Live {
     /// debuglink_view_dmr.c:128-150 (part 1): `call.*` every read, `call.ms` 0 when idle, then `last.*`, `last.ms`
     /// last.
     /// `call.ms` as the radio publishes it, not as it runs. The view copies the call stack's view only when its
-    /// serial moved (radio_sm.c:2642-2649 `dmr_publish`), and the stack bumps the serial on a phase change or when
-    /// `call_ms / 1000` changes (dmr_call.c:2448-2463; an RSSI move of 2 dB or more too, :1288-1292, which the
-    /// sim's fixed RSSI never makes). So a call reads `call.ms=0` (no call, to `dm32_proto::view`) for its first
-    /// second, then steps once a second; a phase change inside it (our release) publishes the exact value.
+    /// serial moved (radio_sm.c:2642-2649 `dmr_publish`). The stack marks it dirty (dmr_call.c:2448-2463) on a phase
+    /// change, when `call_ms / 1000` changes, and mid-call when: the slot / colour code is learned from the first
+    /// bursts (:1386-1395), a talker alias block arrives (:1135), GPS arrives (:1147), privacy / encryption is seen
+    /// (:829, :865), the RSSI moves 2 dB or more (:1288-1292). The sim models only the phase changes and the whole
+    /// seconds, so it errs STRICTER than the radio: a call stays at `call.ms=0` (no call, to `dm32_proto::view`) for
+    /// its whole first second where the radio may publish a real value sooner, and later values are whole seconds
+    /// where the radio's may be any. Hosts must not rely on either: no earlier visibility, no exact values.
     fn call_ms_published(&self, now: u32) -> u32 {
         let c = &self.call;
         if !c.active {

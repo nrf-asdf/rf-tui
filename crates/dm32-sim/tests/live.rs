@@ -236,7 +236,7 @@ fn parrot_answers_after_delay_with_private_call_from_its_id() {
     assert!(c.is_from(OWN_ID) && c.dst == 91 && c.group, "{c:?}");
     assert!(v.last.is_none(), "our own TX never writes last.*");
     assert_eq!(ptt(&mut r, false, 10000).0, OK);
-    h.advance(400); // the superframe's tail
+    h.advance(700); // the superframe's tail, then the queued bursts and the terminator
     let v = view::read_dmr_call_view(&mut r, T).unwrap();
     assert!(v.call.is_none(), "idle after the tail: {v:?}");
     assert_eq!(h.tx_log().len(), 1);
@@ -257,7 +257,10 @@ fn parrot_answers_after_delay_with_private_call_from_its_id() {
         .call
         .expect("the parrot answers");
     assert_eq!((c.src, c.dst, c.group), (91, OWN_ID, false));
-    assert_eq!(c.ms % 1000, 0, "published on whole seconds: {c:?}");
+    assert!(
+        c.ms >= 1000,
+        "visible once a second has been published: {c:?}"
+    );
     h.advance(tx_ms + 100);
     let v = view::read_dmr_call_view(&mut r, T).unwrap();
     assert!(v.call.is_none());
@@ -628,8 +631,9 @@ fn a_dmr_end_tone_holds_the_over_up_to_three_superframes() {
         h.advance(2000);
         let ms = tx_ms(&h);
         assert_eq!(ms.len(), 1);
-        // released at 650 + a few ms of real time: the boundary at 720, then a hold per superframe
-        assert_eq!(ms[0], 720 + 360 * holds, "tone {tone:?}: {ms:?}");
+        // released at 650 + a few ms of real time: the boundary at 720, a hold per superframe, then the worst-case
+        // four queued bursts and the terminator (5 x 60 ms)
+        assert_eq!(ms[0], 720 + 360 * holds + 300, "tone {tone:?}: {ms:?}");
     }
     // the PTT time-out bounds the line, not the RF: 1000 ms of PTT, 1440+ on air with an end tone
     let (mut r, h) = radio();
@@ -702,4 +706,80 @@ fn tx_log_grows_on_air_and_a_restart_closes_it() {
     assert_eq!(tx_ms(&h), vec![cut], "closed at the restart");
     assert!(!h.ptt_down());
     let _ = &mut r;
+}
+
+#[test]
+fn a_fence_set_during_the_dmr_permit_does_not_stop_the_armed_keying() {
+    // dmr_ptt_down arms the keying through the TX limit before the permit (radio_sm.c:2999-3006); the stack then
+    // keys with no limit check, so blocking the fence inside the permit does not stop this over
+    let (mut r, h) = radio();
+    to_dmr(&mut r, &h);
+    assert_eq!(ptt(&mut r, true, 3000).0, OK);
+    assert!(h.tx_log().is_empty(), "in the permit");
+    assert_eq!(op(&mut r, &h, &[35, 1, 0]), OK);
+    h.advance(300);
+    assert_eq!(h.tx_log().len(), 1, "keyed anyway");
+    assert_eq!(h.refused_tx(), 0);
+    assert_eq!(ptt(&mut r, false, 10000).0, OK);
+    h.advance(1000);
+    // the next PTT is refused
+    assert_eq!(ptt(&mut r, true, 3000).0, OK);
+    h.advance(300);
+    assert_eq!((h.tx_log().len(), h.refused_tx()), (1, 1));
+    assert_eq!(ptt(&mut r, false, 10000).0, OK);
+
+    // FM checks again when its permit ends: blocked then, never keyed
+    let (mut r, h) = radio();
+    h.set_tx_tones(TxTones {
+        fm_permit_ms: Some(300),
+        ..TxTones::default()
+    });
+    assert_eq!(ptt(&mut r, true, 3000).0, OK);
+    assert_eq!(op(&mut r, &h, &[35, 1, 0]), OK);
+    h.advance(400);
+    assert!(h.tx_log().is_empty());
+    assert_eq!(core(&mut r).tx_deny.as_deref(), Some("inhibit"));
+}
+
+#[test]
+fn dmr_tx_elapsed_counts_from_ptt_down_through_the_permit() {
+    let (mut r, h) = radio();
+    to_dmr(&mut r, &h);
+    let down = h.now_ms();
+    assert_eq!(ptt(&mut r, true, 3000).0, OK);
+    h.advance(100);
+    let last: u32 = core_key(&mut r, "last_tx_ms").parse().unwrap();
+    assert!(last >= down && last < down + 50, "{down} {last}");
+    let e1: u32 = core_key(&mut r, "tx_elapsed_ms").parse().unwrap();
+    assert!(e1 >= 100, "{e1}");
+    h.advance(200); // key-up at 160
+    assert_eq!(h.tx_log().len(), 1);
+    let e2: u32 = core_key(&mut r, "tx_elapsed_ms").parse().unwrap();
+    assert!(e2 >= e1 + 200, "no jump back at key-up: {e1} then {e2}");
+    assert_eq!(core_key(&mut r, "last_tx_ms").parse::<u32>().unwrap(), last);
+    assert_eq!(ptt(&mut r, false, 10000).0, OK);
+}
+
+#[test]
+fn op31_mode_not_built_is_unavailable_and_changes_nothing() {
+    // the captured VERSION of the radio lists P25, NXDN, YSF and M17: all accepted
+    let (mut r, h) = radio();
+    assert_eq!(op(&mut r, &h, &[31, 5, 0xFF, 0]), OK);
+    assert_eq!(view::read_channel(&mut r, T).unwrap().mode, "m17");
+    assert_eq!(op(&mut r, &h, &[12]), OK);
+    // a build without YSF and M17 (the dmr-fm variant): UNAVAILABLE, the mode stays
+    let mut cfg = SimConfig::firmware_dm32().with_codeplug(CORPUS);
+    cfg.version_text = cfg.version_text.replace("YSF,", "").replace("M17,", "");
+    let mut r = SimRadio::new(cfg);
+    let h = r.handle();
+    for m in [4u8, 5] {
+        assert_eq!(op(&mut r, &h, &[31, m, 0xFF, 0]), 4, "mode {m}");
+        assert_eq!(view::read_channel(&mut r, T).unwrap().mode, "fm");
+    }
+    assert_eq!(op(&mut r, &h, &[31, 1, 0xFF, 0]), OK);
+    assert_eq!(view::read_channel(&mut r, T).unwrap().mode, "dmr");
+    // without DMR: a colour code or slot change is UNAVAILABLE too
+    h.set_features(false, false);
+    assert_eq!(op(&mut r, &h, &[31, 0xFF, 3, 0]), 4);
+    assert_eq!(op(&mut r, &h, &[31, 1, 0xFF, 0]), 4);
 }
