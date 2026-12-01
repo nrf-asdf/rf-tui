@@ -84,8 +84,9 @@ const CMD_READ_MEM: u8 = 0x0C;
 const CMD_STORAGE: u8 = 0x0F;
 /// IDDB (debuglink_proto.h `DL_CMD_IDDB`; debuglink_iddb.c): looks one DMR ID up in the database, a pure read.
 const CMD_IDDB: u8 = crate::iddb::CMD_IDDB;
-/// CODEPLUG (debuglink_proto.h `DL_CMD_CODEPLUG`; cps_fast.c): the fast protocol. Op 0 (INFO, no arguments) only, a
-/// pure read (`op_info`); every other operation (BEGIN, BLOCK, DATA, COMMIT, ...) can write and is refused.
+/// CODEPLUG (debuglink_proto.h `DL_CMD_CODEPLUG`; cps_fast.c): the fast protocol. Its pure reads only: INFO (op 0),
+/// SUMS (1), READ (2) and STATUS (8) (`op_info`, `op_sums`, `op_read`, `op_status`); every other operation (BEGIN,
+/// BLOCK, DATA, END, COMMIT, ABORT) can write and is refused here ([`crate::fast::FastWriteGuard`] sends them).
 const CMD_CODEPLUG: u8 = crate::iddb::CMD_CODEPLUG;
 const READ_MAX: u16 = 1000;
 const CPS_LEN_MAX: u16 = 32768;
@@ -105,8 +106,19 @@ fn debug_frame_allowed(b: &[u8]) -> bool {
         CMD_READ_MEM => p.len() == 6 && len_ok(&p[4..6]),
         // a u32 DMR ID; the ID is the caller's, so as for GET_VIEW never a frame with a hazard past its first byte
         CMD_IDDB => p.len() == 4 && cps::stream_hazard(b).is_none(),
-        // INFO and nothing else; the seq is the caller's, so never a frame with a hazard past its first byte
-        CMD_CODEPLUG => p == [0] && cps::stream_hazard(b).is_none(),
+        // the pure reads in their exact shapes: INFO, SUMS (a block, 1..=16 of them), READ (a block, an offset),
+        // STATUS; the seq, address and offset are the caller's, so never a frame with a hazard past its first byte
+        CMD_CODEPLUG => {
+            let block =
+                |a: &[u8]| u32::from_le_bytes([a[0], a[1], a[2], a[3]]).is_multiple_of(SECTOR);
+            let shape = match p.first() {
+                Some(0) | Some(8) => p.len() == 1,
+                Some(1) => p.len() == 6 && block(&p[1..5]) && (1..=16).contains(&p[5]),
+                Some(2) => p.len() == 7 && block(&p[1..5]),
+                _ => false,
+            };
+            shape && cps::stream_hazard(b).is_none()
+        }
         CMD_STORAGE => match p.first() {
             Some(0) => p.len() == 1,
             Some(1) => p.len() == 7 && len_ok(&p[5..7]),
@@ -166,6 +178,8 @@ pub const MIN_WRITE_GAP: Duration = Duration::from_millis(120);
 pub struct ReadOnlyGuard<T: Transport> {
     inner: T,
     last_write_end: Option<Instant>,
+    /// The last write was a CODEPLUG frame: the next one, if also CODEPLUG, needs no gap.
+    last_fast: bool,
 }
 
 impl<T: Transport> ReadOnlyGuard<T> {
@@ -173,12 +187,23 @@ impl<T: Transport> ReadOnlyGuard<T> {
         Self {
             inner,
             last_write_end: None,
+            last_fast: false,
         }
     }
 
     /// For the live guards ([`crate::live`]): the port and when it was last written, so the gap carries over.
     pub(crate) fn into_parts(self) -> (T, Option<Instant>) {
         (self.inner, self.last_write_end)
+    }
+
+    /// For [`crate::fast::FastWriteGuard::into_x_guard`]: a port handed back with when it was last written, so the
+    /// gap carries over.
+    pub(crate) fn from_parts(inner: T, last_write_end: Option<Instant>) -> Self {
+        Self {
+            inner,
+            last_write_end,
+            last_fast: false,
+        }
     }
 
     /// For [`crate::live::block_fence`]: the port and its last write time, borrowed.
@@ -195,7 +220,13 @@ impl<T: Transport> Transport for ReadOnlyGuard<T> {
                 "refused by read-only guard",
             ));
         }
-        if let Some(t) = self.last_write_end {
+        // Two consecutive CODEPLUG frames (on this allowlist, so both hazard-checked) need no gap between them
+        // (crate::fast's docs, with the firmware's evidence); every other frame, and the first CODEPLUG frame after
+        // one, waits it out.
+        let fast = debug_parts(bytes).is_some_and(|(c, _)| c == CMD_CODEPLUG);
+        if let Some(t) = self.last_write_end
+            && !(fast && self.last_fast)
+        {
             let left = MIN_WRITE_GAP.saturating_sub(t.elapsed());
             if !left.is_zero() {
                 std::thread::sleep(left);
@@ -204,6 +235,7 @@ impl<T: Transport> Transport for ReadOnlyGuard<T> {
         let r = self.inner.write_all(bytes);
         // Restamp even on failure: a partial write may have reached the wire.
         self.last_write_end = Some(Instant::now());
+        self.last_fast = fast;
         r
     }
     fn read(&mut self, buf: &mut [u8], timeout: Duration) -> io::Result<usize> {
@@ -388,7 +420,7 @@ fn sector_of(addr: u32) -> u32 {
 }
 
 /// An approved range: inside one editor region, clear of `KEEP_OUT`, inside one sector.
-fn check_range(addr: u32, len: u32) -> Result<(), GuardError> {
+pub(crate) fn check_range(addr: u32, len: u32) -> Result<(), GuardError> {
     let (a, end) = (u64::from(addr), u64::from(addr) + u64::from(len));
     if len == 0 || end > 1 << 32 {
         return Err(GuardError::BadRange { addr, len });
@@ -466,7 +498,7 @@ impl IddbArea {
     /// The page-aligned image addresses of every database page, area 1 then area 2. `openfw_end_phys` must be a page
     /// boundary above area 2's start and at most [`IDDB_OPENFW_END_MAX`]: anything else is refused rather than
     /// rounded, since a radio reporting it is not one whose map we know.
-    fn pages(self) -> Result<Vec<u32>, GuardError> {
+    pub(crate) fn pages(self) -> Result<Vec<u32>, GuardError> {
         let end = self.openfw_end_phys;
         if !end.is_multiple_of(SECTOR) || end <= IDDB_AREA2_PHYS_START || end > IDDB_OPENFW_END_MAX
         {
@@ -579,7 +611,7 @@ impl<T: Transport> WriteGuard<T> {
         Self::build_iddb(port, area)
     }
 
-    fn build_iddb(port: ReadOnlyGuard<T>, area: IddbArea) -> Result<Self, GuardError> {
+    pub(crate) fn build_iddb(port: ReadOnlyGuard<T>, area: IddbArea) -> Result<Self, GuardError> {
         let ranges: Vec<(u32, u32)> = area.pages()?.into_iter().map(|p| (p, SECTOR)).collect();
         Ok(Self {
             inner: port.inner,
@@ -591,7 +623,7 @@ impl<T: Transport> WriteGuard<T> {
         })
     }
 
-    fn build(port: ReadOnlyGuard<T>, ranges: &[(u32, u32)]) -> Result<Self, GuardError> {
+    pub(crate) fn build(port: ReadOnlyGuard<T>, ranges: &[(u32, u32)]) -> Result<Self, GuardError> {
         for &(addr, len) in ranges {
             check_range(addr, len)?;
         }

@@ -75,6 +75,12 @@ HASH refuses, sending nothing, unless the fresh plan's hash is HASH.
 
 A write that would delete or replace a traffic key the radio holds is refused unless --replace-keys is given.
 
+When the radio offers the fast protocol (CPS_FAST in its VERSION features, a sane CODEPLUG INFO) the read, the
+re-read and the write go over it unless --cps is given, with the same gates, plan, hash, backup and confirmation:
+each planned sector is sent as one whole 4 KB block (the radio's own bytes outside the plan unchanged), verified by
+CRC-32 before the COMMIT that ends the session. A block whose frame would hold hazard bytes goes over the X path
+after it, in the same run. A radio without it falls back to the X path with a note.
+
 --yes skips the typed answer. It is for the simulated radio; on a real port it is refused unless
 DM32_ALLOW_SCRIPTED_WRITE=1 is set in the environment and --expect-plan is given: run with --dry-run, show the
 operator the plan and its hash, then run again with --yes --expect-plan HASH.
@@ -123,6 +129,9 @@ pub struct WriteArgs {
     /// identical and harmless, and the read-back of the touched sector still passes).
     #[arg(long, hide = true, value_name = "SECTOR", value_parser = parse_sector)]
     pub touch: Option<u32>,
+    /// Write over the stage 4 X path (X 1 / X 2 / X 3) even when the radio offers the fast protocol.
+    #[arg(long)]
+    pub cps: bool,
 }
 
 fn parse_sector(s: &str) -> Result<u32, String> {
@@ -167,6 +176,9 @@ pub struct ReadArgs {
     /// Destination file; it and FILE.partial must not exist.
     #[arg(long)]
     pub out: PathBuf,
+    /// Read over the stage 4 X path (R 1) even when the radio offers the fast protocol.
+    #[arg(long)]
+    pub cps: bool,
 }
 
 #[derive(Args)]
@@ -338,13 +350,53 @@ pub(crate) fn read_regions(
     Ok(image)
 }
 
+/// The editor regions over the path [`crate::fast_path::choose`] picks: identify first (the radio's VERSION features),
+/// unless `cps` forces the X path.
+fn read_by_route(
+    t: &mut dyn Transport,
+    timing: CpsTiming,
+    cps: bool,
+    err: &mut dyn Write,
+) -> Result<Vec<u8>, ReadFail> {
+    let features = if cps {
+        String::new()
+    } else {
+        match identify(t, &IdentifyTiming::default()) {
+            Ok(Firmware::OpenFw {
+                version,
+                via: dm32_proto::identify::Link::DebugLink,
+                ..
+            }) => version.features.join(","),
+            Ok(_) => {
+                let _ = writeln!(
+                    err,
+                    "note: the radio did not answer VERSION over the debug link (the fast protocol needs it): using the X \
+                     path"
+                );
+                return read_regions(t, timing, err);
+            }
+            Err(e) => {
+                let _ = writeln!(err, "note: identify failed ({e}): using the X path");
+                return read_regions(t, timing, err);
+            }
+        }
+    };
+    match crate::fast_path::choose(t, &features, cps, false, err) {
+        crate::fast_path::Route::Fast(_) => crate::fast_path::read_editor(t, err).map(|(i, _)| i),
+        crate::fast_path::Route::X => read_regions(t, timing, err),
+    }
+}
+
 /// `codeplug read`: exit 0 on success, 3 on any failure. The radio is read into memory first; on a read
-/// failure nothing was ever written (neither `out` nor `<out>.partial` is created).
+/// failure nothing was ever written (neither `out` nor `<out>.partial` is created). Over the fast protocol when the
+/// radio offers it, unless `cps` ([`crate::fast_path`]): the same bytes either way.
+#[allow(clippy::too_many_arguments)]
 pub fn run_read_with(
     open: impl FnOnce(&str) -> Result<Box<dyn Transport>, OpenError>,
     port: &str,
     out_path: &Path,
     timing: CpsTiming,
+    cps: bool,
     ops: &CommitOps,
     out: &mut dyn Write,
     err: &mut dyn Write,
@@ -365,7 +417,7 @@ pub fn run_read_with(
     };
     // The image is held in memory, so the partial is created only once the read has succeeded: a Ctrl-C (or a
     // crash) during the 13 s read leaves nothing behind to block the retry.
-    let image = match read_regions(&mut *t, timing, err) {
+    let image = match read_by_route(&mut *t, timing, cps, err) {
         Ok(i) => i,
         Err(f) => {
             let _ = writeln!(
@@ -1393,6 +1445,7 @@ pub fn run(cmd: CodeplugCmd, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
             &a.port,
             &a.out,
             CpsTiming::default(),
+            a.cps,
             &CommitOps::real(),
             out,
             err,
@@ -1430,6 +1483,7 @@ fn run_write(a: WriteArgs, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         allow_scripted: std::env::var(crate::gates::ALLOW_SCRIPTED_WRITE).is_ok_and(|v| v == "1"),
         expect_plan: a.expect_plan,
         replace_keys: a.replace_keys,
+        cps: a.cps,
     };
     let interactive = std::io::stdin().is_terminal() && !req.yes && !req.dry_run;
     if interactive && !std::io::stdout().is_terminal() {

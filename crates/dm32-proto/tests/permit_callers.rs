@@ -280,12 +280,14 @@ fn implements_test_transport(text: &str) -> bool {
     false
 }
 
-/// The files that may make a transport eligible for `WriteGuard::new_for_test`: the scripted transports, the sim's
-/// radio, and the guard tests' recording wrapper. An allowlist: every other implementation, anywhere, fails.
-const TEST_TRANSPORT_IMPLS: [&str; 3] = [
+/// The files that may make a transport eligible for `WriteGuard::new_for_test` and `FastWriteGuard::new_for_test`:
+/// the scripted transports, the sim's radio, the guard tests' recording wrapper and the fast guard tests' fake of
+/// `cps_fast.c`. An allowlist: every other implementation, anywhere, fails.
+const TEST_TRANSPORT_IMPLS: [&str; 4] = [
     "crates/dm32-proto/src/testutil.rs",
     "crates/dm32-sim/src/radio.rs",
     "crates/dm32-proto/tests/write_guard.rs",
+    "crates/dm32-proto/tests/fast.rs",
 ];
 
 #[test]
@@ -572,6 +574,89 @@ fn a_planted_confirmation_needle_fails_the_scan() {
         let mut copy = real.clone();
         copy.push((file.to_string(), format!("fn f() {{\n    {line}\n}}\n")));
         assert!(confirm_violations(&copy).is_empty(), "{file} may: {line}");
+    }
+}
+
+const FAST: &str = "crates/dm32-proto/src/fast.rs";
+
+/// The fast write guard (`dm32-proto/src/fast.rs`) is built the way `WriteGuard` is: its one shipped constructor
+/// consumes a `WritePermit`, and its test constructor takes the test token and a `TestTransport` only, behind
+/// `test-util`. Nothing else builds one: no other constructor, no `Default`, no struct literal outside its file.
+#[test]
+fn the_fast_write_guard_is_built_with_a_permit_or_the_test_token() {
+    let all = sources();
+    let fast = flat(&all.iter().find(|(f, _)| f == FAST).expect("fast.rs").1);
+    assert!(
+        fast.contains("pub fn new( port: ReadOnlyGuard<T>, permit: WritePermit, purpose: Purpose, ) -> Result<Self, FastError> { drop(permit);"),
+        "{FAST}: FastWriteGuard::new must take and consume a WritePermit"
+    );
+    assert!(
+        fast.contains(
+            "#[cfg(feature = \"test-util\")] pub fn new_for_test( port: ReadOnlyGuard<T>, _token: crate::testutil::TestGates, \
+             purpose: Purpose, ) -> Result<Self, FastError> where T: crate::guard::TestTransport,"
+        ),
+        "{FAST}: new_for_test must be test-util only, take TestGates and a TestTransport"
+    );
+    // the guard's constructors: exactly these two, and `build` is private
+    let impl_at = fast
+        .find("impl<T: Transport> FastWriteGuard<T> {")
+        .expect("the guard's impl");
+    let body = &fast[impl_at..];
+    let ctors = body.matches("-> Result<Self, FastError>").count();
+    assert_eq!(
+        ctors, 3,
+        "{FAST}: new, new_for_test and the private build, nothing else returns a guard"
+    );
+    assert!(body.contains(" fn build(") && !body.contains("pub fn build("));
+    assert!(
+        !fast.contains("Default for FastWriteGuard")
+            && !fast.contains("derive(Default)] pub struct FastWriteGuard")
+    );
+    // nothing outside fast.rs writes the struct by its fields
+    for (f, text) in &all {
+        if f != FAST {
+            assert!(
+                !code_has(text, "FastWriteGuard {"),
+                "{f} builds a FastWriteGuard by hand"
+            );
+        }
+    }
+    // and the target rule above covers its test constructor: it is named `new_for_test`
+    assert!(
+        users("FastWriteGuard::new_for_test")
+            .iter()
+            .all(|f| !in_src(f))
+    );
+    assert!(
+        !users("FastWriteGuard::new_for_test").is_empty(),
+        "the tests use it"
+    );
+}
+
+/// The fast guard's one way to a stage 4 `WriteGuard` (the X path for blocks the fast protocol can't frame) mints no
+/// permit and keeps the purpose: it consumes the fast guard and builds the X guard with the same ranges or area,
+/// through `WriteGuard`'s private builders, which nothing else outside guard.rs calls.
+#[test]
+fn the_fast_guard_becomes_an_x_guard_only_with_its_own_purpose() {
+    let all = sources();
+    let fast = flat(&all.iter().find(|(f, _)| f == FAST).expect("fast.rs").1);
+    assert!(fast.contains("pub fn into_x_guard(mut self) -> Result<WriteGuard<T>, Self> {"));
+    assert!(fast.contains("(Some(area), _) => WriteGuard::build_iddb(port, area),"));
+    assert!(fast.contains("(None, Some(ranges)) => WriteGuard::build(port, &ranges),"));
+    assert_eq!(fast.matches("WriteGuard::build").count(), 2);
+    for needle in [
+        "WriteGuard::build(",
+        "WriteGuard::build_iddb(",
+        "ReadOnlyGuard::from_parts(",
+    ] {
+        for f in users(needle) {
+            assert!(
+                f == FAST
+                    || f == "crates/dm32-proto/src/guard.rs"
+                    || f == "crates/dm32-proto/tests/permit_callers.rs",
+                "{f} calls {needle}"
+            );
+        }
     }
 }
 

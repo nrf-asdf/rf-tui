@@ -497,6 +497,15 @@ left: the re-run reads the radio's pages again before writing (about 21 minutes 
 the write keeps the Mac awake from the confirmation on (caffeinate -dimsu -w <pid>, ended with the write; a warning
 if caffeinate can't be started); elsewhere it reminds you to keep the machine awake.
 
+When the radio offers the fast protocol (CPS_FAST in its VERSION features, a sane CODEPLUG INFO) the read, the
+re-read and the write go over it unless --cps is given, with the same gates, plan hash, backup and confirmation: the
+read is CRC-32 sums, and whole pages only where the radio's page is not the file's; page 0 erased in a session of
+its own and committed (the radio reads the erased header: no database from then on), the changed pages in a second,
+page 0 in a third, each verified by CRC-32 before its COMMIT. The same file already on the radio is then a few seconds
+and nothing written. A record page whose frame would hold hazard bytes is sent with its last byte (past its records,
+never read by the radio) set so it can be; any other such page goes over the X path in the same run. A radio without
+it falls back to the X path with a note.
+
 --yes skips the typed answer: the simulated radio only, unless DM32_ALLOW_SCRIPTED_WRITE=1 is set and --expect-plan
 gives the hash a dry run printed.
 
@@ -588,6 +597,9 @@ pub struct WriteArgs {
     /// Refuse, sending nothing, unless the plan's hash is this one (from a dry run).
     #[arg(long, value_name = "SHA256")]
     pub expect_plan: Option<String>,
+    /// Write over the stage 4 X path (X 1 / X 2 / X 3) even when the radio offers the fast protocol.
+    #[arg(long)]
+    pub cps: bool,
 }
 
 /// `rf-tui iddb ...` on real serial ports.
@@ -632,6 +644,7 @@ fn run_write(a: WriteArgs, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         yes: a.yes,
         allow_scripted: std::env::var(crate::gates::ALLOW_SCRIPTED_WRITE).is_ok_and(|v| v == "1"),
         expect_plan: a.expect_plan,
+        cps: a.cps,
     };
     let interactive = std::io::stdin().is_terminal() && !req.yes && !req.dry_run;
     if interactive && !std::io::stdout().is_terminal() {

@@ -401,6 +401,8 @@ fn write_on_sim_with(
         expect_plan: None,
         // the key changes are the point here: let deletions and replacements through to the confirmation
         replace_keys: true,
+        // the X path's refusals are driven here (`refuse_xs`)
+        cps: true,
     };
     let mut cfg = dm32_sim::SimConfig::firmware_dm32().with_codeplug(radio);
     cfg.faults = faults;
@@ -410,6 +412,7 @@ fn write_on_sim_with(
         pacing: rf_tui::write::Pacing {
             delay: Box::new(|_| {}),
         },
+        keep_awake: Box::new(|_| Box::new(())),
         ..WriteEnv::default()
     };
     let (mut o, mut e) = (Vec::new(), Vec::new());

@@ -470,8 +470,9 @@ fn codeplug_info_frame_parse_and_openfw_end() {
     assert!(i.flash_writable);
 }
 
+/// CODEPLUG's write ops (and malformed reads) are never on the allowlist; the reads' shapes are in `tests/fast.rs`.
 #[test]
-fn codeplug_info_allowlist_takes_only_op_0() {
+fn codeplug_allowlist_refuses_the_write_ops() {
     for p in [&[][..], &[1], &[3, 0], &[0, 0], &[6], &[9], &[7]] {
         assert!(!allowed(&encode(0x1C, 0x41, p).unwrap()), "{p:02X?}");
     }

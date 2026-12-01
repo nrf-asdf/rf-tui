@@ -26,6 +26,10 @@ pub struct FlashMap {
     pub calibration_size: u32,
     pub native_addr: u32,
     pub native_size: u32,
+    /// The staging area (`staging_addr`/`staging_size`): none on the DM-32 (board.c :249-265 leaves them 0). Only
+    /// the fast protocol's range rule reads it (cps_fast.c :144-149).
+    pub staging_addr: u32,
+    pub staging_size: u32,
     pub write_floor: u32,
 }
 
@@ -43,6 +47,8 @@ impl FlashMap {
             calibration_size: 0,
             native_addr: 0xF0_0000,
             native_size: 0x10_0000,
+            staging_addr: 0,
+            staging_size: 0,
             write_floor: 0x70_0000,
         }
     }

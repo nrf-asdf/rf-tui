@@ -20,11 +20,12 @@ const READ_WAIT_MAX: Duration = Duration::from_millis(5);
 use dm32_proto::crc::crc16_ccitt_false;
 use dm32_proto::transport::Transport;
 
+use crate::fast::{FastEngine, FastStats};
 use crate::flash::{Flash, FlashMap};
 use crate::image::synthetic_image;
 use crate::journal::{PowerCut, Storage, StorageStats};
 use crate::live::{Fence, Live, Parrot, Pending, TxEvent, TxTones};
-use crate::shim::{CPS_STALL_MS, CpsStats, Engine};
+use crate::shim::{CPS_GAP_MS, CPS_STALL_MS, CpsStats, Engine};
 use crate::vfo::VfoSettings;
 
 const SPI_LEN: usize = 0x100_0000;
@@ -34,6 +35,8 @@ const CODEPLUG_BASE: u32 = 0x70_0000;
 const EEPROM_LEN: u32 = 0x1_0000;
 const VFO_ADDR: u32 = 0x7590;
 const READ_MEM_MAX: usize = 1000;
+/// hostlink.h:47.
+const HOSTLINK_CPS_IDLE_MS: u32 = 10_000;
 
 /// The real radio's VERSION reply (a full frame, seq 7): the payload is re-framed per request.
 const FW_VERSION_FRAME: &[u8] =
@@ -91,6 +94,15 @@ pub struct Faults {
     /// The nth journaled rewrite programs its target short (the last byte left erased), so `same()` fails at the
     /// compare (storage.c :507): the done byte stays `FF`, `X 3` answers `2D`, and the next boot replays the sector.
     pub fail_compare: Option<u32>,
+
+    // The fast protocol's faults (CODEPLUG 0x1C, fast.rs). "(op, n)": the nth CODEPLUG request with that op byte
+    // (1-based, counted over the sim's life, every frame that reached the line counted).
+    /// Executed, but the answer is lost.
+    pub lose_fast_answer: Vec<(u8, u32)>,
+    /// The frame is lost on the line before the radio takes it (an overrun): no effect, no answer.
+    pub drop_fast_frame: Vec<(u8, u32)>,
+    /// Image block offsets refused RANGE as if the map protected them (cps_fast.c :153-165 `block_ok`).
+    pub fast_refuse_blocks: Vec<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -142,7 +154,7 @@ pub struct SimConfig {
     /// `storage_buffer_acquire()` gives NULL, so `X 1` is refused (cps_openfw.c :418-423).
     pub buffer_held: bool,
     /// `CONFIG_CPS_FAST`: the debug link's CODEPLUG command (0x1C) answers; without it, status 4 (debuglink.c:893-898).
-    /// The sim models its INFO operation only (cps_fast.c:303-320).
+    /// The engine is cps_fast.c's, direct mode (fast.rs).
     pub cps_fast: bool,
 }
 
@@ -288,6 +300,16 @@ pub(crate) struct Sim {
     /// The DMR ID database reader's RAM cache (dmr_iddb.c:40-59 `db`): the header as read when last checked, and the
     /// `codeplug_serial()` it was read at (the sim's `reloads`). `None`: not checked since the start.
     iddb_header: Option<(u32, Vec<u8>)>,
+    /// The fast protocol's engine (cps_fast.c): RAM.
+    pub(crate) fast: FastEngine,
+    /// CODEPLUG requests by op byte over the sim's life (the fast faults count them).
+    fast_ops: [u32; 256],
+    /// The host link's dispatch state (hostlink.c:69-80, :326-352): `mode == HOSTLINK_CPS`, `last_byte_ms`,
+    /// `last_main_ms`, `side_ended`. RAM.
+    hl_cps: bool,
+    hl_last_byte_ms: u32,
+    hl_last_main_ms: u32,
+    hl_side_ended: bool,
 }
 
 /// The modes a VERSION text's `features=` says the build runs, by `radio_mode_t` (FM, DMR, P25, NXDN, YSF, M17;
@@ -325,9 +347,27 @@ fn frame(cmd: u8, seq: u8, payload: &[u8]) -> Vec<u8> {
     f
 }
 
+/// A request frame: (cmd, seq, payload).
+type Request = (u8, u8, Vec<u8>);
+
 /// Parse the first frame of a request: (cmd, seq, payload). Mirrors `parseFrames(req)[0]`.
-fn parse_request(b: &[u8]) -> Option<(u8, u8, Vec<u8>)> {
-    let mut i = 0;
+fn parse_request(b: &[u8]) -> Option<Request> {
+    parse_from(b, 0).map(|(f, _)| f)
+}
+
+/// Every valid frame of a request in order (a frame whose CRC fails is skipped, as the firmware's parser drops it).
+fn parse_requests(b: &[u8]) -> Vec<Request> {
+    let mut v = Vec::new();
+    let mut at = 0;
+    while let Some((f, end)) = parse_from(b, at) {
+        v.push(f);
+        at = end;
+    }
+    v
+}
+
+/// The first valid frame at or after `i`, and where it ends.
+fn parse_from(b: &[u8], mut i: usize) -> Option<(Request, usize)> {
     while i + 8 <= b.len() {
         if b[i] != 0xA5 || b[i + 1] != 0x5A {
             i += 1;
@@ -343,7 +383,7 @@ fn parse_request(b: &[u8]) -> Option<(u8, u8, Vec<u8>)> {
             i += 1;
             continue;
         }
-        return Some((b[i + 2], b[i + 3], b[i + 6..end - 2].to_vec()));
+        return Some(((b[i + 2], b[i + 3], b[i + 6..end - 2].to_vec()), end));
     }
     None
 }
@@ -413,6 +453,12 @@ impl Sim {
             last_sync: None,
             debug_clock: false,
             iddb_header: None,
+            fast: FastEngine::default(),
+            fast_ops: [0; 256],
+            hl_cps: false,
+            hl_last_byte_ms: 0,
+            hl_last_main_ms: 0,
+            hl_side_ended: false,
         }
     }
 
@@ -464,6 +510,9 @@ impl Sim {
         self.powered = true;
         self.eng.init();
         self.iddb_header = None; // RAM: the reader checks the header again at its first use
+        self.fast = FastEngine::default(); // RAM (cps_fast.c :706 `cps_fast_resume`'s memset; `stats` zeroed too)
+        self.hl_cps = false; // the host link starts idle (hostlink.c:69)
+        self.hl_side_ended = false;
         self.storage = StorageStats::default();
         if self.storage_ready() {
             let map = self.cfg.flash_map.clone().expect("ready means a map");
@@ -521,6 +570,11 @@ impl Sim {
 
     fn answer(&mut self, req: &[u8]) -> Option<Vec<u8>> {
         match req.first() {
+            // the firmware's debug link takes the frames of a write one after another and answers each in order
+            // (dl_frame.c:68-155, one frame per call): a host's pipelined DATA (cps-fast.md 3.6)
+            Some(0xA5) if self.cfg.debug_link && self.cfg.firmware_cps => {
+                Some(self.answer_debug_frames(req))
+            }
             Some(0xA5) if self.cfg.debug_link => Some(self.answer_debug(req)),
             Some(0x52) => Some(self.answer_read(req)),
             // fakecps.js line 102: any other first byte (X, C, P of PSEARCH, ...) is refused with '-'.
@@ -529,11 +583,52 @@ impl Sim {
         }
     }
 
+    /// Every frame of a write, answered in order (the firmware profile); nothing parsable: as [`Sim::answer_debug`].
+    fn answer_debug_frames(&mut self, req: &[u8]) -> Vec<u8> {
+        let all = parse_requests(req);
+        if all.is_empty() {
+            return self.answer_debug(req);
+        }
+        let mut out = Vec::new();
+        for (cmd, seq, p) in all {
+            // a power cut in one frame's work (an END in the journal) ends the write: nothing after it is taken
+            if !self.powered {
+                break;
+            }
+            out.extend(self.answer_frame(cmd, seq, &p));
+        }
+        out
+    }
+
     fn answer_debug(&mut self, req: &[u8]) -> Vec<u8> {
         let Some((cmd, seq, p)) = parse_request(req) else {
             // fakecps.js line 52: unparsable gives cmd 0 | 0x80, seq 0, status 1
             return frame(0x80, 0, &[1]);
         };
+        self.answer_frame(cmd, seq, &p)
+    }
+
+    /// CODEPLUG through the fast faults: a frame lost on the line is never taken; a lost answer is taken, not sent.
+    fn answer_codeplug(&mut self, cmd: u8, seq: u8, p: &[u8]) -> Vec<u8> {
+        let op = p.first().copied();
+        let nth = op.map(|o| {
+            self.fast_ops[usize::from(o)] += 1;
+            (o, self.fast_ops[usize::from(o)])
+        });
+        let f = &self.cfg.faults;
+        if nth.is_some_and(|n| f.drop_fast_frame.contains(&n)) {
+            return Vec::new();
+        }
+        let lose = nth.is_some_and(|n| f.lose_fast_answer.contains(&n));
+        let r = self.codeplug_cmd(p);
+        if lose || r.is_empty() {
+            return Vec::new(); // lost, or the power went
+        }
+        frame(cmd | 0x80, seq, &r)
+    }
+
+    fn answer_frame(&mut self, cmd: u8, seq: u8, p: &[u8]) -> Vec<u8> {
+        let p = p.to_vec();
         let ok = |body: &[u8]| {
             let mut v = vec![0];
             v.extend_from_slice(body);
@@ -597,7 +692,7 @@ impl Sim {
                 }
             }
             0x09 if self.cfg.firmware_cps => self.get_view(cmd, seq, &p),
-            0x1C if self.cfg.firmware_cps => frame(cmd | 0x80, seq, &self.codeplug_cmd(&p)),
+            0x1C if self.cfg.firmware_cps => self.answer_codeplug(cmd, seq, &p),
             0x1F if self.cfg.firmware_cps => frame(cmd | 0x80, seq, &self.iddb_cmd(&p)),
             // the live commands (build/current debuglink.c:379-414, :464-612; live.rs)
             0x06 if self.cfg.firmware_cps => {
@@ -635,53 +730,6 @@ impl Sim {
                 None => format!("{l}\n"),
             })
             .collect()
-    }
-
-    /// CODEPLUG (debuglink.c:893-898, cps_fast.c `cps_fast_cmd` :603-659): the reply payload, status first. INFO only;
-    /// the other operations (SUMS .. ABORT) are not modelled and answer status 4, as a build without the protocol does,
-    /// so a host falls back to the CPS.
-    fn codeplug_cmd(&self, p: &[u8]) -> Vec<u8> {
-        const OK: u8 = 0;
-        const BAD_ARG: u8 = 2;
-        const UNAVAILABLE: u8 = 4;
-        const REFUSED: u8 = 7;
-        if !self.cfg.cps_fast {
-            return vec![UNAVAILABLE]; // debuglink.c:896-897
-        }
-        if self.cfg.programming_locked {
-            // cps_fast.c:605-616 CONFIG_STARTUP_PIN: refused unless programming is allowed (a PIN_READ, op 10, needs
-            // the read PIN, which the sim does not model: refused too)
-            return vec![REFUSED];
-        }
-        let Some(op) = p.first() else {
-            return vec![BAD_ARG]; // :618-620
-        };
-        let Some(m) = &self.cfg.flash_map else {
-            return vec![UNAVAILABLE]; // :621-623 `map() == NULL`
-        };
-        match op {
-            0 => {
-                // `op_info` (:303-320); `stage_cap()` (:191-195) is 0: board.c :249-265 gives the DM-32 no staging area
-                let cap: u16 = 0;
-                let flags = u8::from(cap != 0) | if self.storage_ready() { 2 } else { 0 };
-                let mut b = vec![OK, 1, flags]; // CPSF_VERSION (cps_fast.h)
-                b.extend_from_slice(&4096u16.to_le_bytes()); // CPSF_BLOCK
-                b.extend_from_slice(&[16, 61]); // CPSF_SUMS_MAX, CPSF_DATA_MAX
-                b.extend_from_slice(&1000u16.to_le_bytes()); // CPSF_READ_MAX
-                for v in [
-                    0x1_0000, // CPSF_EE_SIZE
-                    m.openfw_flash - m.openfw_eeprom,
-                    m.openfw_end - m.openfw_eeprom,
-                    m.openfw_eeprom,
-                ] {
-                    b.extend_from_slice(&u32::to_le_bytes(v));
-                }
-                b.extend_from_slice(&cap.to_le_bytes());
-                b
-            }
-            1..=9 => vec![UNAVAILABLE], // not modelled (see above)
-            _ => vec![BAD_ARG], // :656-657 (op 10 without CONFIG_STARTUP_PIN's lock is not modelled either)
-        }
     }
 
     /// IDDB (debuglink.c:819-821, :877-878; debuglink_iddb.c `debuglink_cmd_iddb` :14-35): the reply payload, status
@@ -891,16 +939,40 @@ impl Sim {
         if let Some(d) = since.filter(|_| self.debug_clock) {
             self.pass(u64::try_from(d.as_micros()).unwrap_or(u64::MAX));
         }
-        if self.cfg.firmware_cps && !(bytes.first() == Some(&0xA5) && self.cfg.debug_link) {
+        if self.cfg.firmware_cps && !self.side_takes(bytes) {
             self.write_firmware(bytes);
             return Ok(());
         }
-        if let Some(reply) = self.answer(bytes) {
+        if let Some(reply) = self.answer(bytes).filter(|r| !r.is_empty()) {
             self.out
                 .extend(self.cfg.faults.noise_before_reply.iter().copied());
             self.out.extend(reply);
         }
         Ok(())
+    }
+
+    /// The host link's `dispatch` (hostlink.c:326-352) and `side_take` (:259-290) for one write on the firmware
+    /// profile: whether the debug link takes it (`true`) or the bytes go to the CPS shim (`dispatch_main` :294-322,
+    /// which puts the link in CPS mode). In idle mode a frame start always goes to the debug link. In CPS mode only at
+    /// a new request: right after a side frame, or 3 ms (`CPS_GAP_MS`) after the last byte with no CPS request half
+    /// taken (`cps_mid_request`, cps_openfw.c :726-729); otherwise an `A5` is data of the shim's request (a UART
+    /// delivers a request in pieces). A write is taken whole by one side (the sim's writes are whole frames).
+    fn side_takes(&mut self, bytes: &[u8]) -> bool {
+        let now = self.now_ms();
+        let mid = self.hl_cps && self.eng.mid_request();
+        let new_request =
+            self.hl_side_ended || (now.wrapping_sub(self.hl_last_byte_ms) >= CPS_GAP_MS && !mid);
+        self.hl_last_byte_ms = now;
+        let side =
+            self.cfg.debug_link && bytes.first() == Some(&0xA5) && (!self.hl_cps || new_request);
+        if side {
+            self.hl_side_ended = true;
+        } else {
+            self.hl_side_ended = false;
+            self.hl_last_main_ms = now;
+            self.hl_cps = true;
+        }
+        side
     }
 
     /// The firmware's `hal_millis`.
@@ -911,6 +983,11 @@ impl Sim {
     /// Let `us` of virtual time pass and tick the shim; what the tick answers goes out.
     fn pass(&mut self, us: u64) {
         self.clock_us = self.clock_us.saturating_add(us);
+        self.fast_tick(); // the host link loop ticks both (hostlink.c:563)
+        // hostlink.c:598-604: CPS mode ends 10 s after the last CPS byte (debug link traffic doesn't hold it)
+        if self.hl_cps && self.now_ms().wrapping_sub(self.hl_last_main_ms) > HOSTLINK_CPS_IDLE_MS {
+            self.hl_cps = false;
+        }
         self.reply.clear();
         self.cps_feed(&[]);
         let reply = std::mem::take(&mut self.reply);
@@ -1035,6 +1112,14 @@ impl Sim {
                     c.junk
                 ));
                 t.push_str(&format!("cps.reboots_ignored={}\n", c.reboots_ignored));
+                if self.cfg.cps_fast {
+                    // debuglink_view.c :551-557 (CONFIG_CPS_FAST)
+                    let f = self.fast_stats();
+                    t.push_str(&format!(
+                        "cpsf.state={}\ncpsf.read={}\ncpsf.written={}\ncpsf.commits={}\ncpsf.refused={}\n",
+                        f.state, f.blocks_read, f.blocks_written, f.commits, f.refused
+                    ));
+                }
             }
             _ => {} // sections the sim does not model: the name line only
         }
@@ -1100,6 +1185,16 @@ impl SimHandle {
     /// `cps.commits` (RAM: from zero at each boot).
     pub fn commits(&self) -> u32 {
         self.sim().eng.stats.commits
+    }
+
+    /// The fast protocol's counters and state (`cps_fast_get_stats`; RAM: from zero at each boot).
+    pub fn fast_stats(&self) -> FastStats {
+        self.sim().fast_stats()
+    }
+
+    /// CODEPLUG requests with op byte `op` that reached the line, over the sim's life (dropped frames included).
+    pub fn fast_requests(&self, op: u8) -> u32 {
+        self.sim().fast_ops[usize::from(op)]
     }
 
     /// `storage.sector_skips` (RAM: from zero at each boot).

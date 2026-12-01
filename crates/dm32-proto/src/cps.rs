@@ -339,7 +339,7 @@ const HAZARDS: [([u8; 2], &str); 4] = [
     ([0x43, 0x06], "C 6 (save and reboot)"),
 ];
 
-fn is_hazard(a: u8, b: u8) -> bool {
+pub(crate) fn is_hazard(a: u8, b: u8) -> bool {
     HAZARDS.iter().any(|(p, _)| p == &[a, b])
 }
 
