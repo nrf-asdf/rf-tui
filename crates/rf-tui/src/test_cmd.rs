@@ -4,7 +4,7 @@
 //! Before the port is opened, stdin and stdout must both be terminals (the operator will be asked to type
 //! `transmit`): a pipe or a script is refused with nothing sent.
 
-use std::io::{BufRead, Write};
+use std::io::Write;
 use std::time::Duration;
 
 use clap::{Args, Subcommand};
@@ -89,11 +89,10 @@ impl TestCmd {
 /// `test` on a real serial port.
 pub fn run(cmd: TestCmd, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let mut stdin = confirm::stdin();
-    let tty = stdin.is_tty();
     let mut env = LiveEnv {
         timing: Timing::default(),
         timeout: Duration::from_millis(1000),
-        input: Tty::new(stdin.get_mut() as &mut dyn BufRead, tty),
+        input: stdin.as_dyn(),
         stdout_tty: confirm::stdout_is_tty(),
         poll: Duration::from_millis(250),
         stop: &onair::interrupted,

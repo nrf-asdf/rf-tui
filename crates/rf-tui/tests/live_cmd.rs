@@ -12,7 +12,6 @@ use clap::Parser;
 use dm32_proto::debuglink::{Decoder, encode};
 use dm32_proto::guard::ReadOnlyGuard;
 use dm32_proto::identify::Timing;
-use dm32_proto::serial::OpenError;
 use dm32_proto::transport::Transport;
 use dm32_proto::view::{self, Fence};
 use dm32_sim::{SimConfig, SimHandle, SimRadio};
@@ -46,6 +45,20 @@ fn parse(args: &[&str]) -> LiveCmd {
     Cli::try_parse_from(v).expect("parses").cmd
 }
 
+thread_local! {
+    /// How long after the prompt the typed answer is taken to arrive: a person by default (`None`: the real clock,
+    /// so a line already waiting arrives at once).
+    static ANSWER_AFTER: Cell<Option<Duration>> = const { Cell::new(Some(Duration::from_secs(2))) };
+}
+
+/// The terminal answering after [`ANSWER_AFTER`].
+fn answering<R>(t: Tty<R>) -> Tty<R> {
+    match ANSWER_AFTER.with(Cell::get) {
+        Some(d) => t.answered_after(d),
+        None => t,
+    }
+}
+
 struct Run {
     code: i32,
     out: String,
@@ -59,7 +72,7 @@ fn run_on<T: Transport>(t: T, args: &[&str], input: &str, ttys: (bool, bool)) ->
     let mut env = LiveEnv {
         timing: Timing::default(),
         timeout: T,
-        input: Tty::new(&mut reader as &mut dyn BufRead, ttys.0),
+        input: answering(Tty::new(&mut reader as &mut dyn BufRead, ttys.0)),
         stdout_tty: ttys.1,
         poll: Duration::from_millis(250),
         stop: &|| false,
@@ -67,7 +80,7 @@ fn run_on<T: Transport>(t: T, args: &[&str], input: &str, ttys: (bool, bool)) ->
     };
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let code = run_live_with(
-        |_| Ok::<_, OpenError>(ReadOnlyGuard::new(t)),
+        |_| Ok(ReadOnlyGuard::new(t)),
         &cmd,
         &mut env,
         &mut out,
@@ -410,7 +423,8 @@ fn tx_fence_off_with_typed_word() {
         let mut out = Vec::new();
         let r = typed_confirmation(
             "transmit",
-            &mut Tty::new(Cursor::new(input.as_bytes().to_vec()), ttys.0),
+            &mut Tty::new(Cursor::new(input.as_bytes().to_vec()), ttys.0)
+                .answered_after(Duration::from_millis(1500)),
             &mut Tty::new(&mut out, ttys.1),
         );
         (r, String::from_utf8(out).unwrap())
@@ -817,4 +831,114 @@ fn watch_reports_a_restart() {
     assert!(o.out.contains("radio restarted"), "{}", o.out);
     assert!(o.out.contains("s into the watch"), "{}", o.out);
     assert!(o.out.contains("TX fence now: off"), "{}", o.out);
+}
+
+// ---- the typed word must not arrive before a person could have read the prompt ----
+
+/// A line already waiting when the prompt is shown (a pasted block: the command, then `transmit`) is not a
+/// confirmation: an answer that arrives under a second after the prompt is refused.
+#[test]
+fn typed_ahead_answer_is_refused() {
+    let mut out = Vec::new();
+    let r = typed_confirmation(
+        "transmit",
+        &mut Tty::new(Cursor::new(b"transmit\n".to_vec()), true),
+        &mut Tty::new(&mut out, true),
+    );
+    assert!(r.is_err(), "an answer with no delay was accepted: {r:?}");
+}
+
+/// The same through `tx-fence off`: exit 5, nothing lifted.
+#[test]
+fn tx_fence_off_typed_ahead_exits_5_fence_kept() {
+    let (mut r, h) = radio();
+    let o = run_on(Borrowed(&mut r), &["channel", "2"], "", (false, false));
+    assert_eq!(o.code, 0, "{}", o.err);
+    assert!(h.fence().block);
+    let n = frames(&h).len();
+    ANSWER_AFTER.with(|a| a.set(None));
+    let o = run_on(
+        Borrowed(&mut r),
+        &["tx-fence", "off"],
+        "transmit\n",
+        (true, true),
+    );
+    assert_eq!(o.code, 5, "{}\n{}", o.out, o.err);
+    assert!(h.fence().block, "still blocking");
+    assert!(
+        frames(&h)[n..]
+            .iter()
+            .all(|x| !is_control(x) && !is_fence_block(x))
+    );
+}
+
+/// The timing rule, at its edge: under a second refused, a second or more accepted.
+#[test]
+fn answer_after_the_delay_is_accepted() {
+    let at = |ms: u64| {
+        let mut out = Vec::new();
+        typed_confirmation(
+            "transmit",
+            &mut Tty::new(Cursor::new(b"transmit\n".to_vec()), true)
+                .answered_after(Duration::from_millis(ms)),
+            &mut Tty::new(&mut out, true),
+        )
+    };
+    assert!(matches!(at(0), Err(ConfirmError::TooSoon(_))));
+    assert!(matches!(at(999), Err(ConfirmError::TooSoon(_))));
+    assert!(at(1000).is_ok());
+    assert!(at(4000).is_ok());
+    assert_eq!(rf_tui::confirm::MIN_ANSWER, Duration::from_secs(1));
+}
+
+static DISCARDED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+fn mark_discarded() {
+    DISCARDED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// A reader that records whether the discard had run when it was first read.
+struct Checked {
+    inner: Cursor<Vec<u8>>,
+    discarded_first: Option<bool>,
+}
+
+impl std::io::Read for Checked {
+    fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+        std::io::Read::read(&mut self.inner, b)
+    }
+}
+
+impl BufRead for Checked {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        self.discarded_first
+            .get_or_insert_with(|| DISCARDED.load(std::sync::atomic::Ordering::SeqCst) == 1);
+        self.inner.fill_buf()
+    }
+    fn consume(&mut self, n: usize) {
+        self.inner.consume(n)
+    }
+}
+
+/// What was typed ahead is discarded after the prompt is shown and before the answer is read (the real stdin's
+/// discard is `tcflush` / `FlushConsoleInputBuffer`; here a hook that counts), through `as_dyn` as the commands
+/// hold it.
+#[test]
+fn pending_input_is_discarded_before_the_answer_is_read() {
+    let mut out = Vec::new();
+    let mut t = Tty::new(
+        Checked {
+            inner: Cursor::new(b"transmit\n".to_vec()),
+            discarded_first: None,
+        },
+        true,
+    )
+    .discarding(mark_discarded)
+    .answered_after(Duration::from_secs(2));
+    assert_eq!(DISCARDED.load(std::sync::atomic::Ordering::SeqCst), 0);
+    let r = typed_confirmation("transmit", &mut t.as_dyn(), &mut Tty::new(&mut out, true));
+    assert!(r.is_ok(), "{r:?}");
+    assert_eq!(DISCARDED.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(t.get_mut().discarded_first, Some(true));
+    assert!(String::from_utf8(out).unwrap().contains("Type `transmit`"));
 }

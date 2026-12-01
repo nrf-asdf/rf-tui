@@ -17,6 +17,7 @@ pub mod onair;
 pub mod parrot;
 pub mod safe_write;
 pub mod sim;
+pub mod term;
 pub mod test_cmd;
 pub mod ui;
 pub mod write;

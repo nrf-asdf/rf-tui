@@ -259,11 +259,10 @@ impl LiveCmd {
 /// `live` on a real serial port.
 pub fn run(cmd: LiveCmd, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let mut stdin = confirm::stdin();
-    let tty = stdin.is_tty();
     let mut env = LiveEnv {
         timing: Timing::default(),
         timeout: Duration::from_millis(1000),
-        input: Tty::new(stdin.get_mut() as &mut dyn BufRead, tty),
+        input: stdin.as_dyn(),
         stdout_tty: confirm::stdout_is_tty(),
         poll: Duration::from_millis(250),
         stop: &onair::interrupted,

@@ -320,7 +320,12 @@ fn only_the_allowlisted_files_implement_test_transport() {
 /// (or `build.rs`) together with every file in a subdirectory of that directory (`tests/common/`, a multi-file
 /// example), as any of its targets can `mod` them.
 fn non_src_targets() -> Vec<(String, Vec<(String, String)>)> {
-    let all: Vec<(String, String)> = sources().into_iter().filter(|(f, _)| !in_src(f)).collect();
+    non_src_targets_of(&sources())
+}
+
+/// [`non_src_targets`] over `files` (the real sources, or a copy with a needle planted).
+fn non_src_targets_of(files: &[(String, String)]) -> Vec<(String, Vec<(String, String)>)> {
+    let all: Vec<(String, String)> = files.iter().filter(|(f, _)| !in_src(f)).cloned().collect();
     let dir_of = |f: &str| f.split('/').take(3).collect::<Vec<_>>().join("/");
     let top = |f: &str| f.split('/').count() <= 4;
     all.iter()
@@ -424,6 +429,152 @@ fn no_target_calls_the_write_entry_with_a_port() {
     assert!(users("run_write_with").iter().any(|f| !in_src(f)));
 }
 
+/// What can stand in for the operator's typed word: the commands' library entries (which ask for it through a
+/// `LiveEnv` the caller builds), the confirmation itself, a terminal on the caller's word (`Tty::new(reader, true)`)
+/// and the tests' answer timing.
+const CONFIRM_NEEDLES: [&str; 5] = [
+    "run_test_with",
+    "run_live_with",
+    "confirm_transmit",
+    "Tty::new",
+    "answered_after",
+];
+/// Where shipped code may name them: the confirmation, the two commands that ask for it, and the on-air frame.
+const CONFIRM_SRC: [&str; 4] = [
+    "crates/rf-tui/src/confirm.rs",
+    "crates/rf-tui/src/live_cmd.rs",
+    "crates/rf-tui/src/test_cmd.rs",
+    ONAIR,
+];
+
+/// `(file or target, what)` for each breach of the confirmation's rules in `files`: in `src/`, `Tty::new` and
+/// `confirm_transmit` only in [`CONFIRM_SRC`] and `answered_after` only in `confirm.rs`; outside `src/`, no target
+/// that names a [`CONFIRM_NEEDLES`] needle also names a real port ([`PORT_NEEDLES`]), since a `Tty` on the
+/// caller's word mints an `OperatorOk` from a `Cursor`.
+fn confirm_violations(files: &[(String, String)]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for (f, text) in files.iter().filter(|(f, _)| in_src(f)) {
+        for needle in ["Tty::new", "confirm_transmit"] {
+            if code_has(text, needle) && !CONFIRM_SRC.contains(&f.as_str()) {
+                out.push((f.clone(), needle.to_string()));
+            }
+        }
+        if code_has(text, "answered_after") && f != "crates/rf-tui/src/confirm.rs" {
+            out.push((f.clone(), "answered_after".into()));
+        }
+    }
+    for (target, tf) in non_src_targets_of(files) {
+        let has = |needle: &str| {
+            tf.iter()
+                .find(|(_, t)| code_has(t, needle))
+                .map(|(f, _)| f.clone())
+        };
+        let Some(c) = CONFIRM_NEEDLES
+            .iter()
+            .find_map(|n| has(n).map(|f| format!("{f} names {n}")))
+        else {
+            continue;
+        };
+        for port in PORT_NEEDLES {
+            if let Some(f) = has(port) {
+                out.push((target.clone(), format!("{c} and {f} names {port}")));
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn the_typed_confirmation_stays_with_the_confirming_modules() {
+    let v = confirm_violations(&sources());
+    assert!(
+        v.is_empty(),
+        "{v:?}: a Tty on the caller's word or the confirmation itself mints an OperatorOk; shipped code names them only \
+         in {CONFIRM_SRC:?}, and no test that names them may name a real port"
+    );
+    // the rule has something to check: the tests drive the commands, and shipped code asks for the word
+    assert!(users("run_test_with").iter().any(|f| !in_src(f)));
+    assert!(users("confirm_transmit").iter().any(|f| in_src(f)));
+}
+
+/// The rule fires: each needle planted where it may not be fails the scan; in its own place it does not.
+#[test]
+fn a_planted_confirmation_needle_fails_the_scan() {
+    let real = sources();
+    let plants: [(&str, &str); 9] = [
+        // a test that drives the commands, or builds a terminal on its word, and names a port
+        (
+            "crates/rf-tui/tests/zz_plant.rs",
+            "let p = dm32_proto::serial::open_readonly(\"/dev/x\");\nrun_test_with(|_| Ok(p), &c, &mut e, o, r);",
+        ),
+        (
+            "crates/rf-tui/tests/zz_plant.rs",
+            "let t = Tty::new(Cursor::new(b\"transmit\\n\".to_vec()), true);\nlet p = SerialTransport::open(x);",
+        ),
+        (
+            "crates/rf-tui/tests/zz_plant.rs",
+            "run_live_with(open_readonly, &c, &mut e, o, r);",
+        ),
+        (
+            "crates/rf-tui/examples/zz_plant.rs",
+            "let ok = confirm_transmit(&mut i, &mut o);\nlet p = serialport::new(x, 115200);",
+        ),
+        (
+            "crates/rf-tui/tests/zz_plant.rs",
+            "let t = Tty::new(r, true).answered_after(d);\nuse dm32_proto::serial::OpenError;",
+        ),
+        // shipped code outside the confirming modules
+        (
+            "crates/rf-tui/src/parrot.rs",
+            "let t = Tty::new(Cursor::new(b\"transmit\\n\".to_vec()), true);",
+        ),
+        (
+            "crates/rf-tui/src/control.rs",
+            "let ok = crate::onair::confirm_transmit(&mut i, &mut o);",
+        ),
+        (
+            "crates/rf-tui/src/cli.rs",
+            "let t = confirm::Tty::new(r, true);",
+        ),
+        (
+            "crates/rf-tui/src/test_cmd.rs",
+            "let t = env.input.answered_after(d);",
+        ),
+    ];
+    for (file, line) in plants {
+        let mut copy = real.clone();
+        copy.push((file.to_string(), format!("fn f() {{\n    {line}\n}}\n")));
+        let v = confirm_violations(&copy);
+        assert!(
+            v.iter().any(|(f, _)| f == file),
+            "{line} planted in {file} passed the scan: {v:?}"
+        );
+    }
+    // in its own place, and in a test with no port, it passes
+    for (file, line) in [
+        (
+            "crates/rf-tui/src/test_cmd.rs",
+            "let t = Tty::new(r, true);",
+        ),
+        (
+            "crates/rf-tui/src/onair.rs",
+            "let ok = confirm_transmit(&mut i, &mut o);",
+        ),
+        (
+            "crates/rf-tui/src/confirm.rs",
+            "let t = Tty::new(r, true).answered_after(d);",
+        ),
+        (
+            "crates/rf-tui/tests/zz_plant.rs",
+            "let t = Tty::new(r, true).answered_after(d);\nrun_test_with(|_| Ok(sim), &c, &mut e, o, r);",
+        ),
+    ] {
+        let mut copy = real.clone();
+        copy.push((file.to_string(), format!("fn f() {{\n    {line}\n}}\n")));
+        assert!(confirm_violations(&copy).is_empty(), "{file} may: {line}");
+    }
+}
+
 #[test]
 fn the_scan_sees_outside_src() {
     // the rule above is only as good as the walk: it must reach tests/ (and so examples/ and benches/)
@@ -462,6 +613,8 @@ fn unsafe_code_lints_stay_in_place() {
         LIVE,
         CONTROL,
         ONAIR,
+        // the typed confirmation's discard of input typed ahead: tcflush / FlushConsoleInputBuffer
+        "crates/rf-tui/src/term.rs",
     ];
     for f in users("allow(unsafe_code)")
         .into_iter()

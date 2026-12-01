@@ -170,6 +170,12 @@ fn dmr_radio() -> (SimRadio, SimHandle) {
     (r, h)
 }
 
+thread_local! {
+    /// How long after the prompt the typed answer is taken to arrive: a person by default (`None`: the real clock,
+    /// so the test's ready-made line arrives at once, as a pasted one would).
+    static ANSWER_AFTER: Cell<Option<Duration>> = const { Cell::new(Some(Duration::from_secs(2))) };
+}
+
 fn env<'a>(
     reader: &'a mut Cursor<Vec<u8>>,
     ttys: (bool, bool),
@@ -178,7 +184,10 @@ fn env<'a>(
     LiveEnv {
         timing: Timing::default(),
         timeout: T,
-        input: Tty::new(reader as &mut dyn BufRead, ttys.0),
+        input: match ANSWER_AFTER.with(Cell::get) {
+            Some(d) => Tty::new(reader as &mut dyn BufRead, ttys.0).answered_after(d),
+            None => Tty::new(reader as &mut dyn BufRead, ttys.0),
+        },
         stdout_tty: ttys.1,
         poll: Duration::from_millis(250),
         stop,
@@ -739,6 +748,41 @@ fn wrong_word_exits_5_nothing_sent() {
         assert!(o.out.contains("Type `transmit`"), "{}", o.out);
     }
     assert!(frames(&h).iter().all(|f| !is_tx_class(f)));
+    assert!(h.tx_log().is_empty());
+    assert!(h.fence().block);
+}
+
+/// A pasted block (the command, then `transmit` on the next line): the word is already waiting when the prompt is
+/// shown, so it arrives at once. Not a confirmation: exit 5, nothing transmit-class sent; the test, the probe and
+/// `tx-fence off` alike. With the answer a person's time after the prompt, the same word goes on (the other tests).
+#[test]
+fn typed_ahead_word_exits_5_nothing_sent() {
+    let (mut r, h) = dmr_radio();
+    echoing(&h);
+    ANSWER_AFTER.with(|a| a.set(None));
+    let o = parrot(Line::new(&mut r), &[], "transmit\n");
+    assert_eq!(o.code, 5, "{}", o.text());
+    assert!(o.err.contains("typed or pasted ahead"), "{}", o.err);
+    let o = live(
+        Line::new(&mut r),
+        &["probe-refused-ptt"],
+        "transmit\n",
+        (true, true),
+    );
+    assert_eq!(o.code, 5, "{}", o.text());
+    assert!(o.err.contains("typed or pasted ahead"), "{}", o.err);
+    let o = live(
+        Line::new(&mut r),
+        &["tx-fence", "off"],
+        "transmit\n",
+        (true, true),
+    );
+    assert_eq!(o.code, 5, "{}", o.text());
+    assert!(
+        frames(&h).iter().all(|f| !is_tx_class(f)),
+        "{:?}",
+        frames(&h)
+    );
     assert!(h.tx_log().is_empty());
     assert!(h.fence().block);
 }

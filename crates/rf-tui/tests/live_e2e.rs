@@ -197,7 +197,8 @@ fn env<'a>(reader: &'a mut Cursor<Vec<u8>>, ttys: (bool, bool)) -> LiveEnv<'a> {
     LiveEnv {
         timing: Timing::default(),
         timeout: T,
-        input: Tty::new(reader as &mut dyn BufRead, ttys.0),
+        // a person who read the plan: the answer a couple of seconds after the prompt
+        input: Tty::new(reader as &mut dyn BufRead, ttys.0).answered_after(Duration::from_secs(2)),
         stdout_tty: ttys.1,
         poll: Duration::from_millis(250),
         stop: &|| false,
