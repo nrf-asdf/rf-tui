@@ -87,20 +87,11 @@ const CPS_LEN_MAX: u16 = 32768;
 /// A debug-link frame is admitted only for a read command with exactly the
 /// payload shape that command takes, and a valid CRC.
 fn debug_frame_allowed(b: &[u8]) -> bool {
-    if b.len() < 8 || b[0] != 0xA5 || b[1] != 0x5A {
+    let Some((cmd, p)) = debug_parts(b) else {
         return false;
-    }
-    let plen = usize::from(u16::from_le_bytes([b[4], b[5]]));
-    if b.len() != 8 + plen {
-        return false;
-    }
-    let crc = u16::from_le_bytes([b[6 + plen], b[7 + plen]]);
-    if crc != crc16_ccitt_false(&b[2..6 + plen]) {
-        return false;
-    }
-    let p = &b[6..6 + plen];
+    };
     let len_ok = |l: &[u8]| (1..=READ_MAX).contains(&u16::from_le_bytes([l[0], l[1]]));
-    match b[2] {
+    match cmd {
         CMD_VERSION | CMD_INFO_CHIP => p.is_empty(),
         // one section byte; and, as the frame carries a caller-chosen seq and section, never a frame the CPS shim
         // could re-read as a write or reboot past its first byte (seq 0x58 then `01`, section 0x43 then CRC `06`, ...)
@@ -113,6 +104,22 @@ fn debug_frame_allowed(b: &[u8]) -> bool {
         },
         _ => false,
     }
+}
+
+/// A whole debug-link frame (sync, a length field that matches, a valid CRC): its command and payload.
+pub(crate) fn debug_parts(b: &[u8]) -> Option<(u8, &[u8])> {
+    if b.len() < 8 || b[0] != 0xA5 || b[1] != 0x5A {
+        return None;
+    }
+    let plen = usize::from(u16::from_le_bytes([b[4], b[5]]));
+    if b.len() != 8 + plen {
+        return None;
+    }
+    let crc = u16::from_le_bytes([b[6 + plen], b[7 + plen]]);
+    if crc != crc16_ccitt_false(&b[2..6 + plen]) {
+        return None;
+    }
+    Some((b[2], &b[6..6 + plen]))
 }
 
 /// A CPS read: `R area addr_be32 len_be16`, areas 1, 2, 9 only.
@@ -157,6 +164,16 @@ impl<T: Transport> ReadOnlyGuard<T> {
             inner,
             last_write_end: None,
         }
+    }
+
+    /// For the live guards ([`crate::live`]): the port and when it was last written, so the gap carries over.
+    pub(crate) fn into_parts(self) -> (T, Option<Instant>) {
+        (self.inner, self.last_write_end)
+    }
+
+    /// For [`crate::live::block_fence`]: the port and its last write time, borrowed.
+    pub(crate) fn parts_mut(&mut self) -> (&mut T, &mut Option<Instant>) {
+        (&mut self.inner, &mut self.last_write_end)
     }
 }
 

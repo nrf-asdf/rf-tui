@@ -1,4 +1,4 @@
-//! The plain-terminal commands: `ports` and `identify`.
+//! The plain-terminal commands: `ports`, `identify`, `info`, `dump`, `codeplug`, `live`, `test`.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -17,6 +17,8 @@ use serde::Serialize;
 use crate::codeplug_cmd::{self, CodeplugCmd};
 use crate::compat::{Access, access_for, describe};
 use crate::dump::{DumpRange, run_dump_with};
+use crate::live_cmd::LiveCmd;
+use crate::test_cmd::TestCmd;
 
 #[derive(Subcommand)]
 pub enum Command {
@@ -34,6 +36,14 @@ pub enum Command {
     /// Codeplug access: read from the radio, show, export CSV, validate, import CSV into a new image (offline), write to the radio.
     #[command(subcommand, after_help = CODEPLUG_EXIT_CODES)]
     Codeplug(CodeplugCmd),
+    /// Live control over the debug link, never transmitting: the TX fence blocks every transmission while
+    /// rf-tui controls the radio, and stays blocking after.
+    #[command(subcommand, after_help = crate::live_cmd::LIVE_EXIT_CODES)]
+    Live(LiveCmd),
+    /// Named on-air tests (they transmit): each shows you the plan and runs only after you type `transmit` at a
+    /// terminal. That guards against accidents, not against a determined caller.
+    #[command(subcommand, after_help = crate::test_cmd::TEST_EXIT_CODES)]
+    Test(TestCmd),
 }
 
 const CODEPLUG_EXIT_CODES: &str = "\
@@ -103,6 +113,8 @@ pub fn run(cmd: Command) -> i32 {
             &mut err,
         ),
         Command::Codeplug(c) => codeplug_cmd::run(c, &mut out, &mut err),
+        Command::Live(c) => crate::live_cmd::run(c, &mut out, &mut err),
+        Command::Test(c) => crate::test_cmd::run(c, &mut out, &mut err),
     }
 }
 

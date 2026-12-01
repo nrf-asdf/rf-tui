@@ -23,6 +23,7 @@ use dm32_proto::transport::Transport;
 use crate::flash::{Flash, FlashMap};
 use crate::image::synthetic_image;
 use crate::journal::{PowerCut, Storage, StorageStats};
+use crate::live::{Fence, Live, Parrot, Pending, TxEvent, TxTones};
 use crate::shim::{CPS_STALL_MS, CpsStats, Engine};
 use crate::vfo::VfoSettings;
 
@@ -267,6 +268,23 @@ pub(crate) struct Sim {
     pub(crate) reply: Vec<u8>,
     pub(crate) refuse_armed: bool,
     x_writes: u32,
+    /// The live side (KEY, PTT, RADIO and the views they change), built from the codeplug on first use.
+    live: Option<Live>,
+    /// When the virtual clock was last brought up to real time (see [`Sim::write_all`]).
+    last_sync: Option<Instant>,
+    /// The last write was a debug frame on the real-time clock: an empty read then brings the clock up to real
+    /// time first ([`Sim::catch_up`]), so the host's idle time before a request's drain is not lost.
+    debug_clock: bool,
+}
+
+/// The modes a VERSION text's `features=` says the build runs, by `radio_mode_t` (FM, DMR, P25, NXDN, YSF, M17;
+/// build_info.c:239-268 `build_modes_now`, :49-58).
+fn built_modes(version_text: &str) -> [bool; 6] {
+    let f: Vec<&str> = version_text
+        .lines()
+        .find_map(|l| l.strip_prefix("features="))
+        .map_or(Vec::new(), |f| f.split(',').collect());
+    ["FM", "DMR", "P25", "NXDN", "YSF", "M17"].map(|m| f.contains(&m))
 }
 
 /// The simulated radio: a [`Transport`].
@@ -369,7 +387,40 @@ impl Sim {
             reply: Vec::new(),
             refuse_armed: false,
             x_writes: 0,
+            live: None,
+            last_sync: None,
+            debug_clock: false,
         }
+    }
+
+    /// The live state, built from the codeplug in the flash (rebuilt after a codeplug reload), with every timed
+    /// event up to now run.
+    pub(crate) fn live(&mut self) -> &mut Live {
+        let base = CODEPLUG_BASE as usize;
+        let span = base..base + 0x12_0000;
+        match &mut self.live {
+            Some(l) if l.reloads == self.reloads => {}
+            Some(l) => l.reload(&self.flash.data[span], self.reloads),
+            None => {
+                let mut l = Live::new(&self.flash.data[span], self.reloads);
+                l.modes = built_modes(&self.cfg.version_text);
+                self.live = Some(l);
+            }
+        }
+        let now = self.now_ms();
+        let l = self.live.as_mut().expect("built above");
+        l.tick(now);
+        l
+    }
+
+    /// A restart: `hal_millis` from 0, the storage replayed and the shim started afresh ([`Sim::boot`]), the live
+    /// side's RAM state cleared (the TX fence back to off).
+    fn restart(&mut self) {
+        let now = self.now_ms();
+        self.live().restart(now);
+        self.clock_us = 0;
+        self.out.clear();
+        self.boot();
     }
 
     fn io_dead(&self) -> bool {
@@ -454,7 +505,7 @@ impl Sim {
         }
     }
 
-    fn answer_debug(&self, req: &[u8]) -> Vec<u8> {
+    fn answer_debug(&mut self, req: &[u8]) -> Vec<u8> {
         let Some((cmd, seq, p)) = parse_request(req) else {
             // fakecps.js line 52: unparsable gives cmd 0 | 0x80, seq 0, status 1
             return frame(0x80, 0, &[1]);
@@ -466,7 +517,7 @@ impl Sim {
         };
         let status = |s: &[u8]| frame(cmd | 0x80, seq, s);
         match cmd {
-            0x02 => ok(self.cfg.version_text.as_bytes()),
+            0x02 => ok(self.version_text().as_bytes()),
             0x0B => {
                 // fakecps.js line 43: 28 bytes of the uid fill; the firmware form is 29 with family at 28
                 let mut b = vec![if self.cfg.info_chip_family { 0 } else { 0x11 }; 28];
@@ -522,9 +573,42 @@ impl Sim {
                 }
             }
             0x09 if self.cfg.firmware_cps => self.get_view(cmd, seq, &p),
+            // the live commands (build/current debuglink.c:379-414, :464-612; live.rs)
+            0x06 if self.cfg.firmware_cps => {
+                let now = self.now_ms();
+                let st = self.live().key(now, &p);
+                status(&[st])
+            }
+            0x07 if self.cfg.firmware_cps => {
+                let now = self.now_ms();
+                let r = self.live().ptt(now, &p);
+                status(&r)
+            }
+            0x0A if self.cfg.firmware_cps => {
+                let now = self.now_ms();
+                let st = self.live().radio(now, &p);
+                status(&[st])
+            }
             // fakecps.js line 52: unknown command, status 1
             _ => status(&[1]),
         }
+    }
+
+    /// VERSION's text: without the DMR test tone (`set_features`), `features=` without `DMR`.
+    fn version_text(&self) -> String {
+        let text = self.cfg.version_text.clone();
+        if self.live.as_ref().is_none_or(|l| l.test_tone) {
+            return text;
+        }
+        text.lines()
+            .map(|l| match l.strip_prefix("features=") {
+                Some(f) => {
+                    let kept: Vec<&str> = f.split(',').filter(|x| *x != "DMR").collect();
+                    format!("features={}\n", kept.join(","))
+                }
+                None => format!("{l}\n"),
+            })
+            .collect()
     }
 
     fn progmem_slice(&self, addr: u32, len: usize) -> Option<&[u8]> {
@@ -655,8 +739,19 @@ impl Sim {
             ));
         }
         self.written.push(bytes.to_vec());
+        // Real time since the clock was last brought up to it passes on the radio before a debug frame is taken: a
+        // host that waited (the guards' 120 ms write gap, a poll interval) waited on the radio too, so the
+        // firmware's own timers (the RADIO rate limit, a PTT time-out, a parrot's delay) run as on hardware. Never
+        // faster than real time; other writes keep their own clock model.
+        let real = Instant::now();
+        let since = self.last_sync.replace(real).map(|t| real.duration_since(t));
         if self.cfg.faults.silent || !self.powered {
             return Ok(());
+        }
+        self.debug_clock =
+            self.cfg.firmware_cps && self.cfg.debug_link && bytes.first() == Some(&0xA5);
+        if let Some(d) = since.filter(|_| self.debug_clock) {
+            self.pass(u64::try_from(d.as_micros()).unwrap_or(u64::MAX));
         }
         if self.cfg.firmware_cps && !(bytes.first() == Some(&0xA5) && self.cfg.debug_link) {
             self.write_firmware(bytes);
@@ -684,6 +779,19 @@ impl Sim {
         self.out.extend(reply);
     }
 
+    /// On the debug link's real-time clock, the real time since the last sync passes on the radio now: the host may
+    /// have idled (a poll interval, a PTT hold) before this read, the drain each request starts with. Never ahead of
+    /// real time: only time that really passed since the clock was last brought up to it.
+    fn catch_up(&mut self) {
+        if !self.debug_clock {
+            return;
+        }
+        let real = Instant::now();
+        if let Some(t) = self.last_sync.replace(real) {
+            self.pass(u64::try_from(real.duration_since(t).as_micros()).unwrap_or(u64::MAX));
+        }
+    }
+
     /// Whether an empty read waits (and so lets time pass on the radio).
     fn read_waits(&self) -> bool {
         self.out.is_empty() && self.cfg.firmware_cps && self.powered
@@ -706,7 +814,7 @@ impl Sim {
     /// GET_VIEW (debuglink.c `cmd_get_view` :432-452): status, `hal_millis` (the virtual clock), the next section,
     /// then the section's text. Only the sections the sim models: `storage` (9) and `cps` (27); others are an empty
     /// section with their name.
-    fn get_view(&self, cmd: u8, seq: u8, p: &[u8]) -> Vec<u8> {
+    fn get_view(&mut self, cmd: u8, seq: u8, p: &[u8]) -> Vec<u8> {
         const COUNT: u8 = VIEW_NAMES.len() as u8; // DL_VIEW_COUNT (debuglink.h :20-63)
         const STORAGE: u8 = 9;
         const CPS: u8 = 27;
@@ -716,6 +824,10 @@ impl Sim {
         }
         // debuglink_view.c :601-606 the names, :618 the first line of every section
         let mut t = format!("section={}\n", VIEW_NAMES[usize::from(section)]);
+        let now = self.now_ms();
+        if let Some(body) = self.live().render(section, now) {
+            t.push_str(&body);
+        }
         match section {
             STORAGE => {
                 // debuglink_view.c :462-529, in its order. The settings keys the sim does not model carry a fresh
@@ -788,6 +900,14 @@ impl Sim {
             }
             _ => {} // sections the sim does not model: the name line only
         }
+        // debuglink.c:432-450 cmd_get_view: a section that outgrows the reply (VERSION `reply_max=1024`, less the 6-byte head
+        // and 16 kept for the mark) loses its last lines and ends with `truncated=1`
+        const TEXT_MAX: usize = 1024 - 6 - 16;
+        if t.len() > TEXT_MAX {
+            let cut = t[..TEXT_MAX].rfind('\n').map_or(0, |i| i + 1);
+            t.truncate(cut);
+            t.push_str("truncated=1\n");
+        }
         let mut b = vec![0];
         b.extend_from_slice(&self.now_ms().to_le_bytes());
         b.push(if section + 1 < COUNT {
@@ -810,10 +930,13 @@ impl Transport for SimRadio {
         // stall and the 10 s session). Really slept, at most 5 ms a call, and counted as exactly the time slept, so
         // a caller looping against a real deadline never runs the radio's clock ahead of real time.
         if !timeout.is_zero() && lock(&self.sim).read_waits() {
+            lock(&self.sim).catch_up();
             let t0 = Instant::now();
             std::thread::sleep(timeout.min(READ_WAIT_MAX));
             let us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
-            lock(&self.sim).pass(us);
+            let mut s = lock(&self.sim);
+            s.pass(us);
+            s.last_sync = Some(Instant::now());
         }
         lock(&self.sim).read(buf)
     }
@@ -952,6 +1075,130 @@ impl SimHandle {
     /// not.
     pub fn tune_vfo(&self, v: VfoSettings) {
         self.sim().vfo = v;
+    }
+
+    // ---- the live side (live.rs) ----
+
+    /// The TX fence as the radio holds it, its frequency list included (the view shows only the count).
+    pub fn fence(&self) -> Fence {
+        self.sim().live().fence()
+    }
+
+    /// The PTT held: the PTT slot, or an injected hold of the PTT key.
+    pub fn ptt_down(&self) -> bool {
+        let mut s = self.sim();
+        let now = s.now_ms();
+        s.live().ptt_down(now)
+    }
+
+    /// Every keying of the transmitter over the sim's life, restarts included: frequency and time on air.
+    pub fn tx_log(&self) -> Vec<TxEvent> {
+        let mut s = self.sim();
+        let now = s.now_ms();
+        s.live().tx_log(now)
+    }
+
+    /// The radio's transmit tone settings (talk permits, end tones, the roger beep): what delays key-up or keeps the
+    /// transmitter on after PTT is let go. Defaults: the firmware's.
+    pub fn set_tx_tones(&self, t: TxTones) {
+        self.sim().live().tones = t;
+    }
+
+    /// `txlim.refused`: keyings the fence refused since the last start.
+    pub fn refused_tx(&self) -> u32 {
+        self.sim().live().refused()
+    }
+
+    /// The current channel's number (0: none).
+    pub fn channel(&self) -> u16 {
+        self.sim().live().channel()
+    }
+
+    /// The current zone's index.
+    pub fn zone(&self) -> u16 {
+        self.sim().live().zone()
+    }
+
+    /// `ui.screen`.
+    pub fn screen(&self) -> String {
+        self.sim().live().screen()
+    }
+
+    /// Put the UI on another screen (a menu the user opened).
+    pub fn set_screen(&self, s: &str) {
+        self.sim().live().set_screen(s);
+    }
+
+    /// The radio restarts: uptime from 0, the fence off, RAM state cleared.
+    pub fn restart(&self) {
+        self.sim().restart();
+    }
+
+    pub fn set_parrot(&self, p: Parrot) {
+        self.sim().live().set_parrot(p);
+    }
+
+    /// Another station calls on the current channel from now for `ms`: private when `dst` is the radio's own ID,
+    /// a group call otherwise.
+    pub fn inject_call(&self, src: u32, dst: u32, ms: u32) {
+        let mut s = self.sim();
+        let now = s.now_ms();
+        s.live().inject_call(now, src, dst, ms);
+    }
+
+    /// Another station's PRIVATE call to `dst` (any ID, ours or not) on the current channel from now for `ms`.
+    pub fn inject_private_call(&self, src: u32, dst: u32, ms: u32) {
+        let mut s = self.sim();
+        let now = s.now_ms();
+        s.live().inject(now, src, dst, false, ms);
+    }
+
+    /// The fence set from outside this host's requests (another program on the debug link, a firmware bug): test
+    /// setup for a fence that refuses a keying the host thinks is let through.
+    pub fn set_fence(&self, f: Fence) {
+        self.sim().live().fence = f;
+    }
+
+    /// The power level (0 the lowest) changed from outside this host's requests (by hand at the radio): test setup.
+    pub fn set_power(&self, level: u8) {
+        self.sim().live().power = level;
+    }
+
+    /// The current channel's colour code and time slot changed (by hand at the radio): test setup.
+    pub fn set_cc_ts(&self, cc: u8, ts: u8) {
+        self.sim().live().set_cc_ts(cc, ts);
+    }
+
+    /// `cfg.listen.hear_all` (dmr_call.c:597): private calls to other IDs are played, and go to `last.*`.
+    pub fn set_hear_all(&self, on: bool) {
+        self.sim().live().hear_all = on;
+    }
+
+    /// The radio's own pending traffic and TX timers.
+    pub fn set_pending(&self, p: Pending) {
+        let mut s = self.sim();
+        let now = s.now_ms();
+        s.live().set_pending(now, p);
+    }
+
+    /// The build: the DMR test tone (VERSION `features=` with `DMR`, RADIO op 33) and voice capture (`vcap.built`,
+    /// RADIO op 41).
+    pub fn set_features(&self, test_tone: bool, voice_capture: bool) {
+        let mut s = self.sim();
+        let l = s.live();
+        l.test_tone = test_tone;
+        l.modes[1] = test_tone;
+        l.voice_capture = voice_capture;
+    }
+
+    /// Test hook: the features view says `scan.built=0` (dual watch is reported regardless, as the firmware does).
+    pub fn set_scan_unbuilt(&self, on: bool) {
+        self.sim().live().scan_unbuilt = on;
+    }
+
+    /// Deny beeps the radio gave (a refused keying, a refused tone burst).
+    pub fn deny_beeps(&self) -> u32 {
+        self.sim().live().deny_beeps
     }
 
     /// Write bytes straight into the flash (test setup).

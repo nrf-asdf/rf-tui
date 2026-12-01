@@ -41,6 +41,12 @@ impl<'t> DebugLink<'t> {
         }
     }
 
+    /// Send the next request with sequence number `seq` (a guard that chose a hazard-free one).
+    pub fn with_seq(mut self, seq: u8) -> Self {
+        self.seq = seq;
+        self
+    }
+
     /// The underlying port, so a CPS reader can share it.
     pub fn transport(&mut self) -> &mut dyn Transport {
         &mut *self.t

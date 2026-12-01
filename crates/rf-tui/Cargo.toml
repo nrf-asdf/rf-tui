@@ -13,8 +13,15 @@ path = "src/lib.rs"
 name = "rf-tui"
 path = "src/main.rs"
 
+[features]
+# OperatorOk::for_test, the on-air tests' token (tests only: dm32-proto/tests/permit_callers.rs)
+test-util = ["dm32-proto/test-util"]
+
 [dependencies]
 clap = { version = "4", features = ["derive"] }
+# `termination`: SIGTERM and SIGHUP (a closed terminal, a dropped SSH session) take the same path as Ctrl-C during
+# an on-air test: PTT released, the fence re-blocked
+ctrlc = { version = "3.5", features = ["termination"] }
 dm32-codeplug = { path = "../dm32-codeplug" }
 dm32-proto = { path = "../dm32-proto" }
 dm32-sim = { path = "../dm32-sim" }
@@ -28,7 +35,7 @@ toml = "0.8"
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_System_Console"] }
 
 [build-dependencies]
 toml = "0.8"
