@@ -660,6 +660,7 @@ fn channel_rows(cp: &Codeplug) -> Vec<Vec<String>> {
                 mode,
                 mhz(c.rx_hz),
                 mhz(c.tx_hz),
+                dm32_codeplug::csv::power_text(c.power),
                 tones,
                 ts,
                 contact_name(cp, c.tx_contact()),
@@ -673,7 +674,7 @@ fn show_text(cp: &Codeplug, secrets: &[bool], what: What, out: &mut dyn Write) {
         What::Channels => table(
             out,
             &[
-                "Number", "Name", "Mode", "RX MHz", "TX MHz", "Tones/CC", "TS", "Contact",
+                "Number", "Name", "Mode", "RX MHz", "TX MHz", "Power", "Tones/CC", "TS", "Contact",
             ],
             &channel_rows(cp),
         ),

@@ -192,7 +192,7 @@ fn show_file_lists_channels() {
     let cp = decode(&Image::from_bytes(CORPUS));
     let header = out.lines().find(|l| l.starts_with("Number")).expect(&out);
     for col in [
-        "Name", "Mode", "RX MHz", "TX MHz", "Tones/CC", "TS", "Contact",
+        "Name", "Mode", "RX MHz", "TX MHz", "Power", "Tones/CC", "TS", "Contact",
     ] {
         assert!(header.contains(col), "{header}");
     }
@@ -208,6 +208,51 @@ fn show_file_lists_channels() {
     assert!(out.contains("DMR"));
     assert!(out.contains("FM"));
     assert!(out.contains("settings area: "), "{out}");
+}
+
+#[test]
+fn channels_table_shows_power_words() {
+    use dm32_codeplug::records::channel_offset;
+    let cp = decode(&Image::from_bytes(CORPUS));
+    let nums: Vec<u16> = cp
+        .channels()
+        .iter()
+        .take(4)
+        .map(|e| e.channel.number())
+        .collect();
+    assert_eq!(nums.len(), 4, "corpus needs four channels");
+    let mut img = Image::from_bytes(CORPUS);
+    let want = [(1u8, "Min"), (3, "Low"), (9, "High"), (4, "4")];
+    for (&n, (p, _)) in nums.iter().zip(want) {
+        img.bytes_mut()[channel_offset(n).2 + 0x19] = p;
+    }
+    let p = corpus_file("showpower", img.bytes());
+    let (code, out, err) = show(Source::File(p.clone()), What::Channels, false);
+    assert_eq!(code, 0, "{err}");
+    let header = out.lines().find(|l| l.starts_with("Number")).expect(&out);
+    let names: Vec<&str> = header
+        .split("  ")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "Number", "Name", "Mode", "RX MHz", "TX MHz", "Power", "Tones/CC", "TS", "Contact"
+        ]
+    );
+    let col = header.find("Power").unwrap();
+    for (&n, (_, word)) in nums.iter().zip(want) {
+        let line = out
+            .lines()
+            .find(|l| l.split_whitespace().next() == Some(&n.to_string()))
+            .unwrap_or_else(|| panic!("no row {n}: {out}"));
+        let cell: String = line.chars().skip(col).take(5).collect();
+        assert_eq!(cell.trim(), word, "channel {n}: {line}");
+    }
+    let (code, json, _) = show(Source::File(p), What::Channels, true);
+    assert_eq!(code, 0);
+    assert!(!json.contains("Power"), "json keeps its raw shape");
 }
 
 #[test]

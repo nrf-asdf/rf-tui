@@ -439,15 +439,22 @@ const CHANNEL_HEADERS: [&str; 49] = [
     "SFR B",
 ];
 
-pub(crate) fn power_text(p: u8) -> String {
-    match p {
-        0 => "Default".to_string(),
-        1 => "Min".to_string(),
-        3 => "Low".to_string(),
-        6 => "Mid".to_string(),
-        9 => "High".to_string(),
-        10 => "Max".to_string(),
-        n => n.to_string(),
+/// records.js `POWER_NAMES` (csv.js `asWord(POWER, 0, 0, 10, { middle: 6 })`): the one table the CSV
+/// exporter, the CSV importer and `codeplug show` all read power words from.
+pub const POWER_WORDS: [(u8, &str); 6] = [
+    (0, "Default"),
+    (1, "Min"),
+    (3, "Low"),
+    (6, "Mid"),
+    (9, "High"),
+    (10, "Max"),
+];
+
+/// A raw power byte as its word; a value outside [`POWER_WORDS`] prints as its number.
+pub fn power_text(p: u8) -> String {
+    match POWER_WORDS.iter().find(|(k, _)| *k == p) {
+        Some((_, w)) => (*w).to_string(),
+        None => p.to_string(),
     }
 }
 
