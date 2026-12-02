@@ -171,6 +171,8 @@ pub enum Refusal {
     Transmitting,
     /// ENTER was accepted but the jump was dropped (PTT went down): RadioFoundry still answers.
     PttDown,
+    /// No ENTER was answered, and RadioFoundry still answers: the radio did not hand over.
+    EnterUnanswered,
     /// The radio stopped answering RadioFoundry and the stub does not answer either.
     StubSilent,
     /// The stub does not fit the span the radio offers, or SRAM.
@@ -207,6 +209,10 @@ impl fmt::Display for Refusal {
             ),
             Self::Transmitting => f.write_str(
                 "the radio is transmitting, and refuses to hand over while it does: release PTT and try again",
+            ),
+            Self::EnterUnanswered => f.write_str(
+                "the radio did not answer the request to start the loader (ENTER) and is still running RadioFoundry: \
+                 it did not hand over. Check that PTT is released and try again",
             ),
             Self::PttDown => f.write_str(
                 "the radio accepted the hand-over but dropped it because PTT went down, and is still running \
@@ -490,15 +496,15 @@ fn from_debug_link(
         dl.stub(&dl::data(off as u32, &image[off..off + len]), &what)
             .map_err(|e| link_err(e, &what))?;
     }
-    match dl.stub(&dl::enter(), "to start the loader (ENTER)") {
-        Ok(_) => {}
+    let accepted = match dl.stub(&dl::enter(), "to start the loader (ENTER)") {
+        Ok(_) => true,
         Err(DlError::Link(e)) if status_of(&e) == Some(Status::Busy) => {
             return Err(Refusal::Transmitting);
         }
         // every ENTER unanswered: the first may have been taken and the radio jumped; the HELLO below tells
-        Err(DlError::Link(LinkError::Timeout { .. })) => {}
+        Err(DlError::Link(LinkError::Timeout { .. })) => false,
         Err(e) => return Err(link_err(e, "to start the loader (ENTER)")),
-    }
+    };
     let t = dl.t;
     std::thread::sleep(timing.after_enter);
     drain_bounded(t, timing.enter_drain, timing.drain_limit).map_err(Refusal::Io)?;
@@ -516,7 +522,9 @@ fn from_debug_link(
                 seq: FIRST_SEQ,
             };
             match dl.once(CMD_VERSION, &[], "VERSION") {
-                Ok(_) => Err(Refusal::PttDown),
+                // accepted: the jump was dropped (PTT went down); never answered: it never handed over
+                Ok(_) if accepted => Err(Refusal::PttDown),
+                Ok(_) => Err(Refusal::EnterUnanswered),
                 Err(_) => Err(Refusal::StubSilent),
             }
         }
@@ -717,4 +725,25 @@ fn from_boot_rom(t: &mut dyn Transport, timing: &Timing, image: Vec<u8>) -> Resu
                 .into(),
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A seq of 0x58 followed by a length byte of 01 is `58 01` (X 1 to the CPS shim) inside the frame, whatever the
+    /// payload: clean_seq skips it.
+    #[test]
+    fn clean_seq_skips_a_seq_that_forms_a_hazard_with_the_length() {
+        let p = [0u8];
+        let f = encode(DL_STUB, 0x58, &p).unwrap();
+        assert_eq!(&f[3..5], &[0x58, 0x01]);
+        assert!(stream_hazard(&f).is_some());
+        let s = clean_seq(0x58, DL_STUB, &p).unwrap();
+        assert_ne!(s, 0x58);
+        assert_eq!(s, 0x59);
+        assert!(stream_hazard(&encode(DL_STUB, s, &p).unwrap()).is_none());
+        // a clean hint is kept
+        assert_eq!(clean_seq(0x41, DL_STUB, &p), Some(0x41));
+    }
 }

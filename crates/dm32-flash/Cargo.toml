@@ -17,6 +17,8 @@ thiserror = "2"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
+# the crate itself with test-util, so its tests build FlashPermit::for_test without --all-features (never skipped)
+dm32-flash = { path = ".", features = ["test-util"] }
 dm32-proto = { path = "../dm32-proto", features = ["test-util"] }
 serde_json = "1"
 tempfile = "3"

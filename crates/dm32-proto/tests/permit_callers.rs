@@ -207,7 +207,7 @@ fn a_planted_live_mint_fails_the_scan() {
 const FLASH_GATES: &str = "crates/rf-tui/src/gates/flash.rs";
 const FLASH_PERMIT: &str = "crates/dm32-flash/src/permit.rs";
 const FLASH_MINTS: [(&str, &[&str]); 2] = [
-    ("FlashPermit::new", &[FLASH_GATES, FLASH_PERMIT]),
+    ("FlashPermit::new", &[FLASH_GATES]),
     ("FlashGatesPassed for", &[FLASH_GATES]),
 ];
 

@@ -42,6 +42,13 @@ pub struct Faults {
     pub jedec_silent: bool,
     /// The stub ignores CONFIG (its HELLO keeps board 0).
     pub ignore_config: bool,
+    /// CONFIGs taken before the stub starts ignoring them (None: all).
+    pub configs_taken: Option<usize>,
+    /// (STUB op, n): the next n STUB requests with that op are carried out but their reply is lost.
+    pub dl_lost: (u8, usize),
+    /// (STUB op, n): the next n STUB requests with that op are carried out and their reply damaged on the wire
+    /// (a payload byte flipped, so its CRC-16 fails).
+    pub dl_damaged: (u8, usize),
     /// The boot ROM NAKs this many block frames first.
     pub rom_nak: usize,
     /// The cable echoes what is written while the boot ROM loads (the case `romAck` allows for; the stub link, like
@@ -222,7 +229,17 @@ impl Fake {
                 }
                 0x1A => {
                     let r = self.stub_load(&f.payload);
-                    self.dl_reply(f.cmd, f.seq, &r);
+                    let sop = f.payload.first().copied().unwrap_or(0xFF);
+                    if self.faults.dl_lost.0 == sop && self.faults.dl_lost.1 > 0 {
+                        self.faults.dl_lost.1 -= 1;
+                    } else if self.faults.dl_damaged.0 == sop && self.faults.dl_damaged.1 > 0 {
+                        self.faults.dl_damaged.1 -= 1;
+                        let at = self.out.len();
+                        self.dl_reply(f.cmd, f.seq, &r);
+                        self.out[at + 6] ^= 0x10;
+                    } else {
+                        self.dl_reply(f.cmd, f.seq, &r);
+                    }
                     if r == [0] && f.payload.first() == Some(&3) && !self.ptt_down {
                         self.mode = Mode::Stub;
                         self.dec.reset();
@@ -525,7 +542,8 @@ impl Fake {
                     return self.reply(stub::status::BADOP, &[]);
                 }
                 self.configs.push(p.to_vec());
-                if !self.faults.ignore_config {
+                let taken = self.configs.len() <= self.faults.configs_taken.unwrap_or(usize::MAX);
+                if !self.faults.ignore_config && taken {
                     self.cfg = (p[12], p[13]);
                 }
                 self.reply(stub::status::OK, &[]);

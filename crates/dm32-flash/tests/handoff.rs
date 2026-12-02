@@ -333,3 +333,96 @@ fn every_stub_request_is_dl_stub() {
     let cmds: std::collections::BTreeSet<u8> = fake.dl_frames.iter().map(|f| f[2]).collect();
     assert_eq!(cmds.into_iter().collect::<Vec<_>>(), [0x02, 0x0B, DL_STUB]);
 }
+
+// ---- the debug link's 4-try rule (stub.js enterFromRFoundry `dl`: 4 tries on no answer or a damaged frame)
+
+/// How many times the radio took each STUB op.
+fn count(fake: &Fake, op: u8) -> usize {
+    fake.stub_ops.iter().filter(|(o, _)| *o == op).count()
+}
+
+#[test]
+fn stub_requests_answered_on_the_fourth_try_and_no_fifth() {
+    // INFO (0), BEGIN (1), DATA (2): three replies lost, the fourth answered
+    for sop in [0u8, 1, 2] {
+        let mut fake = Fake::firmware();
+        fake.faults.dl_lost = (sop, 3);
+        enter_with(&mut fake, Entry::DebugLink, fast()).unwrap_or_else(|e| panic!("op {sop}: {e}"));
+        let want = if sop == 2 {
+            handoff::plan_data(STUB, CHUNK_MAX).unwrap().len() + 3
+        } else {
+            4
+        };
+        assert_eq!(count(&fake, sop), want, "op {sop}: three resends, then on");
+    }
+    // damaged replies count the same as lost ones
+    let mut fake = Fake::firmware();
+    fake.faults.dl_damaged = (1, 3);
+    enter_with(&mut fake, Entry::DebugLink, fast()).unwrap();
+    assert_eq!(count(&fake, 1), 4);
+    // four lost: refused, and a fifth is never sent
+    for sop in [0u8, 1, 2] {
+        let mut fake = Fake::firmware();
+        fake.faults.dl_lost = (sop, 4);
+        let e = refused(&mut fake, Entry::DebugLink);
+        assert!(
+            matches!(e.refusal, Refusal::NoAnswer { .. }),
+            "op {sop}: {e:?}"
+        );
+        assert!(e.codec_parked);
+        assert_eq!(count(&fake, sop), 4, "op {sop}: no fifth try");
+        assert_eq!(count(&fake, 3), 0, "op {sop}: no ENTER");
+    }
+    // a status is not asked again: one INFO when it is refused
+    let mut fake = Fake::firmware();
+    fake.stub_entry = false;
+    refused(&mut fake, Entry::DebugLink);
+    assert_eq!(count(&fake, 0), 1);
+}
+
+#[test]
+fn a_data_resend_lands_the_same_bytes() {
+    let mut fake = Fake::firmware();
+    // the first DATA's reply is lost twice: the radio takes the same chunk three times
+    fake.faults.dl_lost = (2, 2);
+    enter_with(&mut fake, Entry::DebugLink, fast()).unwrap();
+    let data: Vec<&Vec<u8>> = fake
+        .stub_ops
+        .iter()
+        .filter(|(o, _)| *o == 2)
+        .map(|(_, p)| p)
+        .collect();
+    assert_eq!(data[0], data[1]);
+    assert_eq!(data[1], data[2]);
+    assert_eq!(u32::from_le_bytes(data[0][1..5].try_into().unwrap()), 0);
+    assert_ne!(data[2], data[3], "then the next chunk");
+    // the radio jumped (ENTER's CRC-32 over the region passed): it holds the stub
+    assert_eq!(fake.mode, Mode::Stub);
+}
+
+#[test]
+fn enter_reply_lost_after_the_jump_still_reaches_hello() {
+    let mut fake = Fake::firmware();
+    fake.faults.dl_lost = (3, 1);
+    let link = enter_with(&mut fake, Entry::DebugLink, fast()).unwrap();
+    assert_eq!(link.last_hello().version, 7);
+    drop(link);
+    assert_eq!(count(&fake, 3), 1, "the radio jumped on the first ENTER");
+}
+
+#[test]
+fn enter_unanswered_and_radiofoundry_still_running_is_not_ptt_down() {
+    // every ENTER reply lost and the radio never jumped (ENTER refused on air with the reply lost, say): the radio
+    // still answers VERSION
+    let mut fake = Fake::firmware();
+    fake.transmitting = true;
+    fake.faults.dl_lost = (3, 4);
+    let e = refused(&mut fake, Entry::DebugLink);
+    assert!(matches!(e.refusal, Refusal::EnterUnanswered), "{e:?}");
+    let m = e.to_string();
+    assert!(
+        m.contains("did not answer") && !m.contains("accepted"),
+        "{m}"
+    );
+    assert_eq!(count(&fake, 3), 4);
+}

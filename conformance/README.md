@@ -167,3 +167,20 @@ The other direction: `flash-bundle.sh` also has `crates/dm32-flash/examples/make
 `write_bundle` and feeds it to the tree's own `openBundle` (`flash-bundle.mjs --open`); `rust-bundle.zip` is the bundle,
 `rust-bundle.json` what `openBundle` read from it, and `tests/bundle.rs` holds our reader to that. `--check` covers both
 pairs.
+
+## The C7000 RAM stub (stage 6)
+
+`flash-stub.sh` stages `stub/stubtool.py` from the pinned `[radiofoundry]` commit (`git archive`, never the working
+tree) and runs `flash-stub.py` (`python3 -I`) on it. The script reads the `STUB UNIV` block (`STUB_UNIV_B64`,
+`STUB_UNIV_SHA256`) as text with `ast.literal_eval`, so stubtool.py is never executed. It decodes the block the way
+`_unpack` does (base64, then zlib), refuses the image unless its SHA-256 is the one stubtool.py states, and writes
+`crates/dm32-flash/stub/c7000-stub.bin` (7,784 bytes, `eae5b986…aaee9`). The image is MIT (the tree's `REUSE.toml`
+annotates `stub/*.bin`); `crates/dm32-flash/NOTICE` names its source.
+
+    conformance/flash-stub.sh           # extract the stub again
+    conformance/flash-stub.sh --check   # fail if the committed bin differs (exit 3: no pinned tree or python3)
+
+`crates/dm32-flash/tests/stub_frames.rs` holds the bin to the hash (`embedded_stub_hashes_to_stubtool_sha256`, always
+run). `stub_matches_pinned_stubtool` runs `flash-stub.sh --check` and skips with a message on exit 3. The same file's
+`golden_frames_match_stublinktest_c` carries the golden `DL_STUB` frames of the tree's `tests/host/stubLinkTest.c`
+(lines 134-146), copied in as hex.

@@ -436,7 +436,6 @@ fn a_stub_configured_already_gets_no_second_config_but_its_chips_are_checked() {
     assert_eq!(fake.ops(op::SPI).len(), 2);
 }
 
-#[cfg(feature = "test-util")]
 #[test]
 fn config_echo_required_before_write() {
     use dm32_flash::permit::FlashPermit;
@@ -510,7 +509,6 @@ fn config_echo_required_before_write() {
     assert_eq!(&fake.prog[0xC000..0xD000], &sec[..]);
 }
 
-#[cfg(feature = "test-util")]
 #[test]
 fn writer_refuses_the_bootloader_and_partial_sectors() {
     use dm32_flash::permit::FlashPermit;
@@ -544,7 +542,6 @@ fn writer_refuses_the_bootloader_and_partial_sectors() {
     assert_eq!(&writes[1][..10], &[0x04, 0, 0, 0, 1, 0, 0, 0, 0xD0, 0]);
 }
 
-#[cfg(feature = "test-util")]
 #[test]
 fn write_status_bytes_name_the_fault() {
     use dm32_flash::permit::FlashPermit;
@@ -776,5 +773,64 @@ fn restart_is_the_stub_js_poke_sequence() {
             (stub::LCSFC_BAUDR, le(4)),
             (stub::SYS_SOFT_RSTN, le(0)),
         ]
+    );
+}
+
+#[test]
+fn a_writer_whose_link_was_reconfigured_and_failed_refuses_to_write() {
+    use dm32_flash::permit::FlashPermit;
+    use dm32_flash::stub::StubWriter;
+    let mut fake = Fake::stub();
+    // the first CONFIG is taken, a second one ignored (HELLO keeps echoing the first)
+    fake.faults.configs_taken = Some(1);
+    let mut link = link_on(&mut fake);
+    link.config(&BoardProfile::DM32).unwrap();
+    let mut w = StubWriter::new(&mut link, FlashPermit::for_test()).unwrap();
+    let other = BoardProfile {
+        id: 2,
+        ..BoardProfile::DM32
+    };
+    assert!(matches!(
+        w.link().config(&other),
+        Err(StubError::ConfigNotTaken { .. })
+    ));
+    assert!(matches!(
+        w.write_sector(0xC000, &[0x5A; SECTOR]),
+        Err(StubError::NotConfigured)
+    ));
+    drop(link);
+    assert!(fake.ops(0x0E).is_empty(), "no WRITE went out");
+    assert_eq!(fake.flash_writes, 0);
+}
+
+#[test]
+fn timing_default_is_the_trees() {
+    use std::time::Duration;
+    let t = dm32_flash::stub::Timing::default();
+    let ms = Duration::from_millis;
+    assert_eq!(
+        (t.header, t.body_base, t.tries, t.retry_pause),
+        (ms(1000), ms(500), 7, ms(20))
+    );
+    // the body's wait is 500 ms + 0.2 ms a byte: 4106 bytes (a WRITE's frame) 1321.2 ms
+    assert_eq!(
+        t.body_wait(4106),
+        Duration::from_micros(500_000 + 200 * 4106)
+    );
+    assert_eq!(t.body_wait(0), ms(500));
+    assert_eq!((t.dl_reply, t.dl_tries), (ms(1000), 4));
+    assert_eq!(
+        (t.after_enter, t.enter_drain, t.hello_within),
+        (ms(300), ms(300), ms(3000))
+    );
+    assert_eq!((t.read_first, t.read_next), (ms(3000), ms(1500)));
+    assert_eq!((t.drain_quiet, t.drain_limit), (ms(400), ms(8000)));
+    assert_eq!(
+        (t.sums_base, t.sums_per, t.write_base),
+        (ms(1000), ms(150), ms(4000))
+    );
+    assert_eq!(
+        (t.timer_span, t.attach_drain, t.rom_ack),
+        (ms(300), ms(300), ms(1000))
     );
 }

@@ -208,7 +208,8 @@ impl Default for Timing {
 }
 
 impl Timing {
-    fn body(&self, n: usize) -> Duration {
+    /// A reply body's wait for `n` bytes: [`Timing::body_base`] + 0.2 ms a byte.
+    pub fn body_wait(&self, n: usize) -> Duration {
         self.body_base + Duration::from_micros(200 * n as u64)
     }
 }
@@ -846,7 +847,7 @@ fn read_frame(
         return Ok(Err(Damage::Frame("no or malformed reply header".into())));
     }
     let n = usize::from(u16::from_be_bytes([hdr[2], hdr[3]]));
-    let body = read_exact(t, n, timing.body(n))?;
+    let body = read_exact(t, n, timing.body_wait(n))?;
     if body.len() != n {
         return Ok(Err(Damage::Frame(format!(
             "reply short ({} of {n} bytes)",
@@ -934,7 +935,8 @@ impl<'l, 't> StubWriter<'l, 't> {
         Ok(Self { link })
     }
 
-    /// The link, for checksums and reads between writes.
+    /// The link, for checksums and reads between writes. A failed [`StubLink::config`] through it leaves the writer
+    /// refusing to write until a later one passes.
     pub fn link(&mut self) -> &mut StubLink<'t> {
         self.link
     }
@@ -942,6 +944,8 @@ impl<'l, 't> StubWriter<'l, 't> {
     /// Erase the program flash sector at offset `addr`, program `data` and read it back (op 0x0E): the radio's CRC-32
     /// of the read-back. A blank sector is sent without data. The caller compares the CRC.
     pub fn write_sector(&mut self, addr: u32, data: &[u8; SECTOR]) -> Result<u32, StubError> {
+        // the link is lent out ([`StubWriter::link`]): a CONFIG since may have left it unconfirmed
+        self.link.require_ready()?;
         if !(addr as usize).is_multiple_of(SECTOR) || addr < WRITABLE[0] || addr >= WRITABLE[1] {
             return Err(StubError::WriteOutside { addr });
         }
