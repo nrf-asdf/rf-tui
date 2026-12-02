@@ -26,6 +26,7 @@ use crate::image::synthetic_image;
 use crate::journal::{PowerCut, Storage, StorageStats};
 use crate::live::{Fence, Live, Parrot, Pending, TxEvent, TxTones};
 use crate::shim::{CPS_GAP_MS, CPS_STALL_MS, CpsStats, Engine};
+use crate::stubsim::{Line, StubFrame};
 use crate::vfo::VfoSettings;
 
 const SPI_LEN: usize = 0x100_0000;
@@ -114,6 +115,37 @@ pub struct Faults {
     /// FLASH (cps_fast.c :551-553). The sim writes nothing for them (a real flash failure can leave the sector partly
     /// erased until the journal's replay at the next boot; the sim does not model that). Tests only.
     pub fail_fast_end_flash: Vec<u32>,
+
+    // The flash side's faults (stubsim.rs): `fakec7000.js` 318-328's, plus a power cut during a WRITE.
+    /// Stub reply frames (counted from 0 over the sim's life) with a byte of their body damaged on the wire
+    /// (`fakec7000.js` `reply`: the middle byte, `^ 0x10`).
+    pub flip: Vec<u32>,
+    /// Sector offsets whose SUMS entry or READ record, once each, carries the next sector instead (`fakec7000.js`
+    /// `misplace`).
+    pub misplace: Vec<u32>,
+    /// After the stub's soft reset RadioFoundry runs, but its host link stays silent until a power cycle
+    /// ([`SimHandle::power_cycle`]), as on the real radios (`fakec7000.js` `silentAfterReset`).
+    pub silent_after_reset: bool,
+    /// Milliseconds the cable takes to carry what the host writes (`fakec7000.js` `slowCable`): longer than the boot
+    /// ROM's answer window and the answer to the greeting comes too late. Modelled only there: elsewhere a delay that
+    /// keeps the order changes nothing the radio checks, so the sim takes the bytes at once.
+    pub slow_cable: u32,
+    /// Nothing the host writes reaches the radio, while the radio is heard (`fakec7000.js` `deafCable`).
+    pub deaf_cable: bool,
+    /// WRITEs that leave a bit wrong in their sector (`fakec7000.js` `badWrite`).
+    pub bad_write: Option<crate::stubsim::BadWrite>,
+    /// The status every WRITE answers instead (0x0F write-protected, 0x0C busy too long; `fakec7000.js` `writeStatus`).
+    pub write_status: Option<u8>,
+    /// The power dies during the nth WRITE (0-based, over the sim's life): see `stubsim.rs` for what the sector is
+    /// left holding. The radio is then silent until [`SimHandle::power_cycle`].
+    pub power_cut_at_sector: Option<usize>,
+    /// The cable sends every byte the host writes to the boot ROM back to it (`fakec7000.js` `romEcho`).
+    pub rom_echo: bool,
+    /// The boot ROM answers the load's frames with a NAK instead of its acknowledgement (`fakec7000.js` `romNak`).
+    pub rom_nak: bool,
+    /// The radio goes on air in the 100 ms after an ENTER is accepted (PTT pressed): the jump is dropped
+    /// (`stub_entry.c` 143-146).
+    pub ptt_after_enter: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -130,8 +162,9 @@ pub struct SimConfig {
     pub info_chip_family: bool,
     /// 16 MiB data flash.
     pub spi: Vec<u8>,
-    /// 1 MiB program memory, served by READ_MEM at `0x03000000`.
-    pub progmem: Vec<u8>,
+    /// The 1 MiB program flash (bootloader, application, codec slot): served by READ_MEM at `0x03000000`, and the chip
+    /// the stub reads and writes (stubsim.rs). Taken into the radio at construction, as `spi` is.
+    pub program_flash: Vec<u8>,
     /// Answer `R 9`.
     pub radio_info: bool,
     /// `None`: STORAGE answers status 4 (no map).
@@ -167,6 +200,16 @@ pub struct SimConfig {
     /// `CONFIG_CPS_FAST`: the debug link's CODEPLUG command (0x1C) answers; without it, status 4 (debuglink.c:893-898).
     /// The engine is cps_fast.c's, direct mode (fast.rs).
     pub cps_fast: bool,
+    /// `CONFIG_STUB_ENTRY`: the debug link's STUB command (0x1A) loads and enters the RAM stub (stubsim.rs); without
+    /// it, status 4 (stub_entry.h 42-48).
+    pub stub_entry: bool,
+    /// The radio is switched on with the cable in: it starts in its serial boot ROM's window, greets, and loads a stub
+    /// if the host answers in time; otherwise it starts the firmware from the program flash (stubsim.rs).
+    pub boot_rom: bool,
+    /// The RAM span STUB INFO offers, (base, size): `HRC_STUB_BASE` / `HRC_STUB_SIZE` (platform.h 307-311).
+    pub stub_span: (u32, u32),
+    /// The boot ROM's and the restart's timing.
+    pub rom: crate::stubsim::RomTiming,
 }
 
 impl SimConfig {
@@ -184,7 +227,7 @@ impl SimConfig {
             uid: [0x1111_1111; 3],
             info_chip_family: false,
             spi,
-            progmem: vec![0xFF; PROGMEM_LEN],
+            program_flash: vec![0xFF; PROGMEM_LEN],
             radio_info: true,
             // fakecps.js line 45: region 1 (ours), claim 0, 24 zero bytes of spans
             storage: Some(StorageModel {
@@ -206,6 +249,11 @@ impl SimConfig {
             buffer_held: false,
             // fakecps.js has no CODEPLUG command: the JS-fake profile answers it status 1 like any unknown command
             cps_fast: false,
+            // nor STUB
+            stub_entry: false,
+            boot_rom: false,
+            stub_span: crate::stubsim::STUB_SPAN,
+            rom: crate::stubsim::RomTiming::default(),
         }
     }
 
@@ -238,6 +286,12 @@ impl SimConfig {
         c.flash_map = Some(FlashMap::dm32());
         // config/features.mk:157: CPS_OPENFW with DEBUGLINK builds CPS_FAST
         c.cps_fast = true;
+        // hardware-dm32.md 17.2: CONFIG_STUB_ENTRY is on by default
+        c.stub_entry = true;
+        // both chips as the flash side sees them: a program flash running the firmware VERSION names, and the data
+        // flash's stock pages with the calibration (stubsim.rs)
+        c.program_flash = crate::stubsim::synthetic_program_flash("144fc773");
+        crate::stubsim::stock_pages(&mut c.spi);
         c
     }
 
@@ -252,6 +306,13 @@ impl SimConfig {
         let a = (CODEPLUG_BASE + VFO_ADDR) as usize;
         self.flash_map.as_ref()?;
         crate::vfo::record(&self.vfo_settings, &self.spi[a..a + 56])
+    }
+
+    /// The data flash without its factory calibration page, holding only the decoded copy an earlier firmware left at
+    /// 0x710000 (hardware-dm32.md 1278: 0x175 bytes, header `00 40 00 47 FF FF FF FF`; the rest of its sector blank).
+    pub fn calibration_fallback_only(mut self) -> Self {
+        crate::stubsim::calibration_fallback_only(&mut self.spi);
+        self
     }
 
     /// No flash map: STORAGE answers status 4, area 2 is refused, nothing is writable.
@@ -281,8 +342,12 @@ impl Default for SimConfig {
 pub(crate) struct Sim {
     pub(crate) cfg: SimConfig,
     pub(crate) flash: Flash,
+    /// The program flash (`SimConfig::program_flash`).
+    pub(crate) prog: Vec<u8>,
+    /// The flash side: the STUB command's loader, the boot ROM, the stub (stubsim.rs).
+    pub(crate) fs: crate::stubsim::FlashSide,
     written: Vec<Vec<u8>>,
-    out: VecDeque<u8>,
+    pub(crate) out: VecDeque<u8>,
     answered_reads: u32,
     // the firmware model
     /// The virtual clock in microseconds (u64: never wraps; the firmware sees its low 32 bits of milliseconds).
@@ -307,7 +372,7 @@ pub(crate) struct Sim {
     /// The live side (KEY, PTT, RADIO and the views they change), built from the codeplug on first use.
     live: Option<Live>,
     /// When the virtual clock was last brought up to real time (see [`Sim::write_all`]).
-    last_sync: Option<Instant>,
+    pub(crate) last_sync: Option<Instant>,
     /// The last write was a debug frame on the real-time clock: an empty read then brings the clock up to real
     /// time first ([`Sim::catch_up`]), so the host's idle time before a request's drain is not lost.
     debug_clock: bool,
@@ -443,10 +508,14 @@ impl Sim {
             data: std::mem::take(&mut cfg.spi),
             write_floor,
         };
+        let prog = std::mem::take(&mut cfg.program_flash);
+        let fs = crate::stubsim::FlashSide::new(&cfg);
         let vfo = cfg.vfo_settings;
         Self {
             cfg,
             flash,
+            prog,
+            fs,
             written: Vec::new(),
             out: VecDeque::new(),
             answered_reads: 0,
@@ -716,6 +785,13 @@ impl Sim {
                     _ => status(&[1]),
                 }
             }
+            // STUB (debuglink.c:869-870, core/stubentry; stubsim.rs)
+            0x1A if self.cfg.stub_entry => {
+                let r = self.stub_entry_request(&p);
+                frame(cmd | 0x80, seq, &r)
+            }
+            // stub_entry.h 42-48: built without CONFIG_STUB_ENTRY
+            0x1A if self.cfg.firmware_cps => status(&[4]),
             0x09 if self.cfg.firmware_cps => self.get_view(cmd, seq, &p),
             0x1C if self.cfg.firmware_cps => self.answer_codeplug(cmd, seq, &p),
             0x1F if self.cfg.firmware_cps => frame(cmd | 0x80, seq, &self.iddb_cmd(&p)),
@@ -824,7 +900,7 @@ impl Sim {
 
     fn progmem_slice(&self, addr: u32, len: usize) -> Option<&[u8]> {
         let off = addr.checked_sub(PROGMEM_BASE)? as usize;
-        self.cfg.progmem.get(off..off.checked_add(len)?)
+        self.prog.get(off..off.checked_add(len)?)
     }
 
     pub(crate) fn answer_read(&mut self, req: &[u8]) -> Vec<u8> {
@@ -950,6 +1026,19 @@ impl Sim {
             ));
         }
         self.written.push(bytes.to_vec());
+        // The flash side (stubsim.rs): once the firmware has handed the line over (to the ENTER delay, the boot ROM,
+        // the stub, a start, a power cut), its clock follows real time and it takes the bytes. Catching up first can
+        // end in the firmware running again, which then takes them as below.
+        if self.fs.clocked() {
+            self.follow_real();
+        }
+        if self.cfg.faults.deaf_cable {
+            return Ok(()); // the cable carries nothing to the radio
+        }
+        if self.fs.clocked() {
+            self.flash_write(bytes);
+            return Ok(());
+        }
         let short;
         let bytes = match self.line_drops_a_byte(bytes) {
             Some(b) => {
@@ -1030,8 +1119,13 @@ impl Sim {
     }
 
     /// Let `us` of virtual time pass and tick the shim; what the tick answers goes out.
-    fn pass(&mut self, us: u64) {
+    pub(crate) fn pass(&mut self, us: u64) {
         self.clock_us = self.clock_us.saturating_add(us);
+        if self.fs.clocked() {
+            // no firmware loop runs (the ENTER delay, the boot ROM, the stub, a start): only the flash side's steps
+            self.flash_tick();
+            return;
+        }
         self.fast_tick(); // the host link loop ticks both (hostlink.c:563)
         // hostlink.c:598-604: CPS mode ends 10 s after the last CPS byte (debug link traffic doesn't hold it)
         if self.hl_cps && self.now_ms().wrapping_sub(self.hl_last_main_ms) > HOSTLINK_CPS_IDLE_MS {
@@ -1047,7 +1141,7 @@ impl Sim {
     /// have idled (a poll interval, a PTT hold) before this read, the drain each request starts with. Never ahead of
     /// real time: only time that really passed since the clock was last brought up to it.
     fn catch_up(&mut self) {
-        if !self.debug_clock {
+        if !self.debug_clock && !self.fs.clocked() {
             return;
         }
         let real = Instant::now();
@@ -1058,7 +1152,7 @@ impl Sim {
 
     /// Whether an empty read waits (and so lets time pass on the radio).
     fn read_waits(&self) -> bool {
-        self.out.is_empty() && self.cfg.firmware_cps && self.powered
+        self.out.is_empty() && ((self.cfg.firmware_cps && self.powered) || self.fs.clocked())
     }
 
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
@@ -1198,6 +1292,14 @@ impl Transport for SimRadio {
     }
 
     fn read(&mut self, buf: &mut [u8], timeout: Duration) -> io::Result<usize> {
+        // On the flash side the radio's clock follows real time at every call, a read that does not wait included
+        // (what the boot ROM's window and the ENTER delay are measured against)
+        {
+            let mut s = lock(&self.sim);
+            if s.fs.clocked() {
+                s.follow_real();
+            }
+        }
         // Nothing to read: the host waits, and that quiet passes on the radio too (toward the 3 ms gap, the 50 ms
         // stall and the 10 s session). Really slept, at most 5 ms a call, and counted as exactly the time slept, so
         // a caller looping against a real deadline never runs the radio's clock ahead of real time.
@@ -1495,6 +1597,60 @@ impl SimHandle {
     /// Deny beeps the radio gave (a refused keying, a refused tone burst).
     pub fn deny_beeps(&self) -> u32 {
         self.sim().live().deny_beeps
+    }
+
+    // ---- the flash side (stubsim.rs) ----
+
+    /// The whole 1 MiB program flash as it is now.
+    pub fn program_flash(&self) -> Vec<u8> {
+        self.sim().prog.clone()
+    }
+
+    /// Erases or programs that reached the bootloader (below 0x0300C000). Each one panics the sim as it happens (as
+    /// `fakec7000.js` throws), so a run that gets to look at this sees 0.
+    pub fn writes_below_app(&self) -> u32 {
+        self.sim().fs.writes_below_app
+    }
+
+    /// Every stub request the stub took, over the sim's life.
+    pub fn stub_frames(&self) -> Vec<StubFrame> {
+        self.sim().fs.frames.clone()
+    }
+
+    /// Stub reply frames sent so far (what `Faults::flip` counts).
+    pub fn stub_replies(&self) -> u32 {
+        self.sim().fs.replies
+    }
+
+    /// The faults as set now.
+    pub fn faults(&self) -> Faults {
+        self.sim().cfg.faults.clone()
+    }
+
+    /// What the radio is doing on the line.
+    pub fn line(&self) -> Line {
+        self.sim().fs.line
+    }
+
+    /// The codec parked by a STUB request since the firmware started (`hrc_vocoder_park`): DMR voice needs a restart.
+    pub fn codec_parked(&self) -> bool {
+        self.sim().fs.codec_parked
+    }
+
+    /// The radio transmitting as `stub_entry.c` `on_air` sees it besides the radio core (a hotspot burst, say).
+    pub fn set_on_air(&self, on: bool) {
+        self.sim().fs.on_air = on;
+    }
+
+    /// `settings_flush` calls made before a jump to the stub.
+    pub fn settings_flushes(&self) -> u32 {
+        self.sim().fs.settings_flushes
+    }
+
+    /// Switch the radio off and on again with the cable in: the boot ROM's window, then what the program flash starts
+    /// (stubsim.rs). Ends a power cut, a stub, a silent link after a reset.
+    pub fn power_cycle(&self) {
+        self.sim().power_cycle();
     }
 
     /// Write bytes straight into the flash (test setup).

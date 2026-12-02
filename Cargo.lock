@@ -520,6 +520,7 @@ name = "dm32-sim"
 version = "0.1.0"
 dependencies = [
  "dm32-codeplug",
+ "dm32-flash",
  "dm32-proto",
  "serde_json",
  "sha2",

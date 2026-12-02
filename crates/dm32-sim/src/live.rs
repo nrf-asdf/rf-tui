@@ -678,7 +678,7 @@ impl Live {
             .or_else(|| self.chan().and_then(|c| c.target))
     }
 
-    fn transmitting(&self) -> bool {
+    pub(crate) fn transmitting(&self) -> bool {
         self.tx.is_some()
     }
 
