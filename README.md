@@ -26,6 +26,8 @@ Upstream revisions are pinned in `UPSTREAM.lock`.
     rf-tui iddb show (--port PATH | --file DB [--samples N])
     rf-tui iddb lookup --port PATH ID...
     rf-tui iddb write --port PATH --file DB [--backup PATH] [--dry-run] [--yes --expect-plan SHA256]
+    rf-tui flash check IMAGE [--manifest M]                                # offline
+    rf-tui flash backup|write|restore|recover|verify --port sim ...        # simulator only in this stage
 
 `--sim` only applies to the TUI; combining it with a subcommand is a usage error. In the
 TUI, `q` or Ctrl-C quits, `Esc` goes back, `r` refreshes the port list.
@@ -351,6 +353,54 @@ Scripted writes take `--yes --expect-plan` and `DM32_ALLOW_SCRIPTED_WRITE=1` exa
 | 8 | written, verified and closed, but the radio's lookup does not show the database as written |
 
 `build`, `show` and `lookup` exit 0, or 3 on any failure.
+
+### `flash`: the firmware flasher (simulator only in this stage)
+
+    rf-tui flash check IMAGE [--manifest M]
+    rf-tui flash backup  --port sim [--data-flash] [--out FILE]
+    rf-tui flash write   --port sim IMAGE [--manifest M] [--backup | --use-backup BUNDLE] [--dry-run] [--yes --expect-plan SHA256]
+    rf-tui flash restore --port sim BUNDLE [--backup | --use-backup BUNDLE] [--dry-run] [--yes --expect-plan SHA256 [--accept-unproven]]
+    rf-tui flash recover --port sim FILE [--manifest M] [--use-backup BUNDLE] [--dry-run] [--yes --expect-plan SHA256 [--accept-unproven]]
+    rf-tui flash verify  --port sim IMAGE [--manifest M]
+
+**Stage 6 builds and proves the flasher against the simulator only.** Every `flash` command except `check` takes
+`--port sim[:cut=N]` (one fresh simulated radio per process; `cut=N` cuts the power during the N+1th sector write,
+to try `recover`); any other port exits 2 with a message naming stage 7, before it is opened. Flashing a real radio,
+including a real backup (which loads the loader into the radio's RAM and parks its codec), is stage 7's, with the
+real-radio ladder. No real DM-32UV has been flashed by this tool.
+
+- `check` is offline: it prints the image's size and sectors, the git string the radio's VERSION will report (or
+  "none: identity can't be checked after a write"), whether the manifest was supplied or built from the image ("no
+  manifest"), and every reason the image would be refused (exit 3).
+- `backup` saves program flash and calibration as an `rfoundry-backup/1` bundle (mode 0600, never overwritten) under
+  `~/.local/share/rf-tui/backups/`; `--out FILE` also copies it there.
+- `write` shows a plan (the differing 4 KB sectors, bytes, an estimate, a plan hash) and stops there as a dry run
+  unless you type `write N` at a terminal, or pass `--yes --expect-plan HASH`. The backup is mandatory: `--backup` makes
+  one now, `--use-backup BUNDLE` names an existing one (you also type `use NAME`). The bootloader and calibration are
+  never written; the radio's codec is kept; the flash is verified sector by sector and the radio's `git=` is compared
+  with the image's.
+- `restore` puts a bundle's application and codec slot back, with the same backup gate. A bundle that can't prove it
+  came from this radio (no chip UID: the web flasher's, or the boot ROM path) needs the typed `restore NAME`, or
+  `--accept-unproven` with `--yes`. A bundle with no RadioFoundry application is refused: restore to stock comes in a
+  later stage.
+- `recover` finishes an interrupted write or restore through the boot ROM from the journal
+  (`~/.local/share/rf-tui/flash-journal.json`); give it the image (or the bundle) the journal was writing. It says
+  "switch the radio off, then on now" when it starts waiting (up to 120 s). With no journal, name a backup with
+  `--use-backup BUNDLE` (you type `use NAME`). A recovery dry run restarts the radio, so the real run needs another
+  power cycle.
+- A write that fails part way with the radio still powered leaves the loader running: the same command again attaches
+  to it and writes only what differs.
+- The DM-32UV's host link stays silent after the loader's reset (every time, per the web flasher), so a good write
+  ends with exit 7 and a request to power-cycle the radio; then `verify --port P IMAGE` checks that the radio runs the
+  image's git string with a codec (exit 0). The simulator the CLI drives behaves the same way.
+- Once the loader has run, **DMR voice is off until the radio restarts**. A command that got that far restarts the
+  radio itself and says so; wait about 10 s before the next one.
+
+Exit codes of `write`, `restore` and `recover`: 0 written and verified, identity matched (or nothing sent: a dry run);
+2 usage (a real port, a bad flag); 3 refused before anything was written (including a failure before the first
+sector); 5 the typed answer was wrong; 6 the write failed after sectors were sent (the journal stays: run it again, or
+`recover`); 7 written and verified but the radio's answer after the restart is not a success (silent: power-cycle it
+and run `verify`; identity not matched; no codec). `verify` exits 0, 2, 3 or 7; `check` 0 or 3; `backup` 0, 2 or 3.
 
 ### `live`
 

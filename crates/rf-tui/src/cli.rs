@@ -1,4 +1,4 @@
-//! The plain-terminal commands: `ports`, `identify`, `info`, `dump`, `codeplug`, `live`, `test`, `iddb`.
+//! The plain-terminal commands: `ports`, `identify`, `info`, `dump`, `codeplug`, `live`, `test`, `iddb`, `flash`.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -47,6 +47,10 @@ pub enum Command {
     /// The DMR ID database: build one from RadioID's user.csv (offline), show, look up, write it to the radio.
     #[command(subcommand)]
     Iddb(crate::iddb_cmd::IddbCmd),
+    /// Firmware flasher: check an image (offline), back up, write, restore, recover. Simulator only in this stage
+    /// (--port sim); a real port exits 2 and flashing a real radio comes in stage 7.
+    #[command(subcommand)]
+    Flash(crate::flash_cmd::FlashCmd),
 }
 
 const CODEPLUG_EXIT_CODES: &str = "\
@@ -119,6 +123,7 @@ pub fn run(cmd: Command) -> i32 {
         Command::Live(c) => crate::live_cmd::run(c, &mut out, &mut err),
         Command::Test(c) => crate::test_cmd::run(c, &mut out, &mut err),
         Command::Iddb(c) => crate::iddb_cmd::run(c, &mut out, &mut err),
+        Command::Flash(c) => crate::flash_cmd::run(c, &mut out, &mut err),
     }
 }
 

@@ -128,3 +128,59 @@ The oracles are the same pinned firmware tree's own LZ4 codecs (cps-fast.md 5), 
 `cps_lz4_encode` byte for byte; `Lz4Stream` refuses the same piece and gives the same verdict and block as the radio's
 decoder on every stream of a corpus of valid, truncated, extended and corrupted streams; each side's encoder output
 decodes with the other's decoder. Those tests skip with a message on exit 3; nothing is committed from them.
+
+## Flash map, image, manifest and codec slot (stage 6)
+
+`flash-regen.sh` stages the pinned firmware tree's `tools/` and `stub/` **from the pinned commit** (`git archive`) and
+runs `flash-oracle.py` (`python3 -I`) over them, writing `crates/dm32-flash/tests/fixtures/flash.oracle.json`:
+
+- `board`: the DM-32 board record (`tools/rfoundry/rfoundry/registry.json` through `boards.py`), `stubtool.py`'s
+  program flash layout and other HR_C7000 boards, `hrc7000_codec.py`'s slot constants and windows;
+- `manifest`: one case per rule of `manifest.py` `verify(m, image, board_id="dm32")` (the web flasher's
+  `manifest.js` `verify` is its port) with its verdict, and `dev_build`, `for_dev_build` of the base image;
+- `board_check`: `stubtool.py` `image_board_check(image, "dm32")` for images with and without the DM-32's names;
+- `slot`: a synthetic DM-32 codec slot from `hrc7000_codec.slot_bytes` (made-up code and tables, a synthetic codec
+  map) and mutations of it, each with `parse_slot`'s verdict; `tighter` marks the slots `parse_slot` accepts and
+  dm32-flash refuses (the board windows of `c7000.js` `parseSlot`, the radio's own `codec_slot.h` boot check).
+
+SYNTHETIC ONLY: images are given by a rule both sides share (`synth_image`) with their sha256, never as bytes from
+a build; no codec from any firmware file.
+
+    conformance/flash-regen.sh           # rewrite the vectors
+    conformance/flash-regen.sh --check   # fail if they differ (exit 3: no pinned tree or python3)
+
+`crates/dm32-flash/tests/image.rs` holds `dm32_flash::{map, image, slot}` to them; `oracle_live_matches_vectors`
+runs `flash-regen.sh --check` and skips with a message on exit 3. `real_build_checks_and_names_its_git` reads the
+tree's own DM-32 build in place (`build/dm32/rfoundry_dm32.bin` and its `version` stamp), when there is one, and
+checks it passes `check_image` and that `git_of_image` finds the commit the Makefile stamped; nothing from it is
+committed.
+
+## Flash bundle fixture
+
+`flash-bundle.mjs` (run by `flash-bundle.sh`) builds a synthetic web-flasher backup with the firmware tree's own
+`site/static/js/flasher/backup.js` `makeBundle` (and its `zip.js`, whose deflate is Node's `CompressionStream`; no
+browser workaround is needed) under a pinned clock: `crates/dm32-flash/tests/fixtures/web-bundle.zip` (deflate,
+`radio.chip: null`, patterned bytes, no real radio) and `web-bundle.json` (the SHA-256 of the zip and of each part).
+`crates/dm32-flash/tests/bundle.rs` opens it. `conformance/flash-bundle.sh` rewrites it, `--check` fails if the
+committed pair differs; it exits 3 when the firmware tree or Node is absent or not at the pinned commit.
+The other direction: `flash-bundle.sh` also has `crates/dm32-flash/examples/make_bundle.rs` write a bundle with
+`write_bundle` and feeds it to the tree's own `openBundle` (`flash-bundle.mjs --open`); `rust-bundle.zip` is the bundle,
+`rust-bundle.json` what `openBundle` read from it, and `tests/bundle.rs` holds our reader to that. `--check` covers both
+pairs.
+
+## The C7000 RAM stub (stage 6)
+
+`flash-stub.sh` stages `stub/stubtool.py` from the pinned `[radiofoundry]` commit (`git archive`, never the working
+tree) and runs `flash-stub.py` (`python3 -I`) on it. The script reads the `STUB UNIV` block (`STUB_UNIV_B64`,
+`STUB_UNIV_SHA256`) as text with `ast.literal_eval`, so stubtool.py is never executed. It decodes the block the way
+`_unpack` does (base64, then zlib), refuses the image unless its SHA-256 is the one stubtool.py states, and writes
+`crates/dm32-flash/stub/c7000-stub.bin` (7,784 bytes, `eae5b986…aaee9`). The image is MIT (the tree's `REUSE.toml`
+annotates `stub/*.bin`); `crates/dm32-flash/NOTICE` names its source.
+
+    conformance/flash-stub.sh           # extract the stub again
+    conformance/flash-stub.sh --check   # fail if the committed bin differs (exit 3: no pinned tree or python3)
+
+`crates/dm32-flash/tests/stub_frames.rs` holds the bin to the hash (`embedded_stub_hashes_to_stubtool_sha256`, always
+run). `stub_matches_pinned_stubtool` runs `flash-stub.sh --check` and skips with a message on exit 3. The same file's
+`golden_frames_match_stublinktest_c` carries the golden `DL_STUB` frames of the tree's `tests/host/stubLinkTest.c`
+(lines 134-146), copied in as hex.

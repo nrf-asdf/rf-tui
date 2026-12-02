@@ -17,3 +17,44 @@ pub fn connect(_port: &str) -> Result<Firmware, String> {
 impl crate::gates::Simulated for SimRadio {
     const SIMULATED: bool = true;
 }
+
+/// The simulated radio as a flash command's port: a fresh radio per process. For the boot ROM path (recovery) the
+/// radio is switched on at the first read, as the operator switches it on once the tool waits for the greeting (the
+/// boot ROM path clears the line first, so a greeting sent earlier would be dropped).
+pub struct SimPort {
+    inner: SimRadio,
+    handle: dm32_sim::SimHandle,
+    switch_on: bool,
+}
+
+impl SimPort {
+    pub fn new(cfg: SimConfig, boot_rom: bool) -> Self {
+        let inner = SimRadio::new(cfg);
+        let handle = inner.handle();
+        Self {
+            inner,
+            handle,
+            switch_on: boot_rom,
+        }
+    }
+
+    pub fn handle(&self) -> dm32_sim::SimHandle {
+        self.handle.clone()
+    }
+}
+
+impl dm32_proto::transport::Transport for SimPort {
+    fn write_all(&mut self, b: &[u8]) -> std::io::Result<()> {
+        self.inner.write_all(b)
+    }
+    fn read(&mut self, buf: &mut [u8], timeout: std::time::Duration) -> std::io::Result<usize> {
+        if std::mem::take(&mut self.switch_on) {
+            self.handle.power_cycle();
+        }
+        self.inner.read(buf, timeout)
+    }
+}
+
+impl crate::gates::Simulated for SimPort {
+    const SIMULATED: bool = true;
+}

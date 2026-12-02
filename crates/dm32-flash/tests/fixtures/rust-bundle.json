@@ -1,0 +1,27 @@
+{
+ "format": "rfoundry-backup/1",
+ "chip": {
+  "uid": "0011223344556677"
+ },
+ "contents": "c7000-progmem+c7000-data+c7000-calibration",
+ "parts": {
+  "program-memory.bin": {
+   "what": "c7000-progmem",
+   "addr": 50331648,
+   "size": 24576,
+   "sha256": "50b00bc04bf62ec8f27005ea9be3d615963de3190a1eb9fbf7889b05953f1b48"
+  },
+  "data-memory.bin": {
+   "what": "c7000-data",
+   "addr": 0,
+   "size": 12288,
+   "sha256": "d2af05c75b561591aa4b2ffbaf28e78374c68af7c564ab3735b848010fbc0792"
+  },
+  "calibration.bin": {
+   "what": "c7000-calibration",
+   "addr": 7405568,
+   "size": 4096,
+   "sha256": "5be33e086cee5a6ff409fb046ef71d76a0e6848bf6ec400b5a3b7670c999dfd3"
+  }
+ }
+}

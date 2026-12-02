@@ -1,0 +1,8 @@
+{
+ "zip_sha256": "edd9b0d87fdd3c5f5c4cf7eff1de557515e36c205ea8283d40c2016f653dda00",
+ "parts": {
+  "program-memory.bin": "03d27fadb1774518259fc7ca3f2ce8c5a1c2bfe4bc912ed1244c8a5a65ef9b6f",
+  "original-channels.bin": "1ad0248ea9d76ad77fa786a9da1dc920aac35e1d54bae1a4fc358f9727794f06",
+  "calibration.bin": "cfebf7e43892ec58dad5a484d8d25b987eb5d0f90bfb59ddd18e439022a76bb3"
+ }
+}

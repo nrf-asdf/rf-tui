@@ -128,7 +128,7 @@ fn noise_fault() {
 #[test]
 fn read_mem_window() {
     let mut c = SimConfig::firmware_dm32();
-    c.progmem[0] = 0xAB;
+    c.program_flash[0] = 0xAB;
     let mut r = SimRadio::new(c);
     let req = |a: u32| [&a.to_le_bytes()[..], &4u16.to_le_bytes()[..]].concat();
     let (cmd, p) = debug(&mut r, 0x0C, &req(0x0300_0000));

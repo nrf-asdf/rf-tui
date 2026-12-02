@@ -96,12 +96,47 @@ fn only_the_gate_module_mints_a_permit() {
     assert!(users("WritePermit::new").iter().any(|f| f == GATES));
 }
 
+/// Whether `text`'s code names `GatesPassed for` as a word (`guard::GatesPassed for` counts; the flash permit's
+/// `FlashGatesPassed for`, which has its own rule below, does not).
+fn names_gates_passed_for(text: &str) -> bool {
+    text.lines()
+        .map(str::trim_start)
+        .filter(|l| !l.starts_with("//"))
+        .any(|l| {
+            l.match_indices("GatesPassed for").any(|(i, _)| {
+                !l[..i]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_alphanumeric() || c == '_')
+            })
+        })
+}
+
 #[test]
 fn only_the_gate_module_implements_gates_passed() {
-    for f in users("GatesPassed for") {
+    let impls: Vec<String> = sources()
+        .into_iter()
+        .filter(|(_, text)| names_gates_passed_for(text))
+        .map(|(f, _)| f)
+        .collect();
+    for f in &impls {
         assert_eq!(f, GATES, "{f} implements GatesPassed: only {GATES} may");
     }
-    assert_eq!(users("GatesPassed for"), vec![GATES.to_string()]);
+    assert_eq!(impls, vec![GATES.to_string()]);
+    // the word rule still catches the stage 4 trait however it is named, and only it
+    assert!(names_gates_passed_for("unsafe impl GatesPassed for P {}"));
+    assert!(names_gates_passed_for(
+        "unsafe impl dm32_proto::guard::GatesPassed for P {}"
+    ));
+    assert!(names_gates_passed_for(
+        "unsafe impl<T> GatesPassed for W<T> {}"
+    ));
+    assert!(!names_gates_passed_for(
+        "unsafe impl FlashGatesPassed for P {}"
+    ));
+    assert!(!names_gates_passed_for(
+        "// unsafe impl GatesPassed for P {}"
+    ));
 }
 
 /// The live permission classes (`dm32-proto/src/live.rs`): who may mint each permit and implement its proof.
@@ -199,6 +234,130 @@ fn a_planted_live_mint_fails_the_scan() {
         "// ControlPermit::new(Fence)".into(),
     ));
     assert!(live_mint_violations(&copy).is_empty());
+}
+
+/// The flash permit (`dm32-flash/src/permit.rs`, stage 6): a `FlashPermit` is minted only by the flash gates, the one
+/// file that implements its proof `FlashGatesPassed`, and `StubWriter::new` (the only way to send the stub's WRITE)
+/// consumes one.
+const FLASH_GATES: &str = "crates/rf-tui/src/gates/flash.rs";
+const FLASH_PERMIT: &str = "crates/dm32-flash/src/permit.rs";
+const FLASH_MINTS: [(&str, &[&str]); 2] = [
+    ("FlashPermit::new", &[FLASH_GATES]),
+    ("FlashGatesPassed for", &[FLASH_GATES]),
+];
+
+/// `(file, needle)` for each file in `files` whose code holds a flash needle outside its allowed files.
+fn flash_mint_violations(files: &[(String, String)]) -> Vec<(String, &'static str)> {
+    let mut out = Vec::new();
+    for (needle, allowed) in FLASH_MINTS {
+        for (f, text) in files {
+            if code_has(text, needle) && !allowed.contains(&f.as_str()) {
+                out.push((f.clone(), needle));
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn only_the_flash_gate_mints_a_flash_permit() {
+    let v = flash_mint_violations(&sources());
+    assert!(
+        v.is_empty(),
+        "{v:?}: a FlashPermit is minted, and FlashGatesPassed implemented, only in {FLASH_GATES} (after every flash \
+         gate has passed)"
+    );
+    // and it does: the scan is not vacuous now the gate file exists
+    for (needle, _) in FLASH_MINTS {
+        assert!(
+            users(needle).iter().any(|f| f == FLASH_GATES),
+            "{FLASH_GATES} no longer holds {needle}, or the scan misses it"
+        );
+    }
+}
+
+/// The scan is not vacuous before the gate file exists: a needle planted anywhere but its own file fails it; in its
+/// own file it does not.
+#[test]
+fn a_planted_flash_mint_fails_the_scan() {
+    let real = sources();
+    let plants = [
+        (
+            "crates/dm32-flash/src/stub.rs",
+            "let p = FlashPermit::new(Passed);",
+        ),
+        (
+            "crates/rf-tui/src/gates.rs",
+            "let p = dm32_flash::permit::FlashPermit::new(Passed);",
+        ),
+        (
+            "crates/dm32-flash/tests/stub_frames.rs",
+            "unsafe impl FlashGatesPassed for Passed {}",
+        ),
+        (
+            "crates/dm32-sim/src/radio.rs",
+            "unsafe impl<T> dm32_flash::permit::FlashGatesPassed for W<T> {}",
+        ),
+        (FLASH_PERMIT, "unsafe impl FlashGatesPassed for Passed {}"),
+    ];
+    for (file, line) in plants {
+        let mut copy = real.clone();
+        copy.push((file.to_string(), format!("fn f() {{\n    {line}\n}}\n")));
+        assert!(
+            flash_mint_violations(&copy).iter().any(|(f, _)| f == file),
+            "{line} planted in {file} passed the scan"
+        );
+    }
+    let mut copy = real.clone();
+    copy.push((
+        FLASH_GATES.to_string(),
+        "unsafe impl FlashGatesPassed for Passed {}\nlet p = FlashPermit::new(Passed);".to_string(),
+    ));
+    assert!(flash_mint_violations(&copy).is_empty(), "{FLASH_GATES} may");
+    let mut copy = real;
+    copy.push((
+        "crates/rf-tui/src/x.rs".into(),
+        "// FlashPermit::new(Passed)".into(),
+    ));
+    assert!(
+        flash_mint_violations(&copy).is_empty(),
+        "a comment is not code"
+    );
+}
+
+/// The flash tests' token (`dm32-flash/src/permit.rs`, feature `test-util`): a `FlashPermit` no gate passed. Tests
+/// only, as `OperatorOk::for_test`: no shipped file names it, and no target that names it names a port.
+const FLASH_TEST_TOKEN: &str = "FlashPermit::for_test";
+
+#[test]
+fn the_flash_test_token_stays_out_of_shipped_code() {
+    let u = users(FLASH_TEST_TOKEN);
+    for f in &u {
+        assert!(
+            !in_src(f),
+            "{f} names the flash permit's test token in shipped code"
+        );
+    }
+    assert!(
+        u.iter().any(|f| f.starts_with("crates/dm32-flash/tests/")),
+        "no test uses {FLASH_TEST_TOKEN}: {u:?}"
+    );
+    let permit = flat(
+        &sources()
+            .into_iter()
+            .find(|(f, _)| f == FLASH_PERMIT)
+            .expect("permit.rs")
+            .1,
+    );
+    assert!(
+        permit.contains("#[cfg(feature = \"test-util\")] pub fn for_test() -> Self"),
+        "{FLASH_PERMIT}: FlashPermit::for_test must be behind #[cfg(feature = \"test-util\")]"
+    );
+    assert_eq!(
+        permit.matches("fn for_test").count(),
+        1,
+        "{FLASH_PERMIT}: one for_test"
+    );
 }
 
 #[test]
@@ -358,6 +517,7 @@ fn no_target_holds_the_test_token_and_a_port() {
             .or_else(|| has("new_for_test"))
             .or_else(|| has("new_iddb_for_test"))
             .or_else(|| has(OPERATOR_TEST_TOKEN))
+            .or_else(|| has(FLASH_TEST_TOKEN))
         else {
             continue;
         };
@@ -684,6 +844,7 @@ fn unsafe_code_lints_stay_in_place() {
         "dm32-proto/src/lib.rs",
         "rf-tui/src/lib.rs",
         "rf-tui/src/main.rs",
+        "dm32-flash/src/lib.rs",
     ] {
         assert!(
             read(f).contains("#![deny(unsafe_code)]"),
@@ -701,6 +862,9 @@ fn unsafe_code_lints_stay_in_place() {
         ONAIR,
         // the typed confirmation's discard of input typed ahead: tcflush / FlushConsoleInputBuffer
         "crates/rf-tui/src/term.rs",
+        // the flash permit's proof trait: declared in permit.rs, implemented only in the flash gate file
+        FLASH_PERMIT,
+        FLASH_GATES,
     ];
     for f in users("allow(unsafe_code)")
         .into_iter()
