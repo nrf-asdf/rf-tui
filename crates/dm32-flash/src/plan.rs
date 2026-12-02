@@ -134,13 +134,14 @@ pub fn target_of_image(image: &CheckedImage) -> Vec<u8> {
 /// The write plan for `image`: `have` is the radio's sums over the target's sectors from [`APP_OFF`], `slot` the
 /// radio's codec slot as read (from 0x030E8000), which must pass `parse_slot` (it is kept, never written).
 pub fn plan_write(
+    uid: Option<[u32; 3]>,
     have: &[SectorSum],
     image: &CheckedImage,
     slot: &[u8],
 ) -> Result<WritePlan, PlanError> {
     parse_slot(slot).map_err(PlanError::Slot)?;
     let target = target_of_image(image);
-    build(PlanKind::Write, target, have, image.git.clone())
+    build(PlanKind::Write, uid, target, have, image.git.clone())
 }
 
 /// The application area and slot of a whole program memory backup (`c7000.js` `restoreTarget`).
@@ -154,10 +155,14 @@ pub fn restore_target(bundle: &Bundle) -> Result<&[u8], PlanError> {
 
 /// The restore plan for `bundle`: `have` is the radio's sums over 0xC000..0x100000 (244 sectors). The identity is
 /// the git string in the restored application area, when one is found there and agrees with itself.
-pub fn plan_restore(bundle: &Bundle, have: &[SectorSum]) -> Result<WritePlan, PlanError> {
+pub fn plan_restore(
+    uid: Option<[u32; 3]>,
+    bundle: &Bundle,
+    have: &[SectorSum],
+) -> Result<WritePlan, PlanError> {
     let target = restore_target(bundle)?.to_vec();
     let git = git_of_image(&target[..(SLOT_OFF - APP_OFF) as usize]);
-    build(PlanKind::Restore, target, have, git)
+    build(PlanKind::Restore, uid, target, have, git)
 }
 
 /// Which radio a program memory's bootloader says it is, by its ID string in the first 48 KB: the DM-32's board id, or
@@ -171,6 +176,7 @@ pub fn bootloader_model(progmem: &[u8]) -> Option<&'static str> {
 
 fn build(
     kind: PlanKind,
+    uid: Option<[u32; 3]>,
     target: Vec<u8>,
     have: &[SectorSum],
     git: Option<String>,
@@ -192,7 +198,7 @@ fn build(
         .collect();
     let sectors = order(differing);
     let target_sha256 = hex(&Sha256::digest(&target));
-    let hash = hash_of(kind, base, &target_sha256, &sectors);
+    let hash = hash_of(kind, uid, base, &target_sha256, &sectors);
     let windows = span.div_ceil(crate::stub::WINDOW);
     Ok(WritePlan {
         kind,
@@ -217,15 +223,31 @@ fn order(mut differing: Vec<u32>) -> Vec<u32> {
     differing
 }
 
-/// The plan's hash: SHA-256 over `dm32-tui flash plan v1\n`, the kind (`write` / `restore`) and a newline, the base
-/// (u32 LE), the target's SHA-256 (32 bytes), then each sector to write in order (u32 LE). The same radio contents
-/// and the same image give the same hash; a radio that changed, or another image, gives another. The chip UID is not
-/// in it: the boot ROM path has none, and two radios that need the same sectors of the same image get the same write.
-pub fn hash_of(kind: PlanKind, base: u32, target_sha256: &str, sectors: &[u32]) -> String {
+/// The plan's hash: SHA-256 over `dm32-tui flash plan v1\n`, the kind (`write` / `restore`) and a newline, the chip
+/// UID (`U` and its three u32 LE, or `N` when the connection knows none: the boot ROM path), the base (u32 LE), the
+/// target's SHA-256 (32 bytes), then each sector to write in order (u32 LE). As stage 4's `plan_hash`, the UID binds a
+/// dry run's hash to its radio: `--expect-plan` from radio A never approves the same write on radio B, and a boot ROM
+/// run (no UID) needs a dry run of its own.
+pub fn hash_of(
+    kind: PlanKind,
+    uid: Option<[u32; 3]>,
+    base: u32,
+    target_sha256: &str,
+    sectors: &[u32],
+) -> String {
     let mut h = Sha256::new();
     h.update(b"dm32-tui flash plan v1\n");
     h.update(kind.as_str().as_bytes());
     h.update(b"\n");
+    match uid {
+        Some(u) => {
+            h.update(b"U");
+            for w in u {
+                h.update(w.to_le_bytes());
+            }
+        }
+        None => h.update(b"N"),
+    }
     h.update(base.to_le_bytes());
     h.update(unhex(target_sha256));
     for s in sectors {

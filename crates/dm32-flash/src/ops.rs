@@ -50,6 +50,9 @@ pub const ATTEMPTS: usize = 3;
 pub struct BackupOpts {
     /// The whole 16 MB data flash (`data-memory.bin`): many minutes at 115200 baud.
     pub data_flash: bool,
+    /// The radio may hold a half-written image (a flash journal is recorded, or it was reached through the boot ROM):
+    /// the bundle is marked `taken_during_recovery` and never satisfies the backup gate.
+    pub during_recovery: bool,
 }
 
 /// `XXXXXXXX-XXXXXXXX-XXXXXXXX`, as `rf-tui info` prints a chip UID.
@@ -124,6 +127,14 @@ pub fn backup(link: &mut StubLink<'_>, opts: &BackupOpts) -> Result<Bundle, Stub
         None => json!({ "kind": "unknown", "version": null }),
     };
     let mut meta = BundleMeta::new(radio, firmware_now);
+    if opts.during_recovery {
+        meta.taken_during_recovery = true;
+        meta.notes.push(
+            "taken during a recovery: the radio may have held a half-written image; this bundle never satisfies \
+             rf-tui's backup gate"
+                .into(),
+        );
+    }
     meta.notes.push(format!(
         "rf-tui backup through the {} path: program flash 1 MB{}",
         match origin.how {
@@ -311,6 +322,21 @@ impl fmt::Display for WriteError {
 
 impl std::error::Error for WriteError {}
 
+/// A write that failed: why, and how many WRITE requests had gone out (0: nothing was written to the flash).
+#[derive(Debug)]
+pub struct WriteFailure {
+    pub error: WriteError,
+    pub sent: usize,
+}
+
+impl fmt::Display for WriteFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.error)
+    }
+}
+
+impl std::error::Error for WriteFailure {}
+
 impl From<StubError> for WriteError {
     fn from(err: StubError) -> Self {
         WriteError::Stub { addr: None, err }
@@ -319,17 +345,22 @@ impl From<StubError> for WriteError {
 
 /// Run `plan` through the writer (see the module docs for the order). `journal` is saved to `store` before the
 /// first sector when there is anything to write, and `store` is cleared once the verify and the bootloader check have
-/// passed; any failure leaves it in place for recovery.
+/// passed; any failure leaves it in place for recovery. A changed bootloader is recorded in the journal (its
+/// `failure`), so no re-run can clear it.
 pub fn write(
     mut w: StubWriter<'_, '_>,
     plan: &WritePlan,
     store: &JournalStore,
     journal: &Journal,
     progress: &mut dyn FnMut(Progress),
-) -> Result<WriteReport, WriteError> {
-    let before = bootloader_sha256(w.link())?;
+) -> Result<WriteReport, WriteFailure> {
+    let mut sent = 0;
+    let fail = |error: WriteError, sent: usize| WriteFailure { error, sent };
+    let before = bootloader_sha256(w.link()).map_err(|e| fail(e.into(), 0))?;
     if !plan.is_empty() {
-        store.save(journal).map_err(WriteError::Journal)?;
+        store
+            .save(journal)
+            .map_err(|e| fail(WriteError::Journal(e), 0))?;
     }
     let total = plan.sectors.len();
     let mut rewrites = 0;
@@ -343,17 +374,21 @@ pub fn write(
                 total,
                 attempt,
             });
+            sent += 1;
             let crc = w
                 .write_sector(a, sec)
-                .map_err(|err| WriteError::Stub { addr: Some(a), err })?;
+                .map_err(|err| fail(WriteError::Stub { addr: Some(a), err }, sent))?;
             if crc == want {
                 break;
             }
             if attempt == ATTEMPTS {
-                return Err(WriteError::ReadBack {
-                    addr: a,
-                    attempts: ATTEMPTS,
-                });
+                return Err(fail(
+                    WriteError::ReadBack {
+                        addr: a,
+                        attempts: ATTEMPTS,
+                    },
+                    sent,
+                ));
             }
             rewrites += 1;
         }
@@ -364,7 +399,8 @@ pub fn write(
         total,
         attempt: 0,
     });
-    let sums = sums_over(w.link(), plan.base, plan.span())?;
+    let sums = sums_over(w.link(), plan.base, plan.span()).map_err(|e| fail(e.into(), sent))?;
+    assert_eq!(sums.len(), plan.span(), "sums_over answers every sector");
     let bad: Vec<u32> = plan
         .target
         .chunks(SECTOR)
@@ -374,11 +410,19 @@ pub fn write(
         .map(|(i, _)| plan.base + (i * SECTOR) as u32)
         .collect();
     if !bad.is_empty() {
-        return Err(WriteError::Verify { sectors: bad });
+        return Err(fail(WriteError::Verify { sectors: bad }, sent));
     }
-    let after = bootloader_sha256(w.link())?;
-    check_bootloader(&before, &after)?;
-    store.clear().map_err(WriteError::Journal)?;
+    let after = bootloader_sha256(w.link()).map_err(|e| fail(e.into(), sent))?;
+    if let Err(e) = check_bootloader(&before, &after) {
+        // kept, with the failure in it: a re-run (which would find nothing to write) must not erase it
+        let mut j = journal.clone();
+        j.failure = Some(e.to_string());
+        let _ = store.save(&j);
+        return Err(fail(e, sent));
+    }
+    store
+        .clear()
+        .map_err(|e| fail(WriteError::Journal(e), sent))?;
     Ok(WriteReport {
         written: plan.sectors.clone(),
         same: plan.span() - total,

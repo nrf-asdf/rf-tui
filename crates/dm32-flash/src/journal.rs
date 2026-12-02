@@ -33,6 +33,10 @@ pub struct Journal {
     /// The chip UID (`XXXXXXXX-XXXXXXXX-XXXXXXXX`) when the connection knew it.
     pub chip_uid: Option<String>,
     pub created: String,
+    /// A failure a re-run must not erase (a changed bootloader): while set, every write and restore is refused until
+    /// a person has looked and removed the journal by hand.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<String>,
 }
 
 impl Journal {
@@ -69,6 +73,7 @@ impl Journal {
             bundle_path,
             chip_uid,
             created: crate::bundle::now_iso(),
+            failure: None,
         }
     }
 }

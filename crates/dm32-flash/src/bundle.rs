@@ -145,6 +145,11 @@ pub struct BundleMeta {
     /// NAND sectors whose ECC failed (web C7000 NAND radios); kept so a web bundle written back is unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nand_ecc: Option<Vec<String>>,
+    /// rf-tui's own mark: taken while the radio may have held a half-written image (a flash journal recorded, or
+    /// reached through the boot ROM). Such a bundle never satisfies the backup gate. Written only when true, so other
+    /// bundles keep the web flasher's layout.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub taken_during_recovery: bool,
 }
 
 impl BundleMeta {
@@ -163,6 +168,7 @@ impl BundleMeta {
             contents: String::new(),
             notes: Vec::new(),
             nand_ecc: None,
+            taken_during_recovery: false,
         }
     }
 }

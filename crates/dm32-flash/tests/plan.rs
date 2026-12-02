@@ -27,6 +27,8 @@ fn app(len: usize, git: &str, seed: u8) -> Vec<u8> {
     b
 }
 
+const UID_A: Option<[u32; 3]> = Some([0x1111_1111, 0x2222_2222, 0x3333_3333]);
+
 fn checked(len: usize, git: &str, seed: u8) -> CheckedImage {
     check_image(&app(len, git, seed), None).expect("a synthetic image passes the checks")
 }
@@ -98,7 +100,7 @@ fn differing_sectors_only_first_app_sector_last() {
     assert!(target[img.bytes.len()..].iter().all(|&b| b == 0xFF));
     // the radio differs at the second, the first and the fifth sector: written ascending, 0xC000 last
     let differ = [APP_OFF + 0x1000, APP_OFF, APP_OFF + 0x4000];
-    let p = plan_write(&sums_with(&target, APP_OFF, &differ), &img, &slot()).unwrap();
+    let p = plan_write(UID_A, &sums_with(&target, APP_OFF, &differ), &img, &slot()).unwrap();
     assert_eq!(p.kind, PlanKind::Write);
     assert_eq!(p.base, APP_OFF);
     assert_eq!(
@@ -111,15 +113,31 @@ fn differing_sectors_only_first_app_sector_last() {
     assert_eq!(p.hash.len(), 64);
     assert_eq!(p.git.as_deref(), Some("0a1b2c3d"));
     // the same radio and image plan the same hash; another set of differing sectors, another hash
-    let again = plan_write(&sums_with(&target, APP_OFF, &differ), &img, &slot()).unwrap();
+    let again = plan_write(UID_A, &sums_with(&target, APP_OFF, &differ), &img, &slot()).unwrap();
     assert_eq!(again.hash, p.hash);
-    let other = plan_write(&sums_with(&target, APP_OFF, &differ[..2]), &img, &slot()).unwrap();
+    let other = plan_write(
+        UID_A,
+        &sums_with(&target, APP_OFF, &differ[..2]),
+        &img,
+        &slot(),
+    )
+    .unwrap();
     assert_ne!(other.hash, p.hash);
+    // the chip UID is in the hash (as stage 4's plan_hash): the same sectors on another radio, or on a connection that
+    // knows no UID (the boot ROM), hash differently, so a dry run's --expect-plan approves one radio only
+    let sums = sums_with(&target, APP_OFF, &differ);
+    let b = plan_write(Some([9, 9, 9]), &sums, &img, &slot()).unwrap();
+    let none = plan_write(None, &sums, &img, &slot()).unwrap();
+    assert_eq!(b.sectors, p.sectors);
+    assert_ne!(b.hash, p.hash);
+    assert_ne!(none.hash, p.hash);
+    assert_ne!(none.hash, b.hash);
     // a radio that already holds the image: an empty plan
-    let none = plan_write(&sums_with(&target, APP_OFF, &[]), &img, &slot()).unwrap();
+    let none = plan_write(UID_A, &sums_with(&target, APP_OFF, &[]), &img, &slot()).unwrap();
     assert!(none.sectors.is_empty() && none.bytes == 0);
     // without 0xC000 among them, plain ascending order
     let p = plan_write(
+        UID_A,
         &sums_with(&target, APP_OFF, &[APP_OFF + 0x5000, APP_OFF + 0x2000]),
         &img,
         &slot(),
@@ -132,7 +150,12 @@ fn differing_sectors_only_first_app_sector_last() {
     }
     // sums that do not cover the target are refused, not padded
     assert!(matches!(
-        plan_write(&sums_with(&target[..SECTOR], APP_OFF, &[]), &img, &slot()),
+        plan_write(
+            UID_A,
+            &sums_with(&target[..SECTOR], APP_OFF, &[]),
+            &img,
+            &slot()
+        ),
         Err(PlanError::Sums { .. })
     ));
 }
@@ -145,7 +168,7 @@ fn invalid_slot_refuses_write() {
     let mut bad = slot();
     bad[0x200] ^= 0xFF; // inside the code: the chained CRC fails
     for s in [bad, vec![0xFF; 0x18000]] {
-        let e = plan_write(&have, &img, &s).unwrap_err();
+        let e = plan_write(UID_A, &have, &img, &s).unwrap_err();
         assert!(matches!(e, PlanError::Slot(_)), "{e}");
         let msg = e.to_string();
         assert!(msg.contains("DMR voice"), "{msg}");
@@ -196,7 +219,7 @@ fn restore_plans_application_and_slot_only() {
     let target = &pm[APP_OFF as usize..];
     assert_eq!(target.len(), 244 * SECTOR);
     let differ = [APP_OFF, APP_OFF + 0x2000, SLOT_OFF, SLOT_OFF + 0x17000];
-    let p = plan_restore(&b, &sums_with(target, APP_OFF, &differ)).unwrap();
+    let p = plan_restore(UID_A, &b, &sums_with(target, APP_OFF, &differ)).unwrap();
     assert_eq!(p.kind, PlanKind::Restore);
     assert_eq!(
         p.sectors,
@@ -208,13 +231,13 @@ fn restore_plans_application_and_slot_only() {
     // only a whole program memory restores
     let short = bundle_of(pm[..0x8000].to_vec(), None);
     assert!(matches!(
-        plan_restore(&short, &[]),
+        plan_restore(UID_A, &short, &[]),
         Err(PlanError::NotWholeProgmem { .. })
     ));
     let mut none = b.clone();
     none.parts.clear();
     assert!(matches!(
-        plan_restore(&none, &[]),
+        plan_restore(UID_A, &none, &[]),
         Err(PlanError::NoProgmem)
     ));
     // the bootloader's ID string names the radio the program memory came from
@@ -300,11 +323,42 @@ fn journal_round_trip_and_removal() {
     }
     // saved again (a recovery re-run): replaced, not appended
     store.save(&j).unwrap();
-    assert_eq!(store.load().unwrap(), Some(j));
+    assert_eq!(store.load().unwrap(), Some(j.clone()));
+    // a recorded failure survives a reload (a re-run must not lose it)
+    let mut failed = j.clone();
+    failed.failure = Some("BOOTLOADER CHANGED".into());
+    store.save(&failed).unwrap();
+    assert_eq!(
+        store.load().unwrap().unwrap().failure.as_deref(),
+        Some("BOOTLOADER CHANGED")
+    );
     store.clear().unwrap();
     assert_eq!(store.load().unwrap(), None);
     store.clear().unwrap();
     // a damaged journal is an error, never "no journal"
     std::fs::write(store.path(), b"{not json").unwrap();
     assert!(store.load().is_err());
+}
+
+#[test]
+fn a_bundle_taken_during_recovery_says_so_on_disk() {
+    let d = tempfile::tempdir().unwrap();
+    let mut b = bundle_of(progmem("deadbee1"), None);
+    assert!(!b.meta.taken_during_recovery);
+    b.meta.taken_during_recovery = true;
+    let p = d.path().join("b.zip");
+    dm32_flash::bundle::write_bundle(&p, &b).unwrap();
+    assert!(
+        dm32_flash::bundle::open_bundle(&p)
+            .unwrap()
+            .meta
+            .taken_during_recovery
+    );
+    // and an ordinary bundle carries no such key (the web flasher's layout unchanged)
+    let q = d.path().join("c.zip");
+    dm32_flash::bundle::write_bundle(&q, &bundle_of(progmem("deadbee1"), None)).unwrap();
+    let mut z = zip::ZipArchive::new(std::fs::File::open(&q).unwrap()).unwrap();
+    let mut json = String::new();
+    std::io::Read::read_to_string(&mut z.by_name("backup.json").unwrap(), &mut json).unwrap();
+    assert!(!json.contains("taken_during_recovery"), "{json}");
 }

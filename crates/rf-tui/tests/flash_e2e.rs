@@ -41,13 +41,29 @@ const SECTOR: usize = 4096;
 const OLD_GIT: &str = "144fc773";
 const NEW_GIT: &str = "deadbee1";
 
-fn scratch(name: &str) -> PathBuf {
+/// A scratch dir under the system's temp dir, removed when the test is done with it (or panics).
+struct Scratch(PathBuf);
+
+impl std::ops::Deref for Scratch {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn scratch(name: &str) -> Scratch {
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let d = std::env::temp_dir().join(format!("dm32-flash-e2e-{}-{n}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
-    d
+    Scratch(d)
 }
 
 /// The host's waits, short where the sim answers at once (it adds the radio's own time to its clock, never sleeps it);
@@ -121,7 +137,8 @@ fn restore_req(bundle: &Path) -> FlashRestoreRequest {
     FlashRestoreRequest {
         bundle: bundle.to_path_buf(),
         entry: Entry::DebugLink,
-        backup_first: false,
+        // the backup gate outside a recovery: a backup made now (recovery tests set `Neither`)
+        backup: BackupChoice::Fresh,
         dry_run: false,
         yes: true,
         allow_scripted: false,
@@ -404,7 +421,7 @@ fn a_finished_write_journal_is_cleared_by_an_empty_rerun() {
     let img = synthetic_app(NEW_GIT, 0x8000, 24);
     let r = write(&sh, &write_req(&img, BackupChoice::Fresh), &e, "");
     assert_eq!(r.f.code, 0, "{r:?}");
-    let store = dm32_flash::journal::JournalStore::new(&d);
+    let store = dm32_flash::journal::JournalStore::new(d.to_path_buf());
     store
         .save(&dm32_flash::journal::Journal::new_write(
             sha(&img),
@@ -683,7 +700,7 @@ fn backup_gate_required() {
     settle(&sh);
     // a journal of this image while RadioFoundry still answers (a cut after the last sector): a backup made now is
     // still refused, before anything is sent
-    let store = dm32_flash::journal::JournalStore::new(&d);
+    let store = dm32_flash::journal::JournalStore::new(d.to_path_buf());
     let j =
         dm32_flash::journal::Journal::new_write(sha(&img), "00".repeat(32), d.join("b.zip"), None);
     store.save(&j).unwrap();
@@ -983,6 +1000,7 @@ fn restore_checks_uid_or_typed_confirmation() {
     let before = sh.h.program_flash();
     let mut req = restore_req(&bundle);
     req.entry = Entry::BootRom;
+    req.backup = BackupChoice::Neither;
     // --yes alone: refused with nothing written
     let r = restore(&sh, &req, &e, "");
     assert_eq!(r.f.code, EXIT_USAGE, "{r:?}");
@@ -1004,6 +1022,7 @@ fn restore_checks_uid_or_typed_confirmation() {
     let sh = Shared::new(changed_radio(None));
     let mut req = restore_req(&bundle);
     req.entry = Entry::BootRom;
+    req.backup = BackupChoice::Neither;
     req.accept_unproven = true;
     let r = restore(&sh, &req, &e, "");
     assert_eq!(r.f.code, 0, "{r:?}");
@@ -1183,9 +1202,485 @@ fn restore_cut_in_the_codec_slot_recovers_over_the_debug_link() {
     assert_eq!(w[w.len() - 1], SLOT, "cut in the slot's first sector");
     sh.h.power_cycle();
     settle(&sh);
-    let r = restore(&sh, &restore_req(&bundle), &e, "");
+    let mut req = restore_req(&bundle);
+    req.backup = BackupChoice::Neither;
+    let r = restore(&sh, &req, &e, "");
     assert_eq!(r.f.code, 0, "{r:?}");
     assert_eq!(sh.h.program_flash(), pm);
     assert!(matched(&r.f.after));
+    assert!(
+        r.out
+            .contains("from the journal of the interrupted restore"),
+        "{r:?}"
+    );
     assert!(!d.join("flash-journal.json").exists());
+}
+
+// --- fix round 1: the plan hash's radio, the restore's backup gate, recovery bundles, the remaining gate branches ---
+
+fn dry(req: &FlashWriteRequest) -> FlashWriteRequest {
+    let mut q = req.clone();
+    q.dry_run = true;
+    q
+}
+
+fn restore_dry(req: &FlashRestoreRequest) -> FlashRestoreRequest {
+    let mut q = req.clone();
+    q.dry_run = true;
+    q
+}
+
+/// A complete backup of a simulated radio built from `c`, saved in `dir`.
+fn bundle_of_radio(dir: &Path, c: SimConfig) -> PathBuf {
+    let sh = Shared::new(c);
+    let r = backup(&sh, &env(dir));
+    assert_eq!(r.f.code, 0, "{r:?}");
+    r.f.bundle.unwrap()
+}
+
+/// Important 1 and 4: the plan hash covers the chip UID; `--expect-plan` matches only its own radio's plan, on a write
+/// and on a restore, and a mismatch writes nothing.
+#[test]
+fn expect_plan_binds_the_radio_on_write_and_restore() {
+    let d = scratch("expect");
+    let e = env(&d);
+    let img = synthetic_app(NEW_GIT, 0x8000, 30);
+    let mut c_b = cfg();
+    c_b.uid = [9, 9, 9];
+    let (a, b) = (Shared::new(cfg()), Shared::new(c_b));
+    let req = write_req(&img, BackupChoice::Fresh);
+    let ra = write(&a, &dry(&req), &e, "");
+    let rb = write(&b, &dry(&req), &e, "");
+    assert_eq!((ra.f.code, rb.f.code), (0, 0), "{ra:?}\n{rb:?}");
+    let (ha, hb) = (ra.f.plan.unwrap(), rb.f.plan.unwrap());
+    assert_eq!(ha.sectors, hb.sectors, "the same sectors of the same image");
+    assert_ne!(ha.hash, hb.hash, "but another radio");
+    settle(&a);
+    settle(&b);
+    // A's hash on B: refused, nothing written
+    let before = b.h.program_flash();
+    let mut q = req.clone();
+    q.expect_plan = Some(ha.hash.clone());
+    let from = b.h.stub_frames().len();
+    let r = write(&b, &q, &e, "");
+    assert_eq!(r.f.code, EXIT_REFUSED, "{r:?}");
+    assert!(
+        r.err.contains(&format!("not the expected {}", ha.hash)),
+        "{r:?}"
+    );
+    assert!(writes_in(&frames_since(&b.h, from)).is_empty());
+    assert_eq!(b.h.program_flash(), before);
+    // A's hash on A: written
+    let old = a.h.program_flash();
+    let r = write(&a, &q, &e, "");
+    assert_eq!(r.f.code, 0, "{r:?}");
+    assert_eq!(a.h.program_flash(), want_after(&old, &img));
+
+    // a restore: the same, with the backup of a radio both share the bootloader of
+    let bundle = premade_bundle(&d);
+    let rreq = restore_req(&bundle);
+    let ra = restore(&a, &restore_dry(&rreq), &e, "");
+    assert_eq!(ra.f.code, 0, "{ra:?}");
+    settle(&a);
+    let h = ra.f.plan.unwrap().hash;
+    let mut q = rreq.clone();
+    q.expect_plan = Some("0".repeat(64));
+    let from = a.h.stub_frames().len();
+    let r = restore(&a, &q, &e, "");
+    assert_eq!(r.f.code, EXIT_REFUSED, "{r:?}");
+    assert!(r.err.contains("not the expected 0000"), "{r:?}");
+    assert!(writes_in(&frames_since(&a.h, from)).is_empty());
+    settle(&a);
+    q.expect_plan = Some(h);
+    let r = restore(&a, &q, &e, "");
+    assert_eq!(r.f.code, 0, "{r:?}");
+    assert_eq!(
+        a.h.program_flash(),
+        open_bundle(&bundle)
+            .unwrap()
+            .part(&What::Progmem)
+            .unwrap()
+            .data
+    );
+}
+
+/// Ruling 2: outside a recovery a restore meets the backup gate as a write does; only on a recovery does the bundle
+/// restored stand for the backup.
+#[test]
+fn restore_backup_gate_outside_and_on_recovery() {
+    let d = scratch("restore-gate");
+    let e = env(&d);
+    let bundle = premade_bundle(&d);
+    let pm = open_bundle(&bundle)
+        .unwrap()
+        .part(&What::Progmem)
+        .unwrap()
+        .data
+        .clone();
+    // debug link, no journal, neither --backup nor --use-backup: refused before anything is sent
+    let sh = Shared::new(changed_radio(None));
+    let mut req = restore_req(&bundle);
+    req.backup = BackupChoice::Neither;
+    let r = restore(&sh, &req, &e, "");
+    assert_eq!(r.f.code, EXIT_REFUSED, "{r:?}");
+    assert!(r.err.contains("no backup"), "{r:?}");
+    assert!(r.err.contains("stands for one only on a recovery"), "{r:?}");
+    assert!(sh.h.stub_frames().is_empty());
+    // a backup made now whose calibration is only the fallback: refused, the bundle saved and named
+    let sh = Shared::new({
+        let mut c = changed_radio(None).calibration_fallback_only();
+        c.rom = ROM;
+        c
+    });
+    let r = restore(&sh, &restore_req(&bundle), &e, "");
+    assert_eq!(r.f.code, EXIT_REFUSED, "{r:?}");
+    assert!(r.out.contains("calibration: FALLBACK only"), "{r:?}");
+    let saved = r.f.bundle.clone().expect("saved and named");
+    assert!(
+        r.err.contains(&format!("--use-backup {}", saved.display())),
+        "{r:?}"
+    );
+    assert!(writes_in(&frames_since(&sh.h, 0)).is_empty());
+    settle(&sh);
+    // the typed override naming a bundle: its own word, then `write N`; `write N` alone is not enough
+    let name = saved.file_name().unwrap().to_string_lossy().into_owned();
+    let mut req = restore_req(&bundle);
+    req.backup = BackupChoice::Use(saved.clone());
+    req.yes = false;
+    let r = restore(&sh, &req, &e, "write 9\n");
+    assert_eq!(r.f.code, EXIT_NOT_CONFIRMED, "{r:?}");
+    assert!(r.err.contains(&format!("Type `use {name}`")), "{r:?}");
+    assert!(writes_in(&frames_since(&sh.h, 0)).is_empty());
+    settle(&sh);
+    let n = r.f.plan.as_ref().unwrap().sectors;
+    let r = restore(&sh, &req, &e, &format!("use {name}\nwrite {n}\n"));
+    assert_eq!(r.f.code, 0, "{r:?}");
+    assert!(r.out.contains("typed override"), "{r:?}");
+    assert_eq!(sh.h.program_flash()[APP..], pm[APP..]);
+    // a recovery over the debug link (a journal of another run recorded): the bundle restored stands
+    let sh = Shared::new(changed_radio(None));
+    let store = dm32_flash::journal::JournalStore::new(d.to_path_buf());
+    store
+        .save(&dm32_flash::journal::Journal::new_write(
+            "ab".repeat(32),
+            "00".repeat(32),
+            bundle.clone(),
+            None,
+        ))
+        .unwrap();
+    let mut req = restore_req(&bundle);
+    req.backup = BackupChoice::Neither;
+    let r = restore(&sh, &req, &e, "");
+    assert_eq!(r.f.code, 0, "{r:?}");
+    assert!(r.out.contains("stands for one on this recovery"), "{r:?}");
+    assert_eq!(sh.h.program_flash(), pm);
+    // a fresh backup on that recovery is refused
+    store
+        .save(&dm32_flash::journal::Journal::new_write(
+            "ab".repeat(32),
+            "00".repeat(32),
+            bundle.clone(),
+            None,
+        ))
+        .unwrap();
+    let from = sh.h.stub_frames().len();
+    let r = restore(&sh, &restore_req(&bundle), &e, "");
+    assert_eq!(r.f.code, EXIT_REFUSED, "{r:?}");
+    assert!(
+        r.err.contains("a backup of it now is not a backup"),
+        "{r:?}"
+    );
+    assert!(r.err.contains("Run the restore without --backup"), "{r:?}");
+    assert_eq!(sh.h.stub_frames().len(), from);
+}
+
+/// Important 3: a backup taken while a journal is recorded, or through the boot ROM, is marked and never satisfies
+/// the gate (nor is it restored).
+#[test]
+fn a_backup_taken_during_recovery_never_satisfies_the_gate() {
+    let d = scratch("recovery-backup");
+    let e = env(&d);
+    let img = synthetic_app(NEW_GIT, 0x8000, 31);
+    let store = dm32_flash::journal::JournalStore::new(d.to_path_buf());
+    // a journal recorded: `flash backup` warns and marks the bundle
+    store
+        .save(&dm32_flash::journal::Journal::new_write(
+            "ab".repeat(32),
+            "00".repeat(32),
+            d.join("x.zip"),
+            None,
+        ))
+        .unwrap();
+    let sh = Shared::new(cfg());
+    let r = backup(&sh, &e);
+    assert_eq!(r.f.code, 0, "{r:?}");
+    assert!(r.err.contains("never satisfies the backup gate"), "{r:?}");
+    let marked_j = r.f.bundle.clone().unwrap();
+    assert!(open_bundle(&marked_j).unwrap().meta.taken_during_recovery);
+    store.clear().unwrap();
+    // through the boot ROM, no journal: marked too
+    let sh2 = Shared::new(cfg());
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let mut port = port_for(&sh2, Entry::BootRom);
+    let f = run_flash_backup(
+        &mut port,
+        &FlashBackupRequest {
+            entry: Entry::BootRom,
+            data_flash: false,
+        },
+        &e,
+        &mut out,
+        &mut err,
+    );
+    let r = run(f, out, err);
+    assert_eq!(r.f.code, 0, "{r:?}");
+    assert!(r.err.contains("reached through its boot ROM"), "{r:?}");
+    let marked_rom = r.f.bundle.clone().unwrap();
+    assert!(open_bundle(&marked_rom).unwrap().meta.taken_during_recovery);
+    // neither satisfies the gate as an override, and neither is restored: refused before anything is sent
+    settle(&sh);
+    for m in [&marked_j, &marked_rom] {
+        let from = sh.h.stub_frames().len();
+        let r = write(&sh, &write_req(&img, BackupChoice::Use(m.clone())), &e, "");
+        assert_eq!(r.f.code, EXIT_REFUSED, "{r:?}");
+        assert!(r.err.contains("was taken during a recovery"), "{r:?}");
+        assert_eq!(sh.h.stub_frames().len(), from);
+        let r = restore(&sh, &restore_req(m), &e, "");
+        assert_eq!(r.f.code, EXIT_REFUSED, "{r:?}");
+        assert!(r.err.contains("taken during a recovery"), "{r:?}");
+        assert_eq!(sh.h.stub_frames().len(), from);
+    }
+}
+
+/// Important 4 and M3: a journal recorded for another chip UID refuses a write and a restore over the debug link,
+/// naming the file and the remedy; nothing is written.
+#[test]
+fn a_journal_of_another_radio_refuses() {
+    let d = scratch("other-journal");
+    let e = env(&d);
+    let img = synthetic_app(NEW_GIT, 0x8000, 32);
+    let bundle = premade_bundle(&d);
+    let store = dm32_flash::journal::JournalStore::new(d.to_path_buf());
+    let sh = Shared::new(cfg());
+    let before = sh.h.program_flash();
+    let other = Some("00000009-00000009-00000009".to_string());
+    store
+        .save(&dm32_flash::journal::Journal::new_write(
+            sha(&img),
+            "00".repeat(32),
+            bundle.clone(),
+            other.clone(),
+        ))
+        .unwrap();
+    let r = write(&sh, &write_req(&img, BackupChoice::Neither), &e, "");
+    assert_eq!(r.f.code, EXIT_REFUSED, "{r:?}");
+    assert!(
+        r.err
+            .contains("was to another radio (chip UID 00000009-00000009-00000009"),
+        "{r:?}"
+    );
+    assert!(
+        r.err
+            .contains(&format!("remove {} by hand", store.path().display())),
+        "{r:?}"
+    );
+    assert!(writes_in(&frames_since(&sh.h, 0)).is_empty());
+    settle(&sh);
+    let mut req = restore_req(&bundle);
+    req.backup = BackupChoice::Neither;
+    let r = restore(&sh, &req, &e, "");
+    assert_eq!(r.f.code, EXIT_REFUSED, "{r:?}");
+    assert!(r.err.contains("was to another radio"), "{r:?}");
+    assert!(writes_in(&frames_since(&sh.h, 0)).is_empty());
+    assert_eq!(sh.h.program_flash(), before);
+    assert!(store.path().exists(), "kept for a person to look at");
+}
+
+/// Important 4 and M9: a write's `--use-backup` bundle of another radio (another chip UID, or another bootloader)
+/// refuses; an unproven restore of a bundle with another bootloader refuses.
+#[test]
+fn an_override_of_another_radio_refuses() {
+    let d = scratch("other-bundle");
+    let e = env(&d);
+    let img = synthetic_app(NEW_GIT, 0x8000, 33);
+    let mut c = cfg();
+    c.uid = [9, 9, 9];
+    let other_uid = bundle_of_radio(&d, c);
+    let mut c = cfg();
+    c.program_flash[0x100] ^= 0x01; // another bootloader build; same UID
+    let other_boot = bundle_of_radio(&d, c);
+    let sh = Shared::new(cfg());
+    let before = sh.h.program_flash();
+    let r = write(&sh, &write_req(&img, BackupChoice::Use(other_uid)), &e, "");
+    assert_eq!(r.f.code, EXIT_REFUSED, "{r:?}");
+    assert!(
+        r.err.contains("is of another radio (chip UID 00000009"),
+        "{r:?}"
+    );
+    settle(&sh);
+    let r = write(
+        &sh,
+        &write_req(&img, BackupChoice::Use(other_boot.clone())),
+        &e,
+        "",
+    );
+    assert_eq!(r.f.code, EXIT_REFUSED, "{r:?}");
+    assert!(r.err.contains("is not this radio's"), "{r:?}");
+    assert!(writes_in(&frames_since(&sh.h, 0)).is_empty());
+    assert_eq!(sh.h.program_flash(), before);
+    // unproven (the boot ROM): the restored bundle's bootloader is compared
+    let mut req = restore_req(&other_boot);
+    req.entry = Entry::BootRom;
+    req.backup = BackupChoice::Neither;
+    req.accept_unproven = true;
+    let r = restore(&sh, &req, &e, "");
+    assert_eq!(r.f.code, EXIT_REFUSED, "{r:?}");
+    assert!(r.err.contains("is not this radio's"), "{r:?}");
+    assert!(writes_in(&frames_since(&sh.h, 0)).is_empty());
+    assert_eq!(sh.h.program_flash(), before);
+}
+
+/// A confirmation input that runs `f` when it is first read: the radio changes while the prompt waits.
+struct ChangedAtPrompt<F: FnMut()> {
+    text: Cursor<Vec<u8>>,
+    f: Option<F>,
+}
+
+impl<F: FnMut()> std::io::Read for ChangedAtPrompt<F> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        std::io::Read::read(&mut self.text, buf)
+    }
+}
+
+impl<F: FnMut()> std::io::BufRead for ChangedAtPrompt<F> {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        if let Some(mut f) = self.f.take() {
+            f();
+        }
+        self.text.fill_buf()
+    }
+    fn consume(&mut self, n: usize) {
+        self.text.consume(n);
+    }
+}
+
+/// Important 4: the radio's sums read again after the confirmation; a change since the plan refuses, nothing written.
+#[test]
+fn a_change_while_the_prompt_waits_refuses() {
+    let d = scratch("changed");
+    let e = env(&d);
+    let img = synthetic_app(NEW_GIT, 0x8000, 34);
+    let sh = Shared::new(cfg());
+    let before = sh.h.program_flash();
+    let mut req = write_req(&img, BackupChoice::Fresh);
+    req.yes = false;
+    let n = {
+        let r = write(&sh, &req, &e, "");
+        settle(&sh);
+        r.f.plan.unwrap().sectors
+    };
+    let h = sh.h.clone();
+    let mut typed = ChangedAtPrompt {
+        text: Cursor::new(format!("write {n}\n").into_bytes()),
+        f: Some(move || {
+            let mut f = h.faults();
+            f.misplace = vec![(APP + SECTOR) as u32];
+            h.set_faults(f);
+        }),
+    };
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let mut port = sh.port(|_, _| {});
+    let from = sh.h.stub_frames().len();
+    let f = run_flash_write(&mut port, &req, &e, &mut typed, &mut out, &mut err);
+    let r = run(f, out, err);
+    assert_eq!(r.f.code, EXIT_REFUSED, "{r:?}");
+    assert!(r.err.contains("changed since the plan was made"), "{r:?}");
+    assert!(writes_in(&frames_since(&sh.h, from)).is_empty());
+    assert_eq!(sh.h.program_flash(), before);
+}
+
+/// M1: a failure before the first sector (the bootloader read) says nothing was written and restarts the radio.
+#[test]
+fn a_failure_before_the_first_sector_says_nothing_was_written() {
+    let d = scratch("before-first");
+    let e = env(&d);
+    let bundle = premade_bundle(&d);
+    let img = synthetic_app(NEW_GIT, 0x8000, 35);
+    let sh = Shared::new(cfg());
+    let before = sh.h.program_flash();
+    // the write's own bootloader read goes unanswered: the second READ at 0 of 12 sectors (the first is the override's
+    // bootloader comparison; no backup is made now)
+    let mut reads = 0;
+    let mut port = sh.port(move |b: &[u8], h: &SimHandle| {
+        if b.len() >= 18 && b[..2] == [0x02, 0x09] && be32(&b[12..]) == 0 && b[16] == 12 {
+            reads += 1;
+        }
+        if reads == 2 {
+            let mut f = h.faults();
+            f.deaf_cable = true;
+            h.set_faults(f);
+        }
+    });
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let f = run_flash_write(
+        &mut port,
+        &write_req(&img, BackupChoice::Use(bundle)),
+        &e,
+        &mut Cursor::new(Vec::new()),
+        &mut out,
+        &mut err,
+    );
+    let r = run(f, out, err);
+    assert_eq!(r.f.code, EXIT_WRITE_FAILED, "{r:?}");
+    assert!(r.err.contains("failed before its first sector"), "{r:?}");
+    assert!(
+        r.err.contains("Nothing was written to the radio's flash"),
+        "{r:?}"
+    );
+    assert!(
+        r.err.contains("restarted") || r.err.contains("could not be restarted"),
+        "{r:?}"
+    );
+    assert!(writes_in(&frames_since(&sh.h, 0)).is_empty());
+    assert!(!d.join("flash-journal.json").exists());
+    assert_eq!(sh.h.program_flash(), before);
+}
+
+/// M2: a changed bootloader (here: the read after the write served the next sector for sector 0, record and sum
+/// alike, as `misplace` twice does) fails the write and is recorded in the journal, which every re-run then refuses
+/// on, an empty one included.
+#[test]
+fn a_changed_bootloader_is_recorded_and_blocks_reruns() {
+    let d = scratch("boot-changed");
+    let e = env(&d);
+    let bundle = premade_bundle(&d);
+    let img = synthetic_app(NEW_GIT, 0x8000, 36);
+    let sh = Shared::new(cfg());
+    let mut port = sh.port(|b: &[u8], h: &SimHandle| {
+        if b.len() > 16 && b[..2] == [0x02, 0x0E] && be32(&b[12..]) as usize == APP {
+            let mut f = h.faults();
+            f.misplace = vec![0, 0];
+            h.set_faults(f);
+        }
+    });
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let f = run_flash_write(
+        &mut port,
+        &write_req(&img, BackupChoice::Use(bundle.clone())),
+        &e,
+        &mut Cursor::new(Vec::new()),
+        &mut out,
+        &mut err,
+    );
+    let r = run(f, out, err);
+    assert_eq!(r.f.code, EXIT_WRITE_FAILED, "{r:?}");
+    assert!(r.err.contains("BOOTLOADER CHANGED"), "{r:?}");
+    let store = dm32_flash::journal::JournalStore::new(d.to_path_buf());
+    let j = store.load().unwrap().expect("kept");
+    assert!(j.failure.as_deref().unwrap().contains("BOOTLOADER CHANGED"));
+    // the flash holds the image (only the read lied): a re-run would find nothing to write, and must not clear it
+    let r = write(&sh, &write_req(&img, BackupChoice::Neither), &e, "");
+    assert_eq!(r.f.code, EXIT_REFUSED, "{r:?}");
+    assert!(r.err.contains("recorded a failure"), "{r:?}");
+    assert!(store.load().unwrap().unwrap().failure.is_some());
 }
