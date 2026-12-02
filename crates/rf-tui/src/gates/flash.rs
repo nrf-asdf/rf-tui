@@ -347,7 +347,7 @@ fn leave(link: StubLink<'_>, err: &mut dyn Write) {
         Ok(()) => {
             let _ = writeln!(
                 err,
-                "the radio was restarted (the loader had parked its DMR codec); give it a few seconds to start"
+                "the radio is restarting (the loader had parked its DMR codec); wait about 10 s before the next command"
             );
         }
         Err(e) => {
