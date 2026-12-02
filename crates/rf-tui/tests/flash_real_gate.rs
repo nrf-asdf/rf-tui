@@ -394,6 +394,7 @@ fn sim_full_flow_at_default_timings() {
         restart: RestartTiming::default(),
         data_dir: d.join("data"),
         rom_countdown: false,
+        git: None,
     };
     let img = d.join("fw.bin");
     std::fs::write(&img, synthetic_app(NEW_GIT, 0x8000, 4)).unwrap();

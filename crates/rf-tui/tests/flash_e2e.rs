@@ -114,6 +114,7 @@ fn env(dir: &Path) -> FlashEnv {
         },
         data_dir: dir.to_path_buf(),
         rom_countdown: false,
+        git: None,
     }
 }
 

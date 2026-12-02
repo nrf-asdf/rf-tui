@@ -34,6 +34,8 @@ fn scratch(name: &str) -> Scratch {
     Scratch(d)
 }
 
+const SIM_GIT: &str = "cafe1234";
+
 fn line(op: &str, sectors: u32, ms: u64) -> BenchLine {
     BenchLine {
         at: "2026-12-03T10:00:00Z".into(),
@@ -97,7 +99,8 @@ fn flow(data: &Path, gate0: Gate0) -> (i32, i32, String) {
     let sh = Shared::new(SimConfig::firmware_dm32());
     let img = data.parent().unwrap().join("fw.bin");
     std::fs::write(&img, synthetic_app("deadbee1", 0x8000, 9)).unwrap();
-    let env = sim_env(data.to_path_buf());
+    let mut env = sim_env(data.to_path_buf());
+    env.git = Some(SIM_GIT.into());
     let go = |cmd: &FlashCmd, typed: &str| {
         if sh.h.line() != Line::Off {
             settle(&sh);
@@ -169,13 +172,24 @@ fn real_checked_flow_logs_every_op() {
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
-    for op in ["HELLO", "INFO", "SUMS", "READ", "WRITE", "RESTART"] {
+    for op in ["INFO", "SUMS", "READ", "WRITE", "RESTART"] {
         assert!(lines.iter().any(|l| l.op == op), "no {op} in\n{text}");
     }
     assert!(lines.iter().any(|l| l.command == "backup"), "{text}");
     assert!(lines.iter().any(|l| l.command == "write"));
     assert!(lines.iter().all(|l| l.entry == "debug-link"));
     assert!(lines.iter().all(|l| l.uid.is_some()), "{text}");
+    assert!(
+        lines.iter().all(|l| l.git.as_deref() == Some(SIM_GIT)),
+        "{text}"
+    );
+    // outermost ops only: nothing logged from inside a READ's verify, so the sector totals do not overlap
+    let read: u32 = lines
+        .iter()
+        .filter(|l| l.op == "READ")
+        .map(|l| l.sectors)
+        .sum();
+    assert!(read > 0);
     assert!(
         lines
             .iter()
@@ -244,4 +258,16 @@ fn flash_bench_cli_prints_summary() {
         out.contains("WRITE") && out.contains("0.42 s/sector"),
         "{out}"
     );
+}
+
+#[test]
+fn rom_wait_is_summarised_apart_from_the_per_sector_figures() {
+    let s = summary(&[line("WRITE", 10, 4200), line("ROM-WAIT", 0, 30_000)]);
+    let (ops, waits) = s.split_once("waits (include the operator)").expect(&s);
+    assert!(!ops.contains("ROM-WAIT"), "{s}");
+    assert!(
+        waits.contains("ROM-WAIT") && waits.contains("30.0 s"),
+        "{s}"
+    );
+    assert!(!waits.contains("s/sector"), "{s}");
 }

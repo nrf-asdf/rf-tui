@@ -146,7 +146,7 @@ pub fn summary(lines: &[BenchLine]) -> String {
         e.3 += l.ms;
     }
     let mut s = format!("{} operations logged\n", lines.len());
-    for op in ["ROM", "HELLO", "INFO", "SUMS", "READ", "WRITE", "RESTART"] {
+    for op in ["HELLO", "INFO", "SUMS", "READ", "WRITE", "RESTART"] {
         let Some(&(n, sectors, bytes, ms)) = by_op.get(op) else {
             continue;
         };
@@ -164,6 +164,13 @@ pub fn summary(lines: &[BenchLine]) -> String {
             }
         }
         s.push('\n');
+    }
+    if let Some(&(n, _, _, ms)) = by_op.get("ROM-WAIT") {
+        // the operator's power cycle is in this time: never a per-sector figure
+        s.push_str(&format!(
+            "waits (include the operator):\nROM-WAIT {n} runs, {:.1} s\n",
+            ms as f64 / 1000.0
+        ));
     }
     s
 }

@@ -146,6 +146,8 @@ pub struct FlashEnv {
     pub data_dir: PathBuf,
     /// On the boot ROM path, print the time left every 10 s (the CLI on a real port, when stderr is a terminal).
     pub rom_countdown: bool,
+    /// The firmware git string gate 0's identify heard (a real port), for the bench log.
+    pub git: Option<String>,
 }
 
 impl FlashEnv {
@@ -156,6 +158,7 @@ impl FlashEnv {
             restart: RestartTiming::default(),
             data_dir,
             rom_countdown: std::io::IsTerminal::is_terminal(&std::io::stderr()),
+            git: None,
         }
     }
 
@@ -380,11 +383,11 @@ fn observe(
         command: command.to_string(),
         entry: bench_entry(how).to_string(),
         uid: link.origin().chip_uid.as_ref().map(ops::uid_string),
-        git: None,
+        git: env.git.clone(),
     }));
     if let Some(d) = rom {
         link.note(OpRecord {
-            op: "ROM",
+            op: "ROM-WAIT",
             sectors: 0,
             bytes: 0,
             ms: d.as_millis() as u64,
@@ -1801,7 +1804,7 @@ pub fn open_real_port(
     kind: FlashKind,
     out: &mut dyn Write,
     err: &mut dyn Write,
-) -> Result<(StubPort<SerialTransport>, Gate0), i32> {
+) -> Result<(StubPort<SerialTransport>, Gate0, Option<String>), i32> {
     let refuse = |err: &mut dyn Write, why: &str| {
         let _ = writeln!(err, "{path}: refusing to flash: {why}. Nothing was sent");
         EXIT_REFUSED
@@ -1852,6 +1855,10 @@ pub fn open_real_port(
         Ok(g @ Gate0::RealChecked { .. }) => Ok((
             guarded.into_stub_port(StubPortPermit::new(RealPortOk { _sealed: () })),
             g,
+            match heard {
+                Heard::OpenFw { git, .. } if !git.is_empty() => Some(git),
+                _ => None,
+            },
         )),
         Ok(Gate0::Simulator) => Err(refuse(err, "a real port can't pass as the simulator")),
         Err(why) => Err(refuse(err, &why)),

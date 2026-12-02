@@ -835,3 +835,25 @@ fn timing_default_is_the_trees() {
         (ms(300), ms(300), ms(1000))
     );
 }
+
+/// The observer hears only outermost operations: READ's SUMS verify and CONFIG's HELLO are inside them; a top-level
+/// SUMS or HELLO is its own record.
+#[test]
+fn observer_reports_only_outermost_ops() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    let mut fake = Fake::stub();
+    let mut link = link_on(&mut fake);
+    let seen: Rc<RefCell<Vec<&'static str>>> = Rc::default();
+    let s2 = Rc::clone(&seen);
+    link.set_observer(Box::new(move |r| s2.borrow_mut().push(r.op)));
+    link.config(&BoardProfile::DM32).unwrap();
+    assert_eq!(*seen.borrow(), ["INFO"], "no HELLO from inside CONFIG");
+    seen.borrow_mut().clear();
+    link.read(Mem::Prog, 0x20000, 3).unwrap();
+    assert_eq!(*seen.borrow(), ["READ"], "no SUMS from inside READ");
+    seen.borrow_mut().clear();
+    link.sums(Mem::Prog, 0x20000, 2).unwrap();
+    link.hello().unwrap();
+    assert_eq!(*seen.borrow(), ["SUMS", "HELLO"]);
+}

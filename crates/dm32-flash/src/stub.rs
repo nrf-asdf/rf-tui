@@ -432,6 +432,9 @@ pub struct StubLink<'t> {
     jedec: Option<Jedec>,
     retried: usize,
     observer: Option<Box<dyn FnMut(OpRecord)>>,
+    /// How many observed operations are running: only the outermost is reported (READ's SUMS verify, CONFIG's HELLO
+    /// are part of it, not separate lines).
+    depth: u32,
     pub(crate) origin: crate::handoff::Origin,
 }
 
@@ -450,6 +453,7 @@ impl<'t> StubLink<'t> {
             jedec: None,
             retried: 0,
             observer: None,
+            depth: 0,
             origin,
         }
     }
@@ -473,7 +477,7 @@ impl<'t> StubLink<'t> {
         t0: Instant,
         r: Result<T, StubError>,
     ) -> Result<T, StubError> {
-        if r.is_ok() {
+        if r.is_ok() && self.depth == 0 {
             self.note(OpRecord {
                 op,
                 sectors: sectors as u32,
@@ -512,7 +516,9 @@ impl<'t> StubLink<'t> {
     /// HELLO, asked again on a damaged reply as any request is.
     pub fn hello(&mut self) -> Result<Hello, StubError> {
         let t0 = Instant::now();
+        self.depth += 1;
         let r = self.hello_inner();
+        self.depth -= 1;
         self.noted("HELLO", 0, t0, r)
     }
 
@@ -536,7 +542,9 @@ impl<'t> StubLink<'t> {
     /// second CONFIG, and still has its chips checked. Nothing is read or written before this has passed.
     pub fn config(&mut self, profile: &BoardProfile) -> Result<(), StubError> {
         let t0 = Instant::now();
+        self.depth += 1;
         let r = self.config_inner(profile);
+        self.depth -= 1;
         self.noted("INFO", 0, t0, r)
     }
 
@@ -658,7 +666,9 @@ impl<'t> StubLink<'t> {
     /// the cable.
     pub fn sums(&mut self, mem: Mem, addr: u32, count: usize) -> Result<Vec<SectorSum>, StubError> {
         let t0 = Instant::now();
+        self.depth += 1;
         let r = self.sums_inner(mem, addr, count);
+        self.depth -= 1;
         self.noted("SUMS", if r.is_ok() { count } else { 0 }, t0, r)
     }
 
@@ -731,7 +741,9 @@ impl<'t> StubLink<'t> {
         count: usize,
     ) -> Result<Vec<[u8; SECTOR]>, StubError> {
         let t0 = Instant::now();
+        self.depth += 1;
         let r = self.read_inner(mem, addr, count);
+        self.depth -= 1;
         self.noted("READ", if r.is_ok() { count } else { 0 }, t0, r)
     }
 
@@ -846,7 +858,9 @@ impl<'t> StubLink<'t> {
     /// firmware. The link is gone afterwards.
     pub fn restart(mut self) -> Result<(), StubError> {
         let t0 = Instant::now();
+        self.depth += 1;
         let r = self.restart_inner();
+        self.depth -= 1;
         self.noted("RESTART", 0, t0, r)
     }
 
@@ -1043,7 +1057,9 @@ impl<'l, 't> StubWriter<'l, 't> {
     /// of the read-back. A blank sector is sent without data. The caller compares the CRC.
     pub fn write_sector(&mut self, addr: u32, data: &[u8; SECTOR]) -> Result<u32, StubError> {
         let t0 = Instant::now();
+        self.link.depth += 1;
         let r = self.write_sector_inner(addr, data);
+        self.link.depth -= 1;
         self.link.noted("WRITE", 1, t0, r)
     }
 

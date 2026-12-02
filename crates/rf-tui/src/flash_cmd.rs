@@ -453,6 +453,7 @@ pub fn sim_env(data_dir: PathBuf) -> FlashEnv {
         },
         data_dir,
         rom_countdown: false,
+        git: None,
     }
 }
 
@@ -537,11 +538,13 @@ pub fn run(cmd: FlashCmd, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     };
     let Some(opts) = sim else {
         // gate 0 on a real port: the cable, a read-only identify, the decision; then the real timings
-        let (mut t, gate0) = match open_real_port(port, any_cable, kind, out, err) {
+        let (mut t, gate0, git) = match open_real_port(port, any_cable, kind, out, err) {
             Ok(x) => x,
             Err(code) => return code,
         };
-        return run_on_gated(&cmd, &mut t, gate0, &FlashEnv::new(dir), confirm, out, err);
+        let mut env = FlashEnv::new(dir);
+        env.git = git;
+        return run_on_gated(&cmd, &mut t, gate0, &env, confirm, out, err);
     };
     let mut cfg = SimConfig::firmware_dm32();
     // the DM-32UV's link is silent after the loader's reset every time (c7000ui.js:1309): the sim the CLI drives is too
