@@ -232,6 +232,7 @@ pub fn check_bootloader(before: &str, after: &str) -> Result<(), WriteError> {
         Err(WriteError::BootloaderChanged {
             before: before.into(),
             after: after.into(),
+            unrecorded: None,
         })
     }
 }
@@ -266,22 +267,16 @@ pub struct WriteReport {
 #[derive(Debug)]
 pub enum WriteError {
     /// The stub failed (no reply: a power cut or a pulled cable; a refusal), at a sector or around the write.
-    Stub {
-        addr: Option<u32>,
-        err: StubError,
-    },
+    Stub { addr: Option<u32>, err: StubError },
     /// A sector read back wrong after [`ATTEMPTS`] writes.
-    ReadBack {
-        addr: u32,
-        attempts: usize,
-    },
+    ReadBack { addr: u32, attempts: usize },
     /// The full verify found sectors that differ from the plan.
-    Verify {
-        sectors: Vec<u32>,
-    },
+    Verify { sectors: Vec<u32> },
     BootloaderChanged {
         before: String,
         after: String,
+        /// Why the failure could not be recorded in the journal (`None`: recorded, or not yet tried).
+        unrecorded: Option<String>,
     },
     /// The journal could not be written or removed.
     Journal(io::Error),
@@ -309,12 +304,26 @@ impl fmt::Display for WriteError {
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
-            WriteError::BootloaderChanged { before, after } => write!(
-                f,
-                "BOOTLOADER CHANGED: its SHA-256 was {before} before the write and is {after} after. No write is \
-                 ever sent below 0x0300C000 (the plan, the stub writer and the stub all refuse it), so this is a \
-                 read fault or a radio fault: do not switch the radio off, keep this output and report it"
-            ),
+            WriteError::BootloaderChanged {
+                before,
+                after,
+                unrecorded,
+            } => {
+                write!(
+                    f,
+                    "BOOTLOADER CHANGED: its SHA-256 was {before} before the write and is {after} after. No write is \
+                     ever sent below 0x0300C000 (the plan, the stub writer and the stub all refuse it), so this is a \
+                     read fault or a radio fault: do not switch the radio off, keep this output and report it"
+                )?;
+                if let Some(e) = unrecorded {
+                    write!(
+                        f,
+                        ". The failure could NOT be recorded in the flash journal ({e}): do not flash this radio \
+                         again until it has been looked at"
+                    )?;
+                }
+                Ok(())
+            }
             WriteError::Journal(e) => write!(f, "the flash journal: {e}"),
         }
     }
@@ -356,6 +365,16 @@ pub fn write(
 ) -> Result<WriteReport, WriteFailure> {
     let mut sent = 0;
     let fail = |error: WriteError, sent: usize| WriteFailure { error, sent };
+    // a recovery through the boot ROM knows no chip UID: the interrupted run's, for the same image, is kept
+    let mut journal = journal.clone();
+    if journal.chip_uid.is_none()
+        && let Ok(Some(old)) = store.load()
+        && old.kind == journal.kind
+        && old.image_sha256 == journal.image_sha256
+    {
+        journal.chip_uid = old.chip_uid;
+    }
+    let journal = &journal;
     let before = bootloader_sha256(w.link()).map_err(|e| fail(e.into(), 0))?;
     if !plan.is_empty() {
         store
@@ -413,11 +432,15 @@ pub fn write(
         return Err(fail(WriteError::Verify { sectors: bad }, sent));
     }
     let after = bootloader_sha256(w.link()).map_err(|e| fail(e.into(), sent))?;
-    if let Err(e) = check_bootloader(&before, &after) {
+    if let Err(mut e) = check_bootloader(&before, &after) {
         // kept, with the failure in it: a re-run (which would find nothing to write) must not erase it
         let mut j = journal.clone();
         j.failure = Some(e.to_string());
-        let _ = store.save(&j);
+        if let (Err(why), WriteError::BootloaderChanged { unrecorded, .. }) =
+            (store.save(&j), &mut e)
+        {
+            *unrecorded = Some(why.to_string());
+        }
         return Err(fail(e, sent));
     }
     store
@@ -524,13 +547,18 @@ pub fn verify_after_restart(
     probe(t, image_git, timing)
 }
 
+/// The seq of the VERSION probe: the first from 0x41 (above every stub op, as the hand-off's own probe) whose frame
+/// holds no stream hazard (`handoff::clean_seq`).
+pub fn probe_seq() -> u8 {
+    crate::handoff::clean_seq(0x41, CMD_VERSION, &[]).expect("some seq frames VERSION cleanly")
+}
+
 /// VERSION until it answers or `timing.probe_for` passes (no initial wait: after a power cycle the caller has waited).
 pub fn probe(t: &mut dyn Transport, image_git: Option<&str>, timing: &RestartTiming) -> After {
     let until = Instant::now() + timing.probe_for;
     loop {
-        // seq 0x41: above every stub op, as the hand-off's own probe (handoff.rs)
         if let Ok(r) = DebugLink::new(&mut *t, timing.reply)
-            .with_seq(0x41)
+            .with_seq(probe_seq())
             .request(CMD_VERSION, &[])
             && let Some(v) = std::str::from_utf8(&r)
                 .ok()

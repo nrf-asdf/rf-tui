@@ -362,3 +362,12 @@ fn a_bundle_taken_during_recovery_says_so_on_disk() {
     std::io::Read::read_to_string(&mut z.by_name("backup.json").unwrap(), &mut json).unwrap();
     assert!(!json.contains("taken_during_recovery"), "{json}");
 }
+
+/// The VERSION probe after a restart goes out with a seq whose frame holds no stream hazard (as every debug frame).
+#[test]
+fn the_probe_seq_is_hazard_free() {
+    let seq = dm32_flash::ops::probe_seq();
+    assert!(seq > 0x0E, "above every stub op");
+    let f = dm32_proto::debuglink::encode(dm32_proto::debuglink::CMD_VERSION, seq, &[]).unwrap();
+    assert!(dm32_proto::cps::stream_hazard(&f).is_none());
+}

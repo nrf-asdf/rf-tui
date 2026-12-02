@@ -51,6 +51,9 @@ pub struct Faults {
     pub dl_damaged: (u8, usize),
     /// The boot ROM NAKs this many block frames first.
     pub rom_nak: usize,
+    /// (STUB op, reply payload): that STUB request is answered with this payload (status first), e.g. INFO refused
+    /// for a startup PIN not entered, or ENTER refused for the watchdog reason.
+    pub dl_reply: Option<(u8, Vec<u8>)>,
     /// The cable echoes what is written while the boot ROM loads (the case `romAck` allows for; the stub link, like
     /// `stub.js` `request`, has no echo handling).
     pub echo: bool,
@@ -257,6 +260,11 @@ impl Fake {
             .push((req.first().copied().unwrap_or(0xFF), req.to_vec()));
         if !self.stub_entry {
             return vec![4]; // DL_ST_UNAVAILABLE
+        }
+        if let Some((op, r)) = &self.faults.dl_reply
+            && req.first() == Some(op)
+        {
+            return r.clone();
         }
         if req.first() == Some(&3) && self.transmitting {
             return vec![3]; // busy

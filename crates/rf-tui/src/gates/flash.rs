@@ -22,8 +22,10 @@
 //!    a backup. With a journal of anything else: only a named bundle. A named bundle must open, hold a whole program
 //!    memory whose bootloader names a DM-32UV, not name another board, and not be marked `taken_during_recovery`
 //!    (`flash backup` marks what it takes while a journal is recorded or through the boot ROM).
-//! 3. **The loader**: the hand-off (debug link, boot ROM, or a loader left running), CONFIG and its echo, the chips'
-//!    IDs. From here every refusal restarts the radio (the loader parked its codec).
+//! 3. **The loader**: the hand-off, CONFIG and its echo, the chips' IDs. On the debug-link path a loader left running
+//!    (a write that failed with the radio still powered) is met first, as `stub.js` attach does (a quiet line, one
+//!    HELLO); the boot ROM path says "switch the radio off, then on now" and waits up to `Timing::rom_wait` (120 s).
+//!    From here every refusal restarts the radio (the loader parked its codec).
 //! 4. **Which radio**: a journal's or a named bundle's chip UID against the connection's, when both have one; a typed
 //!    override's bootloader (its recorded SHA-256, else that of its program memory's first 0xC000 bytes) against the
 //!    radio's.
@@ -49,7 +51,8 @@
 //! passes, another refuses, and a bundle or connection without one (the web flasher's bundles, the boot ROM path)
 //! needs the bootloader-model check, the radio's bootloader equal to the bundle's, and a typed `restore NAME` saying
 //! the bundle can't prove it came from this radio (`--accept-unproven` with `--yes`). A bundle marked
-//! `taken_during_recovery` is never restored.
+//! `taken_during_recovery` is never restored, nor one whose application area carries neither the RadioFoundry nor the
+//! OpenDigitalRadio mark (`c7000.js` `analyze`): restore to stock is a later stage (design 2).
 //!
 //! # Recovery and the chip UID
 //!
@@ -70,9 +73,10 @@
 //! # Exit codes
 //!
 //! 0 written, verified, identity matched and codec present; or nothing sent (a dry run, no confirmation); 2 a real
-//! port, or flags that cannot be met; 3 refused (before anything was written); 5 the typed answer was wrong, nothing
-//! written; 6 the write or its verify failed (after sectors were sent the journal stays: run it again, or recover
-//! through the boot ROM; a failure before the first sector says nothing was written and restarts the radio);
+//! port, or flags that cannot be met; 3 refused before anything was written (a failure before the first sector
+//! too: it says nothing was written and restarts the radio); 5 the typed answer was wrong, nothing written; 6 the
+//! write or its verify failed after sectors were sent (the journal stays: run it again, which attaches to the
+//! loader still running, or recover through the boot ROM);
 //! [`EXIT_NOT_CONFIRMED_AFTER`] written and verified, but the radio's answer after the restart is not a success
 //! (silent until a power cycle, identity not checked or not matched, no codec).
 
@@ -104,9 +108,9 @@ pub const REAL_PORT_REFUSED: &str = "flashing a real radio comes in stage 7: in 
      RAM and parks its codec. Nothing was sent";
 
 /// Said when the radio did not answer after the restart.
-pub const POWER_CYCLE: &str = "the radio does not answer after the restart. The DM-32UV's host link is often silent \
-     after the loader's reset: switch the radio off and on, then check it again (flash verify). This is not reported \
-     as a success";
+pub const POWER_CYCLE: &str = "the radio does not answer after the restart. The DM-32UV's host link stays silent \
+     after the loader's reset (every time, `c7000ui.js:1309`): switch the radio off and on, then check it with \
+     `rf-tui flash verify --port PORT IMAGE` (the same port and image). This is not reported as a success";
 
 /// The data dir: `$HOME/.local/share/rf-tui` (`%LOCALAPPDATA%\rf-tui` on Windows): backups under `backups/`, the
 /// journal at `flash-journal.json`.
@@ -327,7 +331,24 @@ fn connect<'t>(
     env: &FlashEnv,
     err: &mut dyn Write,
 ) -> Result<StubLink<'t>, Box<Flashed>> {
-    let mut link = match enter_with(t, entry, env.timing.clone()) {
+    // A loader left running (a write that failed with the radio still powered) is met first, as `stub.js` attach does
+    // (a quiet line, one HELLO): the debug link spoken to a running stub gets no answer. Asked once to decide, then
+    // entered for real (a link found here can't be handed out of this branch and the transport borrowed again below).
+    let how = if entry == Entry::DebugLink
+        && enter_with(&mut *t, Entry::AlreadyRunning, env.timing.clone()).is_ok()
+    {
+        Entry::AlreadyRunning
+    } else {
+        entry
+    };
+    if how == Entry::BootRom {
+        let _ = writeln!(
+            err,
+            "waiting up to {} s for the radio's boot ROM: switch the radio off, then on now (cable in)",
+            env.timing.rom_wait.as_secs()
+        );
+    }
+    let mut link = match enter_with(t, how, env.timing.clone()) {
         Ok(l) => l,
         Err(e) => return Err(Box::new(refused(err, &e.to_string()))),
     };
@@ -926,6 +947,7 @@ fn write_tail(
     let report = match r {
         Ok(r) => r,
         Err(f) if f.sent == 0 => {
+            // nothing reached the flash: a refusal before anything was written (exit 3), the radio restarted
             let _ = writeln!(
                 err,
                 "the {} failed before its first sector: {f}. Nothing was written to the radio's flash{}",
@@ -940,23 +962,26 @@ fn write_tail(
                 }
             );
             leave(link, err);
-            return Err(Box::new(Flashed::code(EXIT_WRITE_FAILED)));
+            return Err(Box::new(Flashed::code(EXIT_REFUSED)));
         }
         Err(f) => {
             let _ = writeln!(err, "the {} failed: {f}", plan.kind.as_str());
-            if matches!(f.error, ops::WriteError::BootloaderChanged { .. }) {
-                let _ = writeln!(
-                    err,
-                    "the failure is recorded in {}: nothing is flashed again until it has been looked at and that \
-                     file removed by hand",
-                    store.path().display()
-                );
+            if let ops::WriteError::BootloaderChanged { unrecorded, .. } = &f.error {
+                if unrecorded.is_none() {
+                    let _ = writeln!(
+                        err,
+                        "the failure is recorded in {}: nothing is flashed again until it has been looked at and \
+                         that file removed by hand",
+                        store.path().display()
+                    );
+                }
             } else {
                 let _ = writeln!(
                     err,
-                    "the radio may hold a half-written image; {} records it. Run the same command again (it writes \
-                     only what differs). If the radio no longer answers: switch it off, keep the cable in, start the \
-                     recovery through the boot ROM, then switch it on",
+                    "the radio may hold a half-written image; {} records it. If the radio still answers, run the same \
+                     command again: it attaches to the loader still running and writes only what differs. If it does \
+                     not (a power cut, a pulled cable): `rf-tui flash recover --port PORT FILE` (the same port and \
+                     file), then switch the radio off and on when it says",
                     store.path().display()
                 );
             }
@@ -1116,7 +1141,7 @@ pub fn run_flash_write<T: Transport + Simulated>(
         format!(
             "radio: {} through {}, chip UID {}",
             map::BOARD_NAME,
-            entry_name(req.entry),
+            entry_name(link.origin().how),
             uid.as_deref()
                 .unwrap_or("unknown (the boot ROM path has none)")
         ),
@@ -1302,6 +1327,17 @@ pub fn run_flash_restore<T: Transport + Simulated>(
             ),
         );
     }
+    if !plan::runs_open_firmware(progmem_of(&bundle)) {
+        // design 2: the stock-only paths (restore to stock among them) are a later stage
+        return refused(
+            err,
+            &format!(
+                "the backup {} holds no RadioFoundry application (neither the RadioFoundry nor the OpenDigitalRadio \
+                 mark in its application area): restore to stock comes in a later stage",
+                req.bundle.display()
+            ),
+        );
+    }
     let pm_sha = sha_hex(progmem_of(&bundle));
     let model = plan::bootloader_model(progmem_of(&bundle));
     let store = env.journal();
@@ -1387,7 +1423,7 @@ pub fn run_flash_restore<T: Transport + Simulated>(
         format!(
             "radio: {} through {}, chip UID {}",
             map::BOARD_NAME,
-            entry_name(req.entry),
+            entry_name(link.origin().how),
             uid.as_deref()
                 .unwrap_or("unknown (the boot ROM path has none)")
         ),

@@ -167,6 +167,11 @@ pub enum Refusal {
     StubLess {
         detail: String,
     },
+    /// INFO answered REFUSED: a build with a startup PIN refuses every request but PING and VERSION until programming
+    /// is allowed (`stub_entry.c:181-184`).
+    ProgrammingLocked,
+    /// ENTER answered REFUSED: the loader would not feed a watchdog the radio can't stop (`stub_load.c:117-120`).
+    Watchdog,
     /// ENTER answered busy: the radio is transmitting.
     Transmitting,
     /// ENTER was accepted but the jump was dropped (PTT went down): RadioFoundry still answers.
@@ -206,6 +211,14 @@ impl fmt::Display for Refusal {
                 f,
                 "this RadioFoundry build cannot hand over to the loader (built without CONFIG_STUB_ENTRY: {detail}): \
                  load it through the boot ROM instead (radio off, cable in, then switch it on)"
+            ),
+            Self::ProgrammingLocked => f.write_str(
+                "the radio refuses the loader: programming is locked until the startup PIN is entered. Enter the PIN \
+                 on the radio (or unlock programming in its settings), then try again",
+            ),
+            Self::Watchdog => f.write_str(
+                "the radio refused to start this loader: it does not feed the radio's watchdog (an older loader), \
+                 so it would be reset part way through its work; nothing was started",
             ),
             Self::Transmitting => f.write_str(
                 "the radio is transmitting, and refuses to hand over while it does: release PTT and try again",
@@ -336,7 +349,7 @@ struct Dl<'a> {
 }
 
 /// The first seq from `hint` on whose frame for `cmd` + `payload` holds no stream hazard.
-fn clean_seq(hint: u8, cmd: u8, payload: &[u8]) -> Option<u8> {
+pub(crate) fn clean_seq(hint: u8, cmd: u8, payload: &[u8]) -> Option<u8> {
     (0..=255u8).map(|i| hint.wrapping_add(i)).find(|&s| {
         stream_hazard(&encode(cmd, s, payload).expect("a short payload encodes")).is_none()
     })
@@ -471,6 +484,9 @@ fn from_debug_link(
         Ok(r) => parse_info(&r).ok_or_else(|| Refusal::StubLess {
             detail: format!("INFO answered {} bytes without the C7SB magic", r.len()),
         })?,
+        Err(DlError::Link(e)) if status_of(&e) == Some(Status::Refused) => {
+            return Err(Refusal::ProgrammingLocked);
+        }
         Err(DlError::Link(e)) if status_of(&e).is_some() => {
             return Err(Refusal::StubLess {
                 detail: format!("INFO answered {:?}", status_of(&e).expect("a status")),
@@ -500,6 +516,10 @@ fn from_debug_link(
         Ok(_) => true,
         Err(DlError::Link(e)) if status_of(&e) == Some(Status::Busy) => {
             return Err(Refusal::Transmitting);
+        }
+        // the only REFUSED this sends can earn: its magic is always right, so the reason is the watchdog (reason 1)
+        Err(DlError::Link(e)) if status_of(&e) == Some(Status::Refused) => {
+            return Err(Refusal::Watchdog);
         }
         // every ENTER unanswered: the first may have been taken and the radio jumped; the HELLO below tells
         Err(DlError::Link(LinkError::Timeout { .. })) => false,

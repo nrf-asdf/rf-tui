@@ -196,6 +196,44 @@ fn enter_refused_messages() {
     assert!(fake.stub_ops.is_empty());
 }
 
+/// `stub_entry.c:181-184` (a build with a startup PIN refuses every request but PING and VERSION until programming is
+/// allowed) and `stub_load.c:117-120` (ENTER refused with reason 1: the loader does not feed the watchdog): each has
+/// its own message, not "built without CONFIG_STUB_ENTRY".
+#[test]
+fn info_refused_and_enter_refused_have_their_own_messages() {
+    let mut fake = Fake::firmware();
+    fake.faults.dl_reply = Some((0, vec![7]));
+    let e = refused(&mut fake, Entry::DebugLink);
+    assert!(matches!(e.refusal, Refusal::ProgrammingLocked), "{e:?}");
+    let m = e.to_string();
+    assert!(
+        m.contains("startup PIN") && !m.contains("CONFIG_STUB_ENTRY"),
+        "{m}"
+    );
+    assert!(m.contains("Nothing was written"), "{m}");
+    assert_eq!(stub_ops(&fake), [0], "INFO only");
+
+    let mut fake = Fake::firmware();
+    fake.faults.dl_reply = Some((3, vec![7, 1]));
+    let e = refused(&mut fake, Entry::DebugLink);
+    assert!(matches!(e.refusal, Refusal::Watchdog), "{e:?}");
+    let m = e.to_string();
+    assert!(
+        m.contains("watchdog") && !m.contains("CONFIG_STUB_ENTRY"),
+        "{m}"
+    );
+    assert_eq!(fake.mode, Mode::Firmware, "nothing jumped");
+}
+
+/// `stubtool.py` `--wait` (120 s): the operator has two minutes to switch the radio on.
+#[test]
+fn the_boot_rom_wait_is_two_minutes() {
+    assert_eq!(
+        dm32_flash::stub::Timing::default().rom_wait,
+        std::time::Duration::from_secs(120)
+    );
+}
+
 #[test]
 fn the_stub_silent_after_the_jump_says_power_cycle() {
     // the radio jumps (RadioFoundry goes quiet) but no stub answers

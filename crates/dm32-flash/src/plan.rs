@@ -165,6 +165,18 @@ pub fn plan_restore(
     build(PlanKind::Restore, uid, target, have, git)
 }
 
+/// The marks an open-firmware application carries (`c7000.js` `analyze`: `RFOUNDRY_MARK`, `LEGACY_MARK`).
+pub const OPEN_FIRMWARE_MARKS: [&[u8]; 2] = [b"RadioFoundry", b"OpenDigitalRadio"];
+
+/// Whether a whole program memory's application area (0x0300C000 up to the codec slot) is open firmware: it carries
+/// one of [`OPEN_FIRMWARE_MARKS`] (`c7000.js` `analyze`'s "rfoundry"). Anything else is stock, empty or unknown.
+pub fn runs_open_firmware(progmem: &[u8]) -> bool {
+    let app = &progmem[APP_OFF as usize..(SLOT_OFF as usize).min(progmem.len())];
+    OPEN_FIRMWARE_MARKS
+        .iter()
+        .any(|m| app.windows(m.len()).any(|w| w == *m))
+}
+
 /// Which radio a program memory's bootloader says it is, by its ID string in the first 48 KB: the DM-32's board id, or
 /// `None` (`c7000.js` `bootloaderModel`).
 pub fn bootloader_model(progmem: &[u8]) -> Option<&'static str> {

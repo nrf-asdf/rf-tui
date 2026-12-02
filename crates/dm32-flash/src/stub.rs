@@ -201,7 +201,8 @@ impl Default for Timing {
             enter_drain: Duration::from_millis(300),
             hello_within: Duration::from_millis(3000),
             attach_drain: Duration::from_millis(300),
-            rom_wait: Duration::from_secs(30),
+            // `stubtool.py` `--wait` (120 s): time to switch the radio off and on
+            rom_wait: Duration::from_secs(120),
             rom_ack: Duration::from_millis(1000),
         }
     }

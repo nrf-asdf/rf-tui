@@ -848,6 +848,10 @@ fn silent_after_reset_asks_power_cycle() {
     assert_eq!(r.f.after, Some(After::Silent));
     assert!(r.err.contains(POWER_CYCLE), "{r:?}");
     assert!(r.err.contains("switch the radio off and on"), "{r:?}");
+    assert!(
+        r.err.contains("rf-tui flash verify --port"),
+        "a command that exists: {r:?}"
+    );
     assert!(!r.out.contains("done:"), "{r:?}");
     // the flash is right and verified: the journal is gone, only the identity is open
     assert_eq!(sh.h.program_flash(), want_after(&old, &img));
@@ -1631,7 +1635,10 @@ fn a_failure_before_the_first_sector_says_nothing_was_written() {
         &mut err,
     );
     let r = run(f, out, err);
-    assert_eq!(r.f.code, EXIT_WRITE_FAILED, "{r:?}");
+    assert_eq!(
+        r.f.code, EXIT_REFUSED,
+        "refused before anything was written: {r:?}"
+    );
     assert!(r.err.contains("failed before its first sector"), "{r:?}");
     assert!(
         r.err.contains("Nothing was written to the radio's flash"),
@@ -1683,4 +1690,113 @@ fn a_changed_bootloader_is_recorded_and_blocks_reruns() {
     assert_eq!(r.f.code, EXIT_REFUSED, "{r:?}");
     assert!(r.err.contains("recorded a failure"), "{r:?}");
     assert!(store.load().unwrap().unwrap().failure.is_some());
+}
+
+// --- the final fix wave ---
+
+/// Review I2: a write that fails part way with the radio still powered (a sector that reads back wrong three times)
+/// leaves the loader running; the same request again attaches to it (`stub.js` attach: a quiet line, one HELLO)
+/// instead of speaking the debug link to it, and converges.
+#[test]
+fn a_rerun_attaches_to_the_loader_left_running() {
+    let d = scratch("attach");
+    let e = env(&d);
+    let bundle = premade_bundle(&d);
+    let img = synthetic_app(NEW_GIT, 0x8000, 40);
+    let sh = Shared::new(cfg());
+    let old = sh.h.program_flash();
+    sh.h.arm_bad_writes(BadWrite { after: 0, count: 3 });
+    let req = write_req(&img, BackupChoice::Use(bundle));
+    let r = write(&sh, &req, &e, "");
+    assert_eq!(r.f.code, EXIT_WRITE_FAILED, "{r:?}");
+    assert_eq!(sh.h.line(), Line::Stub, "the loader still runs");
+    assert!(r.err.contains("run the same command again"), "{r:?}");
+    let r = write(&sh, &req, &e, "");
+    assert_eq!(r.f.code, 0, "{r:?}");
+    assert!(r.out.contains("through a loader left running"), "{r:?}");
+    assert_eq!(sh.h.program_flash(), want_after(&old, &img));
+    assert!(!d.join("flash-journal.json").exists());
+}
+
+/// Ruling I4: restore-to-stock is a later stage. A bundle whose application area carries neither the RadioFoundry
+/// nor the OpenDigitalRadio mark (`c7000.js` `analyze`) is refused before anything is sent.
+#[test]
+fn a_stock_bundle_is_not_restored() {
+    let d = scratch("stock");
+    let e = env(&d);
+    let mut b = open_bundle(&premade_bundle(&d)).unwrap();
+    for p in &mut b.parts {
+        if p.what == What::Progmem {
+            // a stock-like application: synthetic bytes without the RadioFoundry mark
+            let app = dm32_sim::synthetic_image(0x4_0000, 0x5701);
+            p.data[APP..APP + app.len()].copy_from_slice(&app);
+        }
+    }
+    let path = d.join("stock.zip");
+    write_bundle(&path, &b).unwrap();
+    let sh = Shared::new(changed_radio(None));
+    let r = restore(&sh, &restore_req(&path), &e, "");
+    assert_eq!(r.f.code, EXIT_REFUSED, "{r:?}");
+    assert!(
+        r.err.contains("restore to stock comes in a later stage"),
+        "{r:?}"
+    );
+    assert!(sh.h.stub_frames().is_empty());
+}
+
+/// Review M1: a changed bootloader whose journal record cannot be saved says so (never "recorded").
+#[test]
+fn a_changed_bootloader_that_cannot_be_recorded_says_so() {
+    let d = scratch("boot-unrecorded");
+    let e = env(&d);
+    let bundle = premade_bundle(&d);
+    let img = synthetic_app(NEW_GIT, 0x8000, 41);
+    let sh = Shared::new(cfg());
+    let blocker = d.join("flash-journal.json.partial");
+    let mut port = sh.port(move |b: &[u8], h: &SimHandle| {
+        if b.len() > 16 && b[..2] == [0x02, 0x0E] && be32(&b[12..]) as usize == APP {
+            let mut f = h.faults();
+            f.misplace = vec![0, 0];
+            h.set_faults(f);
+            // the journal's next save cannot land: its .partial is a directory (as root too)
+            let _ = std::fs::create_dir_all(&blocker);
+        }
+    });
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let f = run_flash_write(
+        &mut port,
+        &write_req(&img, BackupChoice::Use(bundle)),
+        &e,
+        &mut Cursor::new(Vec::new()),
+        &mut out,
+        &mut err,
+    );
+    let r = run(f, out, err);
+    assert_eq!(r.f.code, EXIT_WRITE_FAILED, "{r:?}");
+    assert!(r.err.contains("BOOTLOADER CHANGED"), "{r:?}");
+    assert!(r.err.contains("could NOT be recorded"), "{r:?}");
+    assert!(!r.err.contains("the failure is recorded in"), "{r:?}");
+}
+
+/// Review M2: a recovery through the boot ROM (no chip UID) keeps the UID the interrupted write recorded.
+#[test]
+fn a_boot_rom_recovery_keeps_the_journal_uid() {
+    let d = scratch("keep-uid");
+    let e = env(&d);
+    let bundle = premade_bundle(&d);
+    let img = synthetic_app(NEW_GIT, 0x2_0000, 42);
+    let sh = Shared::new(cfg());
+    let store = dm32_flash::journal::JournalStore::new(d.to_path_buf());
+    sh.h.arm_power_cut_after_writes(3);
+    let r = write(&sh, &write_req(&img, BackupChoice::Use(bundle)), &e, "");
+    assert_eq!(r.f.code, EXIT_WRITE_FAILED, "{r:?}");
+    let uid = Some("11111111-22222222-33333333".to_string());
+    assert_eq!(store.load().unwrap().unwrap().chip_uid, uid);
+    // the recovery is cut too: the journal it saved still names the radio
+    sh.h.arm_power_cut_after_writes(3);
+    let mut req = write_req(&img, BackupChoice::Neither);
+    req.entry = Entry::BootRom;
+    let r = write(&sh, &req, &e, "");
+    assert_eq!(r.f.code, EXIT_WRITE_FAILED, "{r:?}");
+    assert_eq!(store.load().unwrap().unwrap().chip_uid, uid);
 }
