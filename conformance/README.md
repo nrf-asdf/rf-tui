@@ -154,3 +154,12 @@ runs `flash-regen.sh --check` and skips with a message on exit 3. `real_build_ch
 tree's own DM-32 build in place (`build/dm32/rfoundry_dm32.bin` and its `version` stamp), when there is one, and
 checks it passes `check_image` and that `git_of_image` finds the commit the Makefile stamped; nothing from it is
 committed.
+
+## Flash bundle fixture
+
+`flash-bundle.mjs` (run by `flash-bundle.sh`) builds a synthetic web-flasher backup with the firmware tree's own
+`site/static/js/flasher/backup.js` `makeBundle` (and its `zip.js`, whose deflate is Node's `CompressionStream`; no
+browser workaround is needed) under a pinned clock: `crates/dm32-flash/tests/fixtures/web-bundle.zip` (deflate,
+`radio.chip: null`, patterned bytes, no real radio) and `web-bundle.json` (the SHA-256 of the zip and of each part).
+`crates/dm32-flash/tests/bundle.rs` opens it. `conformance/flash-bundle.sh` rewrites it, `--check` fails if the
+committed pair differs; it exits 3 when the firmware tree or Node is absent or not at the pinned commit.
