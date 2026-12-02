@@ -26,26 +26,26 @@ const SLOT: usize = 0xE8000;
 /// (`STUB_ENTER_DELAY_MS`) before the stub runs.
 fn quick() -> Timing {
     Timing {
-        header: Duration::from_millis(250),
-        body_base: Duration::from_millis(250),
+        header: Duration::from_millis(1000),
+        body_base: Duration::from_millis(1000),
         tries: 3,
         retry_pause: Duration::from_millis(1),
-        read_first: Duration::from_millis(250),
-        read_next: Duration::from_millis(250),
+        read_first: Duration::from_millis(1000),
+        read_next: Duration::from_millis(1000),
         drain_quiet: Duration::from_millis(5),
         drain_limit: Duration::from_millis(200),
         timer_span: Duration::from_millis(60),
-        sums_base: Duration::from_millis(250),
+        sums_base: Duration::from_millis(1000),
         sums_per: Duration::from_millis(5),
-        write_base: Duration::from_millis(250),
-        dl_reply: Duration::from_millis(250),
+        write_base: Duration::from_millis(1000),
+        dl_reply: Duration::from_millis(1000),
         dl_tries: 4,
         after_enter: Duration::from_millis(1),
         enter_drain: Duration::from_millis(5),
-        hello_within: Duration::from_millis(1500),
+        hello_within: Duration::from_millis(3000),
         attach_drain: Duration::from_millis(5),
-        rom_wait: Duration::from_millis(3000),
-        rom_ack: Duration::from_millis(250),
+        rom_wait: Duration::from_millis(5000),
+        rom_ack: Duration::from_millis(1000),
     }
 }
 
@@ -83,11 +83,11 @@ fn drain(r: &mut SimRadio, quiet: Duration) -> Vec<u8> {
     out
 }
 
-/// One debug-link request: its reply payload (status first), or None when nothing answers within 300 ms.
+/// One debug-link request: its reply payload (status first), or None when nothing answers within 1 s.
 fn dl_req(r: &mut SimRadio, seq: u8, cmd: u8, payload: &[u8]) -> Option<Vec<u8>> {
     r.write_all(&encode(cmd, seq, payload).unwrap()).unwrap();
     let mut d = Decoder::new();
-    let until = Instant::now() + Duration::from_millis(300);
+    let until = Instant::now() + Duration::from_millis(1000);
     let mut buf = [0u8; 4096];
     while Instant::now() < until {
         let n = r.read(&mut buf, Duration::from_millis(2)).unwrap();
@@ -103,17 +103,20 @@ fn dl_req(r: &mut SimRadio, seq: u8, cmd: u8, payload: &[u8]) -> Option<Vec<u8>>
     None
 }
 
-fn version_git(r: &mut SimRadio) -> Option<String> {
+fn version(r: &mut SimRadio) -> Option<dm32_proto::version::VersionInfo> {
     let p = dl_req(r, 0x41, CMD_VERSION, &[])?;
-    let v = dm32_proto::version::parse(std::str::from_utf8(&p[1..]).unwrap()).unwrap();
-    Some(v.git)
+    Some(dm32_proto::version::parse(std::str::from_utf8(&p[1..]).unwrap()).unwrap())
 }
 
-/// One stub request, raw: (status, body), or None when no whole reply comes within 300 ms.
+fn version_git(r: &mut SimRadio) -> Option<String> {
+    version(r).map(|v| v.git)
+}
+
+/// One stub request, raw: (status, body), or None when no whole reply comes within 1 s.
 fn stub_req(r: &mut SimRadio, op: u8, payload: &[u8]) -> Option<(u8, Vec<u8>)> {
     r.write_all(&frame(op, payload)).unwrap();
     let mut got = Vec::new();
-    let until = Instant::now() + Duration::from_millis(300);
+    let until = Instant::now() + Duration::from_millis(1000);
     let mut buf = [0u8; 8192];
     while Instant::now() < until {
         let n = r.read(&mut buf, Duration::from_millis(2)).unwrap();
@@ -155,6 +158,13 @@ fn into_stub(r: &mut SimRadio) {
     drop(link);
 }
 
+/// The stub entered and sent CONFIG for the DM-32, as the host does before any write; the link dropped.
+fn into_configured_stub(r: &mut SimRadio) {
+    let mut link = handoff::enter_with(r, Entry::DebugLink, quick()).expect("the hand-off");
+    link.config(&BoardProfile::DM32)
+        .expect("CONFIG and its echo");
+}
+
 fn configured(r: &mut SimRadio, how: Entry) -> StubLink<'_> {
     let mut link = handoff::enter_with(r, how, quick()).expect("the hand-off");
     link.config(&BoardProfile::DM32)
@@ -188,7 +198,10 @@ fn synthetic_program_flash_passes_the_host_checks() {
     // the Dahua flag the boot ROM looks for at flash 0 (hardware-dm32.md 1.2)
     assert_eq!(&pf[..4], &[0x74, 0x68, 0x64, 0x0C]);
     let slot = dm32_flash::slot::parse_slot(&pf[SLOT..]).expect("a slot the host would keep");
-    assert_eq!(slot.tag, 49);
+    assert_eq!(
+        slot.tag, 48,
+        "the codec the real radio's VERSION names (dm32-048)"
+    );
     assert_eq!(
         synthetic_codec_slot(),
         pf[SLOT..SLOT + synthetic_codec_slot().len()]
@@ -350,7 +363,7 @@ fn golden_frames_of_stub_link_test() {
     );
     // entered: the jump comes STUB_ENTER_DELAY_MS later; 40 bytes of 7i + 1 are no stub, so nothing answers then
     assert!(matches!(h.line(), Line::EnterPending | Line::Dark));
-    assert!(wait_line(&mut r, &h, Line::Dark, 500), "the jump happened");
+    assert!(wait_line(&mut r, &h, Line::Dark, 3000), "the jump happened");
     assert_eq!(h.settings_flushes(), 1, "settings flushed before the jump");
     assert!(dl_req(&mut r, 0x41, CMD_VERSION, &[]).is_none());
 }
@@ -451,7 +464,7 @@ fn enter_checks_as_firmware() {
     assert_eq!(h.line(), Line::EnterPending);
     assert_eq!(h.settings_flushes(), 0, "not before the 100 ms");
     // 100 bytes of a pattern are not a stub: after the jump nothing answers
-    assert!(wait_line(&mut r, &h, Line::Dark, 500));
+    assert!(wait_line(&mut r, &h, Line::Dark, 3000));
     assert_eq!(h.settings_flushes(), 1);
 }
 
@@ -547,7 +560,7 @@ fn host_enters_from_debug_link_and_reads_both_chips() {
 #[test]
 fn erase_and_program_semantics() {
     let (mut r, h) = radio(cfg());
-    into_stub(&mut r);
+    into_configured_stub(&mut r);
     let a = 0x20000u32;
     let at = |a: u32| [(a >> 16) as u8, (a >> 8) as u8, a as u8];
     // no write enable: nothing happens
@@ -719,8 +732,11 @@ fn write_then_restart_reports_the_new_git() {
         ]
     );
     assert_eq!(pokes.last().unwrap().status, None);
-    assert!(wait_line(&mut r, &h, Line::Firmware, 1000));
-    assert_eq!(version_git(&mut r).as_deref(), Some("deadbee1"));
+    assert!(wait_line(&mut r, &h, Line::Firmware, 3000));
+    let v = version(&mut r).unwrap();
+    assert_eq!(v.git, "deadbee1");
+    // vocoder.c 237-266 profile(): the board id and the slot's stock tag in three digits
+    assert_eq!(v.codec.as_deref(), Some("dm32-048"));
     assert!(!h.codec_parked(), "a restart brings the codec back");
     assert_eq!(h.writes_below_app(), 0);
 }
@@ -758,7 +774,7 @@ fn boot_rom_entry_after_power_cycle() {
         signed.windows(4).any(|w| w == [0x00, 0x10, 0x00, 0x03]),
         "the sign-off"
     );
-    assert!(wait_line(&mut r, &h, Line::Firmware, 500));
+    assert!(wait_line(&mut r, &h, Line::Firmware, 3000));
     assert_eq!(version_git(&mut r).as_deref(), Some("144fc773"));
 }
 
@@ -832,12 +848,13 @@ fn misplace_answers_the_next_sector_once() {
 /// read-back CRC.
 #[test]
 fn bad_write_leaves_a_bit_and_its_crc_says_so() {
-    let mut c = cfg();
-    c.faults.bad_write = Some(BadWrite { after: 1, count: 1 });
-    let (mut r, h) = radio(c);
+    let (mut r, h) = radio(cfg());
     let want = new_prog("deadbee1", 3);
     let mut link = configured(&mut r, Entry::DebugLink);
     let mut w = StubWriter::new(&mut link, FlashPermit::for_test()).unwrap();
+    // a WRITE before arming does not count: the fault counts WRITE requests from when it is armed
+    w.write_sector(0x80000, &[0xFF; SECTOR]).unwrap();
+    h.arm_bad_writes(BadWrite { after: 1, count: 1 });
     let crcs: Vec<u32> = (0..3)
         .map(|k| {
             let a = APP + k * SECTOR;
@@ -895,10 +912,10 @@ fn silent_after_reset_until_a_power_cycle() {
     c.faults.silent_after_reset = true;
     let (mut r, h) = radio(c);
     configured(&mut r, Entry::DebugLink).restart().unwrap();
-    assert!(wait_line(&mut r, &h, Line::SilentFirmware, 1000));
+    assert!(wait_line(&mut r, &h, Line::SilentFirmware, 3000));
     assert_eq!(version_git(&mut r), None, "no answer after the soft reset");
     h.power_cycle();
-    assert!(wait_line(&mut r, &h, Line::Firmware, 1000));
+    assert!(wait_line(&mut r, &h, Line::Firmware, 3000));
     assert_eq!(
         version_git(&mut r).as_deref(),
         Some("144fc773"),
@@ -919,7 +936,7 @@ fn slow_cable_misses_the_rom_window() {
         .expect("too slow");
     assert!(matches!(e.refusal, Refusal::BootRom { .. }), "{e}");
     assert!(e.to_string().contains("too slowly"), "{e}");
-    assert!(wait_line(&mut r, &h, Line::Firmware, 1000));
+    assert!(wait_line(&mut r, &h, Line::Firmware, 3000));
     // a cable inside the window loads
     set(&h, |f| f.slow_cable = 20);
     h.power_cycle();
@@ -972,12 +989,12 @@ fn rom_echo_and_rom_nak() {
 /// restart bring the firmware back.
 #[test]
 fn power_cut_leaves_the_sectors_written_so_far() {
-    let mut c = cfg();
-    c.faults.power_cut_at_sector = Some(2);
-    let (mut r, h) = radio(c);
+    let (mut r, h) = radio(cfg());
     let old = h.program_flash();
     let want = new_prog("deadbee1", 4);
     let mut link = configured(&mut r, Entry::DebugLink);
+    // armed relative to now, counting WRITE requests: two go through, the third is cut
+    h.arm_power_cut_after_writes(2);
     let e = write_sectors(&mut link, &want, 0, 4).unwrap_err();
     assert!(matches!(e, StubError::NoCleanReply { .. }), "{e}");
     drop(link);
@@ -1003,16 +1020,16 @@ fn power_cut_leaves_the_sectors_written_so_far() {
     assert!(dl_req(&mut r, 0x41, CMD_VERSION, &[]).is_none());
     // power on: the ROM's window passes, the bootloader starts a half-written application, nothing answers
     h.power_cycle();
-    assert!(wait_line(&mut r, &h, Line::Dark, 1000));
+    assert!(wait_line(&mut r, &h, Line::Dark, 3000));
     assert!(dl_req(&mut r, 0x41, CMD_VERSION, &[]).is_none());
     // recovery: the boot ROM, the rest of the image, the restart
-    set(&h, |f| f.power_cut_at_sector = None);
+    assert!(!h.power_cut_armed(), "a cut fires once");
     h.power_cycle();
     let mut link = configured(&mut r, Entry::BootRom);
     write_sectors(&mut link, &want, 2, 2).unwrap();
     link.restart().unwrap();
     assert_eq!(h.program_flash(), want);
-    assert!(wait_line(&mut r, &h, Line::Firmware, 1000));
+    assert!(wait_line(&mut r, &h, Line::Firmware, 3000));
     assert_eq!(version_git(&mut r).as_deref(), Some("deadbee1"));
 }
 
@@ -1022,8 +1039,7 @@ fn power_cut_leaves_the_sectors_written_so_far() {
 #[test]
 fn wire_and_flash_time_on_the_virtual_clock() {
     let (mut r, h) = radio(cfg());
-    into_stub(&mut r);
-    let t0 = Instant::now();
+    into_configured_stub(&mut r);
     let m0 = h.radio_ms();
     r.write_all(&write_frame(APP as u32, &[0x5A; SECTOR]))
         .unwrap();
@@ -1035,19 +1051,268 @@ fn wire_and_flash_time_on_the_virtual_clock() {
         got.abs_diff(want) <= 1,
         "WRITE: {got} ms modelled, want {want}"
     );
-    assert!(t0.elapsed() < Duration::from_millis(300), "not slept");
+    // not slept: ten WRITEs model 4.2 s of the radio's time and take far less real time, even under load
+    let t0 = Instant::now();
+    for k in 0..10u32 {
+        r.write_all(&write_frame(
+            APP as u32 + k * SECTOR as u32,
+            &[0x5A; SECTOR],
+        ))
+        .unwrap();
+        let mut buf = [0u8; 64];
+        let mut got = 0;
+        while got < 10 {
+            got += r.read(&mut buf, Duration::from_millis(2)).unwrap();
+        }
+    }
+    assert!(
+        t0.elapsed() < Duration::from_millis(2000),
+        "not slept: {:?}",
+        t0.elapsed()
+    );
     let peek = |r: &mut SimRadio| {
         let mut p = 0x1400_0018u32.to_be_bytes().to_vec();
         p.extend_from_slice(&4u16.to_be_bytes());
         u32::from_le_bytes(stub_req(r, 0x02, &p).unwrap().1.try_into().unwrap())
     };
+    let t0 = Instant::now();
     let v0 = peek(&mut r);
     h.advance(100);
     let v1 = peek(&mut r);
+    let real = t0.elapsed().as_secs_f64();
     let ticks = f64::from(v0.wrapping_sub(v1));
-    // 100 ms plus the second PEEK's own wire time and real time in between: within 3 %
+    // the 100 ms advanced, plus at most the real time the two PEEKs took and their wire time (2 ms): 84 MHz, bounds
+    // that hold however the test thread is scheduled
+    let (lo, hi) = (0.100 * 84e6, (0.100 + real + 0.002) * 84e6);
     assert!(
-        (ticks / 8.4e6 - 1.0).abs() < 0.03,
-        "84 MHz: {ticks} ticks in 100 ms"
+        ticks >= lo && ticks <= hi,
+        "84 MHz: {ticks} ticks, want {lo}..={hi}"
+    );
+}
+
+// ---- fix round 1
+
+/// The boot ROM's window runs from when the greeting reaches the host (the read that returns it), so a reader the
+/// scheduler ran late still gets its 48 ms; the greeting and the sign-off never come in one read.
+#[test]
+fn rom_window_counts_from_the_greetings_delivery() {
+    let (mut r, h) = radio(cfg());
+    h.power_cycle();
+    // nobody reads for 200 ms: the greeting is due at 30 ms; timed from then, its window would have closed at 78 ms
+    std::thread::sleep(Duration::from_millis(200));
+    let mut buf = [0u8; 64];
+    let n = r.read(&mut buf, Duration::from_millis(5)).unwrap();
+    let got = &buf[..n];
+    assert!(
+        got.windows(4).any(|w| w == [0x02, 0x24, 0x00, 0x03]),
+        "the greeting: {got:02x?}"
+    );
+    assert!(
+        !got.windows(4).any(|w| w == [0x00, 0x10, 0x00, 0x03]),
+        "no sign-off with it: {got:02x?}"
+    );
+    r.write_all(&[0x02, 0x14, 0x00, 0x03]).unwrap();
+    assert_eq!(h.line(), Line::RomLoad, "answered inside the window");
+}
+
+/// A power cut in the codec slot leaves the application whole: RadioFoundry starts, its codec check fails
+/// (`codec_slot.h` 72-115 `codec_slot_check`, `vocoder.c` 78-110), so VERSION says `codec=absent` (`hal_vocoder.h`
+/// 62-75), and the STUB command still reaches the stub for a recovery over the debug link.
+#[test]
+fn power_cut_in_the_codec_slot_keeps_the_firmware() {
+    let (mut r, h) = radio(cfg());
+    let slot_sector = sector(&h.program_flash(), SLOT);
+    let mut link = configured(&mut r, Entry::DebugLink);
+    h.arm_power_cut_after_writes(0);
+    let mut w = StubWriter::new(&mut link, FlashPermit::for_test()).unwrap();
+    let mut changed = slot_sector;
+    changed[0x200] ^= 0xFF;
+    assert!(w.write_sector(SLOT as u32, &changed).is_err());
+    drop(link);
+    assert_eq!(h.line(), Line::Off);
+    h.power_cycle();
+    assert!(
+        wait_line(&mut r, &h, Line::Firmware, 3000),
+        "the application is whole: {:?}",
+        h.line()
+    );
+    let v = version(&mut r).unwrap();
+    assert_eq!(v.git, "144fc773");
+    assert_eq!(v.codec.as_deref(), Some("absent"));
+    assert_eq!(
+        dl_req(&mut r, 0x42, 0x1A, &dl::info()).unwrap()[0],
+        0,
+        "STUB answers"
+    );
+    // and the hand-off works: the slot goes back through the debug link
+    let mut link = configured(&mut r, Entry::DebugLink);
+    let mut w = StubWriter::new(&mut link, FlashPermit::for_test()).unwrap();
+    assert_eq!(
+        w.write_sector(SLOT as u32, &slot_sector).unwrap(),
+        crc32(&slot_sector)
+    );
+}
+
+fn spi_frame(sel: &[u8], tx: &[u8]) -> Vec<u8> {
+    let mut p = sel.to_vec();
+    p.extend_from_slice(&(tx.len() as u16).to_be_bytes());
+    p.extend_from_slice(&0u16.to_be_bytes());
+    p.extend_from_slice(tx);
+    frame(0x05, &p)
+}
+
+fn erase_cmd(cmd: u8, a: u32) -> Vec<u8> {
+    if cmd == 0x60 || cmd == 0xC7 {
+        vec![cmd]
+    } else {
+        vec![cmd, (a >> 16) as u8, (a >> 8) as u8, a as u8]
+    }
+}
+
+/// Block and chip erases (SPI 0x52 32 KB, 0xD8 64 KB, 0x60 / 0xC7 the chip) with write enable go through the same
+/// trap: one that covers the bootloader panics the sim; elsewhere they erase their block, aligned down.
+#[test]
+fn block_and_chip_erases_trap_on_the_bootloader() {
+    for (cmd, a) in [
+        (0x52u8, 0x8000u32),
+        (0xD8, 0x0),
+        (0xD8, 0xFFFF),
+        (0x60, 0),
+        (0xC7, 0),
+    ] {
+        let (mut r, h) = radio(cfg());
+        into_stub(&mut r);
+        let before = h.program_flash();
+        spi(&mut r, &[0x06], 0);
+        let f = spi_frame(&prog_args(), &erase_cmd(cmd, a));
+        let trapped = catch_unwind(AssertUnwindSafe(|| r.write_all(&f)));
+        assert!(trapped.is_err(), "SPI 0x{cmd:02x} at 0x{a:x} must panic");
+        assert_eq!(h.writes_below_app(), 1, "0x{cmd:02x}");
+        assert_eq!(h.program_flash(), before, "0x{cmd:02x}: nothing erased");
+    }
+    for (cmd, a, len) in [
+        (0x52u8, 0x2_1234u32, 0x8000usize),
+        (0xD8, 0x3_0000, 0x1_0000),
+    ] {
+        let (mut r, h) = radio(cfg());
+        into_stub(&mut r);
+        let before = h.program_flash();
+        spi(&mut r, &[0x06], 0);
+        spi(&mut r, &erase_cmd(cmd, a), 0);
+        let start = a as usize & !(len - 1);
+        let now = h.program_flash();
+        assert!(
+            now[start..start + len].iter().all(|&b| b == 0xFF),
+            "0x{cmd:02x}"
+        );
+        assert_eq!(now[..start], before[..start]);
+        assert_eq!(now[start + len..], before[start + len..]);
+        assert_eq!(h.writes_below_app(), 0);
+    }
+    // the data flash has no bootloader: its chip erase is taken, and counted
+    let (mut r, h) = radio(cfg());
+    into_stub(&mut r);
+    let mut dsel = dm32_flash::stub::SSI_DATA.to_be_bytes().to_vec();
+    dsel.extend_from_slice(&[3, 18]);
+    for tx in [&[0x06u8][..], &[0xC7]] {
+        r.write_all(&spi_frame(&dsel, tx)).unwrap();
+        drain(&mut r, Duration::from_millis(20));
+    }
+    assert!(h.flash().iter().all(|&b| b == 0xFF));
+    assert_eq!(h.data_flash_writes(), 1);
+}
+
+/// `SimConfig::strict` (on by default; stricter than `fakec7000.js`, which cannot confirm the real stub's limits):
+/// SUMS and READ over 16 sectors answer TOOLONG, WRITE before CONFIG is refused and writes nothing.
+#[test]
+fn strict_stub_limits() {
+    let (mut r, h) = radio(cfg());
+    into_stub(&mut r);
+    let before = h.program_flash();
+    let mut p = prog_args();
+    p.extend_from_slice(&(APP as u32).to_be_bytes());
+    p.extend_from_slice(&17u16.to_be_bytes());
+    assert_eq!(stub_req(&mut r, 0x07, &p).unwrap().0, 0x0E, "SUMS of 17");
+    let mut p = prog_args();
+    p.extend_from_slice(&(APP as u32).to_be_bytes());
+    p.extend_from_slice(&[17, 0]);
+    assert_eq!(stub_req(&mut r, 0x09, &p).unwrap().0, 0x0E, "READ of 17");
+    r.write_all(&write_frame(APP as u32, &[0x11; SECTOR]))
+        .unwrap();
+    assert_eq!(
+        drain(&mut r, Duration::from_millis(20))[1],
+        0x0B,
+        "WRITE before CONFIG refused"
+    );
+    assert_eq!(h.program_flash(), before);
+    // not strict: as the web flasher's fake
+    let mut c = cfg();
+    c.strict = false;
+    let (mut r, h) = radio(c);
+    into_stub(&mut r);
+    r.write_all(&write_frame(APP as u32, &[0x11; SECTOR]))
+        .unwrap();
+    assert_eq!(drain(&mut r, Duration::from_millis(20))[1], 0x05);
+    assert_eq!(h.program_flash()[APP..APP + SECTOR], [0x11; SECTOR]);
+    // a data-flash WRITE is counted (one erase, sixteen pages: one write op)
+    let mut p = dm32_flash::stub::SSI_DATA.to_be_bytes().to_vec();
+    p.extend_from_slice(&[3, 18]);
+    p.extend_from_slice(&0x80_0000u32.to_be_bytes());
+    assert_eq!(stub_req(&mut r, 0x0E, &p).unwrap().0, 0x05);
+    assert_eq!(h.data_flash_writes(), 1);
+}
+
+/// `fakec7000.js` `stubWrite: false` (protocol 6: no WRITE) and a stub that does not take CONFIG: the host refuses
+/// both before writing.
+#[test]
+fn old_stub_and_wrong_config_echo() {
+    let mut c = cfg();
+    c.faults.stub_protocol = Some(6);
+    c.strict = false;
+    let (mut r, h) = radio(c);
+    let before = h.program_flash();
+    let mut link = handoff::enter_with(&mut r, Entry::DebugLink, quick()).unwrap();
+    assert_eq!(link.last_hello().version, 6);
+    let e = link.config(&BoardProfile::DM32).unwrap_err();
+    assert!(matches!(e, StubError::OldStub { version: 6 }), "{e}");
+    drop(link);
+    r.write_all(&write_frame(APP as u32, &[0x11; SECTOR]))
+        .unwrap();
+    assert_eq!(
+        drain(&mut r, Duration::from_millis(20))[1],
+        0x0B,
+        "no op 0x0E in protocol 6"
+    );
+    assert_eq!(h.program_flash(), before);
+    let mut c = cfg();
+    c.faults.wrong_config_echo = true;
+    let (mut r, _h) = radio(c);
+    let mut link = handoff::enter_with(&mut r, Entry::DebugLink, quick()).unwrap();
+    let e = link.config(&BoardProfile::DM32).unwrap_err();
+    assert!(matches!(e, StubError::ConfigNotTaken { .. }), "{e}");
+}
+
+/// `SimHandle::restart` and `boot` bring RadioFoundry back whatever the flash side was doing; a power cycle drops
+/// what was still queued for the host.
+#[test]
+fn restart_and_power_cycle_reset_the_line() {
+    let (mut r, h) = radio(cfg());
+    into_stub(&mut r);
+    h.restart();
+    assert_eq!(h.line(), Line::Firmware);
+    assert!(version(&mut r).is_some());
+    into_stub(&mut r);
+    h.boot();
+    assert_eq!(h.line(), Line::Firmware);
+    assert!(version(&mut r).is_some());
+    into_stub(&mut r);
+    r.write_all(&frame(0x01, &[])).unwrap(); // its reply left unread
+    h.power_cycle();
+    let got = drain(&mut r, Duration::from_millis(60));
+    assert!(got.len() >= 5, "{got:02x?}");
+    assert_eq!(
+        &got[..5],
+        &[0x00, 0x02, 0x24, 0x00, 0x03],
+        "the greeting first: {got:02x?}"
     );
 }

@@ -132,13 +132,8 @@ pub struct Faults {
     pub slow_cable: u32,
     /// Nothing the host writes reaches the radio, while the radio is heard (`fakec7000.js` `deafCable`).
     pub deaf_cable: bool,
-    /// WRITEs that leave a bit wrong in their sector (`fakec7000.js` `badWrite`).
-    pub bad_write: Option<crate::stubsim::BadWrite>,
     /// The status every WRITE answers instead (0x0F write-protected, 0x0C busy too long; `fakec7000.js` `writeStatus`).
     pub write_status: Option<u8>,
-    /// The power dies during the nth WRITE (0-based, over the sim's life): see `stubsim.rs` for what the sector is
-    /// left holding. The radio is then silent until [`SimHandle::power_cycle`].
-    pub power_cut_at_sector: Option<usize>,
     /// The cable sends every byte the host writes to the boot ROM back to it (`fakec7000.js` `romEcho`).
     pub rom_echo: bool,
     /// The boot ROM answers the load's frames with a NAK instead of its acknowledgement (`fakec7000.js` `romNak`).
@@ -146,6 +141,11 @@ pub struct Faults {
     /// The radio goes on air in the 100 ms after an ENTER is accepted (PTT pressed): the jump is dropped
     /// (`stub_entry.c` 143-146).
     pub ptt_after_enter: bool,
+    /// The stub answers HELLO with this protocol; 6 has no WRITE (op 0x0E answers BADOP), as `fakec7000.js`
+    /// `stubWrite: false`.
+    pub stub_protocol: Option<u8>,
+    /// The stub answers CONFIG OK but does not take it: HELLO keeps echoing what it had (`stubtool.py` `honor`).
+    pub wrong_config_echo: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -210,6 +210,9 @@ pub struct SimConfig {
     pub stub_span: (u32, u32),
     /// The boot ROM's and the restart's timing.
     pub rom: crate::stubsim::RomTiming,
+    /// The stub refuses SUMS and READ of more than 16 sectors (TOOLONG) and WRITE before CONFIG (BADOP). Stricter
+    /// than `fakec7000.js`, which takes both; the real stub's limits are not confirmed in the tree (stubsim.rs).
+    pub strict: bool,
 }
 
 impl SimConfig {
@@ -254,6 +257,7 @@ impl SimConfig {
             boot_rom: false,
             stub_span: crate::stubsim::STUB_SPAN,
             rom: crate::stubsim::RomTiming::default(),
+            strict: true,
         }
     }
 
@@ -572,6 +576,7 @@ impl Sim {
     /// A restart: `hal_millis` from 0, the storage replayed and the shim started afresh ([`Sim::boot`]), the live
     /// side's RAM state cleared (the TX fence back to off).
     fn restart(&mut self) {
+        self.fs.reset_to_firmware();
         let now = self.now_ms();
         self.live().restart(now);
         self.clock_us = 0;
@@ -1166,6 +1171,7 @@ impl Sim {
         for slot in buf.iter_mut().take(n) {
             *slot = self.out.pop_front().expect("n <= len");
         }
+        self.greeting_read(n);
         Ok(n)
     }
 
@@ -1451,7 +1457,9 @@ impl SimHandle {
 
     /// Power on after a cut, or reset: replay the journal, start the shim afresh.
     pub fn boot(&self) {
-        self.sim().boot();
+        let mut s = self.sim();
+        s.fs.reset_to_firmware();
+        s.boot();
     }
 
     /// Arm (or with `None`, disarm) a power cut.
@@ -1620,6 +1628,33 @@ impl SimHandle {
     /// Stub reply frames sent so far (what `Faults::flip` counts).
     pub fn stub_replies(&self) -> u32 {
         self.sim().fs.replies
+    }
+
+    /// Cut the power during a WRITE request: `k` more WRITEs go through from now, the one after is cut (see
+    /// stubsim.rs for what its sector is left holding). Counts WRITE requests (op 0x0E), retries included, not
+    /// sectors. Fires once.
+    pub fn arm_power_cut_after_writes(&self, k: usize) {
+        let mut s = self.sim();
+        s.fs.cut_at = Some(s.fs.writes + k);
+    }
+
+    /// A power cut is armed and has not fired.
+    pub fn power_cut_armed(&self) -> bool {
+        self.sim().fs.cut_at.is_some()
+    }
+
+    /// Counting WRITE requests from now: those from `after` for `count` leave a bit wrong (`fakec7000.js`
+    /// `badWrite`).
+    pub fn arm_bad_writes(&self, b: crate::stubsim::BadWrite) {
+        let mut s = self.sim();
+        let from = s.fs.writes + b.after;
+        s.fs.bad = Some((from, from + b.count));
+    }
+
+    /// Erases and programs the stub made on the data flash (WRITE counts one), over the sim's life. The flasher only
+    /// reads it: this stays 0.
+    pub fn data_flash_writes(&self) -> u32 {
+        self.sim().fs.data_writes
     }
 
     /// The faults as set now.

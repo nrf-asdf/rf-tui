@@ -7,6 +7,8 @@
 //! starting what the program flash holds), the stub, nothing (no firmware starts), or nothing until a power cycle (a
 //! power cut). Off the firmware, the radio's clock follows real time at every read and write, never faster, plus the
 //! time the sim models (below); nothing is slept but the host's own waits, as `radio.rs` does for the debug link.
+//! Following real time is deliberate (controller's ruling, stage 6 Task 4 fix round 1): a host whose real timeouts
+//! are too short for the radio fails here as it would on the radio.
 //!
 //! **The STUB command** (`core/stubentry/stub_entry.c` 90-156, `stub_load.c` 41-148, `platform/hrc7000/system.c`
 //! 144-190): the first request parks the codec and fetches the span (`HRC_STUB_BASE`/`HRC_STUB_SIZE`, platform.h
@@ -21,7 +23,9 @@
 //! **The boot ROM** (`docs/spec/hardware-dm32.md` 13.3, measured): after power-on or the stub's soft reset it sends
 //! one `00` and the greeting `02 24 00 03` ([`RomTiming::greet_ms`] later: 0.6 to 2.7 s measured); bytes before the
 //! greeting are dropped; the host's `02 14 00 03` must reach it within [`RomTiming::window_ms`] (about 48 ms) or it
-//! sends `00 10 00 03` and starts the firmware. After the answer it waits for ever: `0x18` blocks (address, `00 00 00
+//! sends `00 10 00 03` and starts the firmware. The sim opens that window when the read that returns the greeting's
+//! last byte happens, not when it queued the greeting, so a host thread the scheduler ran late is not failed for it,
+//! and the greeting and the sign-off never come in one read. After the answer it waits for ever: `0x18` blocks (address, `00 00 00
 //! 40`, 256 bytes; ACK `02 05 00 03`, a bad checksum NAK `02 0a 00 03`), a second answer NAKed, `0x1B` starts what was
 //! loaded at its address. Each block costs its wire time plus 10 ms of the ROM's own (measured 28 to 40 ms an ack for
 //! 268 bytes, 23 ms of it wire: the 10 ms is an assumption inside that range).
@@ -30,15 +34,23 @@
 //! and runs the Baofeng bootloader, which starts the application at 0x0300C000 directly with code (1.2: no header, no
 //! checksum). The tree records no check by the bootloader, so a half-written application is modelled as **nothing
 //! answering** (the code runs into what the cut left), which leaves the boot ROM, at every power-on, as the only way
-//! back: recovery goes through `Entry::BootRom`. "Half-written" is what the sim can know: a sector whose WRITE a power
-//! cut stopped, until a later WRITE (or SPI erase) of that sector completes; a mix of whole old and new sectors is
-//! not detected (the sim does not run the code). An application whose first 64 bytes are blank, or without the
+//! back: recovery goes through `Entry::BootRom`. "Half-written" is what the sim can know, and it is kept **per
+//! sector**: an application-area sector (0x0300C000..0x030E8000) whose WRITE a power cut stopped, until a later WRITE
+//! or SPI erase of that sector completes. A mix of whole old and new sectors is not detected (the sim does not run the
+//! code), so the radio starting again proves nothing about the image: **judge convergence by
+//! `SimHandle::program_flash() == want`**, the whole chip. A cut in the codec slot leaves the application whole:
+//! RadioFoundry starts and its codec check fails (below). An application whose first 64 bytes are blank, or without the
 //! `RadioFoundry` mark (`fakec7000.js` `firmware`: a stock one, which has no debug link), answers nothing here
 //! either. RadioFoundry starts [`RomTiming::boot_ms`] after the sign-off (`fakec7000.js` `bootTime`; an assumption,
 //! the tree has no measured figure), its VERSION `git=` read from the program flash where the build pastes
 //! `RFOUNDRY_GIT` next to fixed text (`hostlink.c:198`, `aprsis.c:96`, `net_services.c:171`: the same places
-//! `dm32_flash::image::git_of_image` reads, implemented here on its own) and `codec=absent` without a slot magic
-//! (`fakec7000.js` `codecReport`). A soft reset left `LCSFC_BAUDR` other than 4 leaves the radio dark until a power
+//! `dm32_flash::image::git_of_image` reads, implemented here on its own), the first found from the application's
+//! start. The running image's length is not knowable from the flash (no header; a write plan sends only the sectors
+//! that differ), so the search covers the whole application area: a shorter new image over an older one leaves the
+//! older one's tail, and any mark in it, behind. Tests that care compare the whole flash. Its `codec=` is the
+//! firmware's own slot check at start (`codec_slot.h` 72-115 `codec_slot_check`, the signature `vocoder.c` 78-101
+//! checks after the copy, `hal_vocoder.h` 62-75, `vocoder.c` 237-266 `profile`): `dm32-` and the stock tag (three
+//! digits at least), or `absent`. A soft reset left `LCSFC_BAUDR` other than 4 leaves the radio dark until a power
 //! cycle (hardware-dm32.md 1.1). With [`Faults::silent_after_reset`](crate::Faults) RadioFoundry runs after the stub's
 //! soft reset but its host link is silent until [`SimHandle::power_cycle`](crate::SimHandle::power_cycle).
 //!
@@ -51,26 +63,33 @@
 //! MHz after the boot ROM's (17.2), on the sim's clock; other addresses read the stub's image in its run range, else
 //! zero. POKE (the restart sequence of `stub.js` 908-916; `SYS_SOFT_RSTN = 0` answers nothing and resets the chip
 //! into the boot ROM). SPI (op 5) passes JEDEC (GD25Q80 `c8 40 14` and GD25Q128 `c8 40 18`, hardware-dm32.md 95,
-//! 1251-1253), read, write enable / disable, status, 4 KB erase and page program through. SUMS, READ (raw, LZ4 or
+//! 1251-1253), read, write enable / disable, status, the 4 KB, 32 KB (0x52) and 64 KB (0xD8) erases, the chip erase
+//! (0x60 / 0xC7) and page program through. SUMS, READ (raw, LZ4 or
 //! blank records), CONFIG (16 bytes, the uart field at most 3), the LED ops, WRITE (op 0x0E: whole sector, erased then
 //! programmed, CRC-32 of the read-back). A request selects a chip by flags bit 0 and the program flash's SSI, or flags
-//! bit 1 with chip select 18 for the data flash; nothing selected reads blank and WRITE answers 0x0F. Not modelled:
-//! the baud ops (0x0B/0x0C, answered BADOP), payload limits (TOOLONG), the NAND path (the DM-32 has none).
+//! bit 1 with chip select 18 for the data flash; nothing selected reads blank and WRITE answers 0x0F. With
+//! `SimConfig::strict` (the default) the stub also answers TOOLONG to SUMS or READ of more than 16 sectors and refuses
+//! WRITE before CONFIG (BADOP: hardware-dm32.md 17.2 says "an unconfigured monitor refuses writes", the status is the
+//! sim's choice). That is **stricter than `fakec7000.js`**, which takes both: the real stub's limits are not
+//! confirmed anywhere in the tree, and the host never needs more. Faults: `stub_protocol` (6: no WRITE, as
+//! `fakec7000.js` `stubWrite: false`), `wrong_config_echo` (CONFIG answered but not taken). Not modelled: the baud ops
+//! (0x0B/0x0C, answered BADOP), other payload limits, the NAND path (the DM-32 has none).
 //!
 //! **The chips**: the program flash is [`SimConfig::program_flash`] (READ_MEM reads it too), the data flash the sim's
 //! one ([`SimConfig::spi`], the same bytes the CPS paths use). Erase sets a 4 KB sector to `FF`, a program only clears
 //! bits (`old & new`) and wraps inside its 256-byte page. The stub writes the data flash too if asked (the
-//! firmware's 0x700000 floor is its own driver's, not the stub's); the host never asks. **Any erase or program below
-//! 0x0300C000 panics the sim**
-//! (`fakec7000.js` 642, 692), counted first in `writes_below_app`.
+//! firmware's 0x700000 floor is its own driver's, not the stub's); the host never asks, and `data_flash_writes`
+//! counts it. **Any erase (sector, block or chip) or program that touches the program flash below 0x0300C000 panics
+//! the sim** (`fakec7000.js` 642, 692), counted first in `writes_below_app`.
 //!
 //! **Time** (moved on the clock and counted in `radio_ms`, never slept): every stub and boot ROM byte at 115200 baud,
 //! 10 bits a byte (the rate the stub keeps, 17.2); a 4 KB erase 50 ms and a 256-byte page program 0.7 ms (GigaDevice
-//! GD25Q80 / GD25Q128 typical figures: assumptions, not measured on a DM-32); a sector read for SUMS or READ 2 ms
-//! (an assumption).
+//! GD25Q80 / GD25Q128 typical figures: assumptions, not measured on a DM-32), 32 KB 150 ms, 64 KB 250 ms, a chip
+//! erase 250 ms a 64 KB block (assumed); a sector read for SUMS or READ 2 ms (an assumption).
 //!
-//! **A power cut** ([`Faults::power_cut_at_sector`](crate::Faults), the nth WRITE over the sim's life): the sectors
-//! written before stay written; the cut sector has been erased and the first half of its data programmed (the chip
+//! **A power cut** ([`SimHandle::arm_power_cut_after_writes`](crate::SimHandle::arm_power_cut_after_writes): it
+//! counts WRITE requests, retries included, from when it is armed, not sectors; it fires once): the sectors written
+//! before stay written; the cut sector has been erased and the first half of its data programmed (the chip
 //! erases, then programs; the cut is put halfway through the program), the rest of it `FF`; no reply; nothing
 //! answers until a power cycle.
 
@@ -115,7 +134,10 @@ const ROM_BLOCK_US: u64 = 10_000;
 const OK: u8 = 0x05;
 const BADSUM: u8 = 0x0A;
 const BADOP: u8 = 0x0B;
+const TOOLONG: u8 = 0x0E;
 const NOWEL: u8 = 0x0F;
+/// The sectors one SUMS or READ may name under `SimConfig::strict` (`stub.js` `WINDOW` / `PACK`).
+const WINDOW_MAX: usize = 16;
 const SSI_PROG: u32 = 0x0400_0000;
 const DATA_CS: u8 = 18;
 const TIMER2_VALUE: u32 = 0x1400_0018;
@@ -131,6 +153,8 @@ const HZ_ROM: u64 = 24_000_000;
 // time (see the module docs)
 const BAUD: u64 = 115_200;
 const ERASE_US: u64 = 50_000;
+const ERASE_32K_US: u64 = 150_000;
+const ERASE_64K_US: u64 = 250_000;
 const PAGE_PROGRAM_US: u64 = 700;
 const SECTOR_READ_US: u64 = 2_000;
 
@@ -180,8 +204,9 @@ impl Default for RomTiming {
     }
 }
 
-/// `Faults::bad_write`: counting every WRITE over the sim's life from 0, those from `after` for `count` leave a bit
-/// wrong in their sector (byte 100, `^ 0x10`, `fakec7000.js` 646-649), which their read-back CRC shows.
+/// [`SimHandle::arm_bad_writes`](crate::SimHandle::arm_bad_writes): counting WRITE requests from when it is armed,
+/// those from `after` for `count` leave a bit wrong in their sector (byte 100, `^ 0x10`, `fakec7000.js` 646-649),
+/// which their read-back CRC shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BadWrite {
     pub after: usize,
@@ -248,6 +273,8 @@ pub(crate) struct FlashSide {
     at_us: u64,
     /// The boot ROM has greeted.
     greeted: bool,
+    /// Bytes still to be read before the greeting's last one reaches the host: its window starts then.
+    pub(crate) greet_left: Option<usize>,
     // stub_load_t (RAM: from zero at each firmware start)
     ready: bool,
     region: Vec<u8>,
@@ -269,8 +296,14 @@ pub(crate) struct FlashSide {
     soft_reset: bool,
     /// Program flash sectors a power cut left half written.
     torn: BTreeSet<usize>,
-    /// WRITEs taken over the sim's life (what `power_cut_at_sector` and `bad_write` count).
-    writes: usize,
+    /// WRITE requests taken over the sim's life; the armed faults hold absolute indexes into this count.
+    pub(crate) writes: usize,
+    /// The WRITE (by index) a power cut stops ([`crate::SimHandle::arm_power_cut_after_writes`]).
+    pub(crate) cut_at: Option<usize>,
+    /// The WRITEs (by index, [from, to)) that leave a bit wrong ([`crate::SimHandle::arm_bad_writes`]).
+    pub(crate) bad: Option<(usize, usize)>,
+    /// Erases and programs on the data flash (a WRITE counts one).
+    pub(crate) data_writes: u32,
     pub(crate) frames: Vec<StubFrame>,
     pub(crate) writes_below_app: u32,
     pub(crate) codec_parked: bool,
@@ -285,6 +318,7 @@ impl FlashSide {
             line: Line::Firmware,
             at_us: 0,
             greeted: false,
+            greet_left: None,
             ready: false,
             region: Vec::new(),
             load_addr: 0,
@@ -301,6 +335,9 @@ impl FlashSide {
             soft_reset: false,
             torn: BTreeSet::new(),
             writes: 0,
+            cut_at: None,
+            bad: None,
+            data_writes: 0,
             frames: Vec::new(),
             writes_below_app: 0,
             codec_parked: false,
@@ -314,6 +351,23 @@ impl FlashSide {
         fs
     }
 
+    /// RadioFoundry runs again (a restart the test asks for): the flash side's RAM state gone.
+    pub(crate) fn reset_to_firmware(&mut self) {
+        self.line = Line::Firmware;
+        self.greeted = false;
+        self.greet_left = None;
+        self.ready = false;
+        self.armed = false;
+        self.received = 0;
+        self.rom_in.clear();
+        self.rom_blocks.clear();
+        self.stub = None;
+        self.stub_in.clear();
+        self.soft_reset = false;
+        self.codec_parked = false;
+        self.baudr = 4;
+    }
+
     /// Off the firmware: the clock follows real time and the bytes are the flash side's.
     pub(crate) fn clocked(&self) -> bool {
         self.line != Line::Firmware
@@ -323,6 +377,7 @@ impl FlashSide {
     fn enter_rom(&mut self, now_us: u64, rom: RomTiming) {
         self.line = Line::Rom;
         self.greeted = false;
+        self.greet_left = None;
         self.at_us = now_us + u64::from(rom.greet_ms) * 1000;
         self.rom_in.clear();
         self.rom_blocks.clear();
@@ -441,7 +496,9 @@ impl Sim {
                     self.out.push_back(0x00);
                     self.out.extend(ROM_HELLO);
                     self.fs.greeted = true;
-                    self.fs.at_us += u64::from(rom.window_ms) * 1000;
+                    // the window opens when the host reads the greeting (`greeting_read`)
+                    self.fs.greet_left = Some(self.out.len());
+                    self.fs.at_us = u64::MAX;
                 }
                 Line::Rom if due => {
                     // no answer in the window: the ROM says so and starts what the flash holds
@@ -455,13 +512,27 @@ impl Sim {
         }
     }
 
+    /// `n` bytes have reached the host: if the greeting's last one was among them, the ROM's window opens now. Timed
+    /// from the read, not from when the sim queued it, so a host the scheduler ran late still has its 48 ms (the
+    /// window is about the cable and the host's answer, not the test thread).
+    pub(crate) fn greeting_read(&mut self, n: usize) {
+        if let Some(left) = self.fs.greet_left {
+            if n >= left {
+                self.fs.greet_left = None;
+                self.fs.at_us = self.clock_us + u64::from(self.cfg.rom.window_ms) * 1000;
+            } else {
+                self.fs.greet_left = Some(left - n);
+            }
+        }
+    }
+
     /// The bootloader starts the application (see the module docs): RadioFoundry with its VERSION from the image, or
     /// nothing.
     fn start_from_flash(&mut self) {
         let app = &self.prog[APP..SLOT];
         let runs = self.prog[..4] == DAHUA_FLAG
             && self.fs.baudr == 4
-            && self.fs.torn.is_empty()
+            && !self.fs.torn.iter().any(|a| (APP..SLOT).contains(a))
             && !app[..64].iter().all(|&b| b == 0xFF)
             && (find(app, b"RadioFoundry").is_some() || find(app, b"OpenDigitalRadio").is_some());
         if !runs {
@@ -470,9 +541,8 @@ impl Sim {
         }
         let git = image_git(app).unwrap_or_else(|| "unknown".into());
         let mut text = set_key(&self.cfg.version_text, "git", &git);
-        if le32(&self.prog[SLOT..]) != SLOT_MAGIC {
-            text = set_key(&text, "codec", "absent");
-        }
+        let codec = codec_id(&self.prog[SLOT..]);
+        text = set_key(&text, "codec", &codec);
         self.cfg.version_text = text;
         self.fs.line = if self.fs.soft_reset && self.cfg.faults.silent_after_reset {
             Line::SilentFirmware
@@ -499,6 +569,7 @@ impl Sim {
         self.fs.enter_rom(now, rom);
         self.fs.soft_reset = false;
         self.fs.baudr = 4; // the controller's reset value
+        self.out.clear(); // what was queued for the host went with the power
         // the greeting is timed from now, not from the last byte the host sent
         self.last_sync = Some(std::time::Instant::now());
     }
@@ -814,17 +885,23 @@ impl Sim {
         }
     }
 
-    fn erase(&mut self, c: Chip, at: usize) {
+    /// Erase `len` bytes from `at` (a 4 KB sector, a 32 or 64 KB block, the chip), the trap first if any of it is the
+    /// bootloader's.
+    fn erase_range(&mut self, c: Chip, at: usize, len: usize, us: u64) {
         self.guard(c, at, "an erase");
         let m = self.chip(c);
-        let end = (at + SECTOR).min(m.len());
+        let end = (at + len).min(m.len());
         if at < end {
             m[at..end].fill(0xFF);
         }
         if c == Chip::Prog {
-            self.fs.torn.remove(&at);
+            self.fs.torn.retain(|&s| !(at..at + len).contains(&s));
         }
-        self.spend(ERASE_US);
+        self.spend(us);
+    }
+
+    fn erase(&mut self, c: Chip, at: usize) {
+        self.erase_range(c, at, SECTOR, ERASE_US);
     }
 
     /// A page program: bits only clear, the address wraps inside its 256-byte page.
@@ -868,7 +945,7 @@ impl Sim {
             0x01 => {
                 let s = self.stub();
                 let mut r = b"C7STUB".to_vec();
-                r.push(7);
+                r.push(self.cfg.faults.stub_protocol.unwrap_or(7));
                 r.extend_from_slice(&HELLO_MAX_PAYLOAD.to_be_bytes());
                 r.extend_from_slice(&s.load.to_be_bytes());
                 r.extend_from_slice(&0x0808u32.to_be_bytes());
@@ -934,6 +1011,10 @@ impl Sim {
                 }
                 let c = Self::select(be32(p), p[4], p[5]);
                 let (a, n) = (be32(&p[6..]) as usize, be16(&p[10..]));
+                if self.cfg.strict && n > WINDOW_MAX {
+                    self.reply(TOOLONG, &[]);
+                    return Some(TOOLONG);
+                }
                 let mut r = Vec::with_capacity(n * 5);
                 for i in 0..n {
                     let sec = self.sector_of(c, a + i * SECTOR);
@@ -956,6 +1037,10 @@ impl Sim {
                 }
                 let c = Self::select(be32(p), p[4], p[5]);
                 let (a, n, packed) = (be32(&p[6..]) as usize, usize::from(p[10]), p[11] != 0);
+                if self.cfg.strict && n > WINDOW_MAX {
+                    self.reply(TOOLONG, &[]);
+                    return Some(TOOLONG);
+                }
                 for i in 0..n {
                     let sec = self.sector_of(c, a + i * SECTOR);
                     let mut rec = crc32(&sec).to_be_bytes().to_vec();
@@ -988,12 +1073,15 @@ impl Sim {
                 if p.len() != 16 || p[14] > 3 {
                     return bad(self);
                 }
-                let s = self.fs.stub.as_mut().expect("the stub runs");
-                (s.board, s.flags) = (p[12], p[13]);
+                if !self.cfg.faults.wrong_config_echo {
+                    let s = self.fs.stub.as_mut().expect("the stub runs");
+                    (s.board, s.flags) = (p[12], p[13]);
+                }
                 self.reply(OK, &[]);
                 Some(OK)
             }
-            0x0E => self.stub_write(p),
+            // protocol 6 has no WRITE (`fakec7000.js` 638, 744)
+            0x0E if self.cfg.faults.stub_protocol.is_none_or(|v| v >= 7) => self.stub_write(p),
             _ => bad(self),
         }
     }
@@ -1027,13 +1115,28 @@ impl Sim {
                     *b = u8::from(self.stub().wel[c as usize]) << 1;
                 }
             }
-            (Some(c), Some(&cmd @ (0x20 | 0x02))) if tx.len() >= 4 => {
+            // erases (4 KB, 32 KB, 64 KB, the chip) and the page program: with write enable, which each clears
+            (Some(c), Some(&cmd @ (0x20 | 0x52 | 0xD8 | 0x02))) if tx.len() >= 4 => {
                 if self.stub().wel[c as usize] {
                     let a = addr(&tx);
-                    if cmd == 0x20 {
-                        self.erase(c, a & !(SECTOR - 1));
-                    } else {
-                        self.program_page(c, a, &tx[4..]);
+                    match cmd {
+                        0x20 => self.erase(c, a & !(SECTOR - 1)),
+                        0x52 => self.erase_range(c, a & !0x7FFF, 0x8000, ERASE_32K_US),
+                        0xD8 => self.erase_range(c, a & !0xFFFF, 0x1_0000, ERASE_64K_US),
+                        _ => self.program_page(c, a, &tx[4..]),
+                    }
+                    if c == Chip::Data {
+                        self.fs.data_writes += 1;
+                    }
+                }
+                self.stub_mut().wel[c as usize] = false;
+            }
+            (Some(c), Some(0x60 | 0xC7)) => {
+                if self.stub().wel[c as usize] {
+                    let n = self.chip(c).len();
+                    self.erase_range(c, 0, n, ERASE_64K_US * (n as u64).div_ceil(0x1_0000));
+                    if c == Chip::Data {
+                        self.fs.data_writes += 1;
                     }
                 }
                 self.stub_mut().wel[c as usize] = false;
@@ -1066,6 +1169,11 @@ impl Sim {
             return Some(NOWEL);
         };
         self.guard(c, a, "a WRITE");
+        if self.cfg.strict && self.stub().board == 0 {
+            // hardware-dm32.md 17.2: "an unconfigured monitor refuses writes" (the status is the sim's choice)
+            self.reply(BADOP, &[]);
+            return Some(BADOP);
+        }
         if a + SECTOR > self.chip(c).len() {
             self.reply(BADOP, &[]);
             return Some(BADOP);
@@ -1076,8 +1184,12 @@ impl Sim {
         }
         let k = self.fs.writes;
         self.fs.writes += 1;
+        if c == Chip::Data {
+            self.fs.data_writes += 1;
+        }
         let data = &p[10..];
-        if self.cfg.faults.power_cut_at_sector == Some(k) {
+        if self.fs.cut_at == Some(k) {
+            self.fs.cut_at = None;
             // erased, then the power dies halfway through the program
             self.erase(c, a);
             for (i, page) in data.chunks(PAGE).take(SECTOR / PAGE / 2).enumerate() {
@@ -1094,9 +1206,8 @@ impl Sim {
         for (i, page) in data.chunks(PAGE).enumerate() {
             self.program_page(c, a + i * PAGE, page);
         }
-        if let Some(b) = self.cfg.faults.bad_write
-            && k >= b.after
-            && k < b.after + b.count
+        if let Some((from, to)) = self.fs.bad
+            && (from..to).contains(&k)
         {
             self.chip(c)[a + 100] ^= 0x10;
         }
@@ -1128,7 +1239,7 @@ pub fn synthetic_app(git: &str, len: usize, seed: u32) -> Vec<u8> {
 
 /// A synthetic codec slot (`codec_slot_t`, version 2) that passes the slot checks (`c7000.js` `parseSlot`,
 /// `codec_slot.h`): 128-byte header, a code part starting with the codec signature and holding one address word
-/// inside itself (relocated), tables in the DM-32's window, the chained CRC-32, stock tag 49. Random bytes, no codec.
+/// inside itself (relocated), tables in the DM-32's window, the chained CRC-32, stock tag 48. Random bytes, no codec.
 pub fn synthetic_codec_slot() -> Vec<u8> {
     const RUN: u32 = 0x0004_3A00; // CODEC_RUN's start: the move keeps word alignment
     const TABLES: u32 = 0x1800_0E48;
@@ -1161,7 +1272,7 @@ pub fn synthetic_codec_slot() -> Vec<u8> {
     for (i, e) in w[8..15].iter_mut().enumerate() {
         *e = 0x10 * (i as u32 + 1); // entry points: even, inside the code
     }
-    w[15] = 49;
+    w[15] = 48; // the stock build whose codec the real radio's VERSION names (dm32-048)
     w[16] = crc;
     w[17] = rel_off as u32;
     w[18] = 1;
@@ -1211,4 +1322,80 @@ pub(crate) fn calibration_fallback_only(spi: &mut [u8]) {
     spi[AT..AT + 0x1000].fill(0xFF);
     spi[AT..AT + 8].copy_from_slice(&[0x00, 0x40, 0x00, 0x47, 0xFF, 0xFF, 0xFF, 0xFF]);
     spi[AT + 8..AT + 0x175].copy_from_slice(&synthetic_image(0x175 - 8, 0xCA1));
+}
+
+/// `RFOUNDRY_BOARD_ID` for the DM-32: the codec profile's prefix (`vocoder.c` 14, 28-31).
+const BOARD_ID: &str = "dm32";
+
+/// VERSION's `codec=` for the slot at 0x030E8000 (`slot`: to the end of the program flash), as the firmware works it
+/// out at its start: `codec_slot_check` (`platform/hrc7000/codec_slot.h` 72-115, ported here on its own; the DM-32's
+/// windows from `boards/dm32/memory.ld` 15-23), the signature after the copy (`vocoder.c` 78-101), then
+/// `hal_vocoder_id` (`hal/hal_vocoder.h` 62-75) with `profile()` (`vocoder.c` 237-266): `dm32-` and the stock tag in
+/// at least three digits, `dm32-unknown` for a tag of 0 or over 99999, `absent` when the check fails.
+fn codec_id(slot: &[u8]) -> String {
+    const RUN: (u32, u32) = (0x0004_3A00, 0x0005_8000);
+    const TAB: (u32, u32) = (0x1800_0E48, 0x1800_3E38);
+    let within = |a: u32, len: u32, lo: u32, hi: u32| a >= lo && a <= hi && len <= hi - a;
+    let room = slot.len() as u32;
+    let check = || -> Option<u32> {
+        if room < 128 {
+            return None;
+        }
+        let w = |i: usize| le32(&slot[4 * i..]);
+        let (code_off, code_len, code_ram, tab_off, tab_len, tab_ram) =
+            (w(2), w(3), w(4), w(5), w(6), w(7));
+        if w(0) != SLOT_MAGIC || w(1) != 2 {
+            return None;
+        }
+        if code_off < 128
+            || code_off > room
+            || code_len < 8
+            || code_len > room - code_off
+            || tab_off > room
+            || tab_len > room - tab_off
+            || !within(tab_ram, tab_len, TAB.0, TAB.1)
+        {
+            return None;
+        }
+        if (8..15).any(|i| w(i) >= code_len || w(i) & 1 != 0) {
+            return None;
+        }
+        let (rel_off, rel_count) = (w(17), w(18));
+        if rel_count > 64
+            || rel_off & 3 != 0
+            || rel_off > room
+            || u64::from(rel_count) * 4 > u64::from(room - rel_off)
+            || !within(RUN.0, code_len, RUN.0, RUN.1)
+            || RUN.0.wrapping_sub(code_ram) & 3 != 0
+        {
+            return None;
+        }
+        let code = &slot[code_off as usize..(code_off + code_len) as usize];
+        for i in 0..rel_count as usize {
+            let off = le32(&slot[rel_off as usize + 4 * i..]);
+            if off & 3 != 0 || off > code_len - 4 || off < 8 {
+                return None;
+            }
+            let v = le32(&code[off as usize..]);
+            if v < code_ram || v - code_ram >= code_len {
+                return None;
+            }
+        }
+        let mut all = code.to_vec();
+        all.extend_from_slice(&slot[tab_off as usize..(tab_off + tab_len) as usize]);
+        all.extend_from_slice(&slot[rel_off as usize..(rel_off + 4 * rel_count) as usize]);
+        if crc32(&all) != w(16) {
+            return None;
+        }
+        // vocoder.c load(): the code's first two words, which no relocation touches, are the codec's signature
+        if le32(code) != 0x1525_14D8 || le32(&code[4..]) != 0x74C7_76CD {
+            return None;
+        }
+        Some(w(15))
+    };
+    match check() {
+        None => "absent".into(),
+        Some(tag) if tag == 0 || tag > 99_999 => format!("{BOARD_ID}-unknown"),
+        Some(tag) => format!("{BOARD_ID}-{tag:03}"),
+    }
 }
