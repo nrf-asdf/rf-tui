@@ -128,3 +128,29 @@ The oracles are the same pinned firmware tree's own LZ4 codecs (cps-fast.md 5), 
 `cps_lz4_encode` byte for byte; `Lz4Stream` refuses the same piece and gives the same verdict and block as the radio's
 decoder on every stream of a corpus of valid, truncated, extended and corrupted streams; each side's encoder output
 decodes with the other's decoder. Those tests skip with a message on exit 3; nothing is committed from them.
+
+## Flash map, image, manifest and codec slot (stage 6)
+
+`flash-regen.sh` stages the pinned firmware tree's `tools/` and `stub/` **from the pinned commit** (`git archive`) and
+runs `flash-oracle.py` (`python3 -I`) over them, writing `crates/dm32-flash/tests/fixtures/flash.oracle.json`:
+
+- `board`: the DM-32 board record (`tools/rfoundry/rfoundry/registry.json` through `boards.py`), `stubtool.py`'s
+  program flash layout and other HR_C7000 boards, `hrc7000_codec.py`'s slot constants and windows;
+- `manifest`: one case per rule of `manifest.py` `verify(m, image, board_id="dm32")` (the web flasher's
+  `manifest.js` `verify` is its port) with its verdict, and `dev_build`, `for_dev_build` of the base image;
+- `board_check`: `stubtool.py` `image_board_check(image, "dm32")` for images with and without the DM-32's names;
+- `slot`: a synthetic DM-32 codec slot from `hrc7000_codec.slot_bytes` (made-up code and tables, a synthetic codec
+  map) and mutations of it, each with `parse_slot`'s verdict; `tighter` marks the slots `parse_slot` accepts and
+  dm32-flash refuses (the board windows of `c7000.js` `parseSlot`, the radio's own `codec_slot.h` boot check).
+
+SYNTHETIC ONLY: images are given by a rule both sides share (`synth_image`) with their sha256, never as bytes from
+a build; no codec from any firmware file.
+
+    conformance/flash-regen.sh           # rewrite the vectors
+    conformance/flash-regen.sh --check   # fail if they differ (exit 3: no pinned tree or python3)
+
+`crates/dm32-flash/tests/image.rs` holds `dm32_flash::{map, image, slot}` to them; `oracle_live_matches_vectors`
+runs `flash-regen.sh --check` and skips with a message on exit 3. `real_build_checks_and_names_its_git` reads the
+tree's own DM-32 build in place (`build/dm32/rfoundry_dm32.bin` and its `version` stamp), when there is one, and
+checks it passes `check_image` and that `git_of_image` finds the commit the Makefile stamped; nothing from it is
+committed.

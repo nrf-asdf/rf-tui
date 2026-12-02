@@ -1,0 +1,15 @@
+dm32-flash is part of rf-tui, Copyright (c) 2026 NRF, MIT licensed (see ../../LICENSE).
+
+Its flash map, image and release-manifest checks and codec slot rules are ports of the RadioFoundry firmware
+tree's own code, MIT licensed (Copyright (c) 2026 The RadioFoundry Authors), at the commit UPSTREAM.lock pins
+under [radiofoundry]:
+
+  tools/rfoundry/rfoundry/registry.json, manifest.py   the DM-32 board record; release manifest checks
+  site/static/js/flasher/manifest.js, c7000.js         the web flasher's ports of them; image refusals, parseSlot
+  stub/stubtool.py                                     image_board_check, the program flash layout
+  tools/hrc7000_codec.py, platform/hrc7000/codec_slot.h  the codec slot's layout and checks
+
+No firmware image and no codec is included. The test vectors (tests/fixtures/flash.oracle.json) are made by
+conformance/flash-oracle.py from synthetic images and a synthetic slot.
+
+The RAM stub dm32-flash will load into the radio is not embedded yet; it gets its own entry here when it is.
