@@ -92,6 +92,8 @@ fn quick() -> Timing {
         attach_drain: Duration::from_millis(5),
         rom_wait: Duration::from_millis(5000),
         rom_ack: Duration::from_millis(1000),
+        rom_repeat: None,
+        rom_repeat_after: Duration::from_millis(150),
     }
 }
 
@@ -111,6 +113,7 @@ fn env(dir: &Path) -> FlashEnv {
             reply: Duration::from_millis(300),
         },
         data_dir: dir.to_path_buf(),
+        rom_countdown: false,
     }
 }
 

@@ -33,7 +33,10 @@
 //!    (`flash backup` marks what it takes while a journal is recorded or through the boot ROM).
 //! 3. **The loader**: the hand-off, CONFIG and its echo, the chips' IDs. On the debug-link path a loader left running
 //!    (a write that failed with the radio still powered) is met first, as `stub.js` attach does (a quiet line, one
-//!    HELLO); the boot ROM path says "switch the radio off, then on now" and waits up to `Timing::rom_wait` (120 s).
+//!    HELLO); the boot ROM path (`flash recover`, `flash backup --via-rom`) says "switch the radio off, then on now",
+//!    then the operator's two prompts (`dm32_flash::handoff::SWITCH_OFF`, a quiet line, `SWITCH_ON`) on stderr, and
+//!    waits up to `Timing::rom_wait` (120 s), the time left every 10 s when `FlashEnv::rom_countdown`; slow cable mode
+//!    when `Timing::rom_repeat` is set (`--slow-cable`).
 //!    From here every refusal restarts the radio (the loader parked its codec).
 //! 4. **Which radio**: a journal's or a named bundle's chip UID against the connection's, when both have one; a typed
 //!    override's bootloader (its recorded SHA-256, else that of its program memory's first 0xC000 bytes) against the
@@ -94,7 +97,7 @@ use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
 use dm32_flash::bundle::{Bundle, Calibration, What, open_bundle};
-use dm32_flash::handoff::{Entry, enter_with};
+use dm32_flash::handoff::{Entry, QuietPrompt, RomPrompt, enter_with};
 use dm32_flash::image::{CheckedImage, Manifest, check_image};
 use dm32_flash::journal::{Journal, JournalStore};
 use dm32_flash::map;
@@ -140,14 +143,18 @@ pub struct FlashEnv {
     pub timing: Timing,
     pub restart: RestartTiming,
     pub data_dir: PathBuf,
+    /// On the boot ROM path, print the time left every 10 s (the CLI on a real port, when stderr is a terminal).
+    pub rom_countdown: bool,
 }
 
 impl FlashEnv {
+    /// A real port's: the real timings, and the boot ROM's countdown when stderr is a terminal.
     pub fn new(data_dir: PathBuf) -> Self {
         Self {
             timing: Timing::default(),
             restart: RestartTiming::default(),
             data_dir,
+            rom_countdown: std::io::IsTerminal::is_terminal(&std::io::stderr()),
         }
     }
 
@@ -347,6 +354,29 @@ fn entry_name(e: Entry) -> &'static str {
     }
 }
 
+/// The operator on the boot ROM path: the two prompts on stderr, and the time left every 10 s when `countdown`.
+struct ErrPrompt<'a> {
+    err: &'a mut dyn Write,
+    countdown: bool,
+}
+
+impl RomPrompt for ErrPrompt<'_> {
+    fn say(&mut self, line: &str) {
+        let _ = writeln!(self.err, "{line}");
+        let _ = self.err.flush();
+    }
+    fn countdown(&mut self, left: std::time::Duration) {
+        if self.countdown {
+            let _ = writeln!(
+                self.err,
+                "  waiting for the radio's boot ROM: {} s left",
+                left.as_secs()
+            );
+            let _ = self.err.flush();
+        }
+    }
+}
+
 /// The loader, configured for the DM-32 (CONFIG, its echo, both chips' IDs).
 fn connect<'t>(
     t: &'t mut dyn Transport,
@@ -357,7 +387,12 @@ fn connect<'t>(
 ) -> Result<StubLink<'t>, Box<Flashed>> {
     if port.recovery_only && entry == Entry::DebugLink {
         // gate 0 heard nothing on the debug link: only a loader left running may be met (ruling 3), never DL_STUB
-        let mut link = match enter_with(t, Entry::AlreadyRunning, env.timing.clone()) {
+        let mut link = match enter_with(
+            t,
+            Entry::AlreadyRunning,
+            env.timing.clone(),
+            &mut QuietPrompt,
+        ) {
             Ok(l) => l,
             Err(_) => return Err(Box::new(refused(err, NOTHING_ANSWERED))),
         };
@@ -372,7 +407,13 @@ fn connect<'t>(
     // (a quiet line, one HELLO): the debug link spoken to a running stub gets no answer. Asked once to decide, then
     // entered for real (a link found here can't be handed out of this branch and the transport borrowed again below).
     let how = if entry == Entry::DebugLink
-        && enter_with(&mut *t, Entry::AlreadyRunning, env.timing.clone()).is_ok()
+        && enter_with(
+            &mut *t,
+            Entry::AlreadyRunning,
+            env.timing.clone(),
+            &mut QuietPrompt,
+        )
+        .is_ok()
     {
         Entry::AlreadyRunning
     } else {
@@ -381,11 +422,23 @@ fn connect<'t>(
     if how == Entry::BootRom {
         let _ = writeln!(
             err,
-            "waiting up to {} s for the radio's boot ROM: switch the radio off, then on now (cable in)",
-            env.timing.rom_wait.as_secs()
+            "waiting up to {} s for the radio's boot ROM: switch the radio off, then on now (cable in){}",
+            env.timing.rom_wait.as_secs(),
+            if env.timing.rom_repeat.is_some() {
+                "; slow cable mode: the answer goes out ahead of the greeting"
+            } else {
+                ""
+            }
         );
     }
-    let mut link = match enter_with(t, how, env.timing.clone()) {
+    let entered = {
+        let mut prompt = ErrPrompt {
+            err: &mut *err,
+            countdown: env.rom_countdown,
+        };
+        enter_with(t, how, env.timing.clone(), &mut prompt)
+    };
+    let mut link = match entered {
         Ok(l) => l,
         Err(e) => return Err(Box::new(refused(err, &e.to_string()))),
     };
@@ -1736,7 +1789,7 @@ pub fn open_real_port(
             let _ = writeln!(
                 out,
                 "identify: nothing answered: only a loader left running may be attached to{}",
-                if kind == FlashKind::Recover {
+                if matches!(kind, FlashKind::Recover | FlashKind::BackupViaRom) {
                     ", or the boot ROM"
                 } else {
                     ""

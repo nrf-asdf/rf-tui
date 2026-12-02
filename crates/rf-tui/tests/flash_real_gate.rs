@@ -393,6 +393,7 @@ fn sim_full_flow_at_default_timings() {
         timing: Timing::default(),
         restart: RestartTiming::default(),
         data_dir: d.join("data"),
+        rom_countdown: false,
     };
     let img = d.join("fw.bin");
     std::fs::write(&img, synthetic_app(NEW_GIT, 0x8000, 4)).unwrap();
@@ -405,6 +406,8 @@ fn sim_full_flow_at_default_timings() {
             data_flash: false,
             out: None,
             any_cable: false,
+            via_rom: false,
+            slow_cable: false,
         }),
         &e,
     );
@@ -427,6 +430,7 @@ fn sim_full_flow_at_default_timings() {
             yes: !dry_run,
             expect_plan,
             any_cable: false,
+            slow_cable: false,
         })
     };
     let (code, out, err) = lib(&mut p, &w(true, None), &e);
@@ -466,6 +470,7 @@ fn sim_full_flow_at_default_timings() {
             expect_plan: None,
             accept_unproven: false,
             any_cable: false,
+            slow_cable: false,
         }),
         &e,
     );
@@ -475,4 +480,43 @@ fn sim_full_flow_at_default_timings() {
         "sim_full_flow_at_default_timings: {:.1} s",
         started.elapsed().as_secs_f64()
     );
+}
+
+/// Stage 7a Task 2: `flash backup --via-rom` reaches the loader through the boot ROM, so a radio that answers nothing
+/// (switched off, or a half-written image) is allowed like `flash recover`, and a radio running the open firmware too
+/// (the operator is about to switch it off). Stock firmware stays refused.
+#[test]
+fn real_gate_backup_via_rom() {
+    assert_eq!(
+        real_port_decision(&ch340(false), &Heard::Nothing, FlashKind::BackupViaRom),
+        Ok(Gate0::RealChecked {
+            recovery_only: true
+        })
+    );
+    assert_eq!(
+        real_port_decision(&ch340(false), &dm32(), FlashKind::BackupViaRom),
+        Ok(Gate0::RealChecked {
+            recovery_only: false
+        })
+    );
+    let e = real_port_decision(
+        &ch340(false),
+        &Heard::Stock {
+            model: "DM-32UV".into(),
+        },
+        FlashKind::BackupViaRom,
+    )
+    .unwrap_err();
+    assert!(e.contains("stock firmware"), "{e}");
+    let e = real_port_decision(
+        &PortCheck::Real {
+            vid: Some(0x0403),
+            pid: Some(0x6001),
+            any_cable: false,
+        },
+        &Heard::Nothing,
+        FlashKind::BackupViaRom,
+    )
+    .unwrap_err();
+    assert!(e.contains("1a86:7523"), "{e}");
 }

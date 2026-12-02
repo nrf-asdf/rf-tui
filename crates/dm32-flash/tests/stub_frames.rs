@@ -7,7 +7,7 @@ mod common;
 
 use common::{Fake, fast};
 use dm32_flash::handoff::{
-    self, CHUNK_MAX, DL_STUB, Entry, STUB_MAGIC, dl, parse_info, parse_received,
+    self, CHUNK_MAX, DL_STUB, Entry, QuietPrompt, STUB_MAGIC, dl, parse_info, parse_received,
 };
 use dm32_flash::stub::{self, BoardProfile, Mem, SECTOR, StubError, frame, op, sum8};
 use dm32_flash::stub_bin::{self, STUB, STUB_SHA256};
@@ -300,7 +300,8 @@ fn stub_frame_layout_and_checksum() {
 }
 
 fn link_on(fake: &mut Fake) -> dm32_flash::stub::StubLink<'_> {
-    handoff::enter_with(fake, Entry::AlreadyRunning, fast()).expect("the stub answers")
+    handoff::enter_with(fake, Entry::AlreadyRunning, fast(), &mut QuietPrompt)
+        .expect("the stub answers")
 }
 
 #[test]

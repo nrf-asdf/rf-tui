@@ -178,7 +178,19 @@ pub struct Timing {
     /// How long the boot ROM path waits for the greeting, and for each acknowledgement.
     pub rom_wait: Duration,
     pub rom_ack: Duration,
+    /// Slow cable mode (`--slow-cable`, `stub.js` `waitForRom` `repeat`): the answer to the boot ROM's greeting goes
+    /// out this often from when the radio is to be switched on, so one is already on its way when the ROM's ~48 ms
+    /// window opens ([`ROM_REPEAT`]); `None` answers once, on the greeting.
+    pub rom_repeat: Option<Duration>,
+    /// In slow cable mode, how long the answers go on after the greeting is heard ([`ROM_REPEAT_AFTER`]): the ROM drops
+    /// what reaches it before its greeting, so only those sent after count.
+    pub rom_repeat_after: Duration,
 }
+
+/// Slow cable mode's period (`stub.js:79` `ROM_REPEAT`, 30 ms).
+pub const ROM_REPEAT: Duration = Duration::from_millis(30);
+/// Slow cable mode's answers after the greeting (`stub.js:79` `ROM_REPEAT_AFTER`, 150 ms).
+pub const ROM_REPEAT_AFTER: Duration = Duration::from_millis(150);
 
 impl Default for Timing {
     fn default() -> Self {
@@ -204,6 +216,8 @@ impl Default for Timing {
             // `stubtool.py` `--wait` (120 s): time to switch the radio off and on
             rom_wait: Duration::from_secs(120),
             rom_ack: Duration::from_millis(1000),
+            rom_repeat: None,
+            rom_repeat_after: ROM_REPEAT_AFTER,
         }
     }
 }

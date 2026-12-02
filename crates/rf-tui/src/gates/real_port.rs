@@ -18,8 +18,12 @@
 //!    - nothing: [`Gate0::RealChecked`] `{ recovery_only: true }` for every command (coordinator's ruling 3). On a
 //!      real port that means the loader may be reached only by attaching to one left running (a write that failed
 //!      with the radio still powered: the debug link is silent then), never through the debug link; `flash recover`
-//!      also through the boot ROM, as in stage 6. When no loader answers either, the flash functions refuse with
-//!      [`NOTHING_ANSWERED`].
+//!      and `flash backup --via-rom` ([`FlashKind::BackupViaRom`]) also through the boot ROM. When no loader answers
+//!      either, the flash functions refuse with [`NOTHING_ANSWERED`].
+//!
+//! `flash backup --via-rom` is allowed both ways: a radio that answers nothing (off, or half-written) and one running
+//! the open firmware (the operator is told to switch it off, then on). Its bundle is marked as taken during a
+//! recovery and never satisfies the backup gate (`gates/flash.rs`).
 
 use super::DM32_BOARDS;
 
@@ -58,6 +62,8 @@ pub enum Heard {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FlashKind {
     Backup,
+    /// `flash backup --via-rom`: the loader through the boot ROM, then the normal backup.
+    BackupViaRom,
     Write,
     Restore,
     Recover,
@@ -113,7 +119,9 @@ pub fn real_port_decision(
         return Ok(Gate0::Simulator);
     }
     cable_check(port)?;
-    // every command treats silence alike (ruling 3); the kind is kept for the rules that will differ (`--via-rom`)
+    // every command treats silence alike (ruling 3): only a loader left running, or the boot ROM for the commands
+    // that go there (`recover`, `backup --via-rom`: `gates/flash.rs` `connect`); a running radio is fine for
+    // `--via-rom` too, as the operator switches it off first. The kind is not needed for the decision itself
     let _ = cmd;
     match heard {
         Heard::OpenFw { board, .. }

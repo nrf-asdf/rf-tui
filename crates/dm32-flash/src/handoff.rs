@@ -25,11 +25,28 @@
 //! **The boot ROM** (`stub.js` `loadThroughRom`, `hardware-dm32.md` 13.3): the radio is switched on with the cable in;
 //! the ROM greets with `02 24 00 03` and takes `02 14 00 03` within about 48 ms, then the stub in 256-byte blocks
 //! (`02 18 sum 03` + address BE + `00 00 00 40` + block, each acknowledged `02 05 00 03`, a NAK `02 0a 00 03` sent
-//! again, 3 tries) and the start (`02 1b sum 03` + address). A cable that echoes is allowed for. The web flasher's
-//! slow-cable mode (answers sent ahead of the greeting) is not here: a simulator answers in time.
+//! again, 3 tries) and the start (`02 1b sum 03` + address). A cable that echoes is allowed for.
+//!
+//! **The boot ROM on a real port** (stage 7a; `stub.js` `waitForRom` 203-335, `c7000ui.js` `powerCycle`): the operator
+//! is told [`SWITCH_OFF`], the line is waited on until it is quiet (`Timing::drain_quiet`, at most
+//! `Timing::drain_limit`), then [`SWITCH_ON`], and the greeting is waited for until `Timing::rom_wait` (120 s) from the
+//! start, the [`RomPrompt`] given the time left every 10 s. A greeting that comes before the second prompt is answered
+//! all the same. **Slow cable mode** (`Timing::rom_repeat`, `--slow-cable`): from the second prompt on, the answer goes
+//! out every [`ROM_REPEAT`] (30 ms), and on for [`ROM_REPEAT_AFTER`] (150 ms) once the greeting is heard (the ROM drops
+//! what reaches it before its greeting), so one is on its way when the ROM's ~48 ms window opens however late the
+//! cable carries it. The ROM took one when it NAKs a later one, or when the greeting is followed by those 150 ms
+//! without its sign-off. A radio running RadioFoundry ignores the answer (hardware-dm32.md 13.3), which is why the
+//! answers may start before the radio is seen to be off. The failures are the web flasher's, as a [`RomFailure`] in
+//! [`Refusal::BootRom`] with its advice: rom-booted, rom-late and rom-deaf are [`RomFailure::Late`] (try
+//! `--slow-cable`; with it on, "even with the answer sent ahead"), rom-garbled [`RomFailure::Garbled`] (the ROM's two
+//! frames as other bytes: two bursts 25 to 300 ms apart, then quiet), no greeting by the deadline
+//! [`RomFailure::Silent`], a load not acknowledged or a stub that does not answer [`RomFailure::NoAnswer`], and either
+//! of those two on a cable seen sending back what the host sends (an exact copy: `stub.js:285-290`, the CH340 case)
+//! [`RomFailure::Echo`].
 
 use crate::map;
 use crate::stub::{BoardProfile, Hello, StubError, StubLink, Timing, clear, read_exact, sum8};
+pub use crate::stub::{ROM_REPEAT, ROM_REPEAT_AFTER};
 use crate::stub_bin::{self, FitError};
 use dm32_proto::chip::{ChipFamily, parse_info_chip};
 use dm32_proto::cps::stream_hazard;
@@ -62,6 +79,53 @@ const ROM_OP_GO: u8 = 0x1B;
 const ROM_TRIES: usize = 3;
 /// A sign-off counts before the greeting only with the line this quiet after it (`stub.js` `SIGN_OFF_QUIET`).
 const SIGN_OFF_QUIET: Duration = Duration::from_millis(30);
+/// The ROM's frames read at the wrong rate (`stub.js` `BURST_GAP`, `GROUP_QUIET`, `GARBLED_MIN`, `GARBLED_APART`):
+/// bytes less than 15 ms apart are a burst, a group ends after 300 ms of quiet, and two bursts of 2 bytes or more,
+/// the second 25 to 300 ms after the first, are the greeting and the sign-off.
+const BURST_GAP: Duration = Duration::from_millis(15);
+const GROUP_QUIET: Duration = Duration::from_millis(300);
+const GARBLED_MIN: usize = 2;
+const GARBLED_APART: (Duration, Duration) = (Duration::from_millis(25), Duration::from_millis(300));
+/// How often the time left is given to the [`RomPrompt`] while the greeting is waited for.
+pub const COUNTDOWN_EVERY: Duration = Duration::from_secs(10);
+/// What the operator is told first on the boot ROM path (stage 7a spec 3.2).
+pub const SWITCH_OFF: &str = "Switch the radio off now. Keep the cable in.";
+/// What the operator is told once the line is quiet.
+pub const SWITCH_ON: &str = "Switch it on.";
+/// The cables the web flasher names as loading through the boot ROM (`stub.js` `GOOD_CHIPS`).
+const GOOD_CHIPS: &str =
+    "FTDI, CP210x or PL2303 (a cable that is not the DM-32's CH340 needs --any-cable)";
+
+/// The operator on the boot ROM path: told to switch the radio off and on, and how long is left.
+pub trait RomPrompt {
+    /// One line to the operator ([`SWITCH_OFF`], [`SWITCH_ON`]).
+    fn say(&mut self, line: &str);
+    /// The time left for the greeting: when the radio is to be switched on, then every [`COUNTDOWN_EVERY`].
+    fn countdown(&mut self, left: Duration);
+}
+
+/// A [`RomPrompt`] that says nothing (tests; the debug link, which never prompts).
+pub struct QuietPrompt;
+
+impl RomPrompt for QuietPrompt {
+    fn say(&mut self, _: &str) {}
+    fn countdown(&mut self, _: Duration) {}
+}
+
+/// How the boot ROM path failed (`stub.js` `waitForRom`, `romError`, `romLate`; the module docs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RomFailure {
+    /// No greeting by the deadline.
+    Silent,
+    /// The ROM stopped waiting before an answer reached it (greeting seen or not): rom-late, rom-booted, rom-deaf.
+    Late,
+    /// The ROM's two frames came through as other bytes: the cable reads the line at the wrong rate.
+    Garbled,
+    /// A failure on a cable seen sending back what the host sends.
+    Echo,
+    /// The ROM greeted and took the answer, but the load was not acknowledged or the stub does not answer.
+    NoAnswer,
+}
 
 /// How the stub is to be reached.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -191,8 +255,9 @@ pub enum Refusal {
     Hazard {
         what: String,
     },
-    /// The boot ROM path failed past its greeting.
+    /// The boot ROM path failed: how, and the message with its advice.
     BootRom {
+        failure: RomFailure,
         what: String,
     },
     Io(std::io::Error),
@@ -241,7 +306,7 @@ impl fmt::Display for Refusal {
                 f,
                 "{what} can't be sent without bytes the radio's CPS shim could read as a write or reboot command"
             ),
-            Self::BootRom { what } => write!(f, "{what}"),
+            Self::BootRom { what, .. } => write!(f, "{what}"),
             Self::Io(e) => write!(f, "serial: {e}"),
         }
     }
@@ -274,17 +339,18 @@ impl fmt::Display for EnterError {
 
 impl std::error::Error for EnterError {}
 
-/// Reach the stub `how`, with the firmware tree's timings.
+/// Reach the stub `how`, with the firmware tree's timings and no prompts.
 pub fn enter(t: &mut dyn Transport, how: Entry) -> Result<StubLink<'_>, EnterError> {
-    enter_with(t, how, Timing::default())
+    enter_with(t, how, Timing::default(), &mut QuietPrompt)
 }
 
-/// [`enter`] with the given timings (tests shorten the waits).
-pub fn enter_with(
-    t: &mut dyn Transport,
+/// [`enter`] with the given timings (tests shorten the waits) and the operator's prompts (the boot ROM path only).
+pub fn enter_with<'t>(
+    t: &'t mut dyn Transport,
     how: Entry,
     timing: Timing,
-) -> Result<StubLink<'_>, EnterError> {
+    prompt: &mut dyn RomPrompt,
+) -> Result<StubLink<'t>, EnterError> {
     let mut origin = Origin {
         how,
         version: None,
@@ -295,7 +361,7 @@ pub fn enter_with(
     let hello = match how {
         Entry::AlreadyRunning => attach(t, &timing),
         Entry::DebugLink => from_debug_link(t, &timing, &mut origin, &mut parked),
-        Entry::BootRom => from_boot_rom(t, &timing, stub_image()),
+        Entry::BootRom => from_boot_rom(t, &timing, stub_image(), prompt),
     };
     match hello {
         Ok(h) => Ok(StubLink::new(t, timing, h, origin)),
@@ -597,7 +663,12 @@ enum Ack {
 /// The ROM's acknowledgement of `sent` (`stub.js` `romAck`): an exact echo of the frame first is dropped; other bytes
 /// ahead of the ack are passed over (the ack is the last thing the ROM sends); a NAK, the ROM's sign-off or the
 /// timeout fails it.
-fn rom_ack(t: &mut dyn Transport, sent: &[u8], timeout: Duration) -> std::io::Result<Ack> {
+fn rom_ack(
+    t: &mut dyn Transport,
+    sent: &[u8],
+    timeout: Duration,
+    echo_seen: &mut bool,
+) -> std::io::Result<Ack> {
     let until = Instant::now() + timeout;
     let mut b: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 512];
@@ -606,6 +677,7 @@ fn rom_ack(t: &mut dyn Transport, sent: &[u8], timeout: Duration) -> std::io::Re
         let echo = n > 0 && b[..n] == sent[..n];
         if echo && b.len() >= sent.len() && !b.starts_with(&ROM_ACK) {
             b.drain(..sent.len());
+            *echo_seen = true;
             continue;
         }
         if b.ends_with(&ROM_ACK) && !(echo && b.len() < sent.len()) {
@@ -637,29 +709,231 @@ fn hex16(b: &[u8]) -> String {
     format!("received {}", h.join(" "))
 }
 
-fn from_boot_rom(t: &mut dyn Transport, timing: &Timing, image: Vec<u8>) -> Result<Hello, Refusal> {
-    // nothing goes out before the image is known to fit where the ROM puts it
-    stub_bin::check_univ_load(&image, stub_bin::BOOT_ROM_LOAD, None)
-        .map_err(Refusal::DoesNotFit)?;
-    let frames = rom_frames(&image, stub_bin::BOOT_ROM_LOAD);
-    let io = Refusal::Io;
+/// What the boot ROM path learnt on the way, for the failure's advice (`stub.js` `this.echo`, `this.repeated`).
+#[derive(Default)]
+struct RomSeen {
+    /// The cable sent back an exact copy of something the host sent.
+    echo: bool,
+    /// Slow cable mode was on.
+    repeated: bool,
+}
 
-    // the greeting
+impl RomSeen {
+    /// `romLate`: the ROM stopped waiting before the answer reached it.
+    fn late(&self, got: &[u8]) -> Refusal {
+        Refusal::BootRom {
+            failure: RomFailure::Late,
+            what: format!(
+                "the radio's boot ROM stopped waiting before the answer reached it ({}). {}",
+                hex16(got),
+                if self.repeated {
+                    "It did so even with the answer sent ahead"
+                } else {
+                    "The cable or a USB hub carries it too slowly: try again with --slow-cable"
+                }
+            ),
+        }
+    }
+
+    /// `romError`: the load failed (`what`), with what came instead, the cable's echo and the ways out.
+    fn error(&self, what: &str, got: &[u8]) -> Refusal {
+        Refusal::BootRom {
+            failure: if self.echo {
+                RomFailure::Echo
+            } else {
+                RomFailure::NoAnswer
+            },
+            what: format!(
+                "{what} ({}{}). The radio's boot ROM did not take the loader over this cable. Check that the plug is \
+                 all the way in, try a cable with one of these chips: {GOOD_CHIPS}{}",
+                hex16(got),
+                if self.echo { "; the cable echoes" } else { "" },
+                if self.repeated {
+                    ""
+                } else {
+                    ", or try again with --slow-cable"
+                }
+            ),
+        }
+    }
+}
+
+/// A burst of bytes on the line while the greeting is waited for (`stub.js` `bursts`).
+struct Burst {
+    at: Instant,
+    end: Instant,
+    n: usize,
+}
+
+/// `stub.js` `waitForRom`: the prompts, then the greeting. `Ok(answered)`: slow cable mode's answers were taken
+/// already (`false`: answer now). What came after the greeting is left in `b`.
+fn wait_for_rom(
+    t: &mut dyn Transport,
+    timing: &Timing,
+    prompt: &mut dyn RomPrompt,
+    seen: &mut RomSeen,
+    b: &mut Vec<u8>,
+) -> Result<bool, Refusal> {
+    let io = Refusal::Io;
+    let repeat = timing.rom_repeat.filter(|r| !r.is_zero());
+    seen.repeated = repeat.is_some();
     clear(t).map_err(io)?;
-    let until = Instant::now() + timing.rom_wait;
-    let mut b: Vec<u8> = Vec::new();
+    let start = Instant::now();
+    let until = start + timing.rom_wait;
+    prompt.say(SWITCH_OFF);
+    // the second prompt once the line has been quiet that long (the radio off), or at the latest `drain_limit` in
+    let mut quiet_from = start;
+    let mut on_said = false;
+    let mut next_send = start;
+    let mut next_tick = start;
+    let mut heard: Option<Instant> = None;
     let mut tail: Option<(usize, Instant)> = None;
+    let mut bursts: Vec<Burst> = Vec::new();
+    let mut seen_bytes: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 256];
+    b.clear();
     loop {
-        if let Some(at) = find(&b, &ROM_HELLO) {
+        let now = Instant::now();
+        if !on_said
+            && heard.is_none()
+            && (now.duration_since(quiet_from) >= timing.drain_quiet
+                || now.duration_since(start) >= timing.drain_limit)
+        {
+            on_said = true;
+            prompt.say(SWITCH_ON);
+            next_send = now;
+            next_tick = now;
+        }
+        if on_said && now >= next_tick {
+            prompt.countdown(until.saturating_duration_since(now));
+            next_tick = now + COUNTDOWN_EVERY;
+        }
+        if let Some(r) = repeat
+            && (on_said || heard.is_some())
+            && now >= next_send
+        {
+            t.write_all(&ROM_REPLY).map_err(io)?;
+            next_send = now + r;
+        }
+        let left = until.saturating_duration_since(now);
+        if left.is_zero() {
+            return Err(Refusal::BootRom {
+                failure: if seen.echo {
+                    RomFailure::Echo
+                } else {
+                    RomFailure::Silent
+                },
+                what: if seen.echo {
+                    "the radio's boot ROM did not answer, and the cable sends back what is sent to it (it echoes): \
+                     check that the cable is plugged into the radio all the way, or try another cable"
+                        .into()
+                } else {
+                    "the radio's boot ROM did not answer: switch the radio off, then on again with the cable in"
+                        .into()
+                },
+            });
+        }
+        let had = b.len();
+        let k = t
+            .read(&mut chunk, left.min(Duration::from_millis(2)))
+            .map_err(io)?;
+        let now = Instant::now();
+        if k > 0 {
+            quiet_from = now;
+            b.extend_from_slice(&chunk[..k]);
+        }
+        // the cable's echo of slow cable mode's answers: the ROM never sends `02 14 00 03`
+        if repeat.is_some() {
+            while let Some(at) = find(b, &ROM_REPLY) {
+                b.drain(at..at + ROM_REPLY.len());
+                seen.echo = true;
+            }
+        }
+        let new = b.len().saturating_sub(had);
+        if new > 0 {
+            match bursts.last_mut() {
+                Some(last) if now.duration_since(last.end) < BURST_GAP => {
+                    last.n += new;
+                    last.end = now;
+                }
+                _ => bursts.push(Burst {
+                    at: now,
+                    end: now,
+                    n: new,
+                }),
+            }
+            seen_bytes.extend_from_slice(&b[had..]);
+        }
+        if heard.is_none()
+            && let Some(last) = bursts.last()
+            && now.duration_since(last.end) >= GROUP_QUIET
+        {
+            if let [one, two] = &bursts[..] {
+                let apart = two.at.duration_since(one.at);
+                if one.n >= GARBLED_MIN
+                    && two.n >= GARBLED_MIN
+                    && (GARBLED_APART.0..=GARBLED_APART.1).contains(&apart)
+                {
+                    return Err(Refusal::BootRom {
+                        failure: RomFailure::Garbled,
+                        what: format!(
+                            "the radio's boot ROM greeted, but the bytes came through the cable wrong ({}): the \
+                             cable reads the radio's line at the wrong rate or badly. Try another cable",
+                            hex16(&seen_bytes)
+                        ),
+                    });
+                }
+            }
+            bursts.clear();
+            seen_bytes.clear();
+        }
+        if let Some(at) = find(b, &ROM_HELLO) {
             b.drain(..at + ROM_HELLO.len());
-            break;
+            if repeat.is_none() {
+                return Ok(false);
+            }
+            heard = Some(now);
+            tail = None;
+            continue;
+        }
+        if repeat.is_some()
+            && (find(b, &ROM_NAK).is_some()
+                || heard.is_some_and(|h| {
+                    sign_offs(b) == 0 && now.duration_since(h) >= timing.rom_repeat_after
+                }))
+        {
+            b.clear();
+            return Ok(true);
+        }
+        if heard.is_some() && sign_offs(b) > 0 {
+            return Err(Refusal::BootRom {
+                failure: RomFailure::Late,
+                what: format!(
+                    "the radio's boot ROM greeted, but none of the answers sent ahead reached it and it started the \
+                     firmware ({}): the radio does not receive what the cable sends. Check that the plug is all the \
+                     way in, or try a cable with one of these chips: {GOOD_CHIPS}",
+                    hex16(b)
+                ),
+            });
         }
         if b.len() >= 4 && sign_offs(&b[b.len() - 4..]) == 1 {
             match tail {
                 Some((n, at)) if n == b.len() && at.elapsed() >= SIGN_OFF_QUIET => {
                     return Err(Refusal::BootRom {
-                        what: "the radio started its firmware: its boot ROM's greeting did not come through".into(),
+                        failure: RomFailure::Late,
+                        what: if seen.repeated {
+                            format!(
+                                "the radio started its firmware without taking the loader, even with the answer \
+                                 sent ahead ({})",
+                                hex16(b)
+                            )
+                        } else {
+                            format!(
+                                "the radio started its firmware: its boot ROM's greeting did not come through ({}). \
+                                 The cable or a USB hub may carry it too slowly: try again with --slow-cable",
+                                hex16(b)
+                            )
+                        },
                     });
                 }
                 Some((n, _)) if n == b.len() => {}
@@ -671,34 +945,53 @@ fn from_boot_rom(t: &mut dyn Transport, timing: &Timing, image: Vec<u8>) -> Resu
         if b.len() > 64 && tail.is_none() {
             b.drain(..b.len() - 3);
         }
-        let left = until.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return Err(Refusal::NoAnswer {
-                what: "the radio's boot ROM did not answer: switch the radio off, then on again with the cable in"
-                    .into(),
-            });
-        }
-        let k = t
-            .read(&mut chunk, left.min(Duration::from_millis(5)))
-            .map_err(io)?;
         if k == 0 {
             std::thread::sleep(Duration::from_millis(1).min(left));
         }
-        b.extend_from_slice(&chunk[..k]);
     }
-    // answer at once: the ROM waits about 48 ms
-    t.write_all(&ROM_REPLY).map_err(io)?;
+}
+
+fn from_boot_rom(
+    t: &mut dyn Transport,
+    timing: &Timing,
+    image: Vec<u8>,
+    prompt: &mut dyn RomPrompt,
+) -> Result<Hello, Refusal> {
+    // nothing goes out before the image is known to fit where the ROM puts it
+    stub_bin::check_univ_load(&image, stub_bin::BOOT_ROM_LOAD, None)
+        .map_err(Refusal::DoesNotFit)?;
+    let frames = rom_frames(&image, stub_bin::BOOT_ROM_LOAD);
+    let io = Refusal::Io;
+
+    // the prompts and the greeting
+    let mut seen = RomSeen::default();
+    let mut b = Vec::new();
+    let answered = wait_for_rom(t, timing, prompt, &mut seen, &mut b)?;
+    if !answered {
+        // answer at once: the ROM waits about 48 ms
+        t.write_all(&ROM_REPLY).map_err(io)?;
+    }
     std::thread::sleep(Duration::from_millis(50));
     let mut reply = b;
     reply.extend(read_exact(t, 4096, Duration::ZERO).map_err(io)?);
+    if answered {
+        // the NAKs of the answers still on their way: gone before block 0 (the ROM has no timeout once it took one)
+        let until = Instant::now() + Duration::from_millis(1500);
+        let mut quiet = Instant::now();
+        while quiet.elapsed() < Duration::from_millis(100) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+            let more = read_exact(t, 4096, Duration::ZERO).map_err(io)?;
+            if !more.is_empty() {
+                reply.extend(more);
+                quiet = Instant::now();
+            }
+        }
+    }
     if sign_offs(&reply) > 0 {
-        return Err(Refusal::BootRom {
-            what: format!(
-                "the radio's boot ROM stopped waiting before the answer reached it ({}): the cable or a USB hub \
-                 carries it too slowly",
-                hex16(&reply)
-            ),
-        });
+        return Err(seen.late(&reply));
+    }
+    if find(&reply, &ROM_REPLY).is_some() {
+        seen.echo = true;
     }
 
     let blocks = frames.len() - 1;
@@ -713,13 +1006,14 @@ fn from_boot_rom(t: &mut dyn Transport, timing: &Timing, image: Vec<u8>) -> Resu
         for _ in 0..if i < blocks { ROM_TRIES } else { 1 } {
             clear(t).map_err(io)?;
             t.write_all(f).map_err(io)?;
-            match rom_ack(t, f, timing.rom_ack).map_err(io)? {
+            match rom_ack(t, f, timing.rom_ack, &mut seen.echo).map_err(io)? {
                 Ack::Ok => {
                     ok = true;
                     break;
                 }
                 Ack::Late(g) => {
                     return Err(Refusal::BootRom {
+                        failure: RomFailure::Late,
                         what: format!(
                             "the radio's boot ROM stopped waiting during the load ({}): switch it off and try again",
                             hex16(&g)
@@ -730,19 +1024,21 @@ fn from_boot_rom(t: &mut dyn Transport, timing: &Timing, image: Vec<u8>) -> Resu
             }
         }
         if !ok {
-            return Err(Refusal::BootRom {
-                what: format!(
-                    "{what} was not acknowledged ({}): the radio's boot ROM did not take the loader over this cable",
-                    hex16(&got)
-                ),
-            });
+            return Err(seen.error(&format!("{what} was not acknowledged"), &got));
         }
     }
     hello_within(t, timing, timing.hello_within).map_err(|e| match e {
         StubError::Io(e) => Refusal::Io(e),
         _ => Refusal::BootRom {
-            what: "the stub was started but does not answer: switch the radio off and try again"
-                .into(),
+            failure: if seen.echo {
+                RomFailure::Echo
+            } else {
+                RomFailure::NoAnswer
+            },
+            what: format!(
+                "the stub was started but does not answer{}: switch the radio off and try again",
+                if seen.echo { " (the cable echoes)" } else { "" }
+            ),
         },
     })
 }

@@ -164,12 +164,15 @@ fn gate_refuses_a_real_transport_behind_the_cli() {
         FlashCmd::Backup(BackupArgs {
             port: "sim".into(),
             any_cable: false,
+            via_rom: false,
+            slow_cable: false,
             data_flash: false,
             out: None,
         }),
         FlashCmd::Write(WriteArgs {
             port: "sim".into(),
             any_cable: false,
+            slow_cable: false,
             image: p(&img),
             manifest: None,
             backup: true,
@@ -182,6 +185,7 @@ fn gate_refuses_a_real_transport_behind_the_cli() {
         FlashCmd::Restore(RestoreArgs {
             port: "sim".into(),
             any_cable: false,
+            slow_cable: false,
             bundle: p(&img),
             backup: true,
             use_backup: None,
@@ -193,6 +197,7 @@ fn gate_refuses_a_real_transport_behind_the_cli() {
         FlashCmd::Recover(RecoverArgs {
             port: "sim".into(),
             any_cable: false,
+            slow_cable: false,
             file: p(&img),
             manifest: None,
             use_backup: Some(p(&img)),
@@ -595,6 +600,7 @@ fn wargs(img: &Path) -> WriteArgs {
     WriteArgs {
         port: "sim".into(),
         any_cable: false,
+        slow_cable: false,
         image: img.to_path_buf(),
         manifest: None,
         backup: true,
@@ -633,6 +639,8 @@ fn full_flow_backup_write_restore() {
     let b = FlashCmd::Backup(BackupArgs {
         port: "sim".into(),
         any_cable: false,
+        via_rom: false,
+        slow_cable: false,
         data_flash: false,
         out: None,
     });
@@ -689,6 +697,7 @@ fn full_flow_backup_write_restore() {
     let mut ra = RestoreArgs {
         port: "sim".into(),
         any_cable: false,
+        slow_cable: false,
         bundle: bundle.clone(),
         backup: true,
         use_backup: None,
@@ -746,6 +755,7 @@ fn recover_flow_on_one_radio() {
     let rec = FlashCmd::Recover(RecoverArgs {
         port: "sim".into(),
         any_cable: false,
+        slow_cable: false,
         file: img.clone(),
         manifest: None,
         use_backup: None,
@@ -856,6 +866,8 @@ fn recover_without_a_journal_with_use_backup() {
         &FlashCmd::Backup(BackupArgs {
             port: "sim".into(),
             any_cable: false,
+            via_rom: false,
+            slow_cable: false,
             data_flash: false,
             out: None,
         }),
@@ -884,6 +896,7 @@ fn recover_without_a_journal_with_use_backup() {
     let mut rec = RecoverArgs {
         port: "sim".into(),
         any_cable: false,
+        slow_cable: false,
         file: img.clone(),
         manifest: None,
         use_backup: None,
@@ -917,4 +930,140 @@ fn recover_without_a_journal_with_use_backup() {
     assert_eq!(r.code, 0, "{r:?}");
     assert_eq!(sh.h.program_flash(), want_after(&old, &img_bytes));
     assert!(!data.join("flash-journal.json").exists());
+}
+
+// --- stage 7a Task 2: the boot ROM on a real port (`--via-rom`, `--slow-cable`, `sim:latency=MS`) ---
+
+fn saved_bundle(out: &str) -> PathBuf {
+    PathBuf::from(
+        out.lines()
+            .find_map(|l| l.strip_prefix("backup saved: "))
+            .unwrap_or_else(|| panic!("no bundle saved in:\n{out}")),
+    )
+}
+
+/// `flash backup --via-rom`: the loader through the boot ROM (the operator's two prompts, in order), then the normal
+/// backup, marked as taken during a recovery.
+#[test]
+fn via_rom_backup_is_marked_recovery() {
+    let home = scratch("via-rom");
+    let r = bin(&home, &["flash", "backup", "--via-rom", "--port", "sim"]);
+    assert_eq!(r.code, 0, "{r:?}");
+    let off = r
+        .err
+        .find("Switch the radio off now. Keep the cable in.")
+        .unwrap_or_else(|| panic!("no off prompt: {r:?}"));
+    let on = r
+        .err
+        .find("Switch it on.")
+        .unwrap_or_else(|| panic!("no on prompt: {r:?}"));
+    assert!(off < on, "off, then on: {r:?}");
+    assert!(r.err.contains("reached through its boot ROM"), "{r:?}");
+    let b = saved_bundle(&r.out);
+    assert!(
+        dm32_flash::bundle::open_bundle(&b)
+            .unwrap()
+            .meta
+            .taken_during_recovery
+    );
+}
+
+/// Review Focus 5: the backup taken through the boot ROM never satisfies the backup gate.
+#[test]
+fn via_rom_backup_never_satisfies_gate() {
+    let home = scratch("via-rom-gate");
+    let d = scratch("via-rom-gate-files");
+    let r = bin(&home, &["flash", "backup", "--via-rom", "--port", "sim"]);
+    assert_eq!(r.code, 0, "{r:?}");
+    let b = saved_bundle(&r.out);
+    let img = synthetic_app(NEW_GIT, 0x8000, 31);
+    let img = file(&d, "new.bin", &img);
+    let r = bin(
+        &home,
+        &[
+            "flash",
+            "write",
+            "--port",
+            "sim",
+            &img,
+            "--use-backup",
+            b.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(r.code, EXIT_REFUSED, "{r:?}");
+    assert!(r.err.contains("taken during a recovery"), "{r:?}");
+}
+
+/// `sim:latency=MS`: a cable that carries the host's bytes that late. 60 ms is beyond the boot ROM's 48 ms window, so
+/// the answer sent on the greeting is late and the advice is slow cable mode; `--slow-cable` meets the window.
+#[test]
+fn slow_cable_through_the_binary() {
+    let home = scratch("slow-cable");
+    let r = bin(
+        &home,
+        &["flash", "backup", "--via-rom", "--port", "sim:latency=60"],
+    );
+    assert_eq!(r.code, EXIT_REFUSED, "{r:?}");
+    assert!(r.err.contains("--slow-cable"), "{r:?}");
+    let r = bin(
+        &home,
+        &[
+            "flash",
+            "backup",
+            "--via-rom",
+            "--slow-cable",
+            "--port",
+            "sim:latency=60",
+        ],
+    );
+    assert_eq!(r.code, 0, "{r:?}");
+    // a bad latency is a usage error naming the options
+    let r = bin(
+        &home,
+        &["flash", "backup", "--via-rom", "--port", "sim:latency=x"],
+    );
+    assert_eq!(r.code, EXIT_USAGE, "{r:?}");
+    assert!(r.err.contains("latency=MS"), "{r:?}");
+}
+
+/// The new flags parse on the commands that have them, and are refused where they mean nothing.
+#[test]
+fn via_rom_and_slow_cable_flags() {
+    let h = scratch("flags");
+    for args in [
+        vec!["flash", "backup", "--help"],
+        vec!["flash", "write", "--help"],
+        vec!["flash", "restore", "--help"],
+        vec!["flash", "recover", "--help"],
+    ] {
+        let r = bin(&h, &args);
+        assert!(r.out.contains("--slow-cable"), "{args:?}: {}", r.out);
+    }
+    let r = bin(&h, &["flash", "backup", "--help"]);
+    assert!(r.out.contains("--via-rom"), "{}", r.out);
+    // --via-rom is backup's alone; --slow-cable is not verify's
+    let r = bin(
+        &h,
+        &["flash", "write", "--via-rom", "--port", "sim", "x.bin"],
+    );
+    assert_eq!(r.code, EXIT_USAGE, "{r:?}");
+    let r = bin(
+        &h,
+        &["flash", "verify", "--slow-cable", "--port", "sim", "x.bin"],
+    );
+    assert_eq!(r.code, EXIT_USAGE, "{r:?}");
+    // a real port with the new flags: still refused on the cable before the port is opened
+    let r = bin(
+        &h,
+        &[
+            "flash",
+            "backup",
+            "--via-rom",
+            "--slow-cable",
+            "--port",
+            "/nonexistent/cu.usbserial-0",
+        ],
+    );
+    assert_eq!(r.code, EXIT_REFUSED, "{r:?}");
+    assert!(r.err.contains("1a86:7523"), "{r:?}");
 }
