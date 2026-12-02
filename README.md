@@ -27,7 +27,7 @@ Upstream revisions are pinned in `UPSTREAM.lock`.
     rf-tui iddb lookup --port PATH ID...
     rf-tui iddb write --port PATH --file DB [--backup PATH] [--dry-run] [--yes --expect-plan SHA256]
     rf-tui flash check IMAGE [--manifest M]                                # offline
-    rf-tui flash backup|write|restore|recover|verify --port sim ...        # simulator only in this stage
+    rf-tui flash backup|write|restore|recover|verify --port P ...          # P: a serial port, or sim
 
 `--sim` only applies to the TUI; combining it with a subcommand is a usage error. In the
 TUI, `q` or Ctrl-C quits, `Esc` goes back, `r` refreshes the port list.
@@ -354,7 +354,7 @@ Scripted writes take `--yes --expect-plan` and `DM32_ALLOW_SCRIPTED_WRITE=1` exa
 
 `build`, `show` and `lookup` exit 0, or 3 on any failure.
 
-### `flash`: the firmware flasher (simulator only in this stage)
+### `flash`: the firmware flasher
 
     rf-tui flash check IMAGE [--manifest M]
     rf-tui flash backup  --port sim [--data-flash] [--out FILE]
@@ -363,11 +363,12 @@ Scripted writes take `--yes --expect-plan` and `DM32_ALLOW_SCRIPTED_WRITE=1` exa
     rf-tui flash recover --port sim FILE [--manifest M] [--use-backup BUNDLE] [--dry-run] [--yes --expect-plan SHA256 [--accept-unproven]]
     rf-tui flash verify  --port sim IMAGE [--manifest M]
 
-**Stage 6 builds and proves the flasher against the simulator only.** Every `flash` command except `check` takes
-`--port sim[:cut=N]` (one fresh simulated radio per process; `cut=N` cuts the power during the N+1th sector write,
-to try `recover`); any other port exits 2 with a message naming stage 7, before it is opened. Flashing a real radio,
-including a real backup (which loads the loader into the radio's RAM and parks its codec), is stage 7's, with the
-real-radio ladder. No real DM-32UV has been flashed by this tool.
+**Stage 6 built and proved the flasher against the simulator; stage 7a lets it take a real port.** Every `flash`
+command except `check` and `bench` takes `--port P`: `sim[:cut=N,latency=MS]` is one fresh simulated radio per process
+(`cut=N` cuts the power during the N+1th sector write, to try `recover`), and a real port is checked first (the DM-32's
+cable, 1a86:7523 unless `--any-cable`; a read-only identify must find the open firmware; stock firmware is refused).
+The real-radio ladder (stage 7a): no rung has been run yet, so no real DM-32UV has been flashed
+by this tool.
 
 - `check` is offline: it prints the image's size and sectors, the git string the radio's VERSION will report (or
   "none: identity can't be checked after a write"), whether the manifest was supplied or built from the image ("no
