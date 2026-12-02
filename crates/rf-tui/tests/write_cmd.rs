@@ -905,23 +905,16 @@ fn gate_6_the_live_vfo_window_rides_with_sector_0x7000() {
 #[test]
 fn gate_7_a_backup_that_cannot_be_saved_sends_nothing() {
     let d = scratch("g7");
-    let ro = d.join("ro");
-    std::fs::create_dir(&ro).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o500)).unwrap();
-    }
-    let backup = ro.join("backup.bin");
+    // A path whose parent is a regular file can't be created by anyone, root included. (A read-only directory
+    // was used here before; CI runs as root in its container, where that doesn't stop the write: pipelines
+    // 1041-1050.)
+    let not_a_dir = d.join("ro");
+    std::fs::write(&not_a_dir, b"a file, not a directory").unwrap();
+    let backup = not_a_dir.join("backup.bin");
     let (done, h) = run(
         radio_cfg(),
         &req(WriteWhat::File(hotspot_file(&d)), &backup),
     );
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o700)).unwrap();
-    }
     assert_eq!(done.code, EXIT_REFUSED, "{}", done.text());
     assert!(
         done.err.contains("cannot create the backup"),
