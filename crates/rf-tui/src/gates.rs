@@ -113,6 +113,7 @@ use crate::write::{
 };
 
 pub mod fast;
+pub mod flash;
 pub mod iddb;
 
 /// `--yes` refused (on a real port without `DM32_ALLOW_SCRIPTED_WRITE=1`), or another flag that cannot be met.

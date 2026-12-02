@@ -96,12 +96,47 @@ fn only_the_gate_module_mints_a_permit() {
     assert!(users("WritePermit::new").iter().any(|f| f == GATES));
 }
 
+/// Whether `text`'s code names `GatesPassed for` as a word (`guard::GatesPassed for` counts; the flash permit's
+/// `FlashGatesPassed for`, which has its own rule below, does not).
+fn names_gates_passed_for(text: &str) -> bool {
+    text.lines()
+        .map(str::trim_start)
+        .filter(|l| !l.starts_with("//"))
+        .any(|l| {
+            l.match_indices("GatesPassed for").any(|(i, _)| {
+                !l[..i]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_alphanumeric() || c == '_')
+            })
+        })
+}
+
 #[test]
 fn only_the_gate_module_implements_gates_passed() {
-    for f in users("GatesPassed for") {
+    let impls: Vec<String> = sources()
+        .into_iter()
+        .filter(|(_, text)| names_gates_passed_for(text))
+        .map(|(f, _)| f)
+        .collect();
+    for f in &impls {
         assert_eq!(f, GATES, "{f} implements GatesPassed: only {GATES} may");
     }
-    assert_eq!(users("GatesPassed for"), vec![GATES.to_string()]);
+    assert_eq!(impls, vec![GATES.to_string()]);
+    // the word rule still catches the stage 4 trait however it is named, and only it
+    assert!(names_gates_passed_for("unsafe impl GatesPassed for P {}"));
+    assert!(names_gates_passed_for(
+        "unsafe impl dm32_proto::guard::GatesPassed for P {}"
+    ));
+    assert!(names_gates_passed_for(
+        "unsafe impl<T> GatesPassed for W<T> {}"
+    ));
+    assert!(!names_gates_passed_for(
+        "unsafe impl FlashGatesPassed for P {}"
+    ));
+    assert!(!names_gates_passed_for(
+        "// unsafe impl GatesPassed for P {}"
+    ));
 }
 
 /// The live permission classes (`dm32-proto/src/live.rs`): who may mint each permit and implement its proof.
@@ -232,6 +267,13 @@ fn only_the_flash_gate_mints_a_flash_permit() {
         "{v:?}: a FlashPermit is minted, and FlashGatesPassed implemented, only in {FLASH_GATES} (after every flash \
          gate has passed)"
     );
+    // and it does: the scan is not vacuous now the gate file exists
+    for (needle, _) in FLASH_MINTS {
+        assert!(
+            users(needle).iter().any(|f| f == FLASH_GATES),
+            "{FLASH_GATES} no longer holds {needle}, or the scan misses it"
+        );
+    }
 }
 
 /// The scan is not vacuous before the gate file exists: a needle planted anywhere but its own file fails it; in its
@@ -820,8 +862,9 @@ fn unsafe_code_lints_stay_in_place() {
         ONAIR,
         // the typed confirmation's discard of input typed ahead: tcflush / FlushConsoleInputBuffer
         "crates/rf-tui/src/term.rs",
-        // the flash permit's proof trait: declared in permit.rs (implemented only in the flash gate file)
+        // the flash permit's proof trait: declared in permit.rs, implemented only in the flash gate file
         FLASH_PERMIT,
+        FLASH_GATES,
     ];
     for f in users("allow(unsafe_code)")
         .into_iter()

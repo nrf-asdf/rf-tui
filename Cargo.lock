@@ -1447,6 +1447,7 @@ dependencies = [
  "clap",
  "ctrlc",
  "dm32-codeplug",
+ "dm32-flash",
  "dm32-proto",
  "dm32-sim",
  "libc",
