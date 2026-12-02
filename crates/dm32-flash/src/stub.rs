@@ -411,6 +411,17 @@ enum Damage {
     Frame(String),
 }
 
+/// One timed loader operation, handed to the observer ([`StubLink::set_observer`]). `op` is one of `HELLO`, `INFO`
+/// (CONFIG and the chip IDs), `SUMS`, `READ`, `WRITE`, `RESTART` or `ROM` (the boot ROM wait, noted by the caller).
+/// The clock is read around calls the link makes anyway: observing changes nothing on the wire.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpRecord {
+    pub op: &'static str,
+    pub sectors: u32,
+    pub bytes: u64,
+    pub ms: u64,
+}
+
 /// The link to a running stub. Made only by [`crate::handoff::enter`]; reads and checksums need
 /// [`StubLink::config`] first, writes a [`StubWriter`].
 pub struct StubLink<'t> {
@@ -420,6 +431,7 @@ pub struct StubLink<'t> {
     configured: Option<BoardProfile>,
     jedec: Option<Jedec>,
     retried: usize,
+    observer: Option<Box<dyn FnMut(OpRecord)>>,
     pub(crate) origin: crate::handoff::Origin,
 }
 
@@ -437,8 +449,39 @@ impl<'t> StubLink<'t> {
             configured: None,
             jedec: None,
             retried: 0,
+            observer: None,
             origin,
         }
+    }
+
+    /// Hand every finished (successful) operation's timing to `f`. Nothing else about the link changes.
+    pub fn set_observer(&mut self, f: Box<dyn FnMut(OpRecord)>) {
+        self.observer = Some(f);
+    }
+
+    /// Report an operation the caller timed itself (the boot ROM wait) to the observer, if any.
+    pub fn note(&mut self, r: OpRecord) {
+        if let Some(f) = self.observer.as_mut() {
+            f(r);
+        }
+    }
+
+    fn noted<T>(
+        &mut self,
+        op: &'static str,
+        sectors: usize,
+        t0: Instant,
+        r: Result<T, StubError>,
+    ) -> Result<T, StubError> {
+        if r.is_ok() {
+            self.note(OpRecord {
+                op,
+                sectors: sectors as u32,
+                bytes: (sectors * SECTOR) as u64,
+                ms: t0.elapsed().as_millis() as u64,
+            });
+        }
+        r
     }
 
     /// How the stub was reached, and what the radio said about itself on the way.
@@ -468,6 +511,12 @@ impl<'t> StubLink<'t> {
 
     /// HELLO, asked again on a damaged reply as any request is.
     pub fn hello(&mut self) -> Result<Hello, StubError> {
+        let t0 = Instant::now();
+        let r = self.hello_inner();
+        self.noted("HELLO", 0, t0, r)
+    }
+
+    fn hello_inner(&mut self) -> Result<Hello, StubError> {
         let tries = self.timing.tries;
         let header = self.timing.header;
         let r = self.exchange(op::HELLO, &[], header, tries)?;
@@ -486,6 +535,12 @@ impl<'t> StubLink<'t> {
     /// flash chips (`c7000ui.js` `ready`). A stub already configured for this board (one left running) gets no
     /// second CONFIG, and still has its chips checked. Nothing is read or written before this has passed.
     pub fn config(&mut self, profile: &BoardProfile) -> Result<(), StubError> {
+        let t0 = Instant::now();
+        let r = self.config_inner(profile);
+        self.noted("INFO", 0, t0, r)
+    }
+
+    fn config_inner(&mut self, profile: &BoardProfile) -> Result<(), StubError> {
         self.configured = None;
         self.jedec = None;
         let Some(v6) = self.hello.v6 else {
@@ -602,6 +657,17 @@ impl<'t> StubLink<'t> {
     /// The radio's CRC-32 and blank flag for `count` (1..=16) sectors from `addr` (op 0x07): no flash data crosses
     /// the cable.
     pub fn sums(&mut self, mem: Mem, addr: u32, count: usize) -> Result<Vec<SectorSum>, StubError> {
+        let t0 = Instant::now();
+        let r = self.sums_inner(mem, addr, count);
+        self.noted("SUMS", if r.is_ok() { count } else { 0 }, t0, r)
+    }
+
+    fn sums_inner(
+        &mut self,
+        mem: Mem,
+        addr: u32,
+        count: usize,
+    ) -> Result<Vec<SectorSum>, StubError> {
         self.require_ready()?;
         Self::check_range(mem, addr, count)?;
         if count > WINDOW {
@@ -659,6 +725,17 @@ impl<'t> StubLink<'t> {
     /// range against the radio's SUMS, sectors that differ read again (uncompressed) until they match, up to
     /// [`Timing::tries`] - 1 passes. A damaged frame resumes the read where it stopped (`stub.js` `readSectors`).
     pub fn read(
+        &mut self,
+        mem: Mem,
+        addr: u32,
+        count: usize,
+    ) -> Result<Vec<[u8; SECTOR]>, StubError> {
+        let t0 = Instant::now();
+        let r = self.read_inner(mem, addr, count);
+        self.noted("READ", if r.is_ok() { count } else { 0 }, t0, r)
+    }
+
+    fn read_inner(
         &mut self,
         mem: Mem,
         addr: u32,
@@ -768,6 +845,12 @@ impl<'t> StubLink<'t> {
     /// SYS_SOFT_RSTN = 0, which nothing answers (`stub.js` `resetChip`). The boot ROM runs again and starts the
     /// firmware. The link is gone afterwards.
     pub fn restart(mut self) -> Result<(), StubError> {
+        let t0 = Instant::now();
+        let r = self.restart_inner();
+        self.noted("RESTART", 0, t0, r)
+    }
+
+    fn restart_inner(&mut self) -> Result<(), StubError> {
         for (addr, v) in [
             (CRASH_SOFT_MARK, CRASH_BOOT_SOFT),
             (WDT_LOCK, WDT_KEY),
@@ -959,6 +1042,12 @@ impl<'l, 't> StubWriter<'l, 't> {
     /// Erase the program flash sector at offset `addr`, program `data` and read it back (op 0x0E): the radio's CRC-32
     /// of the read-back. A blank sector is sent without data. The caller compares the CRC.
     pub fn write_sector(&mut self, addr: u32, data: &[u8; SECTOR]) -> Result<u32, StubError> {
+        let t0 = Instant::now();
+        let r = self.write_sector_inner(addr, data);
+        self.link.noted("WRITE", 1, t0, r)
+    }
+
+    fn write_sector_inner(&mut self, addr: u32, data: &[u8; SECTOR]) -> Result<u32, StubError> {
         // the link is lent out ([`StubWriter::link`]): a CONFIG since may have left it unconfirmed
         self.link.require_ready()?;
         if !(addr as usize).is_multiple_of(SECTOR) || addr < WRITABLE[0] || addr >= WRITABLE[1] {

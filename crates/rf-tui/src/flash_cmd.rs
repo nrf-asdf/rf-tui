@@ -57,6 +57,8 @@ pub enum FlashCmd {
     /// After a power cycle: does the radio run this image (its git string) with its codec?
     #[command(after_help = verify_help())]
     Verify(VerifyArgs),
+    /// What the loader's operations took on real radios (the bench log), against the plan's estimates. No port.
+    Bench,
 }
 
 const WHAT_IS_SENT: &str = "\
@@ -358,7 +360,7 @@ impl FlashCmd {
     /// The port, `--any-cable` and what gate 0 calls the command; `None` for `check`.
     fn port(&self) -> Option<(&str, bool, FlashKind)> {
         match self {
-            FlashCmd::Check(_) => None,
+            FlashCmd::Check(_) | FlashCmd::Bench => None,
             FlashCmd::Backup(a) => Some((
                 &a.port,
                 a.any_cable,
@@ -392,7 +394,7 @@ impl FlashCmd {
             FlashCmd::Write(a) => a.slow_cable,
             FlashCmd::Restore(a) => a.slow_cable,
             FlashCmd::Recover(a) => a.slow_cable,
-            FlashCmd::Check(_) | FlashCmd::Verify(_) => false,
+            FlashCmd::Check(_) | FlashCmd::Verify(_) | FlashCmd::Bench => false,
         }
     }
 
@@ -495,6 +497,9 @@ pub fn run(cmd: FlashCmd, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     if let FlashCmd::Check(a) = &cmd {
         return run_check(a, out, err);
     }
+    if let FlashCmd::Bench = &cmd {
+        return run_bench(out, err);
+    }
     let (port, any_cable, kind) = cmd.port().expect("every other subcommand has a port");
     let sim = match parse_sim(port) {
         Ok(c) => Some(c),
@@ -554,6 +559,29 @@ pub fn run(cmd: FlashCmd, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     run_on(&cmd, &mut t, &sim_env(dir), confirm, out, err)
 }
 
+/// `flash bench`: the summary of `<data_dir>/bench.jsonl`.
+fn run_bench(out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let Some(dir) = default_data_dir() else {
+        let _ = writeln!(err, "no data directory (no home directory)");
+        return EXIT_USAGE;
+    };
+    let path = dir.join("bench.jsonl");
+    match crate::bench::read(&path) {
+        Ok(Some(lines)) if !lines.is_empty() => {
+            let _ = write!(out, "{}", crate::bench::summary(&lines));
+            0
+        }
+        Ok(_) => {
+            let _ = writeln!(out, "no bench log yet ({})", path.display());
+            0
+        }
+        Err(e) => {
+            let _ = writeln!(err, "{}: {e}", path.display());
+            EXIT_REFUSED
+        }
+    }
+}
+
 /// A subcommand other than `check` over a simulated port the caller opened ([`Gate0::Simulator`]): what [`run`] runs
 /// for `--port sim`, and what the tests drive with one radio carried from command to command.
 pub fn run_on<T: Transport + Simulated>(
@@ -577,6 +605,24 @@ pub fn run_on_gated<T: Transport + Simulated>(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> i32 {
+    let _ = crate::bench::take_warnings();
+    let code = run_gated(cmd, t, gate0, env, confirm, out, err);
+    // the bench log could not be written: said once, after the command, and the exit code stands
+    for w in crate::bench::take_warnings() {
+        let _ = writeln!(err, "{w}");
+    }
+    code
+}
+
+fn run_gated<T: Transport + Simulated>(
+    cmd: &FlashCmd,
+    t: &mut T,
+    gate0: Gate0,
+    env: &FlashEnv,
+    confirm: &mut dyn BufRead,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
     let allow_scripted = std::env::var(ALLOW_SCRIPTED_WRITE).is_ok_and(|v| v == "1");
     // slow cable mode on whatever timings are in use (the real ones, or the sim's)
     let slow;
@@ -590,6 +636,7 @@ pub fn run_on_gated<T: Transport + Simulated>(
     };
     let f: Flashed = match cmd {
         FlashCmd::Check(a) => return run_check(a, out, err),
+        FlashCmd::Bench => return run_bench(out, err),
         FlashCmd::Backup(a) => {
             if let Some(p) = &a.out
                 && let Err(c) = free_path(p, err)

@@ -104,7 +104,7 @@ use dm32_flash::map;
 use dm32_flash::ops::{self, After, BackupOpts, Progress, RestartTiming, WriteReport};
 use dm32_flash::permit::{FlashGatesPassed, FlashPermit};
 use dm32_flash::plan::{self, APP_OFF, SLOT_OFF, WritePlan};
-use dm32_flash::stub::{BoardProfile, SECTOR, SectorSum, StubLink, StubWriter, Timing};
+use dm32_flash::stub::{BoardProfile, OpRecord, SECTOR, SectorSum, StubLink, StubWriter, Timing};
 use dm32_proto::guard::{RealPortChecked, StubPort, StubPortPermit};
 use dm32_proto::identify::{Firmware, IdentifyError, Link, Timing as IdTiming, identify};
 use dm32_proto::ports::list_ports;
@@ -118,6 +118,7 @@ use super::real_port::{
 use super::{
     EXIT_NOT_CONFIRMED, EXIT_REFUSED, EXIT_USAGE, EXIT_WRITE_FAILED, Simulated, check_scripted,
 };
+use crate::bench;
 
 /// Written and verified, but what the radio said after the restart is not a success (see the module docs).
 pub const EXIT_NOT_CONFIRMED_AFTER: i32 = 7;
@@ -249,6 +250,8 @@ impl Flashed {
 /// Gate 0: the simulated radio, or a real port whose cable and identify passed (`recovery_only`: nothing answered).
 struct PortChecked {
     recovery_only: bool,
+    /// A real port: its operations are timed into the bench log (the simulator's never are).
+    real: bool,
 }
 /// Gate 1: the image passed `check_image`.
 struct ImageChecked;
@@ -315,12 +318,16 @@ fn port_checked<T: Simulated>(gate0: Gate0, err: &mut dyn Write) -> Option<PortC
     match gate0 {
         Gate0::Simulator if T::SIMULATED => Some(PortChecked {
             recovery_only: false,
+            real: false,
         }),
         Gate0::Simulator => {
             let _ = writeln!(err, "{NOT_THE_SIMULATOR}");
             None
         }
-        Gate0::RealChecked { recovery_only } => Some(PortChecked { recovery_only }),
+        Gate0::RealChecked { recovery_only } => Some(PortChecked {
+            recovery_only,
+            real: true,
+        }),
     }
 }
 
@@ -344,6 +351,45 @@ fn name_of(p: &Path) -> String {
         || p.display().to_string(),
         |n| n.to_string_lossy().into_owned(),
     )
+}
+
+/// The entry route as the bench log names it.
+fn bench_entry(e: Entry) -> &'static str {
+    match e {
+        Entry::DebugLink => "debug-link",
+        Entry::BootRom => "boot-rom",
+        Entry::AlreadyRunning => "already-running",
+    }
+}
+
+/// On a real port, hand the link a bench-log observer (its UID known from the hand-off) and note the time the entry
+/// took when it waited on the boot ROM. The simulator's link gets none. Nothing here touches the wire.
+fn observe(
+    link: &mut StubLink<'_>,
+    port: &PortChecked,
+    env: &FlashEnv,
+    command: &str,
+    how: Entry,
+    rom: Option<std::time::Duration>,
+) {
+    if !port.real {
+        return;
+    }
+    link.set_observer(bench::observer(bench::Context {
+        path: env.data_dir.join("bench.jsonl"),
+        command: command.to_string(),
+        entry: bench_entry(how).to_string(),
+        uid: link.origin().chip_uid.as_ref().map(ops::uid_string),
+        git: None,
+    }));
+    if let Some(d) = rom {
+        link.note(OpRecord {
+            op: "ROM",
+            sectors: 0,
+            bytes: 0,
+            ms: d.as_millis() as u64,
+        });
+    }
 }
 
 fn entry_name(e: Entry) -> &'static str {
@@ -383,6 +429,7 @@ fn connect<'t>(
     entry: Entry,
     port: &PortChecked,
     env: &FlashEnv,
+    command: &str,
     err: &mut dyn Write,
 ) -> Result<StubLink<'t>, Box<Flashed>> {
     if port.recovery_only && entry == Entry::DebugLink {
@@ -396,6 +443,7 @@ fn connect<'t>(
             Ok(l) => l,
             Err(_) => return Err(Box::new(refused(err, NOTHING_ANSWERED))),
         };
+        observe(&mut link, port, env, command, Entry::AlreadyRunning, None);
         if let Err(e) = link.config(&BoardProfile::DM32) {
             let f = Box::new(refused(err, &e.to_string()));
             leave(link, err);
@@ -431,6 +479,7 @@ fn connect<'t>(
             }
         );
     }
+    let started = std::time::Instant::now();
     let entered = {
         let mut prompt = ErrPrompt {
             err: &mut *err,
@@ -442,6 +491,8 @@ fn connect<'t>(
         Ok(l) => l,
         Err(e) => return Err(Box::new(refused(err, &e.to_string()))),
     };
+    let rom = (how == Entry::BootRom).then(|| started.elapsed());
+    observe(&mut link, port, env, command, how, rom);
     if let Err(e) = link.config(&BoardProfile::DM32) {
         let f = Box::new(refused(err, &e.to_string()));
         leave(link, err);
@@ -1132,7 +1183,7 @@ pub fn run_flash_backup<T: Transport + Simulated>(
             }
         );
     }
-    let mut link = match connect(t, req.entry, &port, env, err) {
+    let mut link = match connect(t, req.entry, &port, env, "backup", err) {
         Ok(l) => l,
         Err(f) => return *f,
     };
@@ -1220,7 +1271,7 @@ pub fn run_flash_write<T: Transport + Simulated>(
     };
 
     // --- the loader, and which radio ---
-    let mut link = match connect(&mut *t, req.entry, &port, env, err) {
+    let mut link = match connect(&mut *t, req.entry, &port, env, "write", err) {
         Ok(l) => l,
         Err(f) => return *f,
     };
@@ -1463,7 +1514,7 @@ pub fn run_flash_restore<T: Transport + Simulated>(
     }
 
     // --- the loader, and which radio ---
-    let mut link = match connect(&mut *t, req.entry, &port, env, err) {
+    let mut link = match connect(&mut *t, req.entry, &port, env, "restore", err) {
         Ok(l) => l,
         Err(f) => return *f,
     };

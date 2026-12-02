@@ -6,6 +6,7 @@
 
 pub mod app;
 pub mod awake;
+pub mod bench;
 pub mod cli;
 pub mod codeplug_cmd;
 pub mod compat;
