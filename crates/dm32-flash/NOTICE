@@ -12,4 +12,16 @@ under [radiofoundry]:
 No firmware image and no codec is included. The test vectors (tests/fixtures/flash.oracle.json) are made by
 conformance/flash-oracle.py from synthetic images and a synthetic slot.
 
-The RAM stub dm32-flash will load into the radio is not embedded yet; it gets its own entry here when it is.
+The RAM stub, stub/c7000-stub.bin (7,784 bytes, SHA-256
+eae5b98615d67ba465061c84a5fb209a902333dc700671ce4ca69a05eb4aaee9), is the universal HR_C7000 stub embedded in the
+firmware tree's stub/stubtool.py (its STUB UNIV block), extracted byte for byte by conformance/flash-stub.sh. Source:
+the DM32-nxdn-p25 firmware build at commit 144fc773 (UPSTREAM.lock [firmware]), whose tree is the RadioFoundry tree at
+the [radiofoundry] commit above, path stub/, unmodified there. Licence: MIT, Copyright (c) 2026 The RadioFoundry
+Authors, as that tree declares it: REUSE.toml lines 19-21 annotate stub/*.bin "SPDX-License-Identifier = MIT" with
+"SPDX-FileCopyrightText = 2026 The RadioFoundry Authors" (the same in the commit and the working tree), and
+stub/stubtool.py (line 2) and stub/common/stubeng.c (line 1) carry "SPDX-License-Identifier: MIT". The tree says
+the stub's C source is kept outside it for now (stub/README.md); none is included here.
+
+The stub link and hand-off (src/stub.rs, src/handoff.rs) port the web flasher's site/static/js/flasher/stub.js and
+the firmware's core/stubentry/stub_load.c rules (both MIT, same authors); tests/stub_frames.rs carries the golden
+frames of tests/host/stubLinkTest.c.
