@@ -103,6 +103,17 @@ pub struct Faults {
     pub drop_fast_frame: Vec<(u8, u32)>,
     /// Image block offsets refused RANGE as if the map protected them (cps_fast.c :153-165 `block_ok`).
     pub fast_refuse_blocks: Vec<u32>,
+    /// `(n, i)`: the nth write that carries CODEPLUG DATA frames (a pipelined window, or a lone DATA; 1-based over the
+    /// sim's life) loses its byte at index `i` on the line, an overrun inside the window. The radio's parser then
+    /// meets a frame one byte short. Tests only.
+    pub drop_fast_window_byte: Option<(u32, usize)>,
+    /// `(n, addr)`: the nth BLOCK request is taken for image offset `addr` instead of its own, its frame otherwise
+    /// intact: a corruption of the address that the debug link's CRC-16 did not catch. Tests only.
+    pub misaddress_fast_block: Option<(u32, u32)>,
+    /// The listed nth END requests (1-based over the sim's life) fail their rewrite as a flash failure would: refused
+    /// FLASH (cps_fast.c :551-553). The sim writes nothing for them (a real flash failure can leave the sector partly
+    /// erased until the journal's replay at the next boot; the sim does not model that). Tests only.
+    pub fail_fast_end_flash: Vec<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -276,6 +287,9 @@ pub(crate) struct Sim {
     // the firmware model
     /// The virtual clock in microseconds (u64: never wraps; the firmware sees its low 32 bits of milliseconds).
     pub(crate) clock_us: u64,
+    /// The radio's own working time the sim models (fast.rs: SUMS, a fast block's flash write), over the sim's life.
+    /// Already in `clock_us`; counted apart so a test can see it without the real time the clock also follows.
+    pub(crate) radio_us: u64,
     pub(crate) powered: bool,
     pub(crate) eng: Engine,
     pub(crate) storage: StorageStats,
@@ -303,7 +317,9 @@ pub(crate) struct Sim {
     /// The fast protocol's engine (cps_fast.c): RAM.
     pub(crate) fast: FastEngine,
     /// CODEPLUG requests by op byte over the sim's life (the fast faults count them).
-    fast_ops: [u32; 256],
+    pub(crate) fast_ops: [u32; 256],
+    /// Writes that carried CODEPLUG DATA frames (`drop_fast_window_byte` counts them).
+    fast_data_writes: u32,
     /// The host link's dispatch state (hostlink.c:69-80, :326-352): `mode == HOSTLINK_CPS`, `last_byte_ms`,
     /// `last_main_ms`, `side_ended`. RAM.
     hl_cps: bool,
@@ -435,6 +451,7 @@ impl Sim {
             out: VecDeque::new(),
             answered_reads: 0,
             clock_us: 0,
+            radio_us: 0,
             powered: true,
             eng: Engine::new(),
             storage: StorageStats::default(),
@@ -455,6 +472,7 @@ impl Sim {
             iddb_header: None,
             fast: FastEngine::default(),
             fast_ops: [0; 256],
+            fast_data_writes: 0,
             hl_cps: false,
             hl_last_byte_ms: 0,
             hl_last_main_ms: 0,
@@ -620,7 +638,14 @@ impl Sim {
             return Vec::new();
         }
         let lose = nth.is_some_and(|n| f.lose_fast_answer.contains(&n));
-        let r = self.codeplug_cmd(p);
+        let mut p = p.to_vec();
+        if let (Some((4, k)), Some((n, addr))) = (nth, f.misaddress_fast_block)
+            && k == n
+            && p.len() >= 5
+        {
+            p[1..5].copy_from_slice(&addr.to_le_bytes());
+        }
+        let r = self.codeplug_cmd(&p);
         if lose || r.is_empty() {
             return Vec::new(); // lost, or the power went
         }
@@ -925,6 +950,14 @@ impl Sim {
             ));
         }
         self.written.push(bytes.to_vec());
+        let short;
+        let bytes = match self.line_drops_a_byte(bytes) {
+            Some(b) => {
+                short = b;
+                &short[..]
+            }
+            None => bytes,
+        };
         // Real time since the clock was last brought up to it passes on the radio before a debug frame is taken: a
         // host that waited (the guards' 120 ms write gap, a poll interval) waited on the radio too, so the
         // firmware's own timers (the RADIO rate limit, a PTT time-out, a parrot's delay) run as on hardware. Never
@@ -949,6 +982,22 @@ impl Sim {
             self.out.extend(reply);
         }
         Ok(())
+    }
+
+    /// The fault `drop_fast_window_byte`: this write's bytes as they reach the radio, one short, if it is the write
+    /// the fault names.
+    fn line_drops_a_byte(&mut self, bytes: &[u8]) -> Option<Vec<u8>> {
+        let data = bytes.len() > 6 && bytes[..3] == [0xA5, 0x5A, 0x1C] && bytes[6] == 5;
+        if !data {
+            return None;
+        }
+        self.fast_data_writes += 1;
+        let (n, i) = self.cfg.faults.drop_fast_window_byte?;
+        (n == self.fast_data_writes && i < bytes.len()).then(|| {
+            let mut b = bytes.to_vec();
+            b.remove(i);
+            b
+        })
     }
 
     /// The host link's `dispatch` (hostlink.c:326-352) and `side_take` (:259-290) for one write on the firmware
@@ -1278,6 +1327,13 @@ impl SimHandle {
     /// The virtual clock (`hal_millis`).
     pub fn now_ms(&self) -> u32 {
         self.sim().now_ms()
+    }
+
+    /// The radio's working time the sim models, in milliseconds over the sim's life: what the fast protocol's SUMS
+    /// and block writes cost on the radio (fast.rs, calibrated from the stage5c real-radio run). The virtual clock
+    /// moves by it too; nothing is slept.
+    pub fn radio_ms(&self) -> u32 {
+        (self.sim().radio_us / 1000) as u32
     }
 
     /// Let `ms` of virtual time pass, then tick the shim (`cps_feed(NULL, 0, now)`).

@@ -20,6 +20,8 @@ pub enum ParseError {
     Short,
     #[error("reply carries more bytes than requested")]
     Long,
+    #[error("reply flag byte is {0:#04x}, not 0 or 1")]
+    BadFlag(u8),
     #[error("reply text is not ASCII")]
     NotAscii,
 }

@@ -54,10 +54,10 @@ use dm32_proto::transport::Transport;
 
 use super::{
     AFTER_FAILURE, CHANGED_AT_PROMPT, EXIT_CLOSE_FAILED, EXIT_REFUSED, EXIT_WRITE_FAILED, Planned,
-    WriteEnv, estimate_secs, plural, refuse, report,
+    WriteEnv, plural, refuse, report,
 };
-use crate::fast_path::{Clock, SESSION_ENDED};
-use crate::write::{commit_fast, verify_sums, write_verify_close_noted};
+use crate::fast_path::{Clock, SESSION_ENDED, read_secs, stream_len, write_secs};
+use crate::write::{commit_fast, verify_sums, write_verify_close_noted, x_write_secs};
 
 /// Gate 6 on the fast path: each planned block (the fresh block with the runs applied), and the sectors that go over
 /// the X path because the fast protocol can't frame their block.
@@ -91,16 +91,24 @@ impl FastPlan {
                 list.join(", ")
             );
         }
-        let secs = 0.5
-            + 0.35 * self.blocks.len() as f64
+        // after the confirmation: SUMS of the planned blocks again, one session of them (each by its compressed size,
+        // verified by SUMS), then the X path's sectors
+        let streams: Vec<usize> = self.blocks.iter().map(|(_, b)| stream_len(b)).collect();
+        let secs = read_secs(self.blocks.len() + self.x.len(), 0)
+            + if streams.is_empty() {
+                0.0
+            } else {
+                write_secs(1, &streams)
+            }
             + if self.x.is_empty() {
                 0.0
             } else {
-                estimate_secs(self.x.len(), self.x.len() * SECTOR as usize)
+                x_write_secs(self.x.len(), self.x.len() * SECTOR as usize)
             };
         let _ = writeln!(
             out,
-            "estimated time: about {secs:.1} s (about 0.35 s a block on the fast protocol)"
+            "estimated time: about {secs:.1} s (the fast protocol's blocks by their compressed size, about 0.4 s for a \
+             one-block edit)"
         );
     }
 }

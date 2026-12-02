@@ -20,7 +20,7 @@ const ST_OK: u8 = 0;
 const ST_BAD_ARG: u8 = 2;
 const ST_BUSY: u8 = 3;
 const ST_UNAVAILABLE: u8 = 4;
-const ST_REFUSED: u8 = 7;
+const ST_REFUSED: u8 = 7; // dl_frame.h:47 DL_ST_REFUSED
 
 // cps_fast.h :18-25
 const CPSF_VERSION: u8 = 1;
@@ -67,6 +67,18 @@ const R_STATE: u8 = 6;
 const R_CRC: u8 = 7;
 const R_STREAM: u8 = 8;
 const R_FLASH: u8 = 9;
+
+// The radio's time (stage 5d), from the real radio (firmware 144fc773, the stage5c real-radio run). The sim models no
+// wire, so these are the radio's share only; each moves the virtual clock (the firmware's loop is busy meanwhile, and
+// `hal_millis` runs on, the session's 10 s included) and is counted in `Sim::radio_us`. Nothing is slept.
+/// SUMS: a 4 KB block read from the flash (with the VFO overlay) and its CRC-32, blank blocks included. F2: 1,153 pages
+/// in 12.7 s, about 11 ms a page (the 73 requests' own wire time, under 0.6 s at 115200 baud, is inside that figure).
+const SUMS_BLOCK_US: u64 = 11_000;
+/// END: a block's write through the sector journal (three journaled sector writes: erase and program). F3: one block
+/// of 440 stream bytes took 0.4 s from BEGIN to COMMIT; about 50 ms of that is the wire (some 600 bytes of frames at
+/// 115200 baud), 11 ms the verify's SUMS, and the rest the five round trips (BEGIN, BLOCK, a window of DATA, END,
+/// COMMIT; not measured apart) and this. 280 ms leaves those round trips about 10 ms each.
+const FLASH_BLOCK_US: u64 = 280_000;
 
 /// `cps_fast_stats_t` (cps_fast.h :75-84) with the state (`cps_fast_get_stats` :734-738): RAM, from zero at each
 /// boot. The view's `cpsf.*` keys (debuglink_view.c :551-557).
@@ -159,6 +171,12 @@ impl Sim {
         }
         self.fast.written = false;
         self.fast.state = state;
+    }
+
+    /// The radio busy for `us` (see [`SUMS_BLOCK_US`]): its clock runs on; counted for the tests.
+    fn radio_busy(&mut self, us: u64) {
+        self.radio_us += us;
+        self.clock_us = self.clock_us.saturating_add(us);
     }
 
     /// `cps_fast_tick` (:661-666), direct mode: a session 10 s past its last request ends as an ABORT. Run at every
@@ -257,7 +275,8 @@ impl Sim {
                 status_only(ST_OK)
             }
             // :608-611 PIN_READ: the DM-32 builds CONFIG_STARTUP_PIN (boards/dm32/config.mk:39), and the sim models no
-            // read PIN (`settings_read_pin_available` false, settings_pin.c:170-173): refused, whatever follows
+            // read PIN (`settings_read_pin_available` false, settings_pin.c:170-173): refused, whatever follows. The
+            // status is 7 (DL_ST_REFUSED, dl_frame.h:47) as cps_fast.c:608-611 answers it, not 2 (BAD_ARG)
             OP_PIN_READ => status_only(ST_REFUSED),
             _ => status_only(ST_BAD_ARG), // :656-657
         }
@@ -315,6 +334,7 @@ impl Sim {
             out.extend_from_slice(&crc32(&b).to_le_bytes());
         }
         out[6..8].copy_from_slice(&mask.to_le_bytes());
+        self.radio_busy(SUMS_BLOCK_US * u64::from(count));
         out
     }
 
@@ -502,10 +522,23 @@ impl Sim {
             self.cfg.flash_map.as_ref().expect("checked by the caller"),
             self.fast.addr,
         );
+        // the fault `fail_fast_end_flash`: this END's rewrite fails (nothing written here), refused FLASH
+        if self
+            .cfg
+            .faults
+            .fail_fast_end_flash
+            .contains(&self.fast_ops[usize::from(OP_END)])
+        {
+            self.fast.drop_block();
+            return self.fast_refuse(R_FLASH);
+        }
         // :548 (staged mode's `stage_block` :545-546 is unreachable here)
         self.vfo_written(p, &block);
         let ok = match self.kv_commit(p, &block) {
-            Outcome::Done(ok) => ok,
+            Outcome::Done(ok) => {
+                self.radio_busy(FLASH_BLOCK_US);
+                ok
+            }
             Outcome::PowerCut => {
                 self.power_off();
                 return Vec::new();

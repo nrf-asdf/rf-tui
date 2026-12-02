@@ -354,6 +354,21 @@ pub fn stream_hazard(frame: &[u8]) -> Option<(usize, &'static str)> {
     })
 }
 
+/// Every such place in `frame`, in order (a frame can hold several; [`stream_hazard`] is the first).
+pub fn stream_hazards(frame: &[u8]) -> Vec<(usize, &'static str)> {
+    frame
+        .windows(2)
+        .enumerate()
+        .skip(1)
+        .filter_map(|(i, w)| {
+            HAZARDS
+                .iter()
+                .find(|(p, _)| w == p)
+                .map(|&(_, what)| (i, what))
+        })
+        .collect()
+}
+
 /// No `X 2` framing of the run at image address `run` keeps every frame clear of a hazard: a frame has to start at
 /// image address `addr` (the run starts there, or a hazard pair in the data forces a split there), and that address's
 /// own bytes form one ([`frame_start_ok`] is false).

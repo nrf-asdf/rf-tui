@@ -68,14 +68,16 @@ use dm32_proto::transport::Transport;
 
 use super::{
     BackedUp, CHANGED_AT_PROMPT, Confirmed, EXIT_CLOSE_FAILED, EXIT_NOT_CONFIRMED, EXIT_REFUSED,
-    EXIT_WRITE_FAILED, Simulated, WriteEnv, backup_target, check_scripted, estimate_secs,
-    gate_identify, gate_storage, hash_runs, plural, refuse, save_backup, uid_of,
+    EXIT_WRITE_FAILED, Simulated, WriteEnv, backup_target, check_scripted, gate_identify,
+    gate_storage, hash_runs, plural, refuse, save_backup, uid_of,
 };
 mod fast;
 
+use crate::fast_path::{read_secs, stream_len, write_secs};
 use crate::iddb_cmd::{check_openfw_end, describe, describe_file, file_reader, fit_of, page_addr};
 use crate::write::{
-    Pacing, VerifyError, VerifyFailure, WriteError, close, verify_pages_until, write_runs_noted,
+    Pacing, VerifyError, VerifyFailure, WriteError, X_READ_PAGE_SECS, close, verify_pages_until,
+    write_runs_noted, x_iddb_secs, x_write_secs,
 };
 
 /// Written, verified and closed, but the radio's own lookup does not show the database as written.
@@ -95,9 +97,10 @@ pub const NONE_OR_NEW: &str = "the radio has no database, or the new one whole i
      if the new database is there)";
 /// The line before the typed confirmation.
 pub const DONT_TOUCH_IDDB: &str = "Keep the radio connected and on, and this computer awake, until the write \
-     finishes. From page 0's erase (the first write) until page 0's final write the radio has no database: calls it \
-     hears show no names. Ctrl-C between pages stops the write, and the radio then has no database until the write is \
-     run again.";
+     finishes. The write erases page 0 first and then ends the session (C 5), so the radio reads its erased header \
+     at once: from then until page 0's final write it has no database and shows no names (never wrong ones), \
+     whatever calls it hears. Ctrl-C between pages stops the write, and the radio then has no database until the \
+     write is run again.";
 
 /// The R reads' size: the stage 4 read's, proven on the radio.
 const READ_CHUNK: u16 = 4096;
@@ -436,7 +439,7 @@ fn recheck(
     let _ = writeln!(
         err,
         "reading the {n} planned pages again before writing (about {} on the radio's link)",
-        mmss((n as f64 * READ_PAGE_SECS) as u64)
+        mmss((n as f64 * X_READ_PAGE_SECS) as u64)
     );
     let started = Instant::now();
     let mut reader = CpsReader::new(t, env.write.read);
@@ -578,17 +581,24 @@ pub fn run_iddb_write_with<T: Transport + Simulated>(
     let n_writes = planned.runs.len();
     let hash = hash_runs(HASH_DOMAIN, &fresh.uid, &planned.runs, None);
     let bytes: usize = planned.runs.iter().map(|r| r.bytes.len()).sum();
-    let reads = 2 * (n_writes - 1) * PAGE; // the re-read after the confirmation, and the read-back
     let secs = match &planned.fast {
-        None => estimate_secs(n_writes, bytes) + reads as f64 / 10_000.0,
-        // about 0.35 s a block on the fast protocol, its verify and re-read a few SUMS; the X path's pages as 5b's
+        None => x_iddb_secs(n_writes, bytes),
+        // the re-read: SUMS of the planned pages; three sessions, each block by its compressed size and verified by
+        // SUMS; the X path's pages as 5b's, read back once (their re-read is in the SUMS)
         Some((x, _)) => {
-            0.5 + 0.35 * (n_writes - x.len()) as f64
+            let streams: Vec<usize> = planned
+                .runs
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| !x.contains(i))
+                .map(|(_, r)| stream_len(r.bytes[..].try_into().expect("a page")))
+                .collect();
+            read_secs(n_writes - 1, 0)
+                + write_secs(3, &streams)
                 + if x.is_empty() {
                     0.0
                 } else {
-                    estimate_secs(x.len(), x.len() * PAGE)
-                        + 2.0 * (x.len() * PAGE) as f64 / 10_000.0
+                    x_write_secs(x.len(), x.len() * PAGE) + x.len() as f64 * X_READ_PAGE_SECS
                 }
         }
     };
@@ -760,9 +770,6 @@ struct Check<'a> {
     openfw_end_phys: u32,
 }
 
-/// An estimate of one page's read-back on the real link: 4096 bytes at 115200 baud (about 11.5 KB/s) and the guard's
-/// gap; replaced by the measured rate once the read-back has run a while.
-const READ_PAGE_SECS: f64 = 0.5;
 /// A read-back progress line every this many pages (256 KB).
 const READ_LINE_PAGES: usize = 64;
 
@@ -784,7 +791,7 @@ impl Clock {
         self.done += 1;
         let el = self.started.elapsed().as_secs_f64();
         let writes_left = el * (self.total - self.done) as f64 / self.done as f64;
-        let left = writes_left + self.read_pages as f64 * READ_PAGE_SECS;
+        let left = writes_left + self.read_pages as f64 * X_READ_PAGE_SECS;
         let _ = writeln!(
             err,
             "iddb write: page writes {}/{} (page {}), {} elapsed, about {} left{}",
@@ -838,7 +845,7 @@ fn read_back<T: Transport>(
         let _ = writeln!(
             err,
             "iddb write: reading back {what} ({n} pages, about {} on the radio's link)",
-            mmss((n as f64 * READ_PAGE_SECS) as u64)
+            mmss((n as f64 * X_READ_PAGE_SECS) as u64)
         );
     }
     let started = Instant::now();
@@ -869,6 +876,21 @@ fn bk(backup: &Path, err: &mut dyn Write) {
 pub const OLD_OR_NONE: &str = "no other page was sent. Page 0 may be as it was, erased, or partly erased with its \
      old header (a write frame cut short is still acknowledged): the radio has its old database (perhaps missing \
      records of its first page) or none. Run `rf-tui iddb write` again; it reads the radio afresh";
+
+/// [`OLD_OR_NONE`] on the fast path, where page 0 was sent over the fast protocol (cps_fast.c). A cut on the line
+/// can't leave page 0 part written there: the radio decodes and checks a block whole and only then rewrites its
+/// sector, at END, in one journaled rewrite (`op_end` :528-559, `codeplug_kv_commit`, storage.c :471-514); a request
+/// cut short is not taken at all (the debug link's parser drops a frame that stalls, `DL_FRAME_TIMEOUT_MS`, and one
+/// filled out with later bytes fails its CRC-16); step 1's session holds no other block. A failure inside the radio's
+/// rewrite can: `storage_sector_write` erases and programs the target after the journal's header, and an erase or
+/// compare that fails there is refused FLASH (cps_fast.c :551-553) with the sector partly erased, the old header
+/// perhaps intact, while the radio runs on. Only the journal's replay at the next boot (storage.c :216-246) finishes
+/// it, so the words tell the user to restart first. The same holds behind a lost END answer, and after a power cut.
+pub const OLD_OR_NONE_FAST: &str = "no other page was sent. A cut on the line can't leave page 0 part written: the \
+     radio rewrites a page in one step when its END arrives, and a request cut short is not taken. A flash failure \
+     inside the radio (a FLASH refusal, or one behind a lost answer) can leave it partly erased until the radio \
+     restarts, when it finishes the erase. Restart the radio, then run `rf-tui iddb write` again; it reads the radio \
+     afresh. After the restart page 0 is as it was or erased, and the radio has its old database or none";
 
 /// The write itself, 4.3's order, then `C 5`, then the lookup.
 fn write_database<T: Transport>(

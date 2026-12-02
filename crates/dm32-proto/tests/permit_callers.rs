@@ -356,6 +356,7 @@ fn no_target_holds_the_test_token_and_a_port() {
         };
         let Some(token) = has("TestGates")
             .or_else(|| has("new_for_test"))
+            .or_else(|| has("new_iddb_for_test"))
             .or_else(|| has(OPERATOR_TEST_TOKEN))
         else {
             continue;

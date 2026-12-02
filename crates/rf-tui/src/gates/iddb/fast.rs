@@ -59,8 +59,8 @@ use dm32_proto::transport::Transport;
 
 use super::{
     Check, Clock, EXIT_CLOSE_FAILED, EXIT_REFUSED, EXIT_WRITE_FAILED, IddbEnv, NO_DATABASE_NOW,
-    NONE_OR_NEW, OLD_OR_NONE, READ_LINE_PAGES, bk, close, lookup_after, mmss, page_of, read_back,
-    refuse, send,
+    NONE_OR_NEW, OLD_OR_NONE, OLD_OR_NONE_FAST, READ_LINE_PAGES, bk, close, lookup_after, mmss,
+    page_of, read_back, refuse, send,
 };
 use crate::fast_path::SESSION_ENDED;
 use crate::iddb_cmd::page_addr;
@@ -539,7 +539,16 @@ pub(super) fn write_database<T: Transport>(
         }
         Err(e) => {
             say(&describe(&e, "page 0's erase"), err);
-            say(OLD_OR_NONE, err);
+            // page 0 over the X path (no encoding frames it for the fast protocol) can be partly erased: the X path's
+            // words; over the fast protocol it is whole, old or erased
+            say(
+                if x.contains(&0) {
+                    OLD_OR_NONE
+                } else {
+                    OLD_OR_NONE_FAST
+                },
+                err,
+            );
             bk(backup, err);
             return EXIT_WRITE_FAILED;
         }

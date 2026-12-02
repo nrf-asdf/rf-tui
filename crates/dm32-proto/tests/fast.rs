@@ -108,6 +108,8 @@ fn records(size: usize, count: usize, seed: u64) -> [u8; BLOCK] {
 #[derive(Default)]
 struct Faults {
     drop_answer: Vec<(u8, usize)>,
+    /// Bytes put on the line after the `n`th frame of op `op` (and its answer, unless dropped): noise.
+    noise: Vec<(u8, usize, Vec<u8>)>,
     /// Refuse BEGIN in staged mode as the DM-32 does (no staging area).
     seen: BTreeMap<u8, usize>,
 }
@@ -298,6 +300,13 @@ impl Radio {
     fn drop_answer(&self, op: u8, nth: usize) {
         self.0.borrow_mut().faults.drop_answer.push((op, nth));
     }
+    fn noise(&self, op: u8, nth: usize, bytes: &[u8]) {
+        self.0
+            .borrow_mut()
+            .faults
+            .noise
+            .push((op, nth, bytes.to_vec()));
+    }
 }
 
 impl TestTransport for Radio {}
@@ -332,6 +341,14 @@ impl Transport for Radio {
                 e.unread.push_back(r.len());
                 e.out.extend(r);
             }
+            let noise: Vec<u8> = e
+                .faults
+                .noise
+                .iter()
+                .filter(|(o, n, _)| (*o, *n) == (op, count))
+                .flat_map(|(_, _, b)| b.clone())
+                .collect();
+            e.out.extend(noise);
         }
         // every request of this write is outstanding until the host has read its answer
         e.max_outstanding = e.max_outstanding.max(before + n);
@@ -1172,10 +1189,53 @@ fn reads_after_a_failure_wait_and_share_the_seq_counter() {
     uniq.sort_unstable();
     uniq.dedup();
     assert_eq!(uniq.len(), seqs.len(), "{seqs:02X?}");
+}
+
+/// A read through `reads` that fails owes the next frame [`FAULT_GAP`], as the guard's own steps do: the read's own
+/// retry waits it out, and so does the guard's next step after a read that failed for good. And the quiet's reset
+/// reaches the link's decoder: a half frame a failed step left in it (noise whose header promises a long answer) would
+/// otherwise swallow the read's answer.
+#[test]
+fn read_failure_waits_fault_gap() {
     assert!(
-        seqs[0] >= 0xC1,
-        "the guard's counter starts apart from FastLink's 0x41"
+        T < FAULT_GAP,
+        "the reply time-out alone must not cover the gap"
     );
+    let gap = |w: &[(Instant, usize)], i: usize| w[i].0 - w[i - 1].0;
+    // 1. a STATUS through `reads` unanswered once: asked again, after the gap
+    let r = Radio::new();
+    r.drop_answer(8, 1);
+    let mut g = guard(&r, codeplug(&[0x3000]));
+    assert_eq!(g.reads(fast_status).unwrap().state, 0);
+    assert_eq!(r.ops(), vec![8, 8]);
+    let w = r.0.borrow().writes.clone();
+    assert!(gap(&w, 1) >= FAULT_GAP, "the retry waited {:?}", gap(&w, 1));
+    // 2. a SUMS unanswered on every try: the read fails, and the guard's next frame (BEGIN) waits the gap too
+    let r = Radio::new();
+    for k in 1..=3 {
+        r.drop_answer(1, k);
+    }
+    let mut g = guard(&r, codeplug(&[0x3000]));
+    g.preflight(&[(0x3000, &records(24, 50, 1), Some(&BLANK))])
+        .unwrap();
+    assert!(matches!(
+        g.reads(|l| fast_sums(l, 0x3000, 1)),
+        Err(FastError::NoAnswer { op: Op::Sums })
+    ));
+    g.begin().unwrap();
+    assert_eq!(r.ops(), vec![1, 1, 1, 3]);
+    let w = r.0.borrow().writes.clone();
+    for i in 1..4 {
+        assert!(gap(&w, i) >= FAULT_GAP, "frame {i} waited {:?}", gap(&w, i));
+    }
+    // 3. a failed STATUS leaves the header of a long answer in the decoder: the read after it is answered at once
+    let r = Radio::new();
+    r.drop_answer(8, 1);
+    r.noise(8, 1, &[0xA5, 0x5A, 0x9C, 0x00, 0xE8, 0x03]);
+    let mut g = guard(&r, codeplug(&[0x3000]));
+    assert!(g.status().is_err());
+    assert_eq!(g.reads(fast_status).unwrap().state, 0);
+    assert_eq!(r.ops(), vec![8, 8], "the read's first answer was taken");
 }
 
 /// The blocks a fast session can't frame go on the X path in the same gated run: the fast guard becomes a stage 4

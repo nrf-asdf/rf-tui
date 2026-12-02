@@ -31,7 +31,8 @@ use dm32_proto::transport::Transport;
 use dm32_sim::{Faults, JournalStep, PowerCut, SimConfig, SimHandle, VfoSettings};
 use rf_tui::codeplug_cmd::run_read_with;
 use rf_tui::gates::iddb::{
-    IddbEnv, IddbWriteRequest, NO_DATABASE_NOW, NONE_OR_NEW, OLD_OR_NONE, run_iddb_write_with,
+    IddbEnv, IddbWriteRequest, NO_DATABASE_NOW, NONE_OR_NEW, OLD_OR_NONE, OLD_OR_NONE_FAST,
+    run_iddb_write_with,
 };
 use rf_tui::gates::{
     AFTER_FAILURE, EXIT_CLOSE_FAILED, EXIT_REFUSED, EXIT_WRITE_FAILED, NOTHING_TO_WRITE, Simulated,
@@ -621,7 +622,7 @@ fn printed(d: &Done) -> Vec<Holds> {
         vec![Holds::None, Holds::New]
     } else if d.err.contains(NO_DATABASE_NOW) {
         vec![Holds::None]
-    } else if d.err.contains(OLD_OR_NONE) {
+    } else if d.err.contains(OLD_OR_NONE) || d.err.contains(OLD_OR_NONE_FAST) {
         vec![Holds::Old, Holds::None]
     } else if d
         .err
@@ -779,11 +780,13 @@ fn f1_rehearsal_fast_read_equals_the_x_read_byte_for_byte() {
 /// `--yes`: there is no plan hash to bind it to) of the same file, on a port that does not claim to be the sim. Each
 /// reads the database space by SUMS alone (every page the file's by CRC-32, none READ), finds nothing to write, and
 /// sends nothing that writes; no backup is made; the flash is byte for byte as it was; the wire carries a small
-/// fraction of the database. A database into area 2, so both areas' SUMS are rehearsed.
+/// fraction of the database. A database into area 2, so both areas' SUMS are rehearsed. Full size: 318,916 synthetic
+/// users, the world database's count (stage5b.md; on the radio, 1,153 pages); about 1,000 pages here, the synthetic
+/// texts being shorter. Some 5 s in a debug build.
 #[test]
 fn f2_rehearsal_the_same_database_again_is_sums_only_and_sends_no_block() {
     let d = scratch("f2");
-    let recs = users(30_000, 1_000_001);
+    let recs = users(318_916, 1_000_001);
     let pages = db_pages(&recs);
     let n = pages.len();
     assert!(n > 64 + 16, "{n} pages: into area 2");
@@ -1770,6 +1773,55 @@ fn a_mixed_run_fast_for_the_rest_and_x_for_the_unframable_block() {
 // ============================================================================================================
 // timing
 // ============================================================================================================
+
+/// Stage 5c F1 (the stage5c real-radio run): a fast codeplug read of 34 blocks, 19 blank by SUMS and 15 READ, took
+/// 0.8 s on the radio.
+#[test]
+fn eta_matches_measured_fast_read() {
+    let s = rf_tui::fast_path::read_secs(34, 15);
+    assert!((0.5..=1.5).contains(&s), "{s:.2} s (the radio: 0.8 s)");
+    // F2: SUMS of 1,153 pages, none read, took 12.7 s
+    let s = rf_tui::fast_path::read_secs(1_153, 0);
+    assert!(
+        (12.7 * 0.85..=12.7 * 1.15).contains(&s),
+        "{s:.1} s (the radio: 12.7 s)"
+    );
+}
+
+/// Stage 5c F3: one block, 440 stream bytes, 0.4 s from BEGIN to COMMIT (the verify's SUMS included). The time a
+/// block takes follows its compressed size (the stage 5c review: a flat rate was about twice too quick for real
+/// names, which compress less than synthetic text).
+#[test]
+fn eta_matches_measured_fast_one_block() {
+    let s = rf_tui::fast_path::write_secs(1, &[440]);
+    assert!((0.2..=1.0).contains(&s), "{s:.2} s (the radio: 0.4 s)");
+    // a page of names that compresses to 3 KB: 50 DATA frames, about 0.36 s of 115200-baud wire on its own
+    let dense =
+        rf_tui::fast_path::write_secs(1, &[3_000]) - rf_tui::fast_path::write_secs(1, &[]);
+    let sparse =
+        rf_tui::fast_path::write_secs(1, &[440]) - rf_tui::fast_path::write_secs(1, &[]);
+    assert!(
+        dense >= 0.6,
+        "{dense:.2} s a dense block (the old flat rate: 0.35 s)"
+    );
+    assert!(dense - sparse >= 0.25, "{dense:.2} s vs {sparse:.2} s");
+    // a blank block (page 0's erase) sends no stream
+    let blank = rf_tui::fast_path::write_secs(1, &[0]) - rf_tui::fast_path::write_secs(1, &[]);
+    assert!(blank < sparse);
+}
+
+/// Stage 5b R3 attempt 3 (the stage5b real-radio run): 433 page writes over the X path, each read back, and the
+/// re-read before them, in 1,611 s (about 3.5 s a 4 KB page).
+#[test]
+fn eta_matches_measured_x_iddb() {
+    let s = rf_tui::write::x_iddb_secs(433, 433 * PAGE);
+    assert!(
+        (1_611.0 * 0.8..=1_611.0 * 1.2).contains(&s),
+        "{s:.0} s (the radio: 1,611 s)"
+    );
+    let per_page = s / 433.0;
+    assert!((3.0..=4.0).contains(&per_page), "{per_page:.2} s a page");
+}
 
 /// One `iddb write` of `pages` onto an empty radio, measured: (wall seconds, bytes out, bytes in, write calls, the
 /// command's `timing` line if any).

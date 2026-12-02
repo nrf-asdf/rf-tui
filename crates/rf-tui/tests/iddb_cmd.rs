@@ -827,12 +827,11 @@ fn three_refused_x1s_stop_an_iddb_write() {
     );
     assert_eq!(done.err.matches("retrying (").count(), 2);
 
-    let (done, h, _) = write_refusing(3, 5);
+    let (done, _, _) = write_refusing(3, 5);
     assert_eq!(done.code, EXIT_WRITE_FAILED, "{}", done.text());
     assert!(done.err.contains(NO_DATABASE_NOW), "{}", done.text());
     assert!(!done.err.contains("nothing was written"), "{}", done.text());
     assert_eq!(done.err.matches("retrying (").count(), 2);
-    let _ = h;
 }
 
 #[test]

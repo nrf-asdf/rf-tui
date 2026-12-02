@@ -14,7 +14,7 @@ use std::collections::{HashMap, HashSet};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use super::{js_number, js_space, tx_ran_default};
+use super::{POWER_WORDS, js_number, js_space, tx_ran_default};
 use crate::fields::Tone;
 use crate::model::{ChannelEntry, Codeplug, Table};
 use crate::modes::{Params, kind_codec};
@@ -813,16 +813,6 @@ fn as_id(s: &str) -> Result<u32, Bad> {
         _ => Err(bad("id_range")),
     }
 }
-
-/// records.js `POWER_NAMES` (csv.js `asWord(POWER, 0, 0, 10, { middle: 6 })`).
-const POWER_WORDS: [(u8, &str); 6] = [
-    (0, "Default"),
-    (1, "Min"),
-    (3, "Low"),
-    (6, "Mid"),
-    (9, "High"),
-    (10, "Max"),
-];
 
 fn as_power(s: &str) -> Result<u8, Bad> {
     let v = trim(s).to_lowercase();

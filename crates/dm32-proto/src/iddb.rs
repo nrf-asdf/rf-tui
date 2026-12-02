@@ -3,7 +3,7 @@
 //! where the radio's open-firmware flash ends (`openfw_end`), which bounds the database's area 2. Read only too
 //! (cps_fast.c `op_info`); no other CODEPLUG operation is ever sent.
 
-use crate::cps::stream_hazard;
+use crate::cps::{stream_hazard, stream_hazards};
 use crate::debuglink::encode;
 use crate::memory::ReadError;
 use crate::session::DebugLink;
@@ -38,13 +38,23 @@ pub enum LookupError {
     /// The ID's own bytes hold a pair the CPS shim could read as a write or reboot (`58 01`, `43 06`, ...), so no
     /// frame asking for it is safe to send. Nothing was sent.
     #[error(
-        "DMR ID {id} can't be asked over the link: byte {offset} of its frame would start {pattern}"
+        "DMR ID {id} can't be asked over the link: in its frame {}",
+        describe_hazards(.hazards)
     )]
     StreamHazard {
         id: u32,
-        offset: usize,
-        pattern: &'static str,
+        /// Every distinct `(offset, what it would start)` the frames of all 256 seqs hold, in the order met.
+        hazards: Vec<(usize, &'static str)>,
     },
+}
+
+/// "byte 4 would start X; byte 9 would start Y".
+fn describe_hazards(hazards: &[(usize, &'static str)]) -> String {
+    hazards
+        .iter()
+        .map(|(offset, what)| format!("byte {offset} would start {what}"))
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 /// The reply after the status byte: format u8, records u32 LE, found u8 (0 or 1), then the text (none when not
@@ -56,7 +66,7 @@ pub fn parse_lookup(b: &[u8]) -> Result<Lookup, ParseError> {
     let found = match b[5] {
         0 => false,
         1 => true,
-        _ => return Err(ParseError::Short),
+        other => return Err(ParseError::BadFlag(other)),
     };
     let text = &b[FIXED..];
     if text.len() > TEXT_MAX || (!found && !text.is_empty()) {
@@ -74,15 +84,15 @@ pub fn parse_lookup(b: &[u8]) -> Result<Lookup, ParseError> {
 }
 
 /// The first seq, from the link's next one on, whose frame for `cmd` + `payload` holds no stream hazard (the guards'
-/// allowlist refuses any other); `Err` with the first hazard when every seq has one (then the payload's own bytes
-/// hold it). Sets the link to send with that seq.
+/// allowlist refuses any other); `Err` with every distinct hazard the 256 seqs hit when each has one (then the
+/// payload's own bytes hold one). Sets the link to send with that seq.
 fn clean_seq(
     link: &mut DebugLink<'_>,
     cmd: u8,
     payload: &[u8],
-) -> Result<(), (usize, &'static str)> {
+) -> Result<(), Vec<(usize, &'static str)>> {
     let hint = link.next_seq();
-    let mut first = None;
+    let mut hazards = Vec::new();
     for i in 0..=255u8 {
         let seq = hint.wrapping_add(i);
         let frame = encode(cmd, seq, payload).expect("a short payload encodes");
@@ -91,12 +101,16 @@ fn clean_seq(
                 link.set_next_seq(seq);
                 return Ok(());
             }
-            Some(h) => {
-                first.get_or_insert(h);
+            Some(_) => {
+                for h in stream_hazards(&frame) {
+                    if !hazards.contains(&h) {
+                        hazards.push(h);
+                    }
+                }
             }
         }
     }
-    Err(first.expect("256 seqs tried, each with a hazard"))
+    Err(hazards)
 }
 
 /// Ask the radio for `id` (0: the database only). The request goes out with the first seq, from the link's next one
@@ -104,12 +118,8 @@ fn clean_seq(
 /// is [`LookupError::StreamHazard`] with nothing sent.
 pub fn iddb_lookup(link: &mut DebugLink<'_>, id: u32) -> Result<Lookup, LookupError> {
     let payload = id.to_le_bytes();
-    if let Err((offset, pattern)) = clean_seq(link, CMD_IDDB, &payload) {
-        return Err(LookupError::StreamHazard {
-            id,
-            offset,
-            pattern,
-        });
+    if let Err(hazards) = clean_seq(link, CMD_IDDB, &payload) {
+        return Err(LookupError::StreamHazard { id, hazards });
     }
     let r = link.request(CMD_IDDB, &payload).map_err(ReadError::from)?;
     Ok(parse_lookup(&r).map_err(ReadError::from)?)
@@ -148,8 +158,8 @@ pub enum InfoError {
 }
 
 /// The INFO reply after the status byte (cps-fast.md 3.1): version 1, flags, block 4096, ..., `openfw_flash`'s offset
-/// at 12, the image's end at 16 and `openfw_eeprom` at 20 (LE). Anything else is [`InfoError::Malformed`]: a layout this build does not know is
-/// never guessed at.
+/// at 12, the image's end at 16 and `openfw_eeprom` at 20 (LE). Anything else is [`InfoError::Malformed`]: a layout
+/// this build does not know is never guessed at.
 pub fn parse_info(b: &[u8]) -> Result<CodeplugInfo, InfoError> {
     let le32 = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().expect("4 bytes"));
     if b.len() != INFO_LEN {
