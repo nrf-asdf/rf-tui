@@ -1,7 +1,7 @@
-//! `rf-tui flash ...` (stage 6): the CLI over the flash gates in `gates/flash.rs`. Simulator only in this stage: a
-//! `--port` that is not `sim[:options]` is refused here, before it is opened, with exit 2 and a message naming stage 7;
-//! the gates refuse a real transport again behind it. Nothing in this file checks anything the gates check: it parses
-//! flags, reads the files, picks the simulated radio, and prints what the gates return.
+//! `rf-tui flash ...` (stage 6; real ports since stage 7a): the CLI over the flash gates in `gates/flash.rs`. Nothing
+//! in this file checks anything the gates check: it parses flags, reads the files, picks the simulated radio or hands a
+//! real port to gate 0 (`gates::flash::open_real_port`: the cable's USB ID, a read-only identify, the decision; the
+//! real timings), and prints what the gates return.
 //!
 //! `--port sim[:options]` is one fresh simulated radio per process (so a write's result is not there for the next
 //! command; the library entry [`run_on`] takes any simulated port, which is how the tests carry one radio from command
@@ -27,9 +27,10 @@ use dm32_sim::{RomTiming, SimConfig};
 
 use crate::gates::flash::{
     BackupChoice, FlashBackupRequest, FlashEnv, FlashRestoreRequest, FlashWriteRequest, Flashed,
-    REAL_PORT_REFUSED, default_data_dir, run_flash_backup, run_flash_restore, run_flash_verify,
+    default_data_dir, open_real_port, run_flash_backup, run_flash_restore, run_flash_verify,
     run_flash_write,
 };
+use crate::gates::real_port::{FlashKind, Gate0};
 use crate::gates::{ALLOW_SCRIPTED_WRITE, EXIT_REFUSED, EXIT_USAGE, EXIT_WRITE_FAILED, Simulated};
 use crate::sim::SimPort;
 
@@ -38,7 +39,7 @@ pub enum FlashCmd {
     /// What an image is and whether it would be accepted: size, sectors, git string, manifest. Offline.
     #[command(after_help = check_help())]
     Check(CheckArgs),
-    /// Back the radio's program flash and calibration up to a bundle (simulator only in this stage).
+    /// Back the radio's program flash and calibration up to a bundle.
     #[command(after_help = backup_help())]
     Backup(BackupArgs),
     /// Write a firmware image: a plan and its hash (a dry run without a typed confirmation), a backup first.
@@ -57,8 +58,12 @@ pub enum FlashCmd {
 }
 
 const WHAT_IS_SENT: &str = "\
-Simulator only in this stage: --port sim[:cut=N]. A real port exits 2 and sends nothing; flashing a real radio
-comes in stage 7.";
+--port sim[:cut=N] is the simulated radio. A real port is checked before the loader is sent (exit 3 and nothing
+sent otherwise): its USB ID must be the DM-32's cable, 1a86:7523 (a CH340; another cable needs --any-cable), and a
+read-only identify must find the open firmware on a DM-32UV (its git is printed; stock firmware is refused). When
+nothing answers identify, only a loader left running (a write that failed with the radio still powered) is attached
+to, or for `flash recover` the boot ROM; if none answers: \"nothing answered on the debug link\" (is the radio on,
+and is the Web Flasher holding the port?). A real port uses the real timings.";
 
 const CODEC_PARKED: &str = "\
 Once the loader has run, the radio's DMR voice is off until the radio restarts (the loader parks the codec). Every
@@ -88,19 +93,20 @@ Opens no port and sends nothing.";
 const BACKUP_HELP: &str = "\
 Exit codes:
   0  the backup is saved and its calibration found
-  2  usage error (a real port: stage 7; or bad flags)
-  3  refused, failed, or could not be saved; with a calibration that is missing or only a fallback copy, the bundle
-     is saved and the message names it (a write with it needs --use-backup and the typed `use NAME`)
+  2  usage error (bad flags)
+  3  refused (the port: cable, identify, stock firmware; see below), failed, or could not be saved; with a
+     calibration that is missing or only a fallback copy, the bundle is saved and the message names it (a write
+     with it needs --use-backup and the typed `use NAME`)
 Reads only: no flash is written.";
 
 const WRITE_HELP: &str = "\
 Exit codes:
   0  written, verified, identity matched (VERSION git= is the image's) and codec present; or nothing sent (a dry run,
      or no typed confirmation)
-  2  usage error: a real port (stage 7), --yes on a real port without DM32_ALLOW_SCRIPTED_WRITE=1 and --expect-plan,
-     a malformed --expect-plan, or --backup with --use-backup
-  3  refused before anything was written (image, journal, backup gate, which radio, codec slot, plan hash), or a
-     failure before the first sector (the radio is restarted)
+  2  usage error: --yes on a real port without DM32_ALLOW_SCRIPTED_WRITE=1 and --expect-plan, a malformed
+     --expect-plan, or --backup with --use-backup
+  3  refused before anything was written (the port, image, journal, backup gate, which radio, codec slot, plan
+     hash), or a failure before the first sector (the radio is restarted)
   5  the typed answer was wrong; nothing written
   6  the write or its verify failed after sectors were sent; the journal stays. If the radio still answers, run the
      same command again (it attaches to the loader still running); if not, `flash recover --port P FILE`
@@ -111,7 +117,7 @@ Exit codes:
 const RESTORE_HELP: &str = "\
 Exit codes: as `flash write`:
   0  restored and verified, or nothing sent (a dry run, or no typed confirmation)
-  2  usage error (a real port: stage 7; --yes without its flags; bad flags)
+  2  usage error (--yes without its flags; bad flags)
   3  refused before anything was written (a bundle with no RadioFoundry application among the reasons: restore to
      stock comes in a later stage), or a failure before the first sector
   5  the typed answer was wrong; nothing written
@@ -135,12 +141,13 @@ Exit codes: as `flash write`, and
 const VERIFY_HELP: &str = "\
 After a write or restore that exited 7 because the radio was silent: switch the radio off and on, then run this
 with the same port and image. It asks the radio's VERSION and compares its git= with the git string in the image,
-and checks that a codec is present. It writes nothing and loads no loader. (With --port sim the simulated radio is
+and checks that a codec is present. It writes nothing and loads no loader. The radio's firmware need not be one
+this build knows. (With --port sim the simulated radio is
 a fresh one per process and runs its own image, so this is useful through the library entry and the tests.)
 Exit codes:
   0  the radio runs the image (git matches) and reports a codec
-  2  usage error (a real port: stage 7)
-  3  the image is refused or can't be read
+  2  usage error (bad flags)
+  3  the port is refused (cable, identify, stock firmware), or the image is refused or can't be read
   7  silent, identity not checked or not matched, or no codec";
 
 fn verify_help() -> String {
@@ -200,9 +207,12 @@ pub struct CheckArgs {
 
 #[derive(Args, Clone)]
 pub struct BackupArgs {
-    /// `sim[:options]` in this stage; a real port exits 2.
+    /// The radio's serial port, or `sim[:options]` for the simulated radio.
     #[arg(long)]
     pub port: String,
+    /// Accept a real port whose USB ID is not the DM-32's cable (1a86:7523).
+    #[arg(long)]
+    pub any_cable: bool,
     /// Also read the whole 16 MB data flash into the bundle.
     #[arg(long)]
     pub data_flash: bool,
@@ -213,9 +223,12 @@ pub struct BackupArgs {
 
 #[derive(Args, Clone)]
 pub struct WriteArgs {
-    /// `sim[:options]` in this stage; a real port exits 2.
+    /// The radio's serial port, or `sim[:options]` for the simulated radio.
     #[arg(long)]
     pub port: String,
+    /// Accept a real port whose USB ID is not the DM-32's cable (1a86:7523).
+    #[arg(long)]
+    pub any_cable: bool,
     /// The firmware image (.bin).
     pub image: PathBuf,
     /// Its release manifest. Without one a manifest is built from the image and labelled "no manifest".
@@ -243,9 +256,12 @@ pub struct WriteArgs {
 
 #[derive(Args, Clone)]
 pub struct RestoreArgs {
-    /// `sim[:options]` in this stage; a real port exits 2.
+    /// The radio's serial port, or `sim[:options]` for the simulated radio.
     #[arg(long)]
     pub port: String,
+    /// Accept a real port whose USB ID is not the DM-32's cable (1a86:7523).
+    #[arg(long)]
+    pub any_cable: bool,
     /// The backup bundle (rfoundry-backup/1; the web flasher's too).
     pub bundle: PathBuf,
     /// Back the radio up now (the backup gate; outside a recovery a restore needs it or --use-backup).
@@ -267,9 +283,12 @@ pub struct RestoreArgs {
 
 #[derive(Args, Clone)]
 pub struct RecoverArgs {
-    /// `sim[:options]` in this stage; a real port exits 2.
+    /// The radio's serial port, or `sim[:options]` for the simulated radio.
     #[arg(long)]
     pub port: String,
+    /// Accept a real port whose USB ID is not the DM-32's cable (1a86:7523).
+    #[arg(long)]
+    pub any_cable: bool,
     /// The image (an interrupted write) or the bundle (an interrupted restore) the journal records.
     pub file: PathBuf,
     /// The image's release manifest, if it had one.
@@ -292,9 +311,12 @@ pub struct RecoverArgs {
 
 #[derive(Args, Clone)]
 pub struct VerifyArgs {
-    /// `sim[:options]` in this stage; a real port exits 2.
+    /// The radio's serial port, or `sim[:options]` for the simulated radio.
     #[arg(long)]
     pub port: String,
+    /// Accept a real port whose USB ID is not the DM-32's cable (1a86:7523).
+    #[arg(long)]
+    pub any_cable: bool,
     /// The image that was written.
     pub image: PathBuf,
     /// Its release manifest, if it had one.
@@ -303,14 +325,15 @@ pub struct VerifyArgs {
 }
 
 impl FlashCmd {
-    fn port(&self) -> Option<&str> {
+    /// The port, `--any-cable` and what gate 0 calls the command; `None` for `check`.
+    fn port(&self) -> Option<(&str, bool, FlashKind)> {
         match self {
             FlashCmd::Check(_) => None,
-            FlashCmd::Backup(a) => Some(&a.port),
-            FlashCmd::Write(a) => Some(&a.port),
-            FlashCmd::Restore(a) => Some(&a.port),
-            FlashCmd::Recover(a) => Some(&a.port),
-            FlashCmd::Verify(a) => Some(&a.port),
+            FlashCmd::Backup(a) => Some((&a.port, a.any_cable, FlashKind::Backup)),
+            FlashCmd::Write(a) => Some((&a.port, a.any_cable, FlashKind::Write)),
+            FlashCmd::Restore(a) => Some((&a.port, a.any_cable, FlashKind::Restore)),
+            FlashCmd::Recover(a) => Some((&a.port, a.any_cable, FlashKind::Recover)),
+            FlashCmd::Verify(a) => Some((&a.port, a.any_cable, FlashKind::Verify)),
         }
     }
 
@@ -401,14 +424,11 @@ pub fn run(cmd: FlashCmd, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     if let FlashCmd::Check(a) = &cmd {
         return run_check(a, out, err);
     }
-    let port = cmd.port().expect("every other subcommand has a port");
-    let cut = match parse_sim(port) {
-        Ok(c) => c,
-        Err(msg) if msg.is_empty() => {
-            // not a simulator: refused before it is opened (the gates refuse a real transport again behind this)
-            let _ = writeln!(err, "{port}: {REAL_PORT_REFUSED}");
-            return EXIT_USAGE;
-        }
+    let (port, any_cable, kind) = cmd.port().expect("every other subcommand has a port");
+    let sim = match parse_sim(port) {
+        Ok(c) => Some(c),
+        // not a simulator: a real port, for gate 0 below
+        Err(msg) if msg.is_empty() => None,
         Err(msg) => {
             let _ = writeln!(err, "{msg}");
             return EXIT_USAGE;
@@ -421,20 +441,6 @@ pub fn run(cmd: FlashCmd, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         );
         return EXIT_USAGE;
     };
-    let mut cfg = SimConfig::firmware_dm32();
-    // the DM-32UV's link is silent after the loader's reset every time (c7000ui.js:1309): the sim the CLI drives is too
-    cfg.faults.silent_after_reset = true;
-    cfg.rom = RomTiming {
-        greet_ms: 30,
-        window_ms: 48,
-        boot_ms: 60,
-    };
-    let mut t = SimPort::new(cfg, matches!(cmd, FlashCmd::Recover(_)));
-    if let Some(k) = cut {
-        t.handle().arm_power_cut_after_writes(k);
-    }
-    let env = sim_env(dir);
-
     if cmd.may_ask() && !std::io::stdout().is_terminal() && std::io::stdin().is_terminal() {
         let _ = writeln!(
             err,
@@ -453,14 +459,47 @@ pub fn run(cmd: FlashCmd, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         // piped input is never a typed answer: an empty reader is a dry run
         &mut none
     };
-    run_on(&cmd, &mut t, &env, confirm, out, err)
+    let Some(cut) = sim else {
+        // gate 0 on a real port: the cable, a read-only identify, the decision; then the real timings
+        let (mut t, gate0) = match open_real_port(port, any_cable, kind, out, err) {
+            Ok(x) => x,
+            Err(code) => return code,
+        };
+        return run_on_gated(&cmd, &mut t, gate0, &FlashEnv::new(dir), confirm, out, err);
+    };
+    let mut cfg = SimConfig::firmware_dm32();
+    // the DM-32UV's link is silent after the loader's reset every time (c7000ui.js:1309): the sim the CLI drives is too
+    cfg.faults.silent_after_reset = true;
+    cfg.rom = RomTiming {
+        greet_ms: 30,
+        window_ms: 48,
+        boot_ms: 60,
+    };
+    let mut t = SimPort::new(cfg, matches!(cmd, FlashCmd::Recover(_)));
+    if let Some(k) = cut {
+        t.handle().arm_power_cut_after_writes(k);
+    }
+    run_on(&cmd, &mut t, &sim_env(dir), confirm, out, err)
 }
 
-/// A subcommand other than `check` over a port the caller opened (any simulated radio): what [`run`] runs, and what
-/// the tests drive with one radio carried from command to command.
+/// A subcommand other than `check` over a simulated port the caller opened ([`Gate0::Simulator`]): what [`run`] runs
+/// for `--port sim`, and what the tests drive with one radio carried from command to command.
 pub fn run_on<T: Transport + Simulated>(
     cmd: &FlashCmd,
     t: &mut T,
+    env: &FlashEnv,
+    confirm: &mut dyn BufRead,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    run_on_gated(cmd, t, Gate0::Simulator, env, confirm, out, err)
+}
+
+/// [`run_on`] with gate 0's answer given: a real port's comes from `gates::flash::open_real_port`.
+pub fn run_on_gated<T: Transport + Simulated>(
+    cmd: &FlashCmd,
+    t: &mut T,
+    gate0: Gate0,
     env: &FlashEnv,
     confirm: &mut dyn BufRead,
     out: &mut dyn Write,
@@ -477,6 +516,7 @@ pub fn run_on<T: Transport + Simulated>(
             }
             let f = run_flash_backup(
                 t,
+                gate0,
                 &FlashBackupRequest {
                     entry: Entry::DebugLink,
                     data_flash: a.data_flash,
@@ -506,6 +546,7 @@ pub fn run_on<T: Transport + Simulated>(
             };
             run_flash_write(
                 t,
+                gate0,
                 &FlashWriteRequest {
                     image,
                     manifest,
@@ -525,6 +566,7 @@ pub fn run_on<T: Transport + Simulated>(
         }
         FlashCmd::Restore(a) => run_flash_restore(
             t,
+            gate0,
             &FlashRestoreRequest {
                 bundle: a.bundle.clone(),
                 entry: Entry::DebugLink,
@@ -582,6 +624,7 @@ pub fn run_on<T: Transport + Simulated>(
             if restore {
                 run_flash_restore(
                     t,
+                    gate0,
                     &FlashRestoreRequest {
                         bundle: a.file.clone(),
                         entry: Entry::BootRom,
@@ -604,6 +647,7 @@ pub fn run_on<T: Transport + Simulated>(
                 };
                 run_flash_write(
                     t,
+                    gate0,
                     &FlashWriteRequest {
                         image,
                         manifest,
@@ -627,7 +671,7 @@ pub fn run_on<T: Transport + Simulated>(
                 Ok(x) => x,
                 Err(c) => return c,
             };
-            run_flash_verify(t, &image, manifest.as_ref(), env, out, err)
+            run_flash_verify(t, gate0, &image, manifest.as_ref(), env, out, err)
         }
     };
     if f.code == EXIT_WRITE_FAILED

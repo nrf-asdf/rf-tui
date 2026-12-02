@@ -14,7 +14,7 @@ use dm32_sim::{Line, SimConfig, SimHandle, synthetic_app};
 use rf_tui::flash_cmd::{
     BackupArgs, FlashCmd, RecoverArgs, RestoreArgs, VerifyArgs, WriteArgs, run_on, sim_env,
 };
-use rf_tui::gates::flash::{EXIT_NOT_CONFIRMED_AFTER, POWER_CYCLE};
+use rf_tui::gates::flash::{EXIT_NOT_CONFIRMED_AFTER, NOT_THE_SIMULATOR, POWER_CYCLE};
 use rf_tui::gates::{EXIT_NOT_CONFIRMED, EXIT_REFUSED, EXIT_USAGE, EXIT_WRITE_FAILED};
 
 #[path = "common/sim_ports.rs"]
@@ -102,12 +102,15 @@ fn data_dir(home: &Path) -> PathBuf {
 
 // --- the binary ---
 
-/// Every flash subcommand on a port that is not `sim`: exit 2, a message naming stage 7, nothing opened (the port does
-/// not exist, so an attempt to open it would be exit 3), and no file read (the files do not exist either).
+/// Every flash subcommand on a port that is not `sim` (stage 7a): gate 0 checks the cable's USB ID before the port is
+/// opened. None of these ports is listed as the DM-32's cable (they do not exist), so each is refused with exit 3, the
+/// cable's ID named, before it is opened (opening a port that does not exist would say "no such port"), and no file is
+/// read (the files do not exist either). No test opens a serial device.
 #[test]
 fn real_port_refused_for_every_flash_command() {
     let h = scratch("real");
-    for port in ["/dev/cu.usbserial-0", "COM3", "simulator", "sim2"] {
+    // ports that can't exist anywhere, so none can be listed as a cable (nor opened, were the check to fail)
+    for port in ["/nonexistent/cu.usbserial-0", "simulator", "sim2"] {
         for args in [
             vec!["flash", "backup", "--port", port],
             vec!["flash", "backup", "--port", port, "--data-flash"],
@@ -132,8 +135,15 @@ fn real_port_refused_for_every_flash_command() {
             vec!["flash", "verify", "--port", port, "/nonexistent/image.bin"],
         ] {
             let r = bin(&h, &args);
-            assert_eq!(r.code, EXIT_USAGE, "{args:?}: {r:?}");
-            assert!(r.err.contains("stage 7"), "{args:?}: {r:?}");
+            assert_eq!(r.code, EXIT_REFUSED, "{args:?}: {r:?}");
+            assert!(r.err.contains("1a86:7523"), "{args:?}: {r:?}");
+            assert!(r.err.contains("--any-cable"), "{args:?}: {r:?}");
+            assert!(r.err.contains("Nothing was sent"), "{args:?}: {r:?}");
+            assert!(
+                !r.err.contains("no such port"),
+                "not opened: {args:?}: {r:?}"
+            );
+            assert!(!r.err.contains("stage 7"), "{args:?}: {r:?}");
             assert!(r.out.is_empty(), "{args:?}: {r:?}");
         }
     }
@@ -141,8 +151,8 @@ fn real_port_refused_for_every_flash_command() {
     assert!(!data_dir(&h).exists());
 }
 
-/// The gate's own refusal stands behind the CLI's: a transport that is not the simulator, handed to the library entry,
-/// is refused by the gate for every subcommand, with `--yes` and an `--expect-plan` and the scripted variable too.
+/// The gate's own check stands behind the CLI's: the simulator's library entry (gate 0 `Simulator`) handed a transport
+/// that is not the simulator refuses it for every subcommand, with `--yes` and an `--expect-plan` too.
 #[test]
 fn gate_refuses_a_real_transport_behind_the_cli() {
     let d = scratch("gate");
@@ -153,11 +163,13 @@ fn gate_refuses_a_real_transport_behind_the_cli() {
     let cmds = [
         FlashCmd::Backup(BackupArgs {
             port: "sim".into(),
+            any_cable: false,
             data_flash: false,
             out: None,
         }),
         FlashCmd::Write(WriteArgs {
             port: "sim".into(),
+            any_cable: false,
             image: p(&img),
             manifest: None,
             backup: true,
@@ -169,6 +181,7 @@ fn gate_refuses_a_real_transport_behind_the_cli() {
         }),
         FlashCmd::Restore(RestoreArgs {
             port: "sim".into(),
+            any_cable: false,
             bundle: p(&img),
             backup: true,
             use_backup: None,
@@ -179,6 +192,7 @@ fn gate_refuses_a_real_transport_behind_the_cli() {
         }),
         FlashCmd::Recover(RecoverArgs {
             port: "sim".into(),
+            any_cable: false,
             file: p(&img),
             manifest: None,
             use_backup: Some(p(&img)),
@@ -189,6 +203,7 @@ fn gate_refuses_a_real_transport_behind_the_cli() {
         }),
         FlashCmd::Verify(VerifyArgs {
             port: "sim".into(),
+            any_cable: false,
             image: p(&img),
             manifest: None,
         }),
@@ -206,7 +221,7 @@ fn gate_refuses_a_real_transport_behind_the_cli() {
         );
         let err = String::from_utf8(err).unwrap();
         assert_eq!(code, EXIT_USAGE, "{err}");
-        assert!(err.contains("stage 7"), "{err}");
+        assert!(err.contains(NOT_THE_SIMULATOR), "{err}");
     }
     assert!(sh.h.stub_frames().is_empty(), "nothing was sent");
 }
@@ -293,7 +308,9 @@ fn help_documents_each_subcommand() {
             "DM32_ALLOW_SCRIPTED_WRITE=1",
             "--yes --expect-plan",
             "DMR voice is off until the radio restarts",
-            "stage 7",
+            "1a86:7523",
+            "--any-cable",
+            "nothing answered on the debug link",
         ] {
             assert!(r.out.contains(needle), "{sub}: {needle:?} in\n{}", r.out);
         }
@@ -577,6 +594,7 @@ fn run_lib(sh: &Shared, cmd: &FlashCmd, data: &Path, typed: &str, boot_rom: bool
 fn wargs(img: &Path) -> WriteArgs {
     WriteArgs {
         port: "sim".into(),
+        any_cable: false,
         image: img.to_path_buf(),
         manifest: None,
         backup: true,
@@ -614,6 +632,7 @@ fn full_flow_backup_write_restore() {
 
     let b = FlashCmd::Backup(BackupArgs {
         port: "sim".into(),
+        any_cable: false,
         data_flash: false,
         out: None,
     });
@@ -669,6 +688,7 @@ fn full_flow_backup_write_restore() {
     // restore the backup, with a fresh backup of the radio as it is now as the backup gate: the old application is back
     let mut ra = RestoreArgs {
         port: "sim".into(),
+        any_cable: false,
         bundle: bundle.clone(),
         backup: true,
         use_backup: None,
@@ -725,6 +745,7 @@ fn recover_flow_on_one_radio() {
     assert_eq!(sh.h.line(), Line::Off);
     let rec = FlashCmd::Recover(RecoverArgs {
         port: "sim".into(),
+        any_cable: false,
         file: img.clone(),
         manifest: None,
         use_backup: None,
@@ -774,6 +795,7 @@ fn silent_radio_write_power_cycle_then_verify() {
     sh.h.power_cycle();
     let v = FlashCmd::Verify(VerifyArgs {
         port: "sim".into(),
+        any_cable: false,
         image: img.clone(),
         manifest: None,
     });
@@ -833,6 +855,7 @@ fn recover_without_a_journal_with_use_backup() {
         &sh,
         &FlashCmd::Backup(BackupArgs {
             port: "sim".into(),
+            any_cable: false,
             data_flash: false,
             out: None,
         }),
@@ -860,6 +883,7 @@ fn recover_without_a_journal_with_use_backup() {
     std::fs::remove_file(data.join("flash-journal.json")).unwrap();
     let mut rec = RecoverArgs {
         port: "sim".into(),
+        any_cable: false,
         file: img.clone(),
         manifest: None,
         use_backup: None,

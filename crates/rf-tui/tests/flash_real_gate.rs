@@ -1,0 +1,478 @@
+//! Stage 7a Task 1: a real port's own gate (gate 0). The decision is pure ([`real_port_decision`]: the cable's USB ID
+//! and what identify heard) and is tested here directly; what a real port's gate 0 means to the flash functions
+//! (`Gate0::RealChecked { recovery_only }`) is tested on the simulated radio. No test opens a serial device.
+
+use std::cell::Cell;
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use dm32_flash::handoff::{DL_STUB, Entry};
+use dm32_flash::ops::RestartTiming;
+use dm32_flash::stub::Timing;
+use dm32_proto::transport::Transport;
+use dm32_sim::{BadWrite, Line, SimConfig, synthetic_app};
+use rf_tui::flash_cmd::{BackupArgs, FlashCmd, RestoreArgs, VerifyArgs, WriteArgs, run_on};
+use rf_tui::gates::EXIT_REFUSED;
+use rf_tui::gates::EXIT_WRITE_FAILED;
+use rf_tui::gates::flash::{
+    BackupChoice, FlashEnv, FlashWriteRequest, run_flash_verify, run_flash_write,
+};
+use rf_tui::gates::real_port::{
+    FlashKind, Gate0, Heard, NOTHING_ANSWERED, PortCheck, real_port_decision,
+};
+use rf_tui::sim::SimPort;
+
+#[path = "common/sim_ports.rs"]
+mod sim_ports;
+use sim_ports::Shared;
+
+const NEW_GIT: &str = "deadbee1";
+const ALL: [FlashKind; 5] = [
+    FlashKind::Backup,
+    FlashKind::Write,
+    FlashKind::Restore,
+    FlashKind::Recover,
+    FlashKind::Verify,
+];
+
+fn ch340(any_cable: bool) -> PortCheck {
+    PortCheck::Real {
+        vid: Some(0x1a86),
+        pid: Some(0x7523),
+        any_cable,
+    }
+}
+
+fn dm32() -> Heard {
+    Heard::OpenFw {
+        board: "DM-32UV".into(),
+        git: "144fc773".into(),
+    }
+}
+
+// --- the pure decision ---
+
+#[test]
+fn real_gate_allows_dm32_open_firmware() {
+    assert_eq!(
+        real_port_decision(&ch340(false), &dm32(), FlashKind::Write),
+        Ok(Gate0::RealChecked {
+            recovery_only: false
+        })
+    );
+    for k in ALL {
+        assert_eq!(
+            real_port_decision(&ch340(false), &dm32(), k),
+            Ok(Gate0::RealChecked {
+                recovery_only: false
+            }),
+            "{k:?}"
+        );
+    }
+    // another board on the open firmware: not a DM-32
+    let other = Heard::OpenFw {
+        board: "RT-10".into(),
+        git: "144fc773".into(),
+    };
+    let e = real_port_decision(&ch340(false), &other, FlashKind::Write).unwrap_err();
+    assert!(e.contains("RT-10"), "{e}");
+    assert!(e.contains("not a DM-32"), "{e}");
+}
+
+#[test]
+fn real_gate_refuses_other_cable_without_flag() {
+    let ftdi = |any_cable| PortCheck::Real {
+        vid: Some(0x0403),
+        pid: Some(0x6001),
+        any_cable,
+    };
+    let e = real_port_decision(&ftdi(false), &dm32(), FlashKind::Write).unwrap_err();
+    assert!(e.contains("1a86:7523"), "{e}");
+    assert!(e.contains("0403:6001"), "{e}");
+    assert!(e.contains("--any-cable"), "{e}");
+    assert_eq!(
+        real_port_decision(&ftdi(true), &dm32(), FlashKind::Write),
+        Ok(Gate0::RealChecked {
+            recovery_only: false
+        })
+    );
+    // a port whose USB ID could not be read: refused the same way, unless --any-cable
+    let unknown = |any_cable| PortCheck::Real {
+        vid: None,
+        pid: None,
+        any_cable,
+    };
+    let e = real_port_decision(&unknown(false), &dm32(), FlashKind::Write).unwrap_err();
+    assert!(e.contains("1a86:7523"), "{e}");
+    assert!(
+        real_port_decision(&unknown(true), &dm32(), FlashKind::Write).is_ok(),
+        "--any-cable"
+    );
+    // the cable is checked whatever identify heard
+    let e = real_port_decision(&ftdi(false), &Heard::Nothing, FlashKind::Recover).unwrap_err();
+    assert!(e.contains("1a86:7523"), "{e}");
+}
+
+#[test]
+fn real_gate_refuses_stock() {
+    for k in ALL {
+        let e = real_port_decision(
+            &ch340(false),
+            &Heard::Stock {
+                model: "DM-32UV".into(),
+            },
+            k,
+        )
+        .unwrap_err();
+        assert!(e.contains("stock firmware"), "{k:?}: {e}");
+    }
+}
+
+/// Ruling 3 (coordinator, 2026-12-03): nothing answering does not refuse in the decision; it allows only a loader
+/// left running (and, for `flash recover`, the boot ROM). The refusal when no loader answers either is the flash
+/// functions', tested on the sim below.
+#[test]
+fn real_gate_refuses_when_identify_fails() {
+    for k in [
+        FlashKind::Backup,
+        FlashKind::Write,
+        FlashKind::Restore,
+        FlashKind::Verify,
+    ] {
+        assert_eq!(
+            real_port_decision(&ch340(false), &Heard::Nothing, k),
+            Ok(Gate0::RealChecked {
+                recovery_only: true
+            }),
+            "{k:?}"
+        );
+    }
+    assert!(NOTHING_ANSWERED.contains("Web Flasher"));
+    assert!(NOTHING_ANSWERED.contains("nothing answered on the debug link"));
+}
+
+#[test]
+fn real_gate_allows_silence_for_recover_only() {
+    assert_eq!(
+        real_port_decision(&ch340(false), &Heard::Nothing, FlashKind::Recover),
+        Ok(Gate0::RealChecked {
+            recovery_only: true
+        })
+    );
+    // verify: attach-only too (ruling 3), never the debug link's full trust
+    assert_eq!(
+        real_port_decision(&ch340(false), &Heard::Nothing, FlashKind::Verify),
+        Ok(Gate0::RealChecked {
+            recovery_only: true
+        })
+    );
+}
+
+#[test]
+fn sim_gate_unchanged() {
+    for k in ALL {
+        for h in [dm32(), Heard::Nothing, Heard::Stock { model: "x".into() }] {
+            assert_eq!(
+                real_port_decision(&PortCheck::Sim, &h, k),
+                Ok(Gate0::Simulator),
+                "{k:?}"
+            );
+        }
+    }
+}
+
+// --- gate 0's recovery_only on the simulated radio ---
+
+struct Scratch(PathBuf);
+
+impl std::ops::Deref for Scratch {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn scratch(name: &str) -> Scratch {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let d = std::env::temp_dir().join(format!("dm32-realgate-{}-{n}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    Scratch(d)
+}
+
+fn quick(dir: &Path) -> FlashEnv {
+    rf_tui::flash_cmd::sim_env(dir.to_path_buf())
+}
+
+fn write_req(image: &[u8], backup: BackupChoice) -> FlashWriteRequest {
+    FlashWriteRequest {
+        image: image.to_vec(),
+        manifest: None,
+        entry: Entry::DebugLink,
+        backup,
+        data_flash: false,
+        dry_run: false,
+        yes: true,
+        allow_scripted: false,
+        expect_plan: None,
+    }
+}
+
+const ATTACH_ONLY: Gate0 = Gate0::RealChecked {
+    recovery_only: true,
+};
+
+/// A debug-link frame carrying `DL_STUB` (`A5 5A 1A ...`).
+fn is_dl_stub(b: &[u8]) -> bool {
+    b.len() >= 3 && b[..2] == [0xA5, 0x5A] && b[2] == DL_STUB
+}
+
+/// Ruling 3: on a real port where nothing answered identify, a write may only attach to a loader left running. A silent
+/// radio with no loader: refused with the "Web Flasher" text, no `DL_STUB` frame sent, the codec not parked.
+#[test]
+fn silent_radio_no_loader_refuses_write_without_dl_stub() {
+    let d = scratch("silent");
+    let e = quick(&d);
+    let img = synthetic_app(NEW_GIT, 0x4000, 1);
+    for silent in [true, false] {
+        let mut c = SimConfig::firmware_dm32();
+        c.faults.silent = silent;
+        let sh = Shared::new(c);
+        let stub = Rc::new(Cell::new(0usize));
+        let s = Rc::clone(&stub);
+        let mut port = sh.port(move |b, _| {
+            if is_dl_stub(b) {
+                s.set(s.get() + 1);
+            }
+        });
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let f = run_flash_write(
+            &mut port,
+            ATTACH_ONLY,
+            &write_req(&img, BackupChoice::Fresh),
+            &e,
+            &mut Cursor::new(Vec::new()),
+            &mut out,
+            &mut err,
+        );
+        let err = String::from_utf8(err).unwrap();
+        assert_eq!(f.code, EXIT_REFUSED, "silent={silent}: {err}");
+        assert!(err.contains(NOTHING_ANSWERED), "silent={silent}: {err}");
+        assert_eq!(stub.get(), 0, "silent={silent}: DL_STUB sent");
+        assert!(sh.h.stub_frames().is_empty(), "silent={silent}");
+        assert!(!sh.h.codec_parked(), "silent={silent}");
+    }
+}
+
+/// Ruling 3: a write that failed with the radio still powered left the loader running; the same write on a real port
+/// (identify hears nothing from a running loader) attaches to it and converges. The stage 6 advice stands.
+#[test]
+fn attach_only_gate_attaches_to_a_loader_left_running() {
+    let d = scratch("attach");
+    let e = quick(&d);
+    let img = synthetic_app(NEW_GIT, 0x8000, 2);
+    let sh = Shared::new(SimConfig::firmware_dm32());
+    sh.h.arm_bad_writes(BadWrite { after: 0, count: 3 });
+    let req = write_req(&img, BackupChoice::Fresh);
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let f = run_flash_write(
+        &mut sh.port(|_, _| {}),
+        Gate0::RealChecked {
+            recovery_only: false,
+        },
+        &req,
+        &e,
+        &mut Cursor::new(Vec::new()),
+        &mut out,
+        &mut err,
+    );
+    let err = String::from_utf8(err).unwrap();
+    assert_eq!(f.code, EXIT_WRITE_FAILED, "{err}");
+    assert!(err.contains("run the same command again"), "{err}");
+    assert_eq!(sh.h.line(), Line::Stub, "the loader still runs");
+    // the re-run: the journal's backup stands
+    let req = write_req(&img, BackupChoice::Neither);
+    let stub = Rc::new(Cell::new(0usize));
+    let s = Rc::clone(&stub);
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let f = run_flash_write(
+        &mut sh.port(move |b, _| {
+            if is_dl_stub(b) {
+                s.set(s.get() + 1);
+            }
+        }),
+        ATTACH_ONLY,
+        &req,
+        &e,
+        &mut Cursor::new(Vec::new()),
+        &mut out,
+        &mut err,
+    );
+    let (out, err) = (
+        String::from_utf8(out).unwrap(),
+        String::from_utf8(err).unwrap(),
+    );
+    assert_eq!(f.code, 0, "{out}\n{err}");
+    assert!(out.contains("through a loader left running"), "{out}");
+    assert_eq!(stub.get(), 0, "attached, never the debug link");
+    assert!(!d.join("flash-journal.json").exists());
+}
+
+/// Ruling 3 for verify: attach-only does not refuse it (it loads no loader); a silent radio is reported as silent
+/// (exit 7, the power-cycle advice), and nothing but VERSION is sent.
+#[test]
+fn attach_only_verify_probes_without_the_loader() {
+    let d = scratch("verify");
+    let e = quick(&d);
+    let img = synthetic_app("144fc773", 0x4000, 3);
+    let mut c = SimConfig::firmware_dm32();
+    c.faults.silent = true;
+    let sh = Shared::new(c);
+    let stub = Rc::new(Cell::new(0usize));
+    let s = Rc::clone(&stub);
+    let mut port = sh.port(move |b, _| {
+        if is_dl_stub(b) {
+            s.set(s.get() + 1);
+        }
+    });
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let f = run_flash_verify(&mut port, ATTACH_ONLY, &img, None, &e, &mut out, &mut err);
+    assert_eq!(
+        f.code,
+        rf_tui::gates::flash::EXIT_NOT_CONFIRMED_AFTER,
+        "{}",
+        String::from_utf8_lossy(&err)
+    );
+    assert_eq!(stub.get(), 0);
+    assert!(!sh.h.codec_parked());
+}
+
+// --- the whole flow at the real timings ---
+
+/// Wait (in real time, which the sim's clock follows) until RadioFoundry runs again.
+fn settle(p: &mut SimPort) {
+    let h = p.handle();
+    let until = Instant::now() + Duration::from_secs(15);
+    let mut buf = [0u8; 256];
+    while h.line() != Line::Firmware && Instant::now() < until {
+        let _ = p.read(&mut buf, Duration::from_millis(5));
+    }
+    assert_eq!(h.line(), Line::Firmware, "the radio runs again");
+}
+
+fn lib(p: &mut SimPort, cmd: &FlashCmd, e: &FlashEnv) -> (i32, String, String) {
+    settle(p);
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = run_on(cmd, p, e, &mut Cursor::new(Vec::new()), &mut out, &mut err);
+    (
+        code,
+        String::from_utf8(out).unwrap(),
+        String::from_utf8(err).unwrap(),
+    )
+}
+
+/// Spec 3.1: backup, dry run, write, power cycle, verify and restore on one simulated radio at the real timings
+/// (`Timing::default()`, `RestartTiming::default()`), every one exit 0. The radio answers after the loader's reset
+/// here (the CLI's sim is the silent DM-32UV, whose write exits 7 by design); the power cycle and `flash verify` are
+/// run all the same, as the documented step after a write.
+#[test]
+#[ignore = "long: the real timings (a restart waits 9 s); run with --ignored"]
+fn sim_full_flow_at_default_timings() {
+    let started = Instant::now();
+    let d = scratch("default-timings");
+    let e = FlashEnv {
+        timing: Timing::default(),
+        restart: RestartTiming::default(),
+        data_dir: d.join("data"),
+    };
+    let img = d.join("fw.bin");
+    std::fs::write(&img, synthetic_app(NEW_GIT, 0x8000, 4)).unwrap();
+    let mut p = SimPort::new(SimConfig::firmware_dm32(), false);
+
+    let (code, out, err) = lib(
+        &mut p,
+        &FlashCmd::Backup(BackupArgs {
+            port: "sim".into(),
+            data_flash: false,
+            out: None,
+            any_cable: false,
+        }),
+        &e,
+    );
+    assert_eq!(code, 0, "backup: {out}\n{err}");
+    let bundle = PathBuf::from(
+        out.lines()
+            .find_map(|l| l.strip_prefix("backup saved: "))
+            .unwrap(),
+    );
+
+    let w = |dry_run: bool, expect_plan: Option<String>| {
+        FlashCmd::Write(WriteArgs {
+            port: "sim".into(),
+            image: img.clone(),
+            manifest: None,
+            backup: false,
+            use_backup: Some(bundle.clone()),
+            data_flash: false,
+            dry_run,
+            yes: !dry_run,
+            expect_plan,
+            any_cable: false,
+        })
+    };
+    let (code, out, err) = lib(&mut p, &w(true, None), &e);
+    assert_eq!(code, 0, "dry run: {out}\n{err}");
+    let hash = out
+        .lines()
+        .find_map(|l| l.strip_prefix("plan hash "))
+        .unwrap()
+        .to_string();
+
+    let (code, out, err) = lib(&mut p, &w(false, Some(hash)), &e);
+    assert_eq!(code, 0, "write: {out}\n{err}");
+    assert!(out.contains(&format!("git={NEW_GIT}")), "{out}");
+
+    p.handle().power_cycle();
+    let (code, out, err) = lib(
+        &mut p,
+        &FlashCmd::Verify(VerifyArgs {
+            port: "sim".into(),
+            image: img.clone(),
+            manifest: None,
+            any_cable: false,
+        }),
+        &e,
+    );
+    assert_eq!(code, 0, "verify: {out}\n{err}");
+
+    let (code, out, err) = lib(
+        &mut p,
+        &FlashCmd::Restore(RestoreArgs {
+            port: "sim".into(),
+            bundle: bundle.clone(),
+            backup: true,
+            use_backup: None,
+            dry_run: false,
+            yes: true,
+            expect_plan: None,
+            accept_unproven: false,
+            any_cable: false,
+        }),
+        &e,
+    );
+    assert_eq!(code, 0, "restore: {out}\n{err}");
+    assert!(out.contains("git=144fc773"), "{out}");
+    eprintln!(
+        "sim_full_flow_at_default_timings: {:.1} s",
+        started.elapsed().as_secs_f64()
+    );
+}

@@ -1,0 +1,139 @@
+//! Gate 0 of the flash commands, decided (stage 7a, spec 3.1): is this port one the flasher may speak its stub link
+//! on? Pure: what the port is (the simulator, or a real port and its USB ID) and what a read-only identify heard on
+//! it go in, the gate's answer comes out. The I/O around it (listing the ports, opening behind the read-only guard,
+//! identify, taking the guard off) is `gates/flash.rs`'s [`super::flash::open_real_port`], which mints the stub
+//! port's permit only after this returned `Ok`.
+//!
+//! The rules, in order:
+//!
+//! 1. `--port sim[:options]`: [`Gate0::Simulator`], as in stage 6.
+//! 2. A real port must be the DM-32's cable by USB ID, CH340 `1a86:7523`, unless `--any-cable`. A port whose USB ID
+//!    can't be read (not listed as a USB serial port) is refused the same way.
+//! 3. What identify heard over the debug link:
+//!    - the open firmware on a DM-32 board ([`DM32_BOARDS`]): [`Gate0::RealChecked`] `{ recovery_only: false }`.
+//!      Which firmware version it runs is not checked: the flasher may install over a firmware this build does not
+//!      know, and `flash verify` must work after a new image (coordinator's ruling 2, parent design 6.8);
+//!    - the open firmware on another board: refused, not a DM-32;
+//!    - stock firmware: refused (the stock paths are a later stage);
+//!    - nothing: [`Gate0::RealChecked`] `{ recovery_only: true }` for every command (coordinator's ruling 3). On a
+//!      real port that means the loader may be reached only by attaching to one left running (a write that failed
+//!      with the radio still powered: the debug link is silent then), never through the debug link; `flash recover`
+//!      also through the boot ROM, as in stage 6. When no loader answers either, the flash functions refuse with
+//!      [`NOTHING_ANSWERED`].
+
+use super::DM32_BOARDS;
+
+/// The DM-32's programming cable: a CH340 (`hardware-dm32.md`; the web flasher's filter).
+pub const DM32_CABLE: (u16, u16) = (0x1a86, 0x7523);
+
+/// Said when nothing answered identify and no loader was left running either.
+pub const NOTHING_ANSWERED: &str = "nothing answered on the debug link: is the radio on, and is another program (the \
+     Web Flasher) holding the port?";
+
+/// The port, as gate 0 sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PortCheck {
+    /// `--port sim[:options]`.
+    Sim,
+    /// A real port: its USB ID (when the port listing has one) and `--any-cable`.
+    Real {
+        vid: Option<u16>,
+        pid: Option<u16>,
+        any_cable: bool,
+    },
+}
+
+/// What a read-only identify heard on the port.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Heard {
+    /// The open firmware over the debug link: VERSION's board and git.
+    OpenFw { board: String, git: String },
+    /// Stock firmware (the CPS's `PSEARCH` answered).
+    Stock { model: String },
+    /// No answer to any probe.
+    Nothing,
+}
+
+/// Which flash command is asking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlashKind {
+    Backup,
+    Write,
+    Restore,
+    Recover,
+    Verify,
+}
+
+/// Gate 0's answer, passed to every `run_flash_*`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Gate0 {
+    /// The simulated radio (the transport must say so: `Simulated`).
+    Simulator,
+    /// A real port whose cable and identify passed. `recovery_only`: nothing answered identify, so the loader may be
+    /// reached only by attaching to one left running (or, for `flash recover`, through the boot ROM).
+    RealChecked { recovery_only: bool },
+}
+
+fn usb_id(vid: Option<u16>, pid: Option<u16>) -> String {
+    match (vid, pid) {
+        (Some(v), Some(p)) => format!("{v:04x}:{p:04x}"),
+        _ => "unknown (the port is not listed as a USB serial port)".to_string(),
+    }
+}
+
+/// The cable rule alone: checked before the port is opened (identify sends probes).
+pub fn cable_check(port: &PortCheck) -> Result<(), String> {
+    match *port {
+        PortCheck::Sim => Ok(()),
+        PortCheck::Real {
+            any_cable: true, ..
+        } => Ok(()),
+        PortCheck::Real { vid, pid, .. }
+            if (vid, pid) == (Some(DM32_CABLE.0), Some(DM32_CABLE.1)) =>
+        {
+            Ok(())
+        }
+        PortCheck::Real { vid, pid, .. } => Err(format!(
+            "the port's USB ID is {}, not the DM-32's cable ({:04x}:{:04x}, a CH340). If this is the radio's cable \
+             all the same, run again with --any-cable",
+            usb_id(vid, pid),
+            DM32_CABLE.0,
+            DM32_CABLE.1
+        )),
+    }
+}
+
+/// Gate 0's decision (the module docs). `Err`: why the port is refused; nothing past identify has been sent.
+pub fn real_port_decision(
+    port: &PortCheck,
+    heard: &Heard,
+    cmd: FlashKind,
+) -> Result<Gate0, String> {
+    if *port == PortCheck::Sim {
+        return Ok(Gate0::Simulator);
+    }
+    cable_check(port)?;
+    // every command treats silence alike (ruling 3); the kind is kept for the rules that will differ (`--via-rom`)
+    let _ = cmd;
+    match heard {
+        Heard::OpenFw { board, .. }
+            if DM32_BOARDS.iter().any(|b| b.eq_ignore_ascii_case(board)) =>
+        {
+            Ok(Gate0::RealChecked {
+                recovery_only: false,
+            })
+        }
+        Heard::OpenFw { board, .. } => Err(format!(
+            "the radio reports itself as {}, not a DM-32 ({})",
+            if board.is_empty() { "?" } else { board },
+            DM32_BOARDS.join(", ")
+        )),
+        Heard::Stock { model } => Err(format!(
+            "the radio runs stock firmware ({model}): flashing from stock firmware comes in a later stage. Install \
+             the open firmware with the Web Flasher first"
+        )),
+        Heard::Nothing => Ok(Gate0::RealChecked {
+            recovery_only: true,
+        }),
+    }
+}
