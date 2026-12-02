@@ -376,7 +376,7 @@ fn iddb_parse_refuses_malformed_replies() {
     // found is 0 or 1; not found carries no text
     let mut two = ok[1..].to_vec();
     two[5] = 2;
-    assert_eq!(parse_lookup(&two), Err(ParseError::Short));
+    assert_eq!(parse_lookup(&two), Err(ParseError::BadFlag(2)));
     assert_eq!(
         parse_lookup(&iddb_body(b'C', 1, false, "AB")[1..]),
         Err(ParseError::Long)
@@ -406,6 +406,38 @@ fn iddb_lookup_of_a_hazard_id_sends_nothing() {
         "{e}"
     );
     assert!(t.written().is_empty());
+}
+
+/// Every seq's frame has a hazard, and the error names all of them, not only the first one met: this ID's bytes hold
+/// two pairs (`58 01` and `43 06`), each at its own place in every frame.
+#[test]
+fn iddb_lookup_of_a_hazard_id_names_every_hazard() {
+    let id = 0x0643_0158u32;
+    let mut all: Vec<(usize, &str)> = Vec::new();
+    for seq in 0..=255u8 {
+        for h in dm32_proto::cps::stream_hazards(&encode(0x1F, seq, &id.to_le_bytes()).unwrap()) {
+            if !all.contains(&h) {
+                all.push(h);
+            }
+        }
+    }
+    assert!(
+        all.len() > 1,
+        "the case needs more than one hazard: {all:?}"
+    );
+    let mut t = ScriptedTransport::new();
+    let e = iddb_lookup(&mut DebugLink::new(&mut t, T), id).unwrap_err();
+    let LookupError::StreamHazard { hazards, .. } = &e else {
+        panic!("{e}")
+    };
+    assert_eq!(hazards, &all);
+    let m = e.to_string();
+    for (offset, what) in &all {
+        assert!(
+            m.contains(&format!("byte {offset}")) && m.contains(what),
+            "{m}"
+        );
+    }
 }
 
 /// When only the CRC of the next seq makes a hazard, the lookup moves on to a seq whose frame is clean.

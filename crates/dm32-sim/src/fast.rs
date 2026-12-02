@@ -20,7 +20,7 @@ const ST_OK: u8 = 0;
 const ST_BAD_ARG: u8 = 2;
 const ST_BUSY: u8 = 3;
 const ST_UNAVAILABLE: u8 = 4;
-const ST_REFUSED: u8 = 7;
+const ST_REFUSED: u8 = 7; // dl_frame.h:47 DL_ST_REFUSED
 
 // cps_fast.h :18-25
 const CPSF_VERSION: u8 = 1;
@@ -275,7 +275,8 @@ impl Sim {
                 status_only(ST_OK)
             }
             // :608-611 PIN_READ: the DM-32 builds CONFIG_STARTUP_PIN (boards/dm32/config.mk:39), and the sim models no
-            // read PIN (`settings_read_pin_available` false, settings_pin.c:170-173): refused, whatever follows
+            // read PIN (`settings_read_pin_available` false, settings_pin.c:170-173): refused, whatever follows. The
+            // status is 7 (DL_ST_REFUSED, dl_frame.h:47) as cps_fast.c:608-611 answers it, not 2 (BAD_ARG)
             OP_PIN_READ => status_only(ST_REFUSED),
             _ => status_only(ST_BAD_ARG), // :656-657
         }

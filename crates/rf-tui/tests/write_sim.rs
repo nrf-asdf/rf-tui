@@ -403,7 +403,10 @@ fn lost_x1_or_x2_reply_converges_through_the_refused_x1_retry() {
         )
         .unwrap();
         assert_eq!(xseq(&h), want, "X {nth}");
-        assert_eq!(report.retries, 1, "X {nth}");
+        assert_eq!(
+            report.retries, 2,
+            "X {nth}: the sector's retry and the refused X 1 sent again"
+        );
         assert_eq!(
             w.waits(),
             [Duration::from_millis(1500), Duration::from_millis(250)],
@@ -463,6 +466,32 @@ fn lost_x1_reply_then_three_refused_x1s_fails_refused_then_rerun_converges() {
     assert_image(&h, &applied(&before, &runs), "re-run");
 }
 
+/// The retry count the user is shown is every resend: a refused `X 1` sent again counts, as does a sector's own retry.
+#[test]
+fn retry_count_includes_x1_resends() {
+    // (refused X 1s, lost reply on the nth X, retries reported): two refusals are two resends; a lost X 1 reply is
+    // one sector retry plus the retry's refused X 1 sent again
+    for (refused, lost, want) in [(2u32, None, 2usize), (0, Some(1u32), 2)] {
+        let mut c = SimConfig::firmware_dm32();
+        c.faults.refuse_next_x1 = refused;
+        c.faults.lose_reply_on_x = lost;
+        let (r, h) = fw(c);
+        let runs = hotspot();
+        let mut g = guard(r, &runs);
+        let w = Waits::new(&h);
+        let report = write_verify_close(
+            &mut g,
+            &fresh(&h),
+            &runs,
+            |_| {},
+            &mut w.pacing(),
+            read_timing(),
+        )
+        .unwrap();
+        assert_eq!(report.retries, want, "refused {refused}, lost {lost:?}");
+    }
+}
+
 /// A lost `X 3` reply: the commit happened, nothing is pending, so the retry's `X 1` is taken and the sector is sent
 /// again whole. The write converges in the same run.
 #[test]
@@ -491,9 +520,10 @@ fn lost_x3_reply_retries_and_converges() {
     assert_image(&h, &applied(&before, &runs), "lost X 3 reply");
 }
 
-/// The nth `X` refused (the sector dropped): 200 ms, a drain, the sector again from `X 1`.
+/// The nth `X` refused (the sector dropped): a refused `X 1` is sent again after 250 ms; a refused `X 2` or `X 3` is
+/// the sector's retry, after 200 ms and a drain, from `X 1`. Either way it is one retry.
 #[test]
-fn refusal_on_the_nth_x_retries_after_200ms() {
+fn refusal_on_the_nth_x_is_resent_or_retried() {
     for nth in 1..=3u32 {
         let mut c = SimConfig::firmware_dm32();
         c.faults.refuse_x = Some(nth);
@@ -511,9 +541,8 @@ fn refusal_on_the_nth_x_retries_after_200ms() {
             read_timing(),
         )
         .unwrap();
-        // a refused X 1 is sent again after 250 ms (not a sector retry); a refused X 2 / X 3 is the sector retry
-        let (retries, wait) = if nth == 1 { (0, 250) } else { (1, 200) };
-        assert_eq!(report.retries, retries, "X {nth}");
+        let wait = if nth == 1 { 250 } else { 200 };
+        assert_eq!(report.retries, 1, "X {nth}");
         assert_eq!(w.waits(), [Duration::from_millis(wait)], "X {nth}");
         assert_image(&h, &applied(&before, &runs), &format!("refused X {nth}"));
         assert_eq!(h.reloads(), 1);
@@ -530,7 +559,7 @@ fn refusal_on_the_nth_x_retries_after_200ms() {
     assert_image(&h, &applied(&before, &runs), "refused in sector 2");
 }
 
-/// A refusal on both tries: the error names the failing sector and the last committed one.
+/// A refused `X 1` on all three tries: the error names the failing sector and the last committed one.
 #[test]
 fn refused_twice_names_the_last_committed_sector() {
     let mut c = SimConfig::firmware_dm32();
@@ -600,7 +629,6 @@ fn noise_before_a_reply() {
         );
         assert_eq!((h.pending(), g.pending()), (None, None), "X {nth}");
         assert_eq!(h.commits(), 1, "X {nth}");
-        let _ = &before;
         run_all(&mut g, &h, &runs).unwrap();
         assert_image(&h, &applied(&before, &runs), &format!("noise X {nth}"));
     }
@@ -830,8 +858,8 @@ fn the_retrys_own_reply_lost_then_rerun_converges_on_its_retry() {
     )
     .unwrap();
     assert_eq!(
-        report.retries, 0,
-        "the re-run's first X 1 was refused, then sent again"
+        report.retries, 1,
+        "the re-run's first X 1 was refused, then sent again: one retry"
     );
     assert_eq!(w.waits(), [Duration::from_millis(250)]);
     assert_eq!((h.pending(), g.pending()), (None, None));
@@ -879,7 +907,7 @@ fn compare_failure_then_boot_replays_the_good_copy() {
     assert_image(&h, &applied(&before, &runs), "replayed");
 }
 
-/// The radio's shared buffer is held: every `X 1` refused, twice; nothing written, no `C 5`. Freed, a re-run
+/// The radio's shared buffer is held: every `X 1` refused, three tries; nothing written, no `C 5`. Freed, a re-run
 /// converges.
 #[test]
 fn buffer_held_refuses_then_rerun_converges() {

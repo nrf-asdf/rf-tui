@@ -36,13 +36,15 @@
 //! storage buffer cannot be had (it is shared with the radio's own settings store and others: a transient), or when
 //! the flash read fails, and in every case it drops any pending sector *before* it refuses (cps_openfw.c `cmd_write`
 //! case 1). So after a refused `X 1` nothing is pending, and sending `X 1` again at once is safe. A 1,144-page ID
-//! database write stopped at page 41 on one such refusal. So every attempt at a sector (the sector retry's too) sends a
-//! refused `X 1` again after [`X1_RETRY_WAIT`], up to [`X1_RETRIES`] more times (three attempts), noting each ("the radio refused
-//! `X 1` for sector ...; retrying (k/2)"). Only then is the refusal the fatal [`FailClass::Refused`], with no further
-//! sector retry (the refusals were already retried). No `X 2` goes out unless an `X 1` was acknowledged, and a refused
-//! `X 1` commits nothing, so `nothing_committed` is unchanged. `X 2`, `X 3` and `C 5` are not retried this way. The
-//! sector retry above (after a lost reply or a refused `X 2`/`X 3`) gets the same three `X 1` attempts, which is what
-//! lets the "radio still held the sector" refusal after a lost reply converge.
+//! database write stopped at page 41 on one such refusal. So every attempt at a sector (the sector retry's too) sends
+//! a refused `X 1` again after [`X1_RETRY_WAIT`], up to [`X1_RETRIES`] more times (three attempts), noting each ("the
+//! radio refused `X 1` for sector ...; retrying (k/2)"). Only then is the refusal the fatal [`FailClass::Refused`],
+//! with no further sector retry (the refusals were already retried). No `X 2` goes out unless an `X 1` was
+//! acknowledged, and a refused `X 1` commits nothing, so `nothing_committed` is unchanged. `X 2`, `X 3` and `C 5` are
+//! not retried this way. The sector retry above (after a lost reply or a refused `X 2`/`X 3`) gets the same three
+//! `X 1` attempts, which is what lets the "radio still held the sector" refusal after a lost reply converge. Each
+//! resend counts in [`WriteReport::retries`], with the sectors' own retries, so the count the user sees is every
+//! resend.
 //!
 //! # Verify (transport.js `verify` :373-386, made stricter)
 //!
@@ -59,9 +61,9 @@
 //!   until the journal replays at the next boot. A re-run's fresh plan picks such a byte up.
 //! - **The VFO window 0x7590..0x7600 is compared too** (the web app skips it). On this firmware a read overlays only
 //!   VFO A, 0x7590..0x75C8, with the live VFO (cps_openfw.c :145-153); 0x75C8..0x7600 reads raw. `have` is a live
-//!   read, and the write sends `have`'s window whenever it writes sector 0x7000 (`gates`, gate 6), so the read-back equals the
-//!   expected bytes exactly. Skipping the window would hide an `X 2` tail cut inside it, and a corrupted VFO A that
-//!   the commit decodes into the live settings.
+//!   read, and the write sends `have`'s window whenever it writes sector 0x7000 (`gates`, gate 6), so the read-back
+//!   equals the expected bytes exactly. Skipping the window would hide an `X 2` tail cut inside it, and a corrupted
+//!   VFO A that the commit decodes into the live settings.
 //!
 //! What the radio itself changes in a written sector between the read and the verify is a different matter, and the
 //! only such bytes known in the write ranges are VFO A's, which change when the user tunes the VFO on the keypad:
@@ -168,7 +170,7 @@ pub struct WriteReport {
     pub frames: usize,
     /// Run bytes written (each once, as the plan has them).
     pub bytes: usize,
-    /// Sectors that needed their one retry.
+    /// Retries made: sectors that needed their one retry, plus each refused `X 1` sent again.
     pub retries: usize,
 }
 
@@ -403,13 +405,14 @@ fn classify(e: &GuardError) -> (FailClass, Option<Step>) {
     }
 }
 
-/// One sector: `X 1`, its frames, `X 3`. Counts the frames it sent. With `x1_retries` above 0 a refused `X 1` is sent
-/// again (after [`X1_RETRY_WAIT`], the input drained) up to that many times, `note` told each time; no frame is sent until an `X 1` was answered.
+/// One sector: `X 1`, its frames, `X 3`. Counts the frames it sent in `report.frames`. With `x1_retries` above 0 a
+/// refused `X 1` is sent again (after [`X1_RETRY_WAIT`], the input drained) up to that many times, `note` told each
+/// time and `report.retries` counting each; no frame is sent until an `X 1` was answered.
 fn send_sector<T: Transport>(
     guard: &mut WriteGuard<T>,
     sector: u32,
     frames: &[Vec<u8>],
-    sent: &mut usize,
+    report: &mut WriteReport,
     x1_retries: u32,
     pacing: &mut Pacing<'_>,
     note: &mut dyn FnMut(&str),
@@ -423,6 +426,7 @@ fn send_sector<T: Transport>(
                     && classify(&e) == (FailClass::Refused, Some(Step::Prepare { sector })) =>
             {
                 k += 1;
+                report.retries += 1;
                 note(&format!(
                     "the radio refused X 1 for sector 0x{sector:05X}; retrying ({k}/{x1_retries})"
                 ));
@@ -437,7 +441,7 @@ fn send_sector<T: Transport>(
         }
     }
     for f in frames {
-        *sent += 1;
+        report.frames += 1;
         guard.merge_frame(f)?;
     }
     guard.commit()?;
@@ -508,7 +512,7 @@ pub fn write_runs_noted<T: Transport>(
             guard,
             *sector,
             frames,
-            &mut report.frames,
+            &mut report,
             X1_RETRIES,
             pacing,
             note,
@@ -540,7 +544,7 @@ pub fn write_runs_noted<T: Transport>(
                 guard,
                 *sector,
                 frames,
-                &mut report.frames,
+                &mut report,
                 X1_RETRIES,
                 pacing,
                 note,

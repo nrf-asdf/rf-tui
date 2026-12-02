@@ -97,9 +97,10 @@ pub const NONE_OR_NEW: &str = "the radio has no database, or the new one whole i
      if the new database is there)";
 /// The line before the typed confirmation.
 pub const DONT_TOUCH_IDDB: &str = "Keep the radio connected and on, and this computer awake, until the write \
-     finishes. From page 0's erase (the first write) until page 0's final write the radio has no database: calls it \
-     hears show no names. Ctrl-C between pages stops the write, and the radio then has no database until the write is \
-     run again.";
+     finishes. The write erases page 0 first and then ends the session (C 5), so the radio reads its erased header \
+     at once: from then until page 0's final write it has no database and shows no names (never wrong ones), \
+     whatever calls it hears. Ctrl-C between pages stops the write, and the radio then has no database until the \
+     write is run again.";
 
 /// The R reads' size: the stage 4 read's, proven on the radio.
 const READ_CHUNK: u16 = 4096;

@@ -747,94 +747,71 @@ fn s05_a_uid_swap_between_the_dry_run_and_the_scripted_write_is_refused_with_not
 #[test]
 fn s06_stream_noise_and_late_bytes_during_a_three_sector_write() {
     let fx = three_fx();
-    // (fault, fails, X requests the radio saw): the nth X of three sectors (X 1, X 2, X 3 each: 1-3, 4-6, 7-9; nine
-    // without a fault). Every case converges in the same write: a refused X 1 (the radio still held the sector) is sent
-    // again and taken.
+    // (fault, X requests the radio saw, retries shown): the nth X of three sectors (X 1, X 2, X 3 each: 1-3, 4-6, 7-9;
+    // nine without a fault). Every case converges in the same write: a refused X 1 (the radio still held the sector)
+    // is sent again and taken.
     type Setup = fn(&mut Faults);
-    let cases: Vec<(&str, Setup, Option<&str>, usize)> = vec![
+    let cases: Vec<(&str, Setup, usize, &str)> = vec![
         (
             "2D before the X 1 reply of sector 1",
             |f| f.noise_before_x = Some((1, vec![0x2D])),
-            None,
             11,
+            "2 retries",
         ),
         (
             "2D before the X 2 reply of sector 2",
             |f| f.noise_before_x = Some((5, vec![0x2D])),
-            None,
             12,
+            "2 retries",
         ),
         (
             "2D before the X 1 reply of sector 3",
             |f| f.noise_before_x = Some((7, vec![0x2D])),
-            None,
             11,
+            "2 retries",
         ),
         (
             "FC before the X 3 reply of sector 1",
             |f| f.noise_before_x = Some((3, vec![0xFC])),
-            None,
             12,
+            "1 retry",
         ),
         (
             "FC before the X 3 reply of sector 2",
             |f| f.noise_before_x = Some((6, vec![0xFC])),
-            None,
             12,
+            "1 retry",
         ),
     ];
     let mut jobs: Vec<(String, Box<dyn FnOnce() + Send + '_>)> = Vec::new();
-    for (what, setup_fault, how, xs) in cases {
+    for (what, setup_fault, xs, retries) in cases {
         let fx = &fx;
         jobs.push((
             what.to_string(),
             Box::new(move || {
                 let (d, radio) = setup("s06", &fx.cp, &fx.file);
                 let live = radio.h.live_vfo();
-                let old = radio.h.image();
                 radio.h.configure(|c| setup_fault(&mut c.faults));
                 let done = go(&radio, &req(&d.join("want.bin"), &backup(&d)), quiet);
                 eprintln!("OUTCOME s06 {what}: exit {}", done.code);
-                match how {
-                    Some("fail") => {
-                        assert_eq!(done.code, EXIT_WRITE_FAILED, "{what}\n{}", done.text());
-                        assert!(
-                            done.err.contains("wholly old or wholly new")
-                                || done.err.contains(NOTHING_COMMITTED),
-                            "{what}\n{}",
-                            done.text()
-                        );
-                        assert_eq!(radio.h.reloads(), 0, "{what}");
-                        assert_old_or_new(&radio.h, &old, &fx.file, what);
-                        radio.h.set_faults(Faults::default());
-                        rerun(&radio, &d, &fx.file, &live, what);
-                    }
-                    other => {
-                        assert_eq!(done.code, 0, "{what}\n{}", done.text());
-                        assert_eq!(
-                            radio.h.x_requests(),
-                            xs,
-                            "{what}: exact X requests\n{}",
-                            done.text()
-                        );
-                        assert!(
-                            done.out.contains("written and verified: 3 sectors"),
-                            "{what}\n{}",
-                            done.text()
-                        );
-                        let retries = if other.is_some() {
-                            "0 retries"
-                        } else {
-                            "1 retry"
-                        };
-                        assert!(
-                            done.out.contains(retries),
-                            "{what}: {retries}\n{}",
-                            done.text()
-                        );
-                        assert_converged_fast(&radio, &fx.file, &live, what);
-                    }
-                }
+                assert_eq!(done.code, 0, "{what}\n{}", done.text());
+                assert_eq!(
+                    radio.h.x_requests(),
+                    xs,
+                    "{what}: exact X requests\n{}",
+                    done.text()
+                );
+                assert!(
+                    done.out.contains("written and verified: 3 sectors"),
+                    "{what}\n{}",
+                    done.text()
+                );
+                assert!(
+                    done.out.contains(retries),
+                    "{what}: {retries}\n{}",
+                    done.text()
+                );
+                assert_converged_fast(&radio, &fx.file, &live, what);
             }),
         ));
     }
@@ -980,11 +957,11 @@ fn s07_a_host_stall_over_ten_seconds_is_session_expired_and_a_rerun_converges() 
 #[test]
 fn s08_lost_replies_on_x1_x2_x3_and_double_losses() {
     let fx = hotspot_fx();
-    // (first lost X, further lost Xs, exit code, X requests the radio saw, X 3 commits it executed): X 1-3 are the first attempt,
-    // 4-6 the retry. A lost X 1 or X 2 reply leaves the sector pending, so the retry's X 1 is refused; that refusal drops
-    // the sector and the X 1 sent again is taken, so the write converges within the run (one commit, no skip). A
-    // lost X 3 reply was committed; its retry rewrites the identical sector (a skip, but still a commit: 2). A second
-    // lost reply in the retry then fails the write.
+    // (first lost X, further lost Xs, exit code, X requests the radio saw, X 3 commits it executed): X 1-3 are the
+    // first attempt, 4-6 the retry. A lost X 1 or X 2 reply leaves the sector pending, so the retry's X 1 is refused;
+    // that refusal drops the sector and the X 1 sent again is taken, so the write converges within the run (one
+    // commit, no skip). A lost X 3 reply was committed; its retry rewrites the identical sector (a skip, but still a
+    // commit: 2). A second lost reply in the retry then fails the write.
     let cases: [(u32, &[u32], i32, usize, u32); 8] = [
         (1, &[], 0, 5, 1),
         (2, &[], 0, 6, 1),
@@ -1024,7 +1001,14 @@ fn s08_lost_replies_on_x1_x2_x3_and_double_losses() {
                         "{what}\n{}",
                         done.text()
                     );
-                    assert!(done.out.contains("1 retry"), "{what}\n{}", done.text());
+                    // a lost X 3 reply: the sector's one retry. A lost X 1 or X 2 reply: that retry, and its refused
+                    // X 1 sent again
+                    let retries = if first == 3 { "1 retry" } else { "2 retries" };
+                    assert!(
+                        done.out.contains(retries),
+                        "{what}: {retries}\n{}",
+                        done.text()
+                    );
                     assert_eq!(
                         radio.h.sector_skips(),
                         u32::from(first == 3),
@@ -1032,8 +1016,12 @@ fn s08_lost_replies_on_x1_x2_x3_and_double_losses() {
                     );
                     assert_converged_fast(&radio, &fx.file, &live, &what);
                 } else {
+                    // every failing case got past the first attempt's X 1 (the refused retry X 1 is sent again, so even
+                    // a lost X 1 reply reaches X 2 before the second loss), so a sector may have been committed:
+                    // the message says what the radio loads after a failure, never "nothing was committed"
+                    assert!(done.err.contains(AFTER_FAILURE), "{what}\n{}", done.text());
                     assert!(
-                        done.err.contains(AFTER_FAILURE) || done.err.contains(NOTHING_COMMITTED),
+                        !done.err.contains(NOTHING_COMMITTED),
                         "{what}\n{}",
                         done.text()
                     );

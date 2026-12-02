@@ -143,7 +143,7 @@ fn x_writes_land_beyond_the_codeplug_image() {
 #[test]
 fn x_writes_beyond_the_image_survive_power_cuts() {
     let new = vec![0x5A; PAGE];
-    for step in JournalStep::ALL {
+    for (k, step) in JournalStep::ALL.into_iter().enumerate() {
         let (mut r, h) = fw();
         let old = sector(&h.flash(), 0x7D_8000).to_vec();
         h.power_cut_at(Some(PowerCut {
@@ -156,6 +156,10 @@ fn x_writes_beyond_the_image_survive_power_cuts() {
         h.boot();
         let got = sector(&h.flash(), 0x7D_8000).to_vec();
         assert!(got == old || got == new, "{step:?}: neither old nor new");
+        // before the journal header is whole (the first five steps) the boot finds no record: the old sector. From
+        // the target's erase on the header is whole, and the boot's replay finishes the rewrite: the new sector
+        let want = if k < 5 { &old } else { &new };
+        assert_eq!(&got, want, "{step:?}: what the boot leaves");
     }
 }
 

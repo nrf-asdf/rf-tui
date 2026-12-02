@@ -978,12 +978,14 @@ fn iddb_a_failed_first_block_is_never_nothing_written() {
     );
 }
 
-/// Step 1 cut on the fast path, at each point that can cut it: page 0's BLOCK refused (nothing reached the flash),
-/// every END answer lost (the erase went through, unacknowledged), and a power cut halfway through END's erase of the
-/// page (the radio off with the page half erased; its journal finishes the erase at the next boot). Each says
-/// OLD_OR_NONE_FAST, never the X path's "partly erased" OLD_OR_NONE; page 0 is whole, the old page or erased, while
-/// the radio runs and after a restart; no other page is touched. (A FLASH refusal of an erase can't be staged on the
-/// sim: its compare fault leaves the page's last byte erased, which an erased page already is.)
+/// Step 1 cut on the fast path, at each point that can cut it: page 0's BLOCK refused (nothing reached the flash), END
+/// refused FLASH (the radio's flash failed; the sim writes nothing for it, where the radio may leave the page partly
+/// erased until a restart), every END answer lost (the erase went through, unacknowledged), and a power cut halfway
+/// through END's erase of the page (the radio off with the page half erased; its journal finishes the erase at the
+/// next boot). Each says OLD_OR_NONE_FAST, never the X path's "partly erased" OLD_OR_NONE. What the sim holds is
+/// checked while it runs and after a restart: page 0 is the old page, or erased where the erase went through, and no
+/// other page is touched. The test does not stage a half-erased page, so it does not pin the "partly erased until a
+/// restart" wording beyond OLD_OR_NONE_FAST's own text.
 #[test]
 fn fast_cut_message_is_accurate() {
     use dm32_sim::{Faults, JournalStep, PowerCut};
