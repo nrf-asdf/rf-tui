@@ -6,7 +6,11 @@ import { writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { pathToFileURL } from "node:url";
 
-const [jsDir, out] = process.argv.slice(2);
+// Two modes. `JSDIR OUT.zip` builds a web bundle with makeBundle (web -> Rust). `--open JSDIR IN.zip` feeds a bundle
+// written by dm32-flash's write_bundle to the tree's own openBundle and prints what it read (Rust -> web).
+const args = process.argv.slice(2);
+const openMode = args[0] === "--open";
+const [jsDir, out] = openMode ? args.slice(1) : args;
 
 // backup.js stamps `created` and the zip's DOS times with `new Date()`: pin the clock so a rerun gives the same bytes.
 const RealDate = Date;
@@ -20,7 +24,26 @@ globalThis.Date = class extends RealDate {
 	}
 };
 
+const sha256hex = (b) => createHash("sha256").update(b).digest("hex");
 const { makeBundle, openBundle } = await import(pathToFileURL(`${jsDir}/flasher/backup.js`).href);
+
+if (openMode) {
+	const { readFileSync } = await import("node:fs");
+	const got = await openBundle(new Uint8Array(readFileSync(out)));
+	process.stdout.write(
+		JSON.stringify(
+			{
+				format: got.meta.format,
+				chip: got.meta.radio.chip,
+				contents: got.meta.contents,
+				parts: Object.fromEntries([...got.parts].map(([what, p]) => [p.file, { what, addr: p.addr, size: p.data.length, sha256: sha256hex(p.data) }])),
+			},
+			null,
+			1,
+		) + "\n",
+	);
+	process.exit(0);
+}
 
 // Compressible, position-dependent bytes (never a real image).
 const pattern = (n, seed) => Uint8Array.from({ length: n }, (_, i) => ((i >> 4) * 7 + seed) & 0xff);

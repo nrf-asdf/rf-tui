@@ -29,6 +29,8 @@ pub const LEGACY_FORMAT: &str = "odr-backup/1";
 pub const CAL_FALLBACK_ADDR: u32 = 0x0071_0000;
 /// The most one bundle file may inflate to (a full backup is about 17 MB): a zip bomb stops here.
 const MAX_FILE: u64 = 64 << 20;
+/// The most one bundle may inflate to in all, backup.json included.
+const MAX_TOTAL: u64 = 256 << 20;
 
 /// `what` of a part. The first four are what this stage writes; anything else a web bundle carries
 /// (`c7000-nand`, `c7000-calibration-nand`, ...) is kept as it is and written back unchanged.
@@ -281,6 +283,10 @@ pub enum BundleError {
     Tampered(String),
     #[error("{0} is bigger than the backup file allows")]
     TooBig(String),
+    #[error("the backup lists {0} twice")]
+    Duplicate(String),
+    #[error("the backup lists a file name that is not a plain name: {0:?}")]
+    BadName(String),
 }
 
 /// `backup.json` as it is on disk: the meta, then `parts`.
@@ -410,6 +416,7 @@ fn build_zip(b: &Bundle) -> io::Result<Vec<u8>> {
     for p in &b.parts {
         if p.file.is_empty()
             || p.file.contains(['/', '\\'])
+            || p.file.contains("..")
             || p.file == "backup.json"
             || p.file == "README.txt"
             || !seen.insert(&p.file)
@@ -419,6 +426,13 @@ fn build_zip(b: &Bundle) -> io::Result<Vec<u8>> {
                 format!("bad or duplicate part file name {:?}", p.file),
             ));
         }
+    }
+    let mut whats = std::collections::HashSet::new();
+    if let Some(p) = b.parts.iter().find(|p| !whats.insert(p.what.as_str())) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("two parts are {}", p.what.as_str()),
+        ));
     }
     let shas: Vec<(&Part, String)> = b.parts.iter().map(|p| (p, p.sha256())).collect();
     let listing = Listing {
@@ -484,27 +498,26 @@ pub fn write_bundle(path: &Path, b: &Bundle) -> io::Result<()> {
     o.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    // a PATH.partial that is already there is not ours: fail on it and leave it alone
+    let mut f = o.open(&partial)?;
     let result = (|| {
-        let mut f = o.open(&partial)?;
         f.write_all(&bytes)?;
         f.sync_all()?;
-        drop(f);
-        // hard_link fails if `path` appeared meanwhile; rename would silently replace it
+        // hard_link fails if `path` appeared meanwhile; rename would silently replace it, so a filesystem
+        // without hard links is refused rather than trusted with the pre-check alone
         match fs::hard_link(&partial, path) {
             Ok(()) => fs::remove_file(&partial),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(e),
-            Err(_) => {
-                // a filesystem without hard links: the check above is all there is
-                if fs::symlink_metadata(path).is_ok() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::AlreadyExists,
-                        "appeared while writing",
-                    ));
-                }
-                fs::rename(&partial, path)
-            }
+            Err(e) => Err(io::Error::new(
+                e.kind(),
+                format!(
+                    "cannot place {} without risking an overwrite (hard link failed: {e})",
+                    path.display()
+                ),
+            )),
         }
     })();
+    drop(f);
     if result.is_err() {
         let _ = fs::remove_file(&partial);
     }
@@ -513,6 +526,10 @@ pub fn write_bundle(path: &Path, b: &Bundle) -> io::Result<()> {
 
 /// Read a bundle back (`openBundle`): every listed file must be present and match its SHA-256.
 pub fn open_bundle(path: &Path) -> Result<Bundle, BundleError> {
+    open_limited(path, MAX_FILE, MAX_TOTAL)
+}
+
+fn open_limited(path: &Path, max_file: u64, max_total: u64) -> Result<Bundle, BundleError> {
     let bad = |e: &dyn std::fmt::Display| BundleError::NotABundle(e.to_string());
     let mut zip =
         ZipArchive::new(io::BufReader::new(fs::File::open(path)?)).map_err(|e| bad(&e))?;
@@ -522,16 +539,18 @@ pub fn open_bundle(path: &Path) -> Result<Bundle, BundleError> {
         .collect();
     let top =
         bundle_folder(&names).ok_or_else(|| BundleError::NotABundle("no backup.json".into()))?;
+    let mut total = 0u64;
     let mut read = |name: &str| -> Result<Option<Vec<u8>>, BundleError> {
         let Some(&i) = names.get(name) else {
             return Ok(None);
         };
         let f = zip.by_index(i).map_err(|e| bad(&e))?;
         let mut out = Vec::new();
-        f.take(MAX_FILE + 1)
+        f.take(max_file + 1)
             .read_to_end(&mut out)
             .map_err(|e| bad(&e))?; // the zip crate checks the CRC at the end
-        if out.len() as u64 > MAX_FILE {
+        total += out.len() as u64;
+        if out.len() as u64 > max_file || total > max_total {
             return Err(BundleError::TooBig(name.to_owned()));
         }
         Ok(Some(out))
@@ -551,7 +570,21 @@ pub fn open_bundle(path: &Path) -> Result<Bundle, BundleError> {
             fw["kind"] = Value::String("rfoundry".into());
         }
     }
-    let mut parts = Vec::new();
+    let mut parts: Vec<Part> = Vec::new();
+    let mut files = std::collections::HashSet::new();
+    let mut whats = std::collections::HashSet::new();
+    // names first: no lookup of a path outside the bundle's own folder, and nothing is inflated twice
+    for p in &listing.parts {
+        if p.file.is_empty() || p.file.contains(['/', '\\']) || p.file.contains("..") {
+            return Err(BundleError::BadName(p.file.clone()));
+        }
+        if !files.insert(p.file.as_str()) {
+            return Err(BundleError::Duplicate(p.file.clone()));
+        }
+        if !whats.insert(p.what.as_str().to_owned()) {
+            return Err(BundleError::Duplicate(p.what.as_str().to_owned()));
+        }
+    }
     for p in listing.parts {
         let data = read(&format!("{top}{}", p.file))?
             .ok_or_else(|| BundleError::MissingPart(p.file.clone()))?;
@@ -592,6 +625,35 @@ fn bundle_folder(names: &HashMap<String, usize>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn total_inflated_size_is_capped() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("b.zip");
+        let part = |n: &str, w: What| Part {
+            file: n.into(),
+            what: w,
+            addr: 0,
+            complete: true,
+            data: vec![7; 1000],
+        };
+        let meta = BundleMeta::new(Radio::default(), serde_json::json!({}));
+        let b = Bundle::new(
+            meta,
+            vec![part("a.bin", What::Progmem), part("b.bin", What::Data)],
+        );
+        write_bundle(&p, &b).unwrap();
+        assert!(open_limited(&p, 5000, 1_000_000).is_ok());
+        // each file is within the per-file cap, the two together are not within the total
+        assert!(matches!(
+            open_limited(&p, 5000, 2000),
+            Err(BundleError::TooBig(_))
+        ));
+        assert!(matches!(
+            open_limited(&p, 500, 1_000_000),
+            Err(BundleError::TooBig(_))
+        ));
+    }
 
     #[test]
     fn iso_matches_to_iso_string() {

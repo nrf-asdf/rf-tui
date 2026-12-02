@@ -411,11 +411,12 @@ fn never_overwrites() {
         std::io::ErrorKind::AlreadyExists
     );
     assert_eq!(fs::read(&q).unwrap(), first);
-    // a leftover PATH.partial from an interrupted write is not silently reused
+    // a PATH.partial this call did not create is neither reused nor deleted
     let r = d.path().join("r.zip");
     fs::write(d.path().join("r.zip.partial"), b"half").unwrap();
     assert!(write_bundle(&r, &sample()).is_err());
     assert!(!r.exists());
+    assert_eq!(fs::read(d.path().join("r.zip.partial")).unwrap(), b"half");
     // a symlink at the path counts as existing, even a dangling one
     #[cfg(unix)]
     {
@@ -432,7 +433,15 @@ fn never_overwrites() {
 #[test]
 fn bad_part_names_refused_on_write() {
     let d = tempfile::tempdir().unwrap();
-    for name in ["../evil.bin", "a/b.bin", "backup.json", "README.txt", ""] {
+    for name in [
+        "../evil.bin",
+        "a..b",
+        "a/b.bin",
+        "a\\b",
+        "backup.json",
+        "README.txt",
+        "",
+    ] {
         let mut b = sample();
         b.parts[0].file = name.into();
         let e = write_bundle(&d.path().join("x.zip"), &b).unwrap_err();
@@ -500,4 +509,96 @@ fn web_bundle_fixture_opens() {
     let again = open_bundle(&out).unwrap();
     assert_eq!(again.parts, b.parts);
     assert_eq!(again.meta.radio.chip, None);
+}
+
+#[test]
+fn duplicate_listing_refused() {
+    let data = pattern(512, 1);
+    let zip_of = |listing: Vec<(&str, &str)>| {
+        let parts: Vec<_> = listing
+            .iter()
+            .map(|(f, w)| json!({"file": f, "what": w, "addr": "0x00000000", "size": data.len(), "sha256": sha(&data), "complete": true}))
+            .collect();
+        let doc = serde_json::to_vec(&json!({
+            "format": "rfoundry-backup/1", "created": "x", "radio": {"chip": null},
+            "firmware_now": {"kind": "rfoundry"}, "parts": parts
+        }))
+        .unwrap();
+        make_zip(&[
+            ("backup.json", doc),
+            ("program-memory.bin", data.clone()),
+            ("other.bin", data.clone()),
+        ])
+    };
+    // the same file listed many times would be inflated and kept once per listing
+    let many = zip_of(vec![("program-memory.bin", "c7000-progmem"); 1000]);
+    assert!(
+        matches!(open_bytes(&many), Err(BundleError::Duplicate(f)) if f == "program-memory.bin")
+    );
+    // two parts of one `what`: the web reader keeps the last, a lookup here would find the first
+    let same_what = zip_of(vec![
+        ("program-memory.bin", "c7000-progmem"),
+        ("other.bin", "c7000-progmem"),
+    ]);
+    assert!(
+        matches!(open_bytes(&same_what), Err(BundleError::Duplicate(w)) if w == "c7000-progmem")
+    );
+    let fine = zip_of(vec![
+        ("program-memory.bin", "c7000-progmem"),
+        ("other.bin", "c7000-data"),
+    ]);
+    assert_eq!(open_bytes(&fine).unwrap().parts.len(), 2);
+    // writing two parts of one `what` is refused as well
+    let mut b = sample();
+    b.parts[1].what = b.parts[0].what.clone();
+    let d = tempfile::tempdir().unwrap();
+    assert!(write_bundle(&d.path().join("x.zip"), &b).is_err());
+}
+
+#[test]
+fn listed_names_must_be_plain() {
+    let data = pattern(512, 1);
+    for name in ["../secret.bin", "a/b.bin", "a\\b.bin", "..", ""] {
+        let doc = serde_json::to_vec(&json!({
+            "format": "rfoundry-backup/1", "created": "x", "radio": {"chip": null},
+            "firmware_now": {"kind": "rfoundry"},
+            "parts": [{"file": name, "what": "c7000-progmem", "addr": "0x0", "size": data.len(), "sha256": sha(&data), "complete": true}]
+        }))
+        .unwrap();
+        // the file the name would reach exists: nested bundle folder with a sibling outside it
+        let z = make_zip(&[
+            ("Backup/backup.json", doc),
+            ("Backup/a/b.bin", data.clone()),
+            ("secret.bin", data.clone()),
+        ]);
+        assert!(
+            matches!(open_bytes(&z), Err(BundleError::BadName(n)) if n == name),
+            "{name:?}"
+        );
+    }
+}
+
+#[test]
+fn rust_bundle_fixture_is_what_web_open_bundle_read() {
+    // Rust -> web: tests/fixtures/rust-bundle.zip was written by write_bundle (examples/make_bundle.rs) and
+    // conformance/flash-bundle.sh fed it to backup.js openBundle; rust-bundle.json is what that returned. Our reader
+    // must see the same thing, and `flash-bundle.sh --check` fails if write_bundle's output drifts from the zip.
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let web: serde_json::Value =
+        serde_json::from_slice(&fs::read(dir.join("rust-bundle.json")).unwrap()).unwrap();
+    let b = open_bundle(&dir.join("rust-bundle.zip")).unwrap();
+    assert_eq!(web["format"], b.meta.format);
+    assert_eq!(web["chip"]["uid"], b.meta.radio.chip.as_deref().unwrap());
+    assert_eq!(web["contents"], b.meta.contents);
+    let listed = web["parts"].as_object().unwrap();
+    assert_eq!(listed.len(), b.parts.len());
+    assert_eq!(b.parts.len(), 3);
+    for p in &b.parts {
+        let w = &listed[&p.file];
+        assert_eq!(w["what"], p.what.as_str(), "{}", p.file);
+        assert_eq!(w["addr"], p.addr, "{}", p.file);
+        assert_eq!(w["size"], p.data.len(), "{}", p.file);
+        assert_eq!(w["sha256"], p.sha256(), "{}", p.file);
+    }
+    assert!(matches!(b.calibration(), Calibration::Fallback(_)));
 }

@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
-# Regenerate (or --check) crates/dm32-flash/tests/fixtures/web-bundle.zip and web-bundle.json: a synthetic bundle made by
-# the firmware tree's own flasher/backup.js (flash-bundle.mjs). The tree is staged from the pinned commit.
+# Regenerate (or --check) the bundle fixtures in crates/dm32-flash/tests/fixtures/, both directions:
+#   web-bundle.{zip,json}   web -> Rust: a synthetic bundle made by the firmware tree's own flasher/backup.js makeBundle
+#   rust-bundle.{zip,json}  Rust -> web: dm32-flash's write_bundle (examples/make_bundle.rs), read by backup.js
+#                           openBundle; the json is what openBundle returned, tests/bundle.rs holds Rust to it
+# The tree is staged from the pinned commit.
 # Exits 3 when the tree or Node isn't there or isn't pinned (tests/bundle.rs then still opens the committed fixture).
 set -euo pipefail
 . "$(dirname "$0")/lib.sh"
@@ -11,10 +14,14 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 stage_firmware_js "$work/stage"
 node "$here/flash-bundle.mjs" "$work/stage/js" "$work/web-bundle.zip" >"$work/web-bundle.json"
+export PATH="$HOME/.rustup/toolchains/1.97-aarch64-apple-darwin/bin:$PATH"
+(cd "$root" && cargo run -q -p dm32-flash --example make_bundle -- "$work/rust-bundle.zip")
+node "$here/flash-bundle.mjs" --open "$work/stage/js" "$work/rust-bundle.zip" >"$work/rust-bundle.json"
 if [ "${1:-}" = "--check" ]; then
-	cmp "$work/web-bundle.zip" "$out/web-bundle.zip" && cmp "$work/web-bundle.json" "$out/web-bundle.json" && echo "flash-bundle fixture up to date"
+	for f in web-bundle.zip web-bundle.json rust-bundle.zip rust-bundle.json; do cmp "$work/$f" "$out/$f"; done
+	echo "flash-bundle fixtures up to date (web -> Rust and Rust -> web)"
 else
 	mkdir -p "$out"
-	cp "$work/web-bundle.zip" "$work/web-bundle.json" "$out/"
-	echo "wrote $out/web-bundle.{zip,json}"
+	cp "$work"/web-bundle.{zip,json} "$work"/rust-bundle.{zip,json} "$out/"
+	echo "wrote $out/{web,rust}-bundle.{zip,json}"
 fi

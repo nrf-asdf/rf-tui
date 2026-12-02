@@ -163,3 +163,7 @@ browser workaround is needed) under a pinned clock: `crates/dm32-flash/tests/fix
 `radio.chip: null`, patterned bytes, no real radio) and `web-bundle.json` (the SHA-256 of the zip and of each part).
 `crates/dm32-flash/tests/bundle.rs` opens it. `conformance/flash-bundle.sh` rewrites it, `--check` fails if the
 committed pair differs; it exits 3 when the firmware tree or Node is absent or not at the pinned commit.
+The other direction: `flash-bundle.sh` also has `crates/dm32-flash/examples/make_bundle.rs` write a bundle with
+`write_bundle` and feeds it to the tree's own `openBundle` (`flash-bundle.mjs --open`); `rust-bundle.zip` is the bundle,
+`rust-bundle.json` what `openBundle` read from it, and `tests/bundle.rs` holds our reader to that. `--check` covers both
+pairs.
