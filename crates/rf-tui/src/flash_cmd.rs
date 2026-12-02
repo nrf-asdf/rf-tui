@@ -6,7 +6,9 @@
 //! `--port sim[:options]` is one fresh simulated radio per process (so a write's result is not there for the next
 //! command; the library entry [`run_on`] takes any simulated port, which is how the tests carry one radio from command
 //! to command). Options, comma-separated: `dm32-144fc773` (the default radio, accepted for the TUI's port name) and
-//! `cut=N` (the power fails during the N+1th sector WRITE: exit 6 and a journal, for trying `flash recover`).
+//! `cut=N` (the power fails during the N+1th sector WRITE: exit 6 and a journal, for trying `flash recover`). The
+//! simulated radio's host link stays silent after the loader's reset, as a real DM-32UV's does every time
+//! (`c7000ui.js:1309`): a good write exits 7 and asks for a power cycle and `flash verify`.
 
 use std::fs;
 use std::io::{BufRead, IsTerminal, Write};
@@ -14,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use clap::{Args, Subcommand};
+use dm32_flash::bundle::open_bundle;
 use dm32_flash::handoff::Entry;
 use dm32_flash::image::{self, CheckedImage, Manifest};
 use dm32_flash::map;
@@ -24,9 +27,10 @@ use dm32_sim::{RomTiming, SimConfig};
 
 use crate::gates::flash::{
     BackupChoice, FlashBackupRequest, FlashEnv, FlashRestoreRequest, FlashWriteRequest, Flashed,
-    REAL_PORT_REFUSED, default_data_dir, run_flash_backup, run_flash_restore, run_flash_write,
+    REAL_PORT_REFUSED, default_data_dir, run_flash_backup, run_flash_restore, run_flash_verify,
+    run_flash_write,
 };
-use crate::gates::{ALLOW_SCRIPTED_WRITE, EXIT_REFUSED, EXIT_USAGE, Simulated};
+use crate::gates::{ALLOW_SCRIPTED_WRITE, EXIT_REFUSED, EXIT_USAGE, EXIT_WRITE_FAILED, Simulated};
 use crate::sim::SimPort;
 
 #[derive(Subcommand)]
@@ -43,9 +47,13 @@ pub enum FlashCmd {
     /// Put a backup bundle's application and codec slot back (never the bootloader or calibration).
     #[command(after_help = restore_help())]
     Restore(RestoreArgs),
-    /// Finish an interrupted write or restore through the boot ROM, using the journal it left.
+    /// Finish an interrupted write or restore through the boot ROM, using the journal it left (or, with no journal,
+    /// a backup named with --use-backup).
     #[command(after_help = recover_help())]
     Recover(RecoverArgs),
+    /// After a power cycle: does the radio run this image (its git string) with its codec?
+    #[command(after_help = verify_help())]
+    Verify(VerifyArgs),
 }
 
 const WHAT_IS_SENT: &str = "\
@@ -62,7 +70,9 @@ Typed confirmations (from a terminal): `write N` (N the number of sectors in the
 NAME` when the bundle can't prove it came from this radio), `use NAME` first when --use-backup names a bundle.
 No terminal and no typed answer is a dry run: the plan is shown and nothing is written.
 Scripted: --yes --expect-plan HASH (the hash a dry run printed); on a real port also DM32_ALLOW_SCRIPTED_WRITE=1
-in the environment. --yes alone is refused there.";
+in the environment. --yes alone is refused there. A restore of a bundle that can't prove it came from this radio
+(no chip UID in the bundle or on the connection) also needs --accept-unproven with --yes (it stands for
+`restore NAME`).";
 
 const BACKUP_MANDATORY: &str = "\
 The backup is mandatory: --backup backs the radio up now (program flash and calibration, every sector checked,
@@ -89,28 +99,53 @@ Exit codes:
      or no typed confirmation)
   2  usage error: a real port (stage 7), --yes on a real port without DM32_ALLOW_SCRIPTED_WRITE=1 and --expect-plan,
      a malformed --expect-plan, or --backup with --use-backup
-  3  refused before anything was written (image, journal, backup gate, which radio, codec slot, plan hash)
+  3  refused before anything was written (image, journal, backup gate, which radio, codec slot, plan hash), or a
+     failure before the first sector (the radio is restarted)
   5  the typed answer was wrong; nothing written
-  6  the write or its verify failed; after sectors were sent the journal stays: run it again, or `flash recover`
-  7  written and verified, but the radio's answer after the restart is not a success (silent until a power cycle,
-     identity not checked or not matched, no codec)";
+  6  the write or its verify failed after sectors were sent; the journal stays. If the radio still answers, run the
+     same command again (it attaches to the loader still running); if not, `flash recover --port P FILE`
+  7  written and verified, but the radio's answer after the restart is not a success: silent (the DM-32UV's link
+     stays silent after the loader's reset: power-cycle it, then `flash verify --port P IMAGE`), identity not
+     checked or not matched, or no codec";
 
 const RESTORE_HELP: &str = "\
 Exit codes: as `flash write`:
   0  restored and verified, or nothing sent (a dry run, or no typed confirmation)
   2  usage error (a real port: stage 7; --yes without its flags; bad flags)
-  3  refused before anything was written
+  3  refused before anything was written (a bundle with no RadioFoundry application among the reasons: restore to
+     stock comes in a later stage), or a failure before the first sector
   5  the typed answer was wrong; nothing written
-  6  the restore or its verify failed; the journal stays
-  7  restored and verified, but the radio's answer after the restart is not a success";
+  6  the restore or its verify failed after sectors were sent; the journal stays
+  7  restored and verified, but the radio's answer after the restart is not a success (power-cycle it, then
+     `flash verify`)";
 
 const RECOVER_HELP: &str = "\
 FILE is what the journal says was being written: the image for an interrupted write (with --manifest if it had
-one), the bundle for an interrupted restore. The radio is switched on with the cable in, so the chip's boot ROM
-answers; the same stub is loaded and only what still differs is written. The boot ROM path has no chip UID, so
-the plan hash covers none: run a --dry-run first, then --yes --expect-plan HASH for a script.
+one), the bundle for an interrupted restore. When it starts waiting the command says \"switch the radio off, then
+on now\": do that with the cable in, so the chip's boot ROM answers (it waits up to 120 s); the same stub is loaded
+and only what still differs is written. The boot ROM path has no chip UID, so the plan hash covers none: run a
+--dry-run first, then --yes --expect-plan HASH for a script. A recovery dry run restarts the radio, so the real
+run needs another power cycle.
+With no journal (lost, or the write ran on another machine), the backup gate needs the typed override:
+--use-backup BUNDLE and `use NAME` (FILE is then taken as a bundle to restore if it is one, else as an image).
+--accept-unproven goes with --yes when FILE is a bundle (the boot ROM path has no chip UID to prove it).
 Exit codes: as `flash write`, and
-  3  also: no journal is recorded (nothing to recover), or FILE is not what the journal recorded";
+  3  also: no journal is recorded and no --use-backup, or FILE is not what the journal recorded";
+
+const VERIFY_HELP: &str = "\
+After a write or restore that exited 7 because the radio was silent: switch the radio off and on, then run this
+with the same port and image. It asks the radio's VERSION and compares its git= with the git string in the image,
+and checks that a codec is present. It writes nothing and loads no loader. (With --port sim the simulated radio is
+a fresh one per process and runs its own image, so this is useful through the library entry and the tests.)
+Exit codes:
+  0  the radio runs the image (git matches) and reports a codec
+  2  usage error (a real port: stage 7)
+  3  the image is refused or can't be read
+  7  silent, identity not checked or not matched, or no codec";
+
+fn verify_help() -> String {
+    [VERIFY_HELP, WHAT_IS_SENT].join("\n\n")
+}
 
 fn check_help() -> String {
     CHECK_HELP.to_string()
@@ -146,7 +181,8 @@ fn recover_help() -> String {
     [
         RECOVER_HELP,
         TYPED_WORDS,
-        "The journal's backup stands for the backup gate: a fresh backup of a half-written radio is refused.",
+        "The journal's backup stands for the backup gate (or the bundle named with --use-backup): a fresh backup of a \
+         half-written radio is refused.",
         WHAT_IS_SENT,
         CODEC_PARKED,
     ]
@@ -239,14 +275,31 @@ pub struct RecoverArgs {
     /// The image's release manifest, if it had one.
     #[arg(long)]
     pub manifest: Option<PathBuf>,
+    /// The typed override: an existing bundle stands for the backup (you type `use NAME`); needed when no journal
+    /// is recorded.
+    #[arg(long, value_name = "BUNDLE")]
+    pub use_backup: Option<PathBuf>,
     #[arg(long)]
     pub dry_run: bool,
     #[arg(long)]
     pub yes: bool,
     #[arg(long, value_name = "SHA256")]
     pub expect_plan: Option<String>,
+    /// With --yes, when FILE is a bundle: go on although it can't prove it came from this radio.
     #[arg(long)]
     pub accept_unproven: bool,
+}
+
+#[derive(Args, Clone)]
+pub struct VerifyArgs {
+    /// `sim[:options]` in this stage; a real port exits 2.
+    #[arg(long)]
+    pub port: String,
+    /// The image that was written.
+    pub image: PathBuf,
+    /// Its release manifest, if it had one.
+    #[arg(long)]
+    pub manifest: Option<PathBuf>,
 }
 
 impl FlashCmd {
@@ -257,6 +310,17 @@ impl FlashCmd {
             FlashCmd::Write(a) => Some(&a.port),
             FlashCmd::Restore(a) => Some(&a.port),
             FlashCmd::Recover(a) => Some(&a.port),
+            FlashCmd::Verify(a) => Some(&a.port),
+        }
+    }
+
+    /// The port and file of a write, restore or recover: what the next command after a failure names.
+    fn port_and_file(&self) -> Option<(&str, &Path)> {
+        match self {
+            FlashCmd::Write(a) => Some((&a.port, &a.image)),
+            FlashCmd::Restore(a) => Some((&a.port, &a.bundle)),
+            FlashCmd::Recover(a) => Some((&a.port, &a.file)),
+            _ => None,
         }
     }
 
@@ -358,6 +422,8 @@ pub fn run(cmd: FlashCmd, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         return EXIT_USAGE;
     };
     let mut cfg = SimConfig::firmware_dm32();
+    // the DM-32UV's link is silent after the loader's reset every time (c7000ui.js:1309): the sim the CLI drives is too
+    cfg.faults.silent_after_reset = true;
     cfg.rom = RomTiming {
         greet_ms: 30,
         window_ms: 48,
@@ -419,7 +485,8 @@ pub fn run_on<T: Transport + Simulated>(
                 out,
                 err,
             );
-            if let (0, Some(saved), Some(to)) = (f.code, &f.bundle, &a.out) {
+            // copied whenever a bundle was saved, whatever the exit code
+            if let (Some(saved), Some(to)) = (&f.bundle, &a.out) {
                 match copy_new(saved, to) {
                     Ok(()) => {
                         let _ = writeln!(out, "copied to {}", to.display());
@@ -475,35 +542,50 @@ pub fn run_on<T: Transport + Simulated>(
         ),
         FlashCmd::Recover(a) => {
             let journal = match env.journal().load() {
-                Ok(Some(j)) => j,
-                Ok(None) => {
-                    let _ = writeln!(
-                        err,
-                        "no unfinished write or restore is recorded ({}): nothing to recover. Nothing was sent",
-                        env.journal().path().display()
-                    );
-                    return EXIT_REFUSED;
-                }
+                Ok(j) => j,
                 Err(e) => {
                     let _ = writeln!(err, "{e}. Nothing was sent");
                     return EXIT_REFUSED;
                 }
             };
-            let _ = writeln!(
-                out,
-                "recovering the interrupted {} recorded in {} (created {})",
-                journal.kind,
-                env.journal().path().display(),
-                journal.created
-            );
-            // the journal's bundle stands for the backup: no backup flag, and no fresh backup of a half-written radio
-            if journal.kind == "restore" {
+            let restore = match &journal {
+                Some(j) => {
+                    let _ = writeln!(
+                        out,
+                        "recovering the interrupted {} recorded in {} (created {})",
+                        j.kind,
+                        env.journal().path().display(),
+                        j.created
+                    );
+                    j.kind == "restore"
+                }
+                None if a.use_backup.is_none() => {
+                    let _ = writeln!(
+                        err,
+                        "no unfinished write or restore is recorded ({}): nothing to recover from a journal. If the \
+                         radio is half-written all the same (the journal was lost, or the write ran on another \
+                         machine), name a backup of it: --use-backup BUNDLE (you type `use NAME`). Nothing was sent",
+                        env.journal().path().display()
+                    );
+                    return EXIT_REFUSED;
+                }
+                None => {
+                    let _ = writeln!(
+                        out,
+                        "no journal is recorded: recovering with the backup named by --use-backup"
+                    );
+                    open_bundle(&a.file).is_ok()
+                }
+            };
+            // the backup gate: the journal's bundle or the typed override, never a fresh backup of a half-written one
+            let backup = backup_choice(false, a.use_backup.as_deref());
+            if restore {
                 run_flash_restore(
                     t,
                     &FlashRestoreRequest {
                         bundle: a.file.clone(),
                         entry: Entry::BootRom,
-                        backup: BackupChoice::Neither,
+                        backup,
                         dry_run: a.dry_run,
                         yes: a.yes,
                         allow_scripted,
@@ -526,7 +608,7 @@ pub fn run_on<T: Transport + Simulated>(
                         image,
                         manifest,
                         entry: Entry::BootRom,
-                        backup: BackupChoice::Neither,
+                        backup,
                         data_flash: false,
                         dry_run: a.dry_run,
                         yes: a.yes,
@@ -540,7 +622,25 @@ pub fn run_on<T: Transport + Simulated>(
                 )
             }
         }
+        FlashCmd::Verify(a) => {
+            let (image, manifest) = match load_image(&a.image, a.manifest.as_deref(), err) {
+                Ok(x) => x,
+                Err(c) => return c,
+            };
+            run_flash_verify(t, &image, manifest.as_ref(), env, out, err)
+        }
     };
+    if f.code == EXIT_WRITE_FAILED
+        && env.journal().path().exists()
+        && let Some((port, file)) = cmd.port_and_file()
+    {
+        let _ = writeln!(
+            err,
+            "next: if the radio still answers, the same command again; if it does not, `rf-tui flash recover --port \
+             {port} {}`",
+            file.display()
+        );
+    }
     f.code
 }
 
@@ -664,10 +764,11 @@ pub fn run_check(a: &CheckArgs, out: &mut dyn Write, err: &mut dyn Write) -> i32
     };
     let _ = writeln!(
         out,
-        "manifest: {}",
+        "manifest: {} ({})",
+        source.label(),
         match source {
-            image::ManifestSource::Supplied => "supplied (checked against the image)",
-            image::ManifestSource::Built => "built from the image: no manifest",
+            image::ManifestSource::Supplied => "supplied, checked against the image",
+            image::ManifestSource::Built => "built from the image",
         }
     );
     match checked {

@@ -12,8 +12,9 @@ use std::process::Command;
 use dm32_flash::image::dev_build_manifest;
 use dm32_sim::{Line, SimConfig, SimHandle, synthetic_app};
 use rf_tui::flash_cmd::{
-    BackupArgs, FlashCmd, RecoverArgs, RestoreArgs, WriteArgs, run_on, sim_env,
+    BackupArgs, FlashCmd, RecoverArgs, RestoreArgs, VerifyArgs, WriteArgs, run_on, sim_env,
 };
+use rf_tui::gates::flash::{EXIT_NOT_CONFIRMED_AFTER, POWER_CYCLE};
 use rf_tui::gates::{EXIT_NOT_CONFIRMED, EXIT_REFUSED, EXIT_USAGE, EXIT_WRITE_FAILED};
 
 #[path = "common/sim_ports.rs"]
@@ -128,6 +129,7 @@ fn real_port_refused_for_every_flash_command() {
                 "/nonexistent/bundle.zip",
             ],
             vec!["flash", "recover", "--port", port, "/nonexistent/image.bin"],
+            vec!["flash", "verify", "--port", port, "/nonexistent/image.bin"],
         ] {
             let r = bin(&h, &args);
             assert_eq!(r.code, EXIT_USAGE, "{args:?}: {r:?}");
@@ -175,6 +177,21 @@ fn gate_refuses_a_real_transport_behind_the_cli() {
             expect_plan: Some(hash.clone()),
             accept_unproven: false,
         }),
+        FlashCmd::Recover(RecoverArgs {
+            port: "sim".into(),
+            file: p(&img),
+            manifest: None,
+            use_backup: Some(p(&img)),
+            dry_run: false,
+            yes: true,
+            expect_plan: Some(hash.clone()),
+            accept_unproven: false,
+        }),
+        FlashCmd::Verify(VerifyArgs {
+            port: "sim".into(),
+            image: p(&img),
+            manifest: None,
+        }),
     ];
     for cmd in &cmds {
         let mut port = NotSimPort(sh.port(|_, _| {}));
@@ -206,14 +223,18 @@ fn check_reports_image_facts() {
     assert!(r.out.contains(&format!("{} bytes", img.len())), "{r:?}");
     assert!(r.out.contains("6 sectors"), "{r:?}");
     assert!(r.out.contains(&format!("git: {NEW_GIT}")), "{r:?}");
-    assert!(r.out.contains("no manifest"), "{r:?}");
+    assert!(
+        r.out
+            .contains("manifest: no manifest (built from the image)"),
+        "{r:?}"
+    );
     assert!(r.out.contains("accepted"), "{r:?}");
     // a supplied manifest is labelled as such
     let m = serde_json::to_vec(&dev_build_manifest(&img)).unwrap();
     let mpath = file(&d, "fw.json", &m);
     let r = bin(&home, &["flash", "check", &path, "--manifest", &mpath]);
     assert_eq!(r.code, 0, "{r:?}");
-    assert!(r.out.contains("manifest: supplied"), "{r:?}");
+    assert!(r.out.contains("manifest: manifest (supplied"), "{r:?}");
     assert!(!r.out.contains("no manifest"), "{r:?}");
     // no git string in the image: said plainly
     let mut nogit = img.clone();
@@ -259,7 +280,7 @@ fn check_prints_every_refusal() {
 #[test]
 fn help_documents_each_subcommand() {
     let h = scratch("help");
-    for sub in ["check", "backup", "write", "restore", "recover"] {
+    for sub in ["check", "backup", "write", "restore", "recover", "verify"] {
         let r = bin(&h, &["flash", sub, "--help"]);
         assert_eq!(r.code, 0, "{sub}: {r:?}");
         assert!(r.out.contains("Exit codes:"), "{sub}: {}", r.out);
@@ -291,6 +312,28 @@ fn help_documents_each_subcommand() {
     let r = bin(&h, &["flash", "write", "--help"]);
     for code in ["  0 ", "  2 ", "  3 ", "  5 ", "  6 ", "  7 "] {
         assert!(r.out.contains(code), "{code:?} in\n{}", r.out);
+    }
+    assert!(
+        r.out.contains("failure before the first sector"),
+        "{}",
+        r.out
+    );
+    assert!(r.out.contains("flash verify"), "{}", r.out);
+    for sub in ["write", "restore", "recover"] {
+        let r = bin(&h, &["flash", sub, "--help"]);
+        assert!(r.out.contains("--accept-unproven"), "{sub}: {}", r.out);
+    }
+    let r = bin(&h, &["flash", "recover", "--help"]);
+    for needle in [
+        "--use-backup",
+        "another power cycle",
+        "switch the radio off",
+    ] {
+        assert!(r.out.contains(needle), "{needle:?} in\n{}", r.out);
+    }
+    let r = bin(&h, &["flash", "verify", "--help"]);
+    for code in ["  0 ", "  2 ", "  3 ", "  7 "] {
+        assert!(r.out.contains(code), "verify {code:?} in\n{}", r.out);
     }
 }
 
@@ -394,10 +437,12 @@ fn scripted_write_needs_hash_and_env() {
     let r = run(&[]);
     assert_eq!(r.code, 0, "{r:?}");
     assert!(!r.out.contains("written and verified"), "{r:?}");
-    // the right hash: written, verified, identity matched
+    // the right hash: written and verified; the simulated DM-32UV stays silent after the loader's reset (as the real
+    // one does every time), so the command asks for a power cycle and `flash verify` and exits 7
     let r = run(&["--yes", "--expect-plan", &hash]);
-    assert_eq!(r.code, 0, "{r:?}");
-    assert!(r.out.contains("identity matched"), "{r:?}");
+    assert_eq!(r.code, EXIT_NOT_CONFIRMED_AFTER, "{r:?}");
+    assert!(r.out.contains("verified all"), "{r:?}");
+    assert!(r.err.contains(POWER_CYCLE), "{r:?}");
     assert!(r.err.contains("write: sector 0x"), "progress: {r:?}");
     assert!(!data_dir(&home).join("flash-journal.json").exists());
 }
@@ -412,6 +457,10 @@ fn recover_after_a_cut_through_the_binary() {
     let r = bin(&home, &["flash", "recover", "--port", "sim", &img]);
     assert_eq!(r.code, EXIT_REFUSED, "{r:?}");
     assert!(r.err.contains("nothing to recover"), "{r:?}");
+    assert!(
+        r.err.contains("--use-backup BUNDLE"),
+        "a flag recover takes: {r:?}"
+    );
     let r = bin(
         &home,
         &[
@@ -426,6 +475,11 @@ fn recover_after_a_cut_through_the_binary() {
     );
     assert_eq!(r.code, EXIT_WRITE_FAILED, "{r:?}");
     assert!(data_dir(&home).join("flash-journal.json").exists());
+    assert!(
+        r.err
+            .contains(&format!("rf-tui flash recover --port sim:cut=2 {img}")),
+        "the real next command: {r:?}"
+    );
     let dry = bin(
         &home,
         &["flash", "recover", "--port", "sim", &img, "--dry-run"],
@@ -449,8 +503,12 @@ fn recover_after_a_cut_through_the_binary() {
             &hash,
         ],
     );
-    assert_eq!(r.code, 0, "{r:?}");
-    assert!(r.out.contains("identity matched"), "{r:?}");
+    assert_eq!(
+        r.code, EXIT_NOT_CONFIRMED_AFTER,
+        "silent after the reset: {r:?}"
+    );
+    assert!(r.err.contains("switch the radio off, then on now"), "{r:?}");
+    assert!(r.err.contains(POWER_CYCLE), "{r:?}");
     assert!(!data_dir(&home).join("flash-journal.json").exists());
     // an unknown simulator option is a usage error
     let r = bin(&home, &["flash", "backup", "--port", "sim:nonsense"]);
@@ -669,6 +727,7 @@ fn recover_flow_on_one_radio() {
         port: "sim".into(),
         file: img.clone(),
         manifest: None,
+        use_backup: None,
         dry_run: false,
         yes: true,
         expect_plan: None,
@@ -684,4 +743,154 @@ fn recover_flow_on_one_radio() {
     let r = run_lib(&sh, &rec, &data, "", true);
     assert_eq!(r.code, EXIT_REFUSED, "{r:?}");
     assert!(r.err.contains("nothing to recover"), "{r:?}");
+}
+
+// --- the final fix wave ---
+
+fn silent() -> SimConfig {
+    let mut c = SimConfig::firmware_dm32();
+    c.faults.silent_after_reset = true;
+    c
+}
+
+/// Review I1: the DM-32UV stays silent after the loader's reset (`c7000ui.js:1309`, "every time"). The whole flow on
+/// such a radio: the write exits 7 asking for a power cycle and `flash verify`; after the power cycle `flash verify`
+/// finds the image's git and the codec, exit 0.
+#[test]
+fn silent_radio_write_power_cycle_then_verify() {
+    let d = scratch("silent");
+    let data = d.join("data");
+    let sh = Shared::new(silent());
+    let old = sh.h.program_flash();
+    let img_bytes = synthetic_app(NEW_GIT, 0x8000, 20);
+    let img = d.join("fw.bin");
+    std::fs::write(&img, &img_bytes).unwrap();
+    let mut w = wargs(&img);
+    w.yes = true;
+    let r = run_lib(&sh, &FlashCmd::Write(w), &data, "", false);
+    assert_eq!(r.code, EXIT_NOT_CONFIRMED_AFTER, "{r:?}");
+    assert!(r.err.contains("rf-tui flash verify --port"), "{r:?}");
+    assert_eq!(sh.h.program_flash(), want_after(&old, &img_bytes));
+    sh.h.power_cycle();
+    let v = FlashCmd::Verify(VerifyArgs {
+        port: "sim".into(),
+        image: img.clone(),
+        manifest: None,
+    });
+    let r = run_lib(&sh, &v, &data, "", false);
+    assert_eq!(r.code, 0, "{r:?}");
+    assert!(r.out.contains("identity matched"), "{r:?}");
+}
+
+/// Review I2: a write that fails part way with the radio powered leaves the loader running. The same command again
+/// says exactly what to do (here: run it without --backup, the journal's backup stands); then it attaches to the
+/// running loader and converges.
+#[test]
+fn a_failed_write_rerun_attaches_and_converges() {
+    let d = scratch("rerun");
+    let data = d.join("data");
+    let sh = Shared::new(SimConfig::firmware_dm32());
+    let old = sh.h.program_flash();
+    let img_bytes = synthetic_app(NEW_GIT, 0x8000, 21);
+    let img = d.join("fw.bin");
+    std::fs::write(&img, &img_bytes).unwrap();
+    sh.h.arm_bad_writes(dm32_sim::BadWrite { after: 0, count: 3 });
+    let mut w = wargs(&img);
+    w.yes = true;
+    let r = run_lib(&sh, &FlashCmd::Write(w.clone()), &data, "", false);
+    assert_eq!(r.code, EXIT_WRITE_FAILED, "{r:?}");
+    assert_eq!(sh.h.line(), Line::Stub, "the loader still runs");
+    assert!(r.err.contains("run the same command again"), "{r:?}");
+    assert!(
+        r.err.contains(&format!(
+            "rf-tui flash recover --port sim {}",
+            img.display()
+        )),
+        "{r:?}"
+    );
+    // the same command: --backup on an unfinished write is refused, and the message says what to run
+    let r = run_lib(&sh, &FlashCmd::Write(w.clone()), &data, "", false);
+    assert_eq!(r.code, EXIT_REFUSED, "{r:?}");
+    assert!(r.err.contains("Run it again without --backup"), "{r:?}");
+    // as told: it attaches to the loader still running and converges
+    w.backup = false;
+    let r = run_lib(&sh, &FlashCmd::Write(w), &data, "", false);
+    assert_eq!(r.code, 0, "{r:?}");
+    assert!(r.out.contains("through a loader left running"), "{r:?}");
+    assert_eq!(sh.h.program_flash(), want_after(&old, &img_bytes));
+    assert!(!data.join("flash-journal.json").exists());
+}
+
+/// Review I3: a half-written radio with no journal (cut, then the journal lost) is recovered through the CLI with
+/// `flash recover --use-backup BUNDLE` and the typed `use NAME`; without the flag it is refused, naming the flag.
+#[test]
+fn recover_without_a_journal_with_use_backup() {
+    let d = scratch("nojournal");
+    let data = d.join("data");
+    let sh = Shared::new(SimConfig::firmware_dm32());
+    let old = sh.h.program_flash();
+    let b = run_lib(
+        &sh,
+        &FlashCmd::Backup(BackupArgs {
+            port: "sim".into(),
+            data_flash: false,
+            out: None,
+        }),
+        &data,
+        "",
+        false,
+    );
+    assert_eq!(b.code, 0, "{b:?}");
+    let bundle = PathBuf::from(
+        b.out
+            .lines()
+            .find_map(|l| l.strip_prefix("backup saved: "))
+            .unwrap(),
+    );
+    let img_bytes = synthetic_app(NEW_GIT, 0x8000, 22);
+    let img = d.join("fw.bin");
+    std::fs::write(&img, &img_bytes).unwrap();
+    sh.h.arm_power_cut_after_writes(2);
+    let mut w = wargs(&img);
+    w.backup = false;
+    w.use_backup = Some(bundle.clone());
+    w.yes = true;
+    let r = run_lib(&sh, &FlashCmd::Write(w), &data, "", false);
+    assert_eq!(r.code, EXIT_WRITE_FAILED, "{r:?}");
+    std::fs::remove_file(data.join("flash-journal.json")).unwrap();
+    let mut rec = RecoverArgs {
+        port: "sim".into(),
+        file: img.clone(),
+        manifest: None,
+        use_backup: None,
+        dry_run: false,
+        yes: false,
+        expect_plan: None,
+        accept_unproven: false,
+    };
+    let r = run_lib(&sh, &FlashCmd::Recover(rec.clone()), &data, "", true);
+    assert_eq!(r.code, EXIT_REFUSED, "{r:?}");
+    assert!(r.err.contains("--use-backup BUNDLE"), "{r:?}");
+    // with the override: a dry run for the plan's size, then the typed words
+    rec.use_backup = Some(bundle.clone());
+    rec.dry_run = true;
+    let dry = run_lib(&sh, &FlashCmd::Recover(rec.clone()), &data, "", true);
+    assert_eq!(dry.code, 0, "{dry:?}");
+    assert!(
+        dry.err.contains("switch the radio off, then on now"),
+        "{dry:?}"
+    );
+    let n = plan_n(&dry.out);
+    rec.dry_run = false;
+    let name = bundle.file_name().unwrap().to_str().unwrap();
+    let r = run_lib(
+        &sh,
+        &FlashCmd::Recover(rec),
+        &data,
+        &format!("use {name}\nwrite {n}\n"),
+        true,
+    );
+    assert_eq!(r.code, 0, "{r:?}");
+    assert_eq!(sh.h.program_flash(), want_after(&old, &img_bytes));
+    assert!(!data.join("flash-journal.json").exists());
 }
