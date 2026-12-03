@@ -2,7 +2,8 @@ use dm32_proto::cps::RadioInfo;
 use dm32_proto::identify::{Firmware, Link};
 use dm32_proto::ports::PortInfo;
 use dm32_proto::version::VersionInfo;
-use rf_tui::app::{Action, App, Screen, action_for, update};
+use rf_tui::app::{Action, App, Screen, Step, Tab, action_for, action_for_app, update};
+use rf_tui::flash_cmd::{BackupArgs, FlashCmd, WriteArgs};
 use rf_tui::{sim, ui};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -87,7 +88,7 @@ fn identity_screen_rw() {
         assert!(all.contains(s), "missing {s}: {all}");
     }
     let status = text(&app)[29].clone();
-    assert!(status.contains("RW"), "{status}");
+    assert!(status.contains("read & write"), "{status}");
     assert!(status.contains("debug link"), "{status}");
     assert!(status.contains("/dev/cu.cable"), "{status}");
 }
@@ -99,7 +100,7 @@ fn identity_screen_unknown_fw_ro() {
     let lines = text(&app);
     let all = lines.join("\n");
     assert!(all.contains("which this build does not know"), "{all}");
-    assert!(lines[29].contains("RO"), "{}", lines[29]);
+    assert!(lines[29].contains("read-only"), "{}", lines[29]);
 }
 
 #[test]
@@ -117,7 +118,7 @@ fn connect_error_shows_message() {
 #[test]
 fn sim_flag_status() {
     let app = App::new(true);
-    assert!(text(&app)[29].contains("SIM"));
+    assert!(text(&app)[29].contains("sim"));
     assert_eq!(app.ports.len(), 1);
     assert_eq!(app.ports[0].path, "sim:dm32-144fc773");
 }
@@ -129,7 +130,7 @@ fn identifying_screen_and_no_port_status() {
     let lines = text(&app);
     assert!(lines.join("\n").contains("Identifying…"));
     assert!(lines.join("\n").contains("q: quit"));
-    assert!(lines[29].contains("no port"));
+    assert!(lines[29].contains("port none"), "{}", lines[29]);
 }
 
 #[test]
@@ -164,7 +165,7 @@ fn sim_end_to_end_through_update() {
         assert!(all.contains(s), "missing {s}: {all}");
     }
     assert!(
-        lines[29].contains("RW") && lines[29].contains("SIM"),
+        lines[29].contains("read & write") && lines[29].trim_end().ends_with("sim"),
         "{}",
         lines[29]
     );
@@ -184,7 +185,7 @@ fn shim_status_bar_is_ro() {
     };
     update(&mut app, Action::Select, &mut |_| Ok(shim.clone()));
     let lines = text(&app);
-    assert!(lines[29].contains("RO"), "{}", lines[29]);
+    assert!(lines[29].contains("read-only"), "{}", lines[29]);
     assert!(lines[29].contains("CPS shim"), "{}", lines[29]);
 }
 
@@ -199,4 +200,234 @@ fn ctrl_c_quits_like_q() {
     let mut release = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
     release.kind = KeyEventKind::Release;
     assert_eq!(action_for(release), None);
+}
+
+fn key(code: KeyCode) -> KeyEvent {
+    KeyEvent::new(code, KeyModifiers::NONE)
+}
+
+fn scratch(name: &str) -> std::path::PathBuf {
+    let d = std::env::temp_dir().join(format!("dm32-ui-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn write_args(img: &std::path::Path) -> WriteArgs {
+    WriteArgs {
+        port: "sim".into(),
+        any_cable: false,
+        image: img.to_path_buf(),
+        slow_cable: false,
+        manifest: None,
+        backup: true,
+        use_backup: None,
+        data_flash: false,
+        dry_run: false,
+        yes: false,
+        expect_plan: None,
+    }
+}
+
+fn backup_cmd() -> FlashCmd {
+    FlashCmd::Backup(BackupArgs {
+        port: "sim".into(),
+        any_cable: false,
+        data_flash: false,
+        via_rom: false,
+        slow_cable: false,
+        out: None,
+    })
+}
+
+/// Drain until the op is gone (its `Done` arrived), failing after a minute.
+fn drain_until_done(app: &mut App) {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while app.op.is_some() {
+        app.drain_events();
+        assert!(std::time::Instant::now() < until, "no Done: {:?}", app.log);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn tabs_switch_with_tab_key() {
+    let mut app = App::new(true);
+    assert_eq!(app.tab, Tab::Radio);
+    let tab = action_for(key(KeyCode::Tab)).unwrap();
+    assert_eq!(tab, Action::NextTab);
+    let back = action_for(key(KeyCode::BackTab)).unwrap();
+    assert_eq!(back, Action::PrevTab);
+    let mut c = |_: &str| -> Result<Firmware, String> { unreachable!() };
+    update(&mut app, tab, &mut c);
+    assert_eq!(app.tab, Tab::About);
+    update(&mut app, tab, &mut c);
+    assert_eq!(app.tab, Tab::Flasher);
+    update(&mut app, back, &mut c);
+    assert_eq!(app.tab, Tab::About);
+    let all = text(&app).join("\n");
+    for s in [
+        "Flasher",
+        "Radio",
+        "About",
+        "144fc773",
+        "DM32-nxdn-p25",
+        "rf-tui",
+    ] {
+        assert!(all.contains(s), "missing {s}: {all}");
+    }
+    // the Radio tab's keys do nothing on another tab
+    update(&mut app, Action::Select, &mut c);
+    assert_eq!(app.screen, Screen::PortPicker);
+}
+
+#[test]
+fn status_bar_shows_identity() {
+    let mut app = App::new(true);
+    update(&mut app, Action::Select, &mut sim::connect);
+    let status = text(&app)[29].clone();
+    for s in [
+        "port sim:dm32-144fc773",
+        "debug link",
+        "fw 144fc773",
+        "read & write",
+        "sim",
+    ] {
+        assert!(status.contains(s), "missing {s}: {status}");
+    }
+    let bare = text(&App::new(false))[29].clone();
+    assert!(!bare.contains("fw") && !bare.contains("sim"), "{bare}");
+}
+
+#[test]
+fn quit_refused_while_op_runs() {
+    let mut app = App::new(true);
+    app.data_dir = Some(scratch("quit"));
+    app.start_op(Step::Backup, backup_cmd()).unwrap();
+    update(&mut app, Action::Quit, &mut |_| unreachable!());
+    assert!(!app.quit);
+    assert!(app.op.is_some());
+    assert_eq!(
+        app.message.as_deref(),
+        Some("an operation is running: wait for it to finish")
+    );
+    assert!(text(&app)[29].contains("an operation is running"));
+    drain_until_done(&mut app);
+    assert!(app.log.iter().any(|l| l.text.contains("backup saved:")));
+    assert_eq!(
+        app.last_done.as_ref().map(|(s, f)| (*s, f.code)),
+        Some((Step::Backup, 0))
+    );
+    update(&mut app, Action::Quit, &mut |_| unreachable!());
+    assert!(app.quit);
+}
+
+#[test]
+fn small_terminal_keeps_operation() {
+    let mut app = App::new(true);
+    app.data_dir = Some(scratch("small"));
+    app.start_op(Step::Backup, backup_cmd()).unwrap();
+    let mut term = Terminal::new(TestBackend::new(60, 20)).unwrap();
+    term.draw(|f| ui::render(&app, f)).unwrap();
+    let small: String = term
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|c| c.symbol())
+        .collect();
+    assert!(small.contains("make the window bigger"), "{small}");
+    assert!(small.contains("needs 80x24"), "{small}");
+    drain_until_done(&mut app);
+    assert!(app.log.iter().any(|l| l.text.contains("backup saved:")));
+    let all = text(&app).join("\n");
+    assert!(!all.contains("make the window bigger"));
+    assert!(all.contains("Radio"));
+}
+
+#[test]
+fn input_line_only_after_wants_input() {
+    let mut app = App::new(true);
+    let mut c = |_: &str| -> Result<Firmware, String> { unreachable!() };
+    // not open: typing is ignored
+    update(&mut app, Action::Char('x'), &mut c);
+    assert_eq!(app.input.text, "");
+    assert_eq!(
+        action_for_app(&app, key(KeyCode::Char('q'))),
+        Some(Action::Quit)
+    );
+    app.paste("abc");
+    assert_eq!(app.input.text, "");
+    app.input.open = true;
+    assert_eq!(
+        action_for_app(&app, key(KeyCode::Char('q'))),
+        Some(Action::Char('q'))
+    );
+    update(&mut app, Action::Char('w'), &mut c);
+    update(&mut app, Action::Char('\n'), &mut c);
+    update(&mut app, Action::Char('r'), &mut c);
+    update(&mut app, Action::Backspace, &mut c);
+    assert_eq!(app.input.text, "w");
+    app.paste("rite 5\nsecond line");
+    assert_eq!(app.input.text, "write 5");
+}
+
+#[test]
+fn typed_answer_through_the_app() {
+    let mut app = App::new(true);
+    let dir = scratch("typed");
+    app.data_dir = Some(dir.clone());
+    let img = dir.join("fw.bin");
+    std::fs::write(&img, dm32_sim::synthetic_app("deadbee1", 0x8000, 7)).unwrap();
+    let w = write_args(&img);
+    app.start_op(Step::Install, FlashCmd::Write(w)).unwrap();
+    // wait for the question, answer with the wrong word (verbatim): not confirmed
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !app.input.open {
+        app.drain_events();
+        assert!(std::time::Instant::now() < until, "{:?}", app.log);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(
+        app.tab,
+        Tab::Flasher,
+        "a question brings the Flasher tab up"
+    );
+    assert!(text(&app).join("\n").contains("> "), "input line shown");
+    let mut c = |_: &str| -> Result<Firmware, String> { unreachable!() };
+    for ch in "write 999".chars() {
+        update(&mut app, Action::Char(ch), &mut c);
+    }
+    update(&mut app, Action::Select, &mut c);
+    assert!(!app.input.open && app.input.text.is_empty());
+    drain_until_done(&mut app);
+    assert_eq!(
+        app.last_done.as_ref().map(|(_, f)| f.code),
+        Some(rf_tui::gates::EXIT_NOT_CONFIRMED)
+    );
+    assert!(app.log.iter().any(|l| l.text == "write 999" && !l.err));
+}
+
+#[test]
+fn esc_cancels_input_and_sim_uses_one_session() {
+    let mut app = App::new(true);
+    let dir = scratch("esc");
+    app.data_dir = Some(dir.clone());
+    let img = dir.join("fw.bin");
+    std::fs::write(&img, dm32_sim::synthetic_app("deadbee1", 0x8000, 8)).unwrap();
+    let w = write_args(&img);
+    let s = app.session.clone().expect("sim mode has one session");
+    let before = s.handle().flash();
+    app.start_op(Step::Install, FlashCmd::Write(w)).unwrap();
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !app.input.open {
+        app.drain_events();
+        assert!(std::time::Instant::now() < until, "{:?}", app.log);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    update(&mut app, Action::Back, &mut |_| unreachable!());
+    drain_until_done(&mut app);
+    assert_eq!(app.last_done.as_ref().map(|(_, f)| f.code), Some(0));
+    assert!(s.handle().flash() == before, "nothing written");
+    assert!(App::new(false).session.is_none());
 }

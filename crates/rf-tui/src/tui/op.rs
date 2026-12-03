@@ -19,6 +19,22 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use crate::flash_cmd::{FlashCmd, FlashIo, SimSession, run_with_in, run_with_session_in};
 use crate::gates::flash::Flashed;
 
+/// The name of the worker thread (see [`quiet_worker_panics`]).
+pub const WORKER_THREAD: &str = "dm32-flash-op";
+
+/// Wrap the current panic hook so a panic on the operation's worker prints nothing. While the TUI owns the terminal
+/// a message written to stderr would garble the alternate screen; the worker catches its own panic and streams its
+/// payload as an [`OpEvent::Err`] line (so it lands in the log), then `Done` with [`EXIT_PANICKED`]. Panics on any
+/// other thread still reach the previous hook (ratatui's, which restores the terminal first).
+pub fn quiet_worker_panics() {
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if std::thread::current().name() != Some(WORKER_THREAD) {
+            prev(info);
+        }
+    }));
+}
+
 /// The exit code of an operation whose worker panicked (Rust's own for a panicking process): no gate's meaning.
 pub const EXIT_PANICKED: i32 = 101;
 
@@ -50,12 +66,13 @@ impl Op {
         Self::start_in(cmd, session, None)
     }
 
-    /// [`Op::start`] with the data dir given (`None`: the default): for tests.
-    pub(crate) fn start_in(cmd: FlashCmd, session: Option<SimSession>, dir: Option<PathBuf>) -> Op {
+    /// [`Op::start`] with the data dir given (`None`: the default): for tests (and the TUI's own, which keep the real
+    /// data dir out of them).
+    pub fn start_in(cmd: FlashCmd, session: Option<SimSession>, dir: Option<PathBuf>) -> Op {
         let (events, events_rx) = mpsc::channel();
         let (answers, answers_rx) = mpsc::channel();
         std::thread::Builder::new()
-            .name("dm32-flash-op".into())
+            .name(WORKER_THREAD.into())
             .spawn(move || work(cmd, session, dir, events, answers_rx))
             .expect("the operation's thread could not be started");
         Op {
@@ -481,6 +498,7 @@ mod tests {
             log.contains("waiting for the radio's boot ROM: "),
             "rom_countdown is on: {r:?}"
         );
+        assert_eq!(r.asked, 0, "sim never asks for the Enter: {r:?}");
     }
 
     /// The reader hands the gate exactly the answer plus `\n` (no trimming, no case change), and end of input is
