@@ -1,0 +1,102 @@
+[
+ {
+  "draft": false,
+  "prerelease": false,
+  "tag_name": "v2026.11.29-144fc773",
+  "name": "v2026.11.29-144fc773",
+  "published_at": "2026-11-29T21:00:00Z",
+  "html_url": "https://github.com/donttellmeimcute/DM32-nxdn-p25/releases/tag/v2026.11.29-144fc773",
+  "assets": [
+   {
+    "id": 1,
+    "name": "rfoundry-dm32-2026.11.29-144fc773.bin",
+    "content_type": "application/zip",
+    "state": "uploaded",
+    "size": 831136,
+    "browser_download_url": "https://github.com/donttellmeimcute/DM32-nxdn-p25/releases/download/v2026.11.29-144fc773/rfoundry-dm32-2026.11.29-144fc773.bin"
+   },
+   {
+    "id": 2,
+    "name": "rfoundry-dm32-2026.11.29-144fc773.json",
+    "content_type": "application/zip",
+    "state": "uploaded",
+    "size": 1500,
+    "browser_download_url": "https://github.com/donttellmeimcute/DM32-nxdn-p25/releases/download/v2026.11.29-144fc773/rfoundry-dm32-2026.11.29-144fc773.json"
+   },
+   {
+    "id": 3,
+    "name": "rfoundry-dm32-dmr-fm-2026.11.29-144fc773.bin",
+    "content_type": "application/zip",
+    "state": "uploaded",
+    "size": 700000,
+    "browser_download_url": "https://github.com/donttellmeimcute/DM32-nxdn-p25/releases/download/v2026.11.29-144fc773/rfoundry-dm32-dmr-fm-2026.11.29-144fc773.bin"
+   },
+   {
+    "id": 4,
+    "name": "rfoundry-dm32-dmr-fm-2026.11.29-144fc773.json",
+    "content_type": "application/zip",
+    "state": "uploaded",
+    "size": 1500,
+    "browser_download_url": "https://github.com/donttellmeimcute/DM32-nxdn-p25/releases/download/v2026.11.29-144fc773/rfoundry-dm32-dmr-fm-2026.11.29-144fc773.json"
+   },
+   {
+    "id": 5,
+    "name": "SHA256SUMS",
+    "content_type": "application/zip",
+    "state": "uploaded",
+    "size": 2900,
+    "browser_download_url": "https://github.com/donttellmeimcute/DM32-nxdn-p25/releases/download/v2026.11.29-144fc773/SHA256SUMS"
+   }
+  ]
+ },
+ {
+  "draft": false,
+  "prerelease": false,
+  "tag_name": "v2026.11.29-a62baffb",
+  "name": "v2026.11.29-a62baffb",
+  "published_at": "2026-11-29T10:00:00Z",
+  "html_url": "https://github.com/donttellmeimcute/DM32-nxdn-p25/releases/tag/v2026.11.29-a62baffb",
+  "assets": [
+   {
+    "id": 1,
+    "name": "rfoundry-dm32-2026.11.29-a62baffb.bin",
+    "content_type": "application/zip",
+    "state": "uploaded",
+    "size": 831136,
+    "browser_download_url": "https://github.com/donttellmeimcute/DM32-nxdn-p25/releases/download/v2026.11.29-a62baffb/rfoundry-dm32-2026.11.29-a62baffb.bin"
+   },
+   {
+    "id": 2,
+    "name": "rfoundry-dm32-2026.11.29-a62baffb.json",
+    "content_type": "application/zip",
+    "state": "uploaded",
+    "size": 1500,
+    "browser_download_url": "https://github.com/donttellmeimcute/DM32-nxdn-p25/releases/download/v2026.11.29-a62baffb/rfoundry-dm32-2026.11.29-a62baffb.json"
+   },
+   {
+    "id": 3,
+    "name": "rfoundry-dm32-dmr-fm-2026.11.29-a62baffb.bin",
+    "content_type": "application/zip",
+    "state": "uploaded",
+    "size": 700000,
+    "browser_download_url": "https://github.com/donttellmeimcute/DM32-nxdn-p25/releases/download/v2026.11.29-a62baffb/rfoundry-dm32-dmr-fm-2026.11.29-a62baffb.bin"
+   },
+   {
+    "id": 4,
+    "name": "rfoundry-dm32-dmr-fm-2026.11.29-a62baffb.json",
+    "content_type": "application/zip",
+    "state": "uploaded",
+    "size": 1500,
+    "browser_download_url": "https://github.com/donttellmeimcute/DM32-nxdn-p25/releases/download/v2026.11.29-a62baffb/rfoundry-dm32-dmr-fm-2026.11.29-a62baffb.json"
+   },
+   {
+    "id": 5,
+    "name": "SHA256SUMS",
+    "content_type": "application/zip",
+    "state": "uploaded",
+    "size": 2900,
+    "browser_download_url": "https://github.com/donttellmeimcute/DM32-nxdn-p25/releases/download/v2026.11.29-a62baffb/SHA256SUMS"
+   }
+  ]
+ }
+]

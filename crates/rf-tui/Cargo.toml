@@ -31,6 +31,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 toml = "0.8"
+# rustls only: no OpenSSL / native-tls. Used for the firmware releases list and downloads (releases.rs)
+ureq = { version = "3", default-features = false, features = ["rustls"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -42,4 +44,5 @@ windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32
 toml = "0.8"
 
 [dev-dependencies]
+tempfile = "3"
 dm32-proto = { path = "../dm32-proto", features = ["test-util"] }
