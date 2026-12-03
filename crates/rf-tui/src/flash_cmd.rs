@@ -37,7 +37,7 @@ use crate::gates::real_port::{FlashKind, Gate0};
 use crate::gates::{ALLOW_SCRIPTED_WRITE, EXIT_REFUSED, EXIT_USAGE, EXIT_WRITE_FAILED, Simulated};
 use crate::sim::{SessionPort, SimPort};
 
-#[derive(Subcommand)]
+#[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
 pub enum FlashCmd {
     /// What an image is and whether it would be accepted: size, sectors, git string, manifest. Offline.
     #[command(after_help = check_help())]
@@ -216,7 +216,7 @@ fn recover_help() -> String {
     .join("\n\n")
 }
 
-#[derive(Args, Clone)]
+#[derive(Args, Clone, Debug, PartialEq, Eq)]
 pub struct CheckArgs {
     /// The firmware image (.bin).
     pub image: PathBuf,
@@ -225,7 +225,7 @@ pub struct CheckArgs {
     pub manifest: Option<PathBuf>,
 }
 
-#[derive(Args, Clone)]
+#[derive(Args, Clone, Debug, PartialEq, Eq)]
 pub struct BackupArgs {
     /// The radio's serial port, or `sim[:options]` for the simulated radio.
     #[arg(long)]
@@ -248,7 +248,7 @@ pub struct BackupArgs {
     pub out: Option<PathBuf>,
 }
 
-#[derive(Args, Clone)]
+#[derive(Args, Clone, Debug, PartialEq, Eq)]
 pub struct WriteArgs {
     /// The radio's serial port, or `sim[:options]` for the simulated radio.
     #[arg(long)]
@@ -284,7 +284,7 @@ pub struct WriteArgs {
     pub expect_plan: Option<String>,
 }
 
-#[derive(Args, Clone)]
+#[derive(Args, Clone, Debug, PartialEq, Eq)]
 pub struct RestoreArgs {
     /// The radio's serial port, or `sim[:options]` for the simulated radio.
     #[arg(long)]
@@ -314,7 +314,7 @@ pub struct RestoreArgs {
     pub accept_unproven: bool,
 }
 
-#[derive(Args, Clone)]
+#[derive(Args, Clone, Debug, PartialEq, Eq)]
 pub struct RecoverArgs {
     /// The radio's serial port, or `sim[:options]` for the simulated radio.
     #[arg(long)]
@@ -345,7 +345,7 @@ pub struct RecoverArgs {
     pub accept_unproven: bool,
 }
 
-#[derive(Args, Clone)]
+#[derive(Args, Clone, Debug, PartialEq, Eq)]
 pub struct VerifyArgs {
     /// The radio's serial port, or `sim[:options]` for the simulated radio.
     #[arg(long)]
@@ -419,6 +419,138 @@ impl FlashCmd {
             FlashCmd::Recover(a) => !a.yes && !a.dry_run,
             _ => false,
         }
+    }
+}
+
+impl FlashCmd {
+    /// The equivalent `rf-tui flash ...` line, shell-quoted where a word needs it: what each TUI step screen shows,
+    /// and what the CLI parses back to this same value. The options in the order clap prints them (as declared), the
+    /// positional last (after `--` when it starts with `-`). A path that is not UTF-8 is shown lossily.
+    pub fn command_line(&self) -> String {
+        self.command_words()
+            .iter()
+            .map(|w| shell_word(w))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// [`FlashCmd::command_line`]'s words, unquoted.
+    pub fn command_words(&self) -> Vec<String> {
+        let mut l = CmdLine::default();
+        let path = |p: &Path| p.to_string_lossy().into_owned();
+        let sub = match self {
+            FlashCmd::Check(a) => {
+                l.arg(path(&a.image));
+                l.value("manifest", a.manifest.as_deref().map(path));
+                "check"
+            }
+            FlashCmd::Backup(a) => {
+                l.value("port", Some(a.port.clone()));
+                l.flag("any-cable", a.any_cable);
+                l.flag("data-flash", a.data_flash);
+                l.flag("via-rom", a.via_rom);
+                l.flag("slow-cable", a.slow_cable);
+                l.value("out", a.out.as_deref().map(path));
+                "backup"
+            }
+            FlashCmd::Write(a) => {
+                l.value("port", Some(a.port.clone()));
+                l.flag("any-cable", a.any_cable);
+                l.arg(path(&a.image));
+                l.flag("slow-cable", a.slow_cable);
+                l.value("manifest", a.manifest.as_deref().map(path));
+                l.flag("backup", a.backup);
+                l.value("use-backup", a.use_backup.as_deref().map(path));
+                l.flag("data-flash", a.data_flash);
+                l.flag("dry-run", a.dry_run);
+                l.flag("yes", a.yes);
+                l.value("expect-plan", a.expect_plan.clone());
+                "write"
+            }
+            FlashCmd::Restore(a) => {
+                l.value("port", Some(a.port.clone()));
+                l.flag("any-cable", a.any_cable);
+                l.arg(path(&a.bundle));
+                l.flag("slow-cable", a.slow_cable);
+                l.flag("backup", a.backup);
+                l.value("use-backup", a.use_backup.as_deref().map(path));
+                l.flag("dry-run", a.dry_run);
+                l.flag("yes", a.yes);
+                l.value("expect-plan", a.expect_plan.clone());
+                l.flag("accept-unproven", a.accept_unproven);
+                "restore"
+            }
+            FlashCmd::Recover(a) => {
+                l.value("port", Some(a.port.clone()));
+                l.flag("any-cable", a.any_cable);
+                l.arg(path(&a.file));
+                l.flag("slow-cable", a.slow_cable);
+                l.value("manifest", a.manifest.as_deref().map(path));
+                l.value("use-backup", a.use_backup.as_deref().map(path));
+                l.flag("dry-run", a.dry_run);
+                l.flag("yes", a.yes);
+                l.value("expect-plan", a.expect_plan.clone());
+                l.flag("accept-unproven", a.accept_unproven);
+                "recover"
+            }
+            FlashCmd::Verify(a) => {
+                l.value("port", Some(a.port.clone()));
+                l.flag("any-cable", a.any_cable);
+                l.arg(path(&a.image));
+                l.value("manifest", a.manifest.as_deref().map(path));
+                "verify"
+            }
+            FlashCmd::Bench => "bench",
+        };
+        l.words(sub)
+    }
+}
+
+/// A command line being built: its options in order, then its positionals.
+#[derive(Default)]
+struct CmdLine {
+    opts: Vec<String>,
+    args: Vec<String>,
+}
+
+impl CmdLine {
+    fn flag(&mut self, name: &str, on: bool) {
+        if on {
+            self.opts.push(format!("--{name}"));
+        }
+    }
+
+    /// `--name VALUE`, or `--name=VALUE` when the value starts with `-` (clap would take it for a flag).
+    fn value(&mut self, name: &str, v: Option<String>) {
+        match v {
+            Some(v) if v.starts_with('-') => self.opts.push(format!("--{name}={v}")),
+            Some(v) => self.opts.extend([format!("--{name}"), v]),
+            None => {}
+        }
+    }
+
+    fn arg(&mut self, v: String) {
+        self.args.push(v);
+    }
+
+    fn words(self, sub: &str) -> Vec<String> {
+        let mut w: Vec<String> = ["rf-tui", "flash", sub].map(String::from).into();
+        w.extend(self.opts);
+        if self.args.iter().any(|a| a.starts_with('-')) {
+            w.push("--".into());
+        }
+        w.extend(self.args);
+        w
+    }
+}
+
+/// `w` as one POSIX shell word: as it is when it needs no quoting, else in single quotes.
+fn shell_word(w: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "_-./:=,@%+".contains(c);
+    if !w.is_empty() && w.chars().all(plain) {
+        w.to_string()
+    } else {
+        format!("'{}'", w.replace('\'', "'\\''"))
     }
 }
 
@@ -527,8 +659,9 @@ struct Prepared {
     dir: PathBuf,
 }
 
-/// The checks every command with a port makes before anything else: the simulator's options, the data dir.
-fn prepare(cmd: &FlashCmd, err: &mut dyn Write) -> Result<Prepared, i32> {
+/// The checks every command with a port makes before anything else: the simulator's options, the data dir (`dir`, or
+/// the default one under `HOME` when `None`).
+fn prepare(cmd: &FlashCmd, err: &mut dyn Write, dir: Option<PathBuf>) -> Result<Prepared, i32> {
     let (port, _, _) = cmd.port().expect("every other subcommand has a port");
     let sim = match parse_sim(port) {
         Ok(c) => Some(c),
@@ -539,7 +672,7 @@ fn prepare(cmd: &FlashCmd, err: &mut dyn Write) -> Result<Prepared, i32> {
             return Err(EXIT_USAGE);
         }
     };
-    let Some(dir) = default_data_dir() else {
+    let Some(dir) = dir.or_else(default_data_dir) else {
         let _ = writeln!(
             err,
             "no data directory (no home directory): the backups and the journal have nowhere to live"
@@ -564,7 +697,7 @@ pub fn run(cmd: FlashCmd, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         )
         .code;
     }
-    let p = match prepare(&cmd, err) {
+    let p = match prepare(&cmd, err, None) {
         Ok(p) => p,
         Err(code) => return code,
     };
@@ -602,12 +735,18 @@ pub fn run(cmd: FlashCmd, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
 /// The same steps otherwise (`check` and `bench`, the simulator's options, the data dir, gate 0 on a real port, a
 /// fresh simulated radio for `--port sim`), and the gate's outcome instead of only the exit code.
 pub fn run_with(cmd: FlashCmd, io: FlashIo<'_>) -> Flashed {
+    run_with_in(cmd, io, None)
+}
+
+/// [`run_with`] with the data dir given (`None`: the default one under `HOME`, as [`run_with`]): for the TUI's worker
+/// tests, which must not change `HOME` in a test binary other tests share.
+pub(crate) fn run_with_in(cmd: FlashCmd, io: FlashIo<'_>, dir: Option<PathBuf>) -> Flashed {
     match &cmd {
         FlashCmd::Check(a) => return Flashed::code(run_check(a, io.out, io.err)),
         FlashCmd::Bench => return Flashed::code(run_bench(io.out, io.err)),
         _ => {}
     }
-    match prepare(&cmd, io.err) {
+    match prepare(&cmd, io.err, dir) {
         Ok(p) => run_prepared(&cmd, p, io),
         Err(code) => Flashed::code(code),
     }
@@ -668,11 +807,21 @@ fn run_prepared(cmd: &FlashCmd, p: Prepared, io: FlashIo<'_>) -> Flashed {
 /// Between commands it stands in for the operator: a radio whose link went silent after the loader's reset (as a real
 /// DM-32UV's does every time, so after every command that ran the loader) is switched off and on before the next
 /// command, and one still restarting is given the time to finish ("wait about 10 s").
+///
+/// Its backups and journal live under `<data_dir>/sim` ([`SIM_DIR`]), never the real data dir: a simulated interrupted
+/// write must never leave a journal that a later real `flash recover` acts on.
 #[derive(Clone)]
 pub struct SimSession {
     radio: std::sync::Arc<std::sync::Mutex<SimRadio>>,
     handle: SimHandle,
+    /// The options it was opened with: a command asking for others is refused.
+    opts: SimOpts,
+    /// The port it was opened as, for that refusal's message.
+    port: String,
 }
+
+/// The subdirectory of the data dir a [`SimSession`] keeps its backups and journal in.
+pub const SIM_DIR: &str = "sim";
 
 /// A [`SimSession`] for `port`, which must be `sim` or `sim:OPTIONS` (the options as for `--port`; a `cut=N` is armed
 /// once, for the session's first writes). `Err`: what is wrong with `port`.
@@ -694,6 +843,8 @@ pub fn sim_session(port: &str) -> Result<SimSession, String> {
     Ok(SimSession {
         radio: std::sync::Arc::new(std::sync::Mutex::new(radio)),
         handle,
+        opts,
+        port: port.to_string(),
     })
 }
 
@@ -704,26 +855,52 @@ impl SimSession {
     }
 }
 
-/// [`run_with`] on the session's radio instead of a fresh one. The command's `--port` must be a simulator port (its
-/// options are the session's, not the command's); a real port is a usage error, exit 2, nothing sent.
+/// [`run_with`] on the session's radio instead of a fresh one, with the backups and journal under
+/// `<data_dir>/sim`. The command's `--port` must be a simulator port with the session's own options (`sim` and
+/// `sim:dm32-144fc773` are the same radio); a real port, or other options, is a usage error, exit 2, nothing sent.
 pub fn run_with_session(cmd: FlashCmd, io: FlashIo<'_>, session: &SimSession) -> Flashed {
+    run_with_session_in(cmd, io, session, None)
+}
+
+/// [`run_with_session`] with the data dir given (`None`: the default one; the session's is `sim` under it).
+pub(crate) fn run_with_session_in(
+    cmd: FlashCmd,
+    io: FlashIo<'_>,
+    session: &SimSession,
+    dir: Option<PathBuf>,
+) -> Flashed {
     match &cmd {
         FlashCmd::Check(a) => return Flashed::code(run_check(a, io.out, io.err)),
         FlashCmd::Bench => return Flashed::code(run_bench(io.out, io.err)),
         _ => {}
     }
-    let p = match prepare(&cmd, io.err) {
+    let mut p = match prepare(&cmd, io.err, dir) {
         Ok(p) => p,
         Err(code) => return Flashed::code(code),
     };
-    if p.sim.is_none() {
-        let (port, _, _) = cmd.port().expect("every other subcommand has a port");
-        let _ = writeln!(
-            io.err,
-            "--port {port} is not the simulator: a simulated session runs only `--port sim` commands. Nothing was sent"
-        );
-        return Flashed::code(EXIT_USAGE);
+    let (port, _, _) = cmd.port().expect("every other subcommand has a port");
+    match p.sim {
+        None => {
+            let _ = writeln!(
+                io.err,
+                "--port {port} is not the simulator: a simulated session runs only `--port sim` commands. Nothing \
+                 was sent"
+            );
+            return Flashed::code(EXIT_USAGE);
+        }
+        Some(o) if o != session.opts => {
+            let _ = writeln!(
+                io.err,
+                "--port {port} asks for other simulator options than this session's ({}): the session's radio is \
+                 the one it was opened with. Nothing was sent",
+                session.port
+            );
+            return Flashed::code(EXIT_USAGE);
+        }
+        Some(_) => {}
     }
+    // the session's own backups and journal, never the real ones
+    p.dir = p.dir.join(SIM_DIR);
     let mut radio = session
         .radio
         .lock()

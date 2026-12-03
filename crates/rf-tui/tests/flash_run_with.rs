@@ -261,3 +261,77 @@ fn sim_session_is_shareable_across_threads() {
     fn send_sync<T: Send + Sync + Clone>() {}
     send_sync::<rf_tui::flash_cmd::SimSession>();
 }
+
+/// A session keeps its backups and journal under `<data_dir>/sim`, never the real data dir: a simulated interrupted
+/// write must never leave a journal a later real `flash recover` would act on.
+#[test]
+fn session_uses_its_own_data_dir() {
+    let (_g, h) = home("session-dir");
+    let s = sim_session("sim").unwrap();
+    let r = go_session(FlashCmd::Backup(backup_args()), &s);
+    assert_eq!(r.f.code, 0, "{r:?}");
+    let b =
+        r.f.bundle
+            .clone()
+            .unwrap_or_else(|| panic!("no bundle: {r:?}"));
+    let sim_dir = h.join(".local/share/rf-tui/sim");
+    assert!(
+        b.starts_with(&sim_dir),
+        "{} not under {}",
+        b.display(),
+        sim_dir.display()
+    );
+    assert!(b.is_file(), "{r:?}");
+    // a cut write on the session: its journal is the session's, not the real one
+    let s = sim_session("sim:cut=1").unwrap();
+    let mut a = write_args(&image(&h, 6));
+    a.port = "sim:cut=1".into();
+    a.dry_run = true;
+    let r = go_session(FlashCmd::Write(a.clone()), &s);
+    assert_eq!(r.f.code, 0, "{r:?}");
+    a.dry_run = false;
+    a.yes = true;
+    a.expect_plan = Some(r.f.plan.unwrap().hash);
+    let r = go_session(FlashCmd::Write(a), &s);
+    assert_eq!(r.f.code, rf_tui::gates::EXIT_WRITE_FAILED, "{r:?}");
+    assert!(
+        h.join(".local/share/rf-tui/sim/flash-journal.json")
+            .is_file(),
+        "{r:?}"
+    );
+    assert!(
+        !h.join(".local/share/rf-tui/flash-journal.json").exists(),
+        "{r:?}"
+    );
+}
+
+/// A command whose own `--port sim:OPTIONS` are not the session's is refused (exit 2, nothing sent) rather than run
+/// with options it did not ask for.
+#[test]
+fn session_refuses_other_sim_options() {
+    let (_g, _h) = home("session-opts");
+    let s = sim_session("sim").unwrap();
+    let mut a = backup_args();
+    a.port = "sim:cut=2".into();
+    let r = go_session(FlashCmd::Backup(a), &s);
+    assert_eq!(r.f.code, rf_tui::gates::EXIT_USAGE, "{r:?}");
+    assert!(r.err.contains("Nothing was sent"), "{r:?}");
+    assert!(r.out.is_empty(), "{r:?}");
+    assert!(r.f.bundle.is_none(), "{r:?}");
+    assert_eq!(
+        s.handle().line(),
+        dm32_sim::Line::Firmware,
+        "the radio was not spoken to: {r:?}"
+    );
+    // the same options spelled the same, or the default radio's name: accepted
+    let s = sim_session("sim:latency=5").unwrap();
+    let mut a = backup_args();
+    a.port = "sim:latency=5".into();
+    let r = go_session(FlashCmd::Backup(a), &s);
+    assert_eq!(r.f.code, 0, "{r:?}");
+    let s = sim_session("sim").unwrap();
+    let mut a = backup_args();
+    a.port = "sim:dm32-144fc773".into();
+    let r = go_session(FlashCmd::Backup(a), &s);
+    assert_eq!(r.f.code, 0, "{r:?}");
+}
