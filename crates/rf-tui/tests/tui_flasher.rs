@@ -1065,7 +1065,7 @@ fn release_install_form_shows_the_whole_command_line() {
     pick_release(&mut app, NEW_TAG);
     pick_variant(&mut app, &stem(NEW_TAG, "full"));
     assert!(!app.flasher.picker.open, "the form is back");
-    // 90 columns: the sim cache dir is shorter than the real one, so this wraps as the real path does at 120.
+    // 80 columns (the app's minimum): the sim cache dir is shorter than the real one, so this wraps as the real path does at 120.
     // The right pane only (past the 14-column step list), borders and wrap breaks removed
     let right: String = screen_w(&app, 80)
         .iter()
