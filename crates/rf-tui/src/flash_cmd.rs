@@ -129,9 +129,9 @@ Exit codes:
   5  the typed answer was wrong; nothing written
   6  the write or its verify failed after sectors were sent; the journal stays. If the radio still answers, run the
      same command again (it attaches to the loader still running); if not, `flash recover --port P FILE`
-  7  written and verified, but the radio's answer after the restart is not a success: silent (the DM-32UV's link
-     stays silent after the loader's reset: power-cycle it, then `flash verify --port P IMAGE`), identity not
-     checked or not matched, or no codec";
+  7  written and verified (or nothing to write: the radio already held the image), but the radio's answer after
+     the restart is not a success: silent (the DM-32UV's link stays silent after the loader's reset: power-cycle
+     it, then `flash verify --port P IMAGE`), identity not checked or not matched, or no codec";
 
 const RESTORE_HELP: &str = "\
 Exit codes: as `flash write`:
@@ -141,8 +141,8 @@ Exit codes: as `flash write`:
      stock comes in a later stage), or a failure before the first sector
   5  the typed answer was wrong; nothing written
   6  the restore or its verify failed after sectors were sent; the journal stays
-  7  restored and verified, but the radio's answer after the restart is not a success (power-cycle it, then
-     `flash verify`)";
+  7  restored and verified (or nothing to restore: the radio already held the bundle), but the radio's answer
+     after the restart is not a success (power-cycle it, then `flash verify`)";
 
 const RECOVER_HELP: &str = "\
 FILE is what the journal says was being written: the image for an interrupted write (with --manifest if it had

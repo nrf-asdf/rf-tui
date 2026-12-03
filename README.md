@@ -430,8 +430,9 @@ The real-radio ladder (stage 7a): every rung, 1 to 7, passed on a real DM-32UV o
 Exit codes of `write`, `restore` and `recover`: 0 written and verified, identity matched (or nothing sent: a dry run);
 2 usage (a real port, a bad flag); 3 refused before anything was written (including a failure before the first
 sector); 5 the typed answer was wrong; 6 the write failed after sectors were sent (the journal stays: run it again, or
-`recover`); 7 written and verified but the radio's answer after the restart is not a success (silent: power-cycle it
-and run `verify`; identity not matched; no codec). `verify` exits 0, 2, 3 or 7; `check` 0 or 3; `backup` 0, 2 or 3.
+`recover`); 7 written and verified (or nothing to write: the radio already held it) but the radio's answer after the
+restart is not a success (silent: power-cycle it and run `verify`; identity not matched; no codec). `verify` exits 0,
+2, 3 or 7; `check` 0 or 3; `backup` 0, 2 or 3.
 
 ### `live`
 

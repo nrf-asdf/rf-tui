@@ -95,8 +95,8 @@
 //! restarts the radio); 5 the typed answer was wrong, nothing written; 6 the
 //! write or its verify failed after sectors were sent (the journal stays: run it again, which attaches to the
 //! loader still running, or recover through the boot ROM);
-//! [`EXIT_NOT_CONFIRMED_AFTER`] written and verified, but the radio's answer after the restart is not a success
-//! (silent until a power cycle, identity not checked or not matched, no codec).
+//! [`EXIT_NOT_CONFIRMED_AFTER`] written and verified (or nothing to write, or a verify), but the radio's answer
+//! after the restart is not a success (silent until a power cycle, identity not checked or not matched, no codec).
 
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
