@@ -1,21 +1,43 @@
 //! The Flasher tab (stage 7b Task 5), driven by key actions against the TUI's simulated radio (one `SimSession` per
 //! app), rendered on a `TestBackend`. Every operation uses a scratch data dir; nothing touches a real port or the
-//! network. Every wait on the worker has a deadline.
+//! network. Every wait on the worker has a deadline. Releases (Task 6) come from a fake `ReleaseSource` injected into
+//! the app.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use dm32_proto::identify::Firmware;
 use rf_tui::app::{Action, App, LogLine, Screen, Tab, action_for_app, update};
 use rf_tui::flash_cmd::{BackupArgs, FlashCmd, SIM_DIR};
 use rf_tui::gates::flash::EXIT_NOT_CONFIRMED_AFTER;
-use rf_tui::tui::flasher::{Field, Focus, LOG_CAP, NO_PORT, Step};
+use rf_tui::releases::{Asset, Release, ReleaseSource, git_of_tag};
+use rf_tui::tui::flasher::{Field, Focus, LOG_CAP, NO_PORT, Source, Step};
+use rf_tui::tui::picker::DOWNLOADING;
 use rf_tui::{sim, ui};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 const WAIT: Duration = Duration::from_secs(120);
+
+/// A release source that is never reached: these tests open no release list.
+struct NoNet;
+
+impl ReleaseSource for NoNet {
+    fn list(&self) -> Result<Vec<Release>, String> {
+        Err("no network in tests".into())
+    }
+    fn fetch(&self, url: &str) -> Result<Vec<u8>, String> {
+        Err(format!("no network in tests: {url}"))
+    }
+}
+
+fn no_net() -> Box<dyn ReleaseSource + Send + Sync> {
+    Box::new(NoNet)
+}
 
 fn screen(app: &App) -> Vec<String> {
     screen_w(app, 140)
@@ -52,8 +74,13 @@ fn act(app: &mut App, a: Action) {
 
 /// A sim app with a scratch data dir and the sim port picked on the Radio tab, on the Flasher tab.
 fn sim_app(name: &str) -> (App, PathBuf) {
+    sim_app_with(name, no_net())
+}
+
+/// [`sim_app`] with its releases from `releases`.
+fn sim_app_with(name: &str, releases: Box<dyn ReleaseSource + Send + Sync>) -> (App, PathBuf) {
     let dir = scratch(name);
-    let mut app = App::new(true);
+    let mut app = App::new(true, releases);
     app.data_dir = Some(dir.clone());
     update(&mut app, Action::Select, &mut sim::connect);
     assert_eq!(app.port.as_deref(), Some(sim::SIM_PORT));
@@ -206,7 +233,7 @@ fn install(app: &mut App, img: &Path) {
 
 #[test]
 fn no_port_runs_nothing() {
-    let mut app = App::new(true);
+    let mut app = App::new(true, no_net());
     app.data_dir = Some(scratch("noport"));
     app.tab = Tab::Flasher;
     for step in [
@@ -512,7 +539,7 @@ fn boot_rom_box_shown() {
     assert!(lines.iter().any(|l| l.text.contains("Switch it on.")));
     let mut seen_off = false;
     let mut seen_on = false;
-    let mut replay = App::new(true);
+    let mut replay = App::new(true, no_net());
     replay.tab = Tab::Flasher;
     for l in lines {
         replay.push_op_line(l.text, l.err);
@@ -554,7 +581,7 @@ fn command_line_shown_matches_op() {
 
 #[test]
 fn log_is_capped_at_5000() {
-    let mut app = App::new(true);
+    let mut app = App::new(true, no_net());
     app.tab = Tab::Flasher;
     for i in 0..6000 {
         app.push_log(LogLine {
@@ -584,7 +611,7 @@ fn log_is_capped_at_5000() {
 
 #[test]
 fn progress_gauge_from_counts() {
-    let mut app = App::new(true);
+    let mut app = App::new(true, no_net());
     app.tab = Tab::Flasher;
     app.push_op_line("write: sector 0x08010000 (3/5)".into(), true);
     assert_eq!(app.flasher.progress, Some((3, 5)));
@@ -690,4 +717,516 @@ fn form_takes_no_keys_while_op_runs() {
     act(&mut app, Action::PageUp);
     assert!(app.flasher.scroll > 0);
     wait_done(&mut app);
+}
+
+// ---- releases (Task 6) ----
+
+const KNOWN_TAG: &str = "v2026.11.29-144fc773";
+const NEW_TAG: &str = "v2026.12.03-deadbee1";
+const BAD_TAG: &str = "v2026.11.15-0badbeef";
+const OLD_TAG: &str = "v2026.11.01-0badc0de";
+const NEWER: &str = "newer than this rf-tui knows (144fc773): codeplug editing becomes read-only until rf-tui is \
+                     updated";
+const OLDER: &str = "older than this rf-tui knows (144fc773): codeplug editing becomes read-only until rf-tui is \
+                     updated";
+
+fn stem(tag: &str, variant: &str) -> String {
+    let (date, git) = tag.trim_start_matches('v').split_once('-').unwrap();
+    match variant {
+        "full" => format!("rfoundry-dm32-{date}-{git}"),
+        v => format!("rfoundry-dm32-{date}-{git}-{v}"),
+    }
+}
+
+fn url(tag: &str, name: &str) -> String {
+    format!("https://example.invalid/{tag}/{name}")
+}
+
+fn sha(b: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(b)
+        .iter()
+        .map(|x| format!("{x:02x}"))
+        .collect()
+}
+
+/// The fork's releases as a fake source serves them: the list, and every asset's bytes by URL. `gate`: each `.bin`
+/// fetch waits for one message on it (a download that is still running).
+struct FakeReleases {
+    list: Result<Vec<Release>, String>,
+    files: HashMap<String, Vec<u8>>,
+    fetched: Arc<Mutex<Vec<String>>>,
+    gate: Option<Mutex<Receiver<()>>>,
+}
+
+impl ReleaseSource for FakeReleases {
+    fn list(&self) -> Result<Vec<Release>, String> {
+        self.list.clone()
+    }
+    fn fetch(&self, url: &str) -> Result<Vec<u8>, String> {
+        self.fetched.lock().unwrap().push(url.to_string());
+        if url.ends_with(".bin")
+            && let Some(g) = &self.gate
+        {
+            g.lock()
+                .unwrap()
+                .recv_timeout(WAIT)
+                .map_err(|e| format!("gate: {e}"))?;
+        }
+        self.files
+            .get(url)
+            .cloned()
+            .ok_or_else(|| format!("HTTP 404 {url}"))
+    }
+}
+
+/// A release of `variants` (in this asset order), each a sim-compatible image of the tag's git with its manifest; a
+/// `SHA256SUMS` unless `sums` is false.
+fn add_release(
+    rels: &mut Vec<Release>,
+    files: &mut HashMap<String, Vec<u8>>,
+    tag: &str,
+    published: &str,
+    variants: &[&str],
+    sums: bool,
+) {
+    let git = git_of_tag(tag).unwrap();
+    let mut names = Vec::new();
+    let mut sums_text = String::new();
+    for (i, v) in variants.iter().enumerate() {
+        let st = stem(tag, v);
+        let img = dm32_sim::synthetic_app(&git, 0x8000, 40 + i as u32 + tag.len() as u32);
+        let mut m = serde_json::to_value(dm32_flash::image::dev_build_manifest(&img)).unwrap();
+        m["dev_build"] = serde_json::Value::Bool(false);
+        m["git"] = git.clone().into();
+        m["version"] = tag.into();
+        m["image"]["file"] = format!("{st}.bin").into();
+        m["variant"] = (*v).into();
+        sums_text.push_str(&format!("{}  {st}.bin\n", sha(&img)));
+        for (name, bytes) in [
+            (format!("{st}.bin"), img),
+            (format!("{st}.json"), serde_json::to_vec(&m).unwrap()),
+        ] {
+            files.insert(url(tag, &name), bytes);
+            names.push(name);
+        }
+    }
+    if sums {
+        files.insert(url(tag, "SHA256SUMS"), sums_text.into_bytes());
+        names.push("SHA256SUMS".into());
+    }
+    rels.push(Release {
+        tag: tag.into(),
+        published: published.into(),
+        git: Some(git),
+        assets: names
+            .iter()
+            .map(|n| Asset {
+                name: n.clone(),
+                url: url(tag, n),
+                size: files[&url(tag, n)].len() as u64,
+                unusable: None,
+            })
+            .collect(),
+        unusable: None,
+    });
+}
+
+/// Four releases, newest first: deadbee1 (lite listed before full; newer than known), 0badbeef (no SHA256SUMS),
+/// 144fc773 (known, on the sim radio), 0badc0de (lite only; older).
+fn fake_releases() -> FakeReleases {
+    let (mut rels, mut files) = (Vec::new(), HashMap::new());
+    add_release(
+        &mut rels,
+        &mut files,
+        NEW_TAG,
+        "2026-12-03T10:00:00Z",
+        &["lite", "full"],
+        true,
+    );
+    add_release(
+        &mut rels,
+        &mut files,
+        BAD_TAG,
+        "2026-11-15T10:00:00Z",
+        &["full"],
+        false,
+    );
+    add_release(
+        &mut rels,
+        &mut files,
+        KNOWN_TAG,
+        "2026-11-29T21:00:00Z",
+        &["full"],
+        true,
+    );
+    add_release(
+        &mut rels,
+        &mut files,
+        OLD_TAG,
+        "2026-11-01T10:00:00Z",
+        &["lite"],
+        true,
+    );
+    rels.sort_by(|a, b| b.published.cmp(&a.published));
+    FakeReleases {
+        list: Ok(rels),
+        files,
+        fetched: Arc::new(Mutex::new(Vec::new())),
+        gate: None,
+    }
+}
+
+/// Drain until the network work on its worker (list, variants, download) is done.
+fn wait_net(app: &mut App) {
+    let until = Instant::now() + WAIT;
+    while app.fetching.is_some() {
+        app.drain_events();
+        assert!(
+            Instant::now() < until,
+            "network work never ended: {:?}",
+            app.log
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Install, source `release`: the picker opens on the release list.
+fn open_releases(app: &mut App) {
+    open_step(app, Step::Install);
+    go_to(app, Field::Source);
+    act(app, Action::Select);
+    assert_eq!(app.flasher.forms.install.source, Source::Release);
+    assert!(app.flasher.picker.open, "the picker opens");
+    wait_net(app);
+}
+
+/// Move the release list onto `tag` and open its firmwares.
+fn pick_release(app: &mut App, tag: &str) {
+    let p = &app.flasher.picker;
+    let i = p
+        .releases
+        .iter()
+        .position(|r| r.tag == tag)
+        .unwrap_or_else(|| panic!("{tag} listed"));
+    while app.flasher.picker.row > i {
+        act(app, Action::Up);
+    }
+    while app.flasher.picker.row < i {
+        act(app, Action::Down);
+    }
+    act(app, Action::Select);
+    wait_net(app);
+    let v = app
+        .flasher
+        .picker
+        .variants
+        .as_ref()
+        .expect("the release's firmwares");
+    assert_eq!(v.release.tag, tag);
+}
+
+/// The stems of the open release's firmwares, in the order offered.
+fn variant_stems(app: &App) -> Vec<String> {
+    let v = app.flasher.picker.variants.as_ref().unwrap();
+    v.rows.iter().map(|r| r.fw.stem.clone()).collect()
+}
+
+/// Download and check the open release's firmware `stem`.
+fn pick_variant(app: &mut App, stem: &str) {
+    let i = variant_stems(app)
+        .iter()
+        .position(|s| s == stem)
+        .unwrap_or_else(|| panic!("{stem} offered"));
+    while app.flasher.picker.variants.as_ref().unwrap().row > i {
+        act(app, Action::Up);
+    }
+    while app.flasher.picker.variants.as_ref().unwrap().row < i {
+        act(app, Action::Down);
+    }
+    act(app, Action::Select);
+    wait_net(app);
+}
+
+fn set_preset(app: &mut App, preset: Option<&str>) {
+    match &mut app.firmware {
+        Some(Firmware::OpenFw { version, .. }) => version.preset = preset.map(String::from),
+        other => panic!("no open firmware: {other:?}"),
+    }
+}
+
+/// The screen row holding `needle`.
+fn row_with<'a>(all: &'a [String], needle: &str) -> &'a str {
+    all.iter()
+        .find(|l| l.contains(needle))
+        .unwrap_or_else(|| panic!("no row with {needle}: {}", all.join("\n")))
+}
+
+#[test]
+fn release_list_shows_labels() {
+    let fake = fake_releases();
+    let fetched = fake.fetched.clone();
+    let (mut app, _dir) = sim_app_with("rel-labels", Box::new(fake));
+    open_releases(&mut app);
+    let all = screen(&app);
+    let known = row_with(&all, KNOWN_TAG);
+    assert!(known.contains("2026-11-29"), "{known}");
+    assert!(known.contains("144fc773"), "{known}");
+    assert!(known.contains("on the radio"), "{known}");
+    assert!(known.contains("known to this rf-tui"), "{known}");
+    let newer = row_with(&all, NEW_TAG);
+    assert!(newer.contains("2026-12-03"), "{newer}");
+    assert!(newer.contains("newer than this rf-tui knows"), "{newer}");
+    assert!(!newer.contains("on the radio"), "{newer}");
+    let older = row_with(&all, OLD_TAG);
+    assert!(older.contains("older than this rf-tui knows"), "{older}");
+    // newest first
+    let at = |t: &str| all.iter().position(|l| l.contains(t)).unwrap();
+    assert!(at(NEW_TAG) < at(KNOWN_TAG) && at(KNOWN_TAG) < at(OLD_TAG));
+    // the list is one request; nothing is downloaded until a release is opened
+    assert!(fetched.lock().unwrap().is_empty());
+    assert!(app.message.is_none(), "{:?}", app.message);
+}
+
+#[test]
+fn release_variant_prefers_preset() {
+    let (mut app, _dir) = sim_app_with("rel-variant", Box::new(fake_releases()));
+    open_releases(&mut app);
+    // the sim radio reports no preset: `full` first, although the release lists `lite` first
+    pick_release(&mut app, NEW_TAG);
+    assert_eq!(
+        variant_stems(&app),
+        [stem(NEW_TAG, "full"), stem(NEW_TAG, "lite")]
+    );
+    let all = screen(&app);
+    let at = |t: &str| all.iter().position(|l| l.contains(t)).unwrap();
+    assert!(at("lite") > at(&format!("{}  ", stem(NEW_TAG, "full"))));
+    act(&mut app, Action::Back);
+    assert!(
+        app.flasher.picker.variants.is_none(),
+        "Esc: back to the list"
+    );
+
+    // a radio on the `lite` preset gets `lite` first
+    set_preset(&mut app, Some("lite"));
+    pick_release(&mut app, NEW_TAG);
+    assert_eq!(
+        variant_stems(&app),
+        [stem(NEW_TAG, "lite"), stem(NEW_TAG, "full")]
+    );
+    act(&mut app, Action::Back);
+
+    // a release with no build for the preset: listed, and said
+    set_preset(&mut app, None);
+    pick_release(&mut app, OLD_TAG);
+    assert_eq!(variant_stems(&app), [stem(OLD_TAG, "lite")]);
+    let all = screen(&app).join("\n");
+    assert!(all.contains("no full build in this release"), "{all}");
+}
+
+#[test]
+fn unusable_firmware_shown_not_selectable() {
+    let fake = fake_releases();
+    let fetched = fake.fetched.clone();
+    let (mut app, _dir) = sim_app_with("rel-unusable", Box::new(fake));
+    open_releases(&mut app);
+    pick_release(&mut app, BAD_TAG);
+    let all = screen(&app).join("\n");
+    assert!(
+        all.contains("unusable: the release has no SHA256SUMS"),
+        "{all}"
+    );
+    act(&mut app, Action::Select);
+    assert!(app.fetching.is_none(), "nothing downloaded");
+    assert!(
+        app.message
+            .as_deref()
+            .is_some_and(|m| m.contains("the release has no SHA256SUMS")),
+        "{:?}",
+        app.message
+    );
+    assert!(app.flasher.forms.install.image.is_empty());
+    assert!(
+        !fetched.lock().unwrap().iter().any(|u| u.ends_with(".bin")),
+        "no .bin fetched"
+    );
+}
+
+#[test]
+fn release_newer_label_before_run() {
+    let (mut app, dir) = sim_app_with("rel-newer", Box::new(fake_releases()));
+    open_releases(&mut app);
+    pick_release(&mut app, NEW_TAG);
+    pick_variant(&mut app, &stem(NEW_TAG, "full"));
+    assert!(!app.flasher.picker.open, "the form is back");
+    // the cached files, under the sim session's data dir
+    let cached = dir.join(SIM_DIR).join("firmware").join(NEW_TAG);
+    let i = &app.flasher.forms.install;
+    assert_eq!(
+        PathBuf::from(&i.image),
+        cached.join(format!("{}.bin", stem(NEW_TAG, "full")))
+    );
+    assert_eq!(
+        PathBuf::from(&i.manifest),
+        cached.join(format!("{}.json", stem(NEW_TAG, "full")))
+    );
+    assert_eq!(app.flasher.current_field(), Some(Field::Run));
+    let all = screen(&app);
+    let label = all
+        .iter()
+        .position(|l| l.contains(NEWER))
+        .unwrap_or_else(|| panic!("the label: {}", all.join("\n")));
+    let run = all.iter().position(|l| l.contains("[ Run ]")).unwrap();
+    assert!(label < run, "shown before Run");
+    // the download's lines are in the log
+    assert!(
+        app.log.iter().any(|l| l.text.contains(".bin")),
+        "{:?}",
+        app.log
+    );
+
+    // older: the same sentence with "older"
+    go_to(&mut app, Field::Release);
+    act(&mut app, Action::Select);
+    assert!(app.flasher.picker.open);
+    pick_release(&mut app, OLD_TAG);
+    pick_variant(&mut app, &stem(OLD_TAG, "lite"));
+    let all = screen(&app).join("\n");
+    assert!(all.contains(OLDER), "{all}");
+    assert!(!all.contains(NEWER));
+
+    // the known release: no label
+    go_to(&mut app, Field::Release);
+    act(&mut app, Action::Select);
+    pick_release(&mut app, KNOWN_TAG);
+    pick_variant(&mut app, &stem(KNOWN_TAG, "full"));
+    let all = screen(&app).join("\n");
+    assert!(!all.contains("codeplug editing becomes read-only"), "{all}");
+}
+
+#[test]
+fn release_install_writes_after_typed_word() {
+    let (mut app, _dir) = sim_app_with("rel-install", Box::new(fake_releases()));
+    let s = app.session.clone().unwrap();
+    let before = s.handle().program_flash();
+    open_releases(&mut app);
+    pick_release(&mut app, NEW_TAG);
+    pick_variant(&mut app, &stem(NEW_TAG, "full"));
+    let image = app.flasher.forms.install.image.clone();
+    assert_eq!(app.flasher.current_field(), Some(Field::Run));
+    act(&mut app, Action::Select);
+    assert!(app.op.is_some(), "{:?}", app.message);
+    wait_for_input(&mut app);
+    let check = app
+        .log
+        .iter()
+        .find(|l| l.text.starts_with("$ rf-tui flash check"))
+        .expect("flash check ran first");
+    assert!(
+        check.text.contains(&image) && check.text.contains("--manifest"),
+        "{}",
+        check.text
+    );
+    assert!(asked_word(&app).starts_with("write "));
+    assert!(
+        s.handle().program_flash() == before,
+        "nothing before the word"
+    );
+    let w = asked_word(&app);
+    answer(&mut app, &w);
+    wait_done(&mut app);
+    let (_, f) = app.last_done.take().unwrap();
+    assert!(f.report.is_some(), "{:?}", app.log);
+    assert!(s.handle().program_flash() != before, "written");
+    assert!(
+        result_text(&app).starts_with("written"),
+        "{}",
+        result_text(&app)
+    );
+    assert_eq!(git_of(&app).as_deref(), Some("deadbee1"));
+}
+
+#[test]
+fn offline_banner_shown() {
+    // a first refresh keeps the list
+    let (mut app, dir) = sim_app_with("rel-offline", Box::new(fake_releases()));
+    open_releases(&mut app);
+    drop(app);
+
+    // GitHub refuses (rate limit): the cached list, with the banner
+    let offline = FakeReleases {
+        list: Err("HTTP 403".into()),
+        ..fake_releases()
+    };
+    let mut app = App::new(true, Box::new(offline));
+    app.data_dir = Some(dir.clone());
+    update(&mut app, Action::Select, &mut sim::connect);
+    app.tab = Tab::Flasher;
+    open_releases(&mut app);
+    let all = screen(&app).join("\n");
+    assert!(all.contains("offline: cached list from "), "{all}");
+    assert!(all.contains(NEW_TAG), "{all}");
+    // `r` asks again (and is offline again)
+    act(&mut app, Action::Refresh);
+    wait_net(&mut app);
+    assert!(
+        screen(&app)
+            .join("\n")
+            .contains("offline: cached list from ")
+    );
+
+    // nothing cached yet
+    let none = FakeReleases {
+        list: Err("HTTP 403".into()),
+        ..fake_releases()
+    };
+    let (mut app, _dir) = sim_app_with("rel-offline-none", Box::new(none));
+    open_releases(&mut app);
+    let all = screen(&app).join("\n");
+    assert!(all.contains("no releases cached yet: HTTP 403"), "{all}");
+}
+
+#[test]
+fn download_counts_as_busy() {
+    let (tx, rx): (Sender<()>, Receiver<()>) = mpsc::channel();
+    let fake = FakeReleases {
+        gate: Some(Mutex::new(rx)),
+        ..fake_releases()
+    };
+    let (mut app, _dir) = sim_app_with("rel-busy", Box::new(fake));
+    open_releases(&mut app);
+    pick_release(&mut app, NEW_TAG);
+    act(&mut app, Action::Select); // the full build: its .bin fetch waits on the gate
+    assert!(app.fetching.is_some());
+    assert!(app.busy());
+    // q: refused with the message
+    let q = KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE);
+    let a = action_for_app(&app, q).unwrap();
+    act(&mut app, a);
+    assert!(!app.quit);
+    assert_eq!(app.message.as_deref(), Some(DOWNLOADING));
+    // no operation starts
+    let backup = FlashCmd::Backup(BackupArgs {
+        port: sim::SIM_PORT.into(),
+        any_cable: false,
+        data_flash: false,
+        via_rom: false,
+        slow_cable: false,
+        out: None,
+    });
+    assert_eq!(
+        app.start_op(Step::Backup, backup),
+        Err(DOWNLOADING.to_string())
+    );
+    assert!(app.op.is_none());
+    // Radio-tab Esc keeps the port
+    app.tab = Tab::Radio;
+    act(&mut app, Action::Back);
+    assert_eq!(app.message.as_deref(), Some(DOWNLOADING));
+    assert_eq!(app.port.as_deref(), Some(sim::SIM_PORT));
+    // the download ends: the form is filled
+    tx.send(()).unwrap();
+    wait_net(&mut app);
+    assert!(!app.busy());
+    assert!(app.flasher.forms.install.image.ends_with(".bin"));
 }

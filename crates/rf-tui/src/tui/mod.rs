@@ -1,6 +1,7 @@
 //! The TUI's flasher pieces (stage 7b): [`op`], a flash command on a worker thread; [`flasher`], the Flasher tab's
-//! steps and forms; [`flasher_ui`], its rendering.
+//! steps and forms; [`flasher_ui`], its rendering; [`picker`], install from a release.
 
 pub mod flasher;
 pub mod flasher_ui;
 pub mod op;
+pub mod picker;

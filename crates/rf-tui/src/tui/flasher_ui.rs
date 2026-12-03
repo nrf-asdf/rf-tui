@@ -9,7 +9,9 @@ use ratatui::text::Line;
 use ratatui::widgets::{Block, Gauge, List, ListItem, ListState, Paragraph, Wrap};
 
 use crate::app::App;
+use crate::releases::label;
 use crate::tui::flasher::{BackupRow, Field, Focus, NO_PORT, Step};
+use crate::tui::picker;
 
 pub fn render(app: &App, frame: &mut Frame, body: Rect) {
     let [steps, right] =
@@ -47,7 +49,14 @@ pub fn render(app: &App, frame: &mut Frame, body: Rect) {
     .areas(right);
 
     if form_h > 0 {
+        let picking = picking(app);
         let title = match (f.step, f.focus) {
+            _ if picking && f.picker.variants.is_some() => {
+                "Install: firmwares  (↑/↓ move, Enter download and check, r refresh, Esc releases)"
+            }
+            _ if picking => {
+                "Install: releases  (↑/↓ move, Enter its firmwares, r refresh, Esc form)"
+            }
             (Step::Backups, Focus::Form) => {
                 "Backups  (↑/↓ move, Enter restore it, r refresh, Esc steps)"
             }
@@ -55,7 +64,7 @@ pub fn render(app: &App, frame: &mut Frame, body: Rect) {
             (_, Focus::Form) => " (↑/↓ move, Enter change or run, Esc steps)",
             (_, Focus::Steps) => " (Enter to fill in)",
         };
-        let title = if f.step == Step::Backups {
+        let title = if f.step == Step::Backups || picking {
             title.to_string()
         } else {
             format!("{}{title}", f.step.title())
@@ -155,9 +164,100 @@ fn or_hint(text: &str, hint: &str) -> String {
     }
 }
 
+/// The release picker is shown in place of the Install form.
+fn picking(app: &App) -> bool {
+    let f = &app.flasher;
+    f.step == Step::Install && f.focus == Focus::Form && f.picker.open
+}
+
+fn selectable(text: String, selected: bool) -> Line<'static> {
+    if selected {
+        Line::styled(
+            format!("> {text}"),
+            Style::new().add_modifier(Modifier::BOLD | Modifier::REVERSED),
+        )
+    } else {
+        Line::from(format!("  {text}"))
+    }
+}
+
+/// The release list (tag, date, git, labels; an unusable one with its reason), or the open release's firmwares (the
+/// radio's preset first; an unusable one with its reason).
+fn picker_lines(app: &App) -> Vec<Line<'static>> {
+    let p = &app.flasher.picker;
+    let bold = |t: String| Line::styled(t, Style::new().add_modifier(Modifier::BOLD));
+    let mut lines = Vec::new();
+    if app.fetching.is_some() {
+        lines.push(bold("working: see the log".into()));
+    }
+    if let Some(v) = &p.variants {
+        lines.push(Line::from(format!(
+            "{}: the build for preset {} first",
+            v.release.tag, v.preset
+        )));
+        if let Some(m) = &v.missing {
+            lines.push(bold(m.clone()));
+        }
+        if v.rows.is_empty() {
+            lines.push(Line::from(
+                "no firmware (.bin with its .json) in this release",
+            ));
+        }
+        for (i, r) in v.rows.iter().enumerate() {
+            let text = match &r.unusable {
+                Some(u) => format!("{}  unusable: {u}", r.fw.stem),
+                None => format!(
+                    "{}  variant {}",
+                    r.fw.stem,
+                    r.variant.as_deref().unwrap_or("unknown")
+                ),
+            };
+            lines.push(selectable(text, i == v.row));
+        }
+        return lines;
+    }
+    if let Some(o) = &p.offline {
+        lines.push(bold(o.clone()));
+    }
+    if let Some(e) = &p.error {
+        lines.push(bold(e.clone()));
+    }
+    if p.releases.is_empty() && p.error.is_none() && app.fetching.is_none() {
+        lines.push(Line::from("no releases listed"));
+    }
+    let radio_git = match &app.firmware {
+        Some(dm32_proto::identify::Firmware::OpenFw { version, .. }) => Some(version.git.as_str()),
+        _ => None,
+    };
+    let known = crate::compat::known_gits();
+    for (i, r) in p.releases.iter().enumerate() {
+        let date: String = r.published.chars().take(10).collect();
+        let text = match &r.unusable {
+            Some(u) => format!("{}  unusable: {u}", r.tag),
+            None => {
+                let labels: Vec<&str> = label(r, radio_git, &known, &p.releases)
+                    .into_iter()
+                    .map(picker::label_text)
+                    .collect();
+                format!(
+                    "{}  {date}  {}  {}",
+                    r.tag,
+                    r.git.as_deref().unwrap_or("-"),
+                    labels.join(", ")
+                )
+            }
+        };
+        lines.push(selectable(text, i == p.row));
+    }
+    lines
+}
+
 /// The form's rows, then the command line Run starts (or why it can't).
 fn form_lines(app: &App) -> Vec<Line<'static>> {
     let f = &app.flasher;
+    if picking(app) {
+        return picker_lines(app);
+    }
     if f.step == Step::Backups {
         return backup_lines(&f.backups, (f.focus == Focus::Form).then_some(f.row));
     }
@@ -188,6 +288,11 @@ fn form_lines(app: &App) -> Vec<Line<'static>> {
             }
             (_, Field::SlowCable) => format!("{} --slow-cable", check(forms.backup.slow_cable)),
             (_, Field::Source) => format!("source:   {}", forms.install.source.label()),
+            (_, Field::Release) => match &forms.install.release {
+                // the cached `.bin` and `.json` are in the command line below
+                Some(p) => format!("release:  {}  {}", p.tag, p.stem),
+                None => "release:  (Enter to pick from the fork's releases)".into(),
+            },
             (Step::Install, Field::Image) => format!(
                 "file:     {}",
                 text(&forms.install.image, "(Enter, then type the .bin's path)")
@@ -240,6 +345,20 @@ fn form_lines(app: &App) -> Vec<Line<'static>> {
             }
             _ => String::new(),
         };
+        if field == Field::Run
+            && f.step == Step::Install
+            && let Some(w) = forms
+                .install
+                .release
+                .as_ref()
+                .and_then(|p| picker::warning(&p.labels))
+        {
+            // before the Run that would install it
+            lines.push(Line::styled(
+                format!("  {w}"),
+                Style::new().add_modifier(Modifier::BOLD),
+            ));
+        }
         let selected = f.focus == Focus::Form && f.field == i;
         let row = format!("{}{row}", if selected { "> " } else { "  " });
         lines.push(if selected {

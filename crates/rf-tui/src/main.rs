@@ -9,6 +9,7 @@ use clap::{CommandFactory, Parser};
 use dm32_proto::identify::Firmware;
 use rf_tui::app::{Action, App, Screen, Tab, action_for_app, connect_port, update};
 use rf_tui::cli::{self, Command};
+use rf_tui::releases::GitHub;
 use rf_tui::tui::op::quiet_worker_panics;
 use rf_tui::ui;
 use ratatui::DefaultTerminal;
@@ -67,7 +68,7 @@ fn run_tui(sim: bool) -> io::Result<()> {
     quiet_worker_panics();
     // a paste arrives as one `Event::Paste` (the input line keeps its first line) instead of key presses
     let _ = execute!(io::stdout(), EnableBracketedPaste);
-    let result = event_loop(&mut terminal, App::new(sim));
+    let result = event_loop(&mut terminal, App::new(sim, Box::new(GitHub)));
     let _ = execute!(io::stdout(), DisableBracketedPaste);
     ratatui::restore();
     result

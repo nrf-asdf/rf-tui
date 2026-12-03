@@ -17,6 +17,7 @@ use crate::flash_cmd::{
 use crate::gates::flash::{EXIT_NOT_CONFIRMED_AFTER, Flashed, default_data_dir};
 use crate::gates::{EXIT_NOT_CONFIRMED, EXIT_REFUSED, EXIT_USAGE, EXIT_WRITE_FAILED};
 use crate::tui::op::EXIT_PANICKED;
+use crate::tui::picker::{self, Picked, Picker};
 
 /// What every step says, and does instead of running, while no port has been picked.
 pub const NO_PORT: &str = "pick a port on the Radio tab first";
@@ -78,6 +79,8 @@ pub enum Field {
     SlowCable,
     /// Install: where the image comes from.
     Source,
+    /// Install from a release: the release and firmware picked (Enter opens the picker).
+    Release,
     /// Install, Verify: the `.bin`.
     Image,
     /// Install, Recover, Verify: the release manifest (optional).
@@ -95,18 +98,21 @@ pub enum Field {
     PlanOnly,
 }
 
-/// Install's source. A release (Task 6) joins it.
+/// Install's source.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Source {
     /// A `.bin` (and optionally its manifest) typed in as paths.
     #[default]
     CustomFile,
+    /// A firmware of one of the fork's GitHub releases, downloaded and checked into the cache.
+    Release,
 }
 
 impl Source {
     pub fn label(self) -> &'static str {
         match self {
             Source::CustomFile => "custom file",
+            Source::Release => "release (the fork's GitHub releases)",
         }
     }
 }
@@ -127,6 +133,8 @@ pub struct InstallForm {
     pub manifest: String,
     /// `None`: a new backup (`--backup`, the default); `Some(bundle)`: `--use-backup bundle`.
     pub backup: Option<PathBuf>,
+    /// Source `release`: the firmware downloaded into `image` / `manifest`.
+    pub release: Option<Picked>,
 }
 
 impl InstallForm {
@@ -189,7 +197,11 @@ impl Forms {
         match step {
             Step::Backup => vec![DataFlash, ViaRom, SlowCable, Run],
             Step::Install => {
-                let mut f = vec![Source, Image, Manifest, Backup, Run];
+                // `Source` here is the field; the install's source is `self::Source`
+                let mut f = match self.install.source {
+                    self::Source::CustomFile => vec![Source, Image, Manifest, Backup, Run],
+                    self::Source::Release => vec![Source, Release, Backup, Run],
+                };
                 if self.install.backup.is_some() {
                     f.push(PlanOnly);
                 }
@@ -220,8 +232,10 @@ impl Forms {
             }
             Step::Install => {
                 let i = &self.install;
-                let image =
-                    typed_path(&i.image).ok_or("type the image's path first (Enter on `file`)")?;
+                let image = typed_path(&i.image).ok_or(match i.source {
+                    Source::CustomFile => "type the image's path first (Enter on `file`)",
+                    Source::Release => "pick a release first (Enter on `release`)",
+                })?;
                 if plan_only && i.backup.is_none() {
                     return Err("Plan only needs an existing backup (Enter on `backup`)".into());
                 }
@@ -422,6 +436,8 @@ pub struct Flasher {
     pub progress: Option<(usize, usize)>,
     /// The boot ROM instruction to show highlighted (and the time left), while the operation waits for it.
     pub rom_box: Vec<String>,
+    /// Install from a release: the list, the open release's firmwares.
+    pub picker: Picker,
     /// Backups already read, by path, with the size and modification time they were read at.
     cache: HashMap<PathBuf, (u64, Option<SystemTime>, BackupRow)>,
 }
@@ -525,6 +541,13 @@ pub fn update(app: &mut App, action: Action) {
         edit(app, action);
         return;
     }
+    if app.flasher.step == Step::Install
+        && app.flasher.focus == Focus::Form
+        && app.flasher.picker.open
+    {
+        picker::update(app, action);
+        return;
+    }
     let f = &mut app.flasher;
     match (f.focus, action) {
         (Focus::Steps, Action::Up | Action::Down) => {
@@ -602,7 +625,25 @@ fn activate(app: &mut App, field: Field) {
         Field::ViaRom => f.forms.backup.via_rom ^= true,
         Field::SlowCable if step == Step::Recover => f.forms.recover.slow_cable ^= true,
         Field::SlowCable => f.forms.backup.slow_cable ^= true,
-        Field::Source => {}
+        Field::Source => {
+            if app.fetching.is_some() {
+                app.message = Some(picker::DOWNLOADING.into());
+                return;
+            }
+            // the files belong to the source: switching drops them
+            let i = &mut f.forms.install;
+            i.source = match i.source {
+                Source::CustomFile => Source::Release,
+                Source::Release => Source::CustomFile,
+            };
+            i.image.clear();
+            i.manifest.clear();
+            i.release = None;
+            if i.source == Source::Release {
+                picker::open(app);
+            }
+        }
+        Field::Release => picker::open(app),
         Field::Image | Field::Manifest | Field::File => {
             let text = f
                 .forms

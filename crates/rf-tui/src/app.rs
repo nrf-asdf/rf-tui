@@ -11,9 +11,11 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use crate::compat::{Access, access_for};
 use crate::flash_cmd::{FlashCmd, SimSession, sim_session};
 use crate::gates::flash::Flashed;
+use crate::releases::ReleaseSource;
 use crate::sim;
 use crate::tui::flasher::{self, Flasher, LOG_CAP, LOG_PAGE, RESULT_ERRORS};
 use crate::tui::op::{Op, OpEvent};
+use crate::tui::picker::{self, DOWNLOADING, NetJob, SharedSource};
 use dm32_flash::handoff::{SWITCH_OFF, SWITCH_ON};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
@@ -93,6 +95,10 @@ pub struct App {
     pub log_dropped: usize,
     /// The Flasher tab: steps, forms, backups, result.
     pub flasher: Flasher,
+    /// Where releases come from (`GitHub` in the binary; tests give a fake).
+    pub releases: SharedSource,
+    /// Network work on its worker (the release list, a release's firmwares, a download), while it runs.
+    pub fetching: Option<NetJob>,
     /// The identify that refreshes the status bar and Radio tab after an operation, while it runs.
     pub identifying: Option<Receiver<Result<Firmware, String>>>,
     pub input: InputLine,
@@ -183,9 +189,12 @@ fn sim_port() -> PortInfo {
 }
 
 impl App {
-    pub fn new(sim: bool) -> Self {
+    /// `releases` is the release source the Install step's picker reads (`releases::GitHub` in the binary).
+    pub fn new(sim: bool, releases: Box<dyn ReleaseSource + Send + Sync>) -> Self {
         let mut app = App {
             tab: Tab::Radio,
+            releases: releases.into(),
+            fetching: None,
             op: None,
             log: Vec::new(),
             log_dropped: 0,
@@ -209,9 +218,10 @@ impl App {
         app
     }
 
-    /// An operation runs, or the radio is being identified after one: nothing else may use the port.
+    /// An operation runs, the radio is being identified after one, or a download runs: nothing else may use the
+    /// port, and no operation starts.
     pub fn busy(&self) -> bool {
-        self.op.is_some() || self.identifying.is_some()
+        self.op.is_some() || self.identifying.is_some() || self.fetching.is_some()
     }
 
     /// Start `cmd` on a worker. In sim mode on the app's one session. Refused (`Err`, and the status message) while
@@ -231,6 +241,8 @@ impl App {
             OP_RUNNING
         } else if self.identifying.is_some() {
             IDENTIFYING
+        } else if self.fetching.is_some() {
+            DOWNLOADING
         } else {
             ""
         };
@@ -391,6 +403,7 @@ impl App {
     /// tab up so the question is seen; `Done` ends the operation.
     pub fn drain_events(&mut self) {
         self.poll_identity();
+        picker::poll(self);
         loop {
             let Some(run) = &self.op else { return };
             let ev = match run.op.events.try_recv() {
@@ -458,6 +471,8 @@ impl App {
 fn busy_message(app: &App) -> &'static str {
     if app.op.is_some() {
         OP_RUNNING
+    } else if app.fetching.is_some() {
+        DOWNLOADING
     } else {
         IDENTIFYING
     }
@@ -474,6 +489,8 @@ pub fn update(
         Action::Quit => {
             if app.op.is_some() {
                 app.message = Some(OP_RUNNING.into());
+            } else if app.fetching.is_some() {
+                app.message = Some(DOWNLOADING.into());
             } else {
                 app.quit = true;
             }

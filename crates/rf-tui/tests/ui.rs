@@ -4,10 +4,27 @@ use dm32_proto::ports::PortInfo;
 use dm32_proto::version::VersionInfo;
 use rf_tui::app::{Action, App, Screen, Step, Tab, action_for, action_for_app, update};
 use rf_tui::flash_cmd::{BackupArgs, FlashCmd, WriteArgs};
+use rf_tui::releases::{Release, ReleaseSource};
 use rf_tui::{sim, ui};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+
+/// A release source that is never reached: these tests open no release list.
+struct NoNet;
+
+impl ReleaseSource for NoNet {
+    fn list(&self) -> Result<Vec<Release>, String> {
+        Err("no network in tests".into())
+    }
+    fn fetch(&self, url: &str) -> Result<Vec<u8>, String> {
+        Err(format!("no network in tests: {url}"))
+    }
+}
+
+fn no_net() -> Box<dyn ReleaseSource + Send + Sync> {
+    Box::new(NoNet)
+}
 
 fn text(app: &App) -> Vec<String> {
     let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
@@ -53,7 +70,7 @@ fn fw(git: &str) -> Firmware {
 }
 
 fn app_with(ports: Vec<PortInfo>) -> App {
-    let mut a = App::new(false);
+    let mut a = App::new(false, no_net());
     a.ports = ports;
     a
 }
@@ -117,7 +134,7 @@ fn connect_error_shows_message() {
 
 #[test]
 fn sim_flag_status() {
-    let app = App::new(true);
+    let app = App::new(true, no_net());
     assert!(text(&app)[29].contains("sim"));
     assert_eq!(app.ports.len(), 1);
     assert_eq!(app.ports[0].path, "sim:dm32-144fc773");
@@ -125,7 +142,7 @@ fn sim_flag_status() {
 
 #[test]
 fn identifying_screen_and_no_port_status() {
-    let mut app = App::new(false);
+    let mut app = App::new(false, no_net());
     app.screen = Screen::Identifying;
     let lines = text(&app);
     assert!(lines.join("\n").contains("Identifying…"));
@@ -142,21 +159,21 @@ fn navigation_clamps_and_refresh_keeps_sim_port() {
     update(&mut app, Action::Down, &mut c);
     update(&mut app, Action::Down, &mut c);
     assert_eq!(app.selected, 1);
-    let mut s = App::new(true);
+    let mut s = App::new(true, no_net());
     update(&mut s, Action::Refresh, &mut c);
     assert_eq!(s.ports[0].path, "sim:dm32-144fc773");
 }
 
 #[test]
 fn quit_sets_flag() {
-    let mut app = App::new(true);
+    let mut app = App::new(true, no_net());
     update(&mut app, Action::Quit, &mut |_| unreachable!());
     assert!(app.quit);
 }
 
 #[test]
 fn sim_end_to_end_through_update() {
-    let mut app = App::new(true);
+    let mut app = App::new(true, no_net());
     update(&mut app, Action::Select, &mut sim::connect);
     assert!(matches!(app.screen, Screen::Identity), "{:?}", app.screen);
     let lines = text(&app);
@@ -252,7 +269,7 @@ fn drain_until_done(app: &mut App) {
 
 #[test]
 fn tabs_switch_with_tab_key() {
-    let mut app = App::new(true);
+    let mut app = App::new(true, no_net());
     assert_eq!(app.tab, Tab::Radio);
     let tab = action_for(key(KeyCode::Tab)).unwrap();
     assert_eq!(tab, Action::NextTab);
@@ -283,7 +300,7 @@ fn tabs_switch_with_tab_key() {
 
 #[test]
 fn status_bar_shows_identity() {
-    let mut app = App::new(true);
+    let mut app = App::new(true, no_net());
     update(&mut app, Action::Select, &mut sim::connect);
     let status = text(&app)[29].clone();
     for s in [
@@ -295,13 +312,13 @@ fn status_bar_shows_identity() {
     ] {
         assert!(status.contains(s), "missing {s}: {status}");
     }
-    let bare = text(&App::new(false))[29].clone();
+    let bare = text(&App::new(false, no_net()))[29].clone();
     assert!(!bare.contains("fw") && !bare.contains("sim"), "{bare}");
 }
 
 #[test]
 fn quit_refused_while_op_runs() {
-    let mut app = App::new(true);
+    let mut app = App::new(true, no_net());
     app.data_dir = Some(scratch("quit"));
     app.start_op(Step::Backup, backup_cmd()).unwrap();
     update(&mut app, Action::Quit, &mut |_| unreachable!());
@@ -324,7 +341,7 @@ fn quit_refused_while_op_runs() {
 
 #[test]
 fn small_terminal_keeps_operation() {
-    let mut app = App::new(true);
+    let mut app = App::new(true, no_net());
     app.data_dir = Some(scratch("small"));
     app.start_op(Step::Backup, backup_cmd()).unwrap();
     let mut term = Terminal::new(TestBackend::new(60, 20)).unwrap();
@@ -356,7 +373,7 @@ fn small_terminal_keeps_operation() {
 
 #[test]
 fn input_line_only_after_wants_input() {
-    let mut app = App::new(true);
+    let mut app = App::new(true, no_net());
     let mut c = |_: &str| -> Result<Firmware, String> { unreachable!() };
     // not open: typing is ignored
     update(&mut app, Action::Char('x'), &mut c);
@@ -383,7 +400,7 @@ fn input_line_only_after_wants_input() {
 
 #[test]
 fn typed_answer_through_the_app() {
-    let mut app = App::new(true);
+    let mut app = App::new(true, no_net());
     let dir = scratch("typed");
     app.data_dir = Some(dir.clone());
     let img = dir.join("fw.bin");
@@ -419,7 +436,7 @@ fn typed_answer_through_the_app() {
 
 #[test]
 fn esc_cancels_input_and_sim_uses_one_session() {
-    let mut app = App::new(true);
+    let mut app = App::new(true, no_net());
     let dir = scratch("esc");
     app.data_dir = Some(dir.clone());
     let img = dir.join("fw.bin");
@@ -438,5 +455,5 @@ fn esc_cancels_input_and_sim_uses_one_session() {
     drain_until_done(&mut app);
     assert_eq!(app.last_done.as_ref().map(|(_, f)| f.code), Some(0));
     assert!(s.handle().program_flash() == before, "nothing written");
-    assert!(App::new(false).session.is_none());
+    assert!(App::new(false, no_net()).session.is_none());
 }
