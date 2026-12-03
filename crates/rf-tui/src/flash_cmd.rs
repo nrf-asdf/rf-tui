@@ -63,12 +63,13 @@ pub enum FlashCmd {
 
 const WHAT_IS_SENT: &str = "\
 --port sim[:cut=N,latency=MS] is the simulated radio. A real port is checked before the loader is sent (exit 3 and
-nothing sent otherwise): its USB ID must be the DM-32's cable, 1a86:7523 (a CH340; another cable needs --any-cable),
-and a read-only identify must find the open firmware on a DM-32UV (its git is printed; stock firmware is refused).
-When nothing answers identify, only a loader left running (a write that failed with the radio still powered) is
-attached to, or for `flash recover` and `flash backup --via-rom` the boot ROM; if none answers:
-\"nothing answered on the debug link\" (is the radio on, and is the Web Flasher holding the port?). A real port uses
-the real timings.";
+the loader not sent otherwise): its USB ID must be the DM-32's cable, 1a86:7523 (a CH340; another cable needs
+--any-cable), and a read-only identify must find the open firmware on a DM-32UV (its git is printed; stock firmware
+is refused). When nothing answers identify, only a loader left running (a write that failed with the radio still
+powered) is attached to, or for `flash backup --via-rom` the boot ROM; if none answers:
+\"nothing answered on the debug link\" (is the radio on, and is the Web Flasher holding the port?). `flash recover`
+goes through the boot ROM whatever identify heard, except stock firmware (refused). A real port uses the real
+timings.";
 
 const BOOT_ROM: &str = "\
 Through the boot ROM (`flash recover`, `flash backup --via-rom`) the command says \"Switch the radio off now. Keep
@@ -726,7 +727,7 @@ fn run_gated<T: Transport + Simulated>(
             let journal = match env.journal().load() {
                 Ok(j) => j,
                 Err(e) => {
-                    let _ = writeln!(err, "{e}. Nothing was sent");
+                    let _ = writeln!(err, "{e}. Nothing was written (the loader was not sent)");
                     return EXIT_REFUSED;
                 }
             };
@@ -746,7 +747,8 @@ fn run_gated<T: Transport + Simulated>(
                         err,
                         "no unfinished write or restore is recorded ({}): nothing to recover from a journal. If the \
                          radio is half-written all the same (the journal was lost, or the write ran on another \
-                         machine), name a backup of it: --use-backup BUNDLE (you type `use NAME`). Nothing was sent",
+                         machine), name a backup of it: --use-backup BUNDLE (you type `use NAME`). \
+                         Nothing was written (the loader was not sent)",
                         env.journal().path().display()
                     );
                     return EXIT_REFUSED;
@@ -848,14 +850,18 @@ fn load_image(
     err: &mut dyn Write,
 ) -> Result<(Vec<u8>, Option<Manifest>), i32> {
     let bytes = fs::read(image).map_err(|e| {
-        let _ = writeln!(err, "{}: {e}. Nothing was sent", image.display());
+        let _ = writeln!(
+            err,
+            "{}: {e}. Nothing was written (the loader was not sent)",
+            image.display()
+        );
         EXIT_REFUSED
     })?;
     let manifest = match manifest.map(read_manifest) {
         None => None,
         Some(Ok(m)) => Some(m),
         Some(Err(e)) => {
-            let _ = writeln!(err, "{e}. Nothing was sent");
+            let _ = writeln!(err, "{e}. Nothing was written (the loader was not sent)");
             return Err(EXIT_REFUSED);
         }
     };
@@ -869,7 +875,7 @@ fn free_path(p: &Path, err: &mut dyn Write) -> Result<(), i32> {
         if q.symlink_metadata().is_ok() {
             let _ = writeln!(
                 err,
-                "{} exists: not overwriting it. Nothing was sent",
+                "{} exists: not overwriting it. Nothing was written (the loader was not sent)",
                 q.display()
             );
             return Err(EXIT_REFUSED);

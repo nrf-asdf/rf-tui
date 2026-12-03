@@ -1568,7 +1568,8 @@ pub fn run_flash_restore<T: Transport + Simulated>(
         let _ = writeln!(
             err,
             "this backup carries no chip UID, so it can't prove it came from this radio: --yes needs \
-             --accept-unproven too (or run without --yes and type the confirmation). Nothing was sent"
+             --accept-unproven too (or run without --yes and type the confirmation). \
+             Nothing was written (the loader was not sent)"
         );
         return Flashed::code(EXIT_USAGE);
     }
