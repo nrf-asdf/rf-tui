@@ -70,9 +70,7 @@ pub fn render(app: &App, frame: &mut Frame, body: Rect) {
             format!("{}{title}", f.step.title())
         };
         frame.render_widget(
-            Paragraph::new(form)
-                .wrap(Wrap { trim: false })
-                .block(Block::bordered().title(title)),
+            form_paragraph(form).block(Block::bordered().title(title)),
             form_a,
         );
     }
@@ -121,13 +119,14 @@ pub fn render(app: &App, frame: &mut Frame, body: Rect) {
 
 /// How many rows `lines` take wrapped at `width`.
 fn wrapped_height(lines: &[Line], width: u16) -> u16 {
-    let w = usize::from(width.max(1));
-    lines
-        .iter()
-        .map(|l| l.width().div_ceil(w).max(1))
-        .sum::<usize>()
-        .try_into()
-        .unwrap_or(u16::MAX)
+    // ask the Paragraph itself, so a word longer than the width (a long path) is counted as it is broken
+    let n = form_paragraph(lines.to_vec()).line_count(width.max(1));
+    n.try_into().unwrap_or(u16::MAX)
+}
+
+/// The form's text, wrapped the way [`render`] draws it (the box around it is not counted here).
+fn form_paragraph(lines: Vec<Line<'_>>) -> Paragraph<'_> {
+    Paragraph::new(lines).wrap(Wrap { trim: false })
 }
 
 fn step_list(app: &App, frame: &mut Frame, area: Rect) {
