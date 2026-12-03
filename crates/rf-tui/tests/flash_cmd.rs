@@ -529,7 +529,9 @@ fn recover_after_a_cut_through_the_binary() {
         r.code, EXIT_NOT_CONFIRMED_AFTER,
         "silent after the reset: {r:?}"
     );
-    assert!(r.err.contains("switch the radio off, then on now"), "{r:?}");
+    // the old "switch the radio off, then on now" line contradicted the prompts (final review): the prompts stand
+    assert!(r.err.contains("goes through the radio's boot ROM"), "{r:?}");
+    assert!(r.err.contains(dm32_flash::handoff::SWITCH_OFF), "{r:?}");
     assert!(r.err.contains(POWER_CYCLE), "{r:?}");
     assert!(!data_dir(&home).join("flash-journal.json").exists());
     // an unknown simulator option is a usage error
@@ -914,7 +916,7 @@ fn recover_without_a_journal_with_use_backup() {
     let dry = run_lib(&sh, &FlashCmd::Recover(rec.clone()), &data, "", true);
     assert_eq!(dry.code, 0, "{dry:?}");
     assert!(
-        dry.err.contains("switch the radio off, then on now"),
+        dry.err.contains("goes through the radio's boot ROM"),
         "{dry:?}"
     );
     let n = plan_n(&dry.out);

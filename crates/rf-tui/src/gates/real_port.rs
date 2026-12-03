@@ -15,11 +15,17 @@
 //!      know, and `flash verify` must work after a new image (coordinator's ruling 2, parent design 6.8);
 //!    - the open firmware on another board: refused, not a DM-32;
 //!    - stock firmware: refused (the stock paths are a later stage);
+//!    - the open firmware answering only through the CPS shim, or an I/O error part way through identify: refused;
 //!    - nothing: [`Gate0::RealChecked`] `{ recovery_only: true }` for every command (coordinator's ruling 3). On a
 //!      real port that means the loader may be reached only by attaching to one left running (a write that failed
 //!      with the radio still powered: the debug link is silent then), never through the debug link; `flash recover`
 //!      and `flash backup --via-rom` ([`FlashKind::BackupViaRom`]) also through the boot ROM. When no loader answers
 //!      either, the flash functions refuse with [`NOTHING_ANSWERED`].
+//!
+//! `flash recover` is the exception to rule 3: whatever identify heard (a port that would not open is refused before
+//! this), it is [`Gate0::RealChecked`] `{ recovery_only: true }`. It goes through the boot ROM whatever the radio
+//! runs, and is gated by the journal or `--use-backup` (typed `use NAME`) and the UID check, so identify never blocks
+//! it.
 //!
 //! `flash backup --via-rom` is allowed both ways: a radio that answers nothing (off, or half-written) and one running
 //! the open firmware (the operator is told to switch it off, then on). Its bundle is marked as taken during a
@@ -56,6 +62,10 @@ pub enum Heard {
     Stock { model: String },
     /// No answer to any probe.
     Nothing,
+    /// The open firmware, answering only through the CPS shim (not the debug link the loader is sent over).
+    CpsShimOnly,
+    /// Identify failed part way with an I/O error (the port opened).
+    IdentifyIo(String),
 }
 
 /// Which flash command is asking.
@@ -119,10 +129,16 @@ pub fn real_port_decision(
         return Ok(Gate0::Simulator);
     }
     cable_check(port)?;
-    // every command treats silence alike (ruling 3): only a loader left running, or the boot ROM for the commands
-    // that go there (`recover`, `backup --via-rom`: `gates/flash.rs` `connect`); a running radio is fine for
-    // `--via-rom` too, as the operator switches it off first. The kind is not needed for the decision itself
-    let _ = cmd;
+    // `flash recover` goes through the boot ROM whatever runs, and is gated by the journal or `--use-backup` (`use
+    // NAME`) and the UID check: identify never blocks it, and nothing it heard places the radio (final review)
+    if cmd == FlashKind::Recover {
+        return Ok(Gate0::RealChecked {
+            recovery_only: true,
+        });
+    }
+    // every other command treats silence alike (ruling 3): only a loader left running, or the boot ROM for `backup
+    // --via-rom` (`gates/flash.rs` `connect`); a running radio is fine for `--via-rom` too, as the operator switches
+    // it off first
     match heard {
         Heard::OpenFw { board, .. }
             if DM32_BOARDS.iter().any(|b| b.eq_ignore_ascii_case(board)) =>
@@ -143,5 +159,10 @@ pub fn real_port_decision(
         Heard::Nothing => Ok(Gate0::RealChecked {
             recovery_only: true,
         }),
+        Heard::CpsShimOnly => Err(
+            "the radio answered only through the CPS shim, not the debug link the flasher's loader is sent over"
+                .into(),
+        ),
+        Heard::IdentifyIo(e) => Err(format!("identify: {e}")),
     }
 }

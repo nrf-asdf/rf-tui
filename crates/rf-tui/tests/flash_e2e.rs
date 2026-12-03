@@ -216,6 +216,7 @@ fn backup(sh: &Shared, e: &FlashEnv) -> Run {
             data_flash: false,
         },
         e,
+        &mut Cursor::new(Vec::new()),
         &mut out,
         &mut err,
     );
@@ -676,6 +677,7 @@ fn no_frame_sent_for_refused_image() {
                 data_flash: false,
             },
             &e,
+            &mut Cursor::new(Vec::new()),
             &mut out,
             &mut err,
         )
@@ -1479,6 +1481,7 @@ fn a_backup_taken_during_recovery_never_satisfies_the_gate() {
             data_flash: false,
         },
         &e,
+        &mut Cursor::new(Vec::new()),
         &mut out,
         &mut err,
     );

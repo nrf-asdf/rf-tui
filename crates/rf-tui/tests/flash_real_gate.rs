@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use dm32_flash::bundle::open_bundle;
 use dm32_flash::handoff::{DL_STUB, Entry};
 use dm32_flash::ops::RestartTiming;
 use dm32_flash::stub::Timing;
@@ -17,7 +18,8 @@ use rf_tui::flash_cmd::{BackupArgs, FlashCmd, RestoreArgs, VerifyArgs, WriteArgs
 use rf_tui::gates::EXIT_REFUSED;
 use rf_tui::gates::EXIT_WRITE_FAILED;
 use rf_tui::gates::flash::{
-    BackupChoice, FlashEnv, FlashWriteRequest, run_flash_verify, run_flash_write,
+    BackupChoice, FlashBackupRequest, FlashEnv, FlashWriteRequest, run_flash_backup,
+    run_flash_verify, run_flash_write,
 };
 use rf_tui::gates::real_port::{
     FlashKind, Gate0, Heard, NOTHING_ANSWERED, PortCheck, real_port_decision,
@@ -66,7 +68,8 @@ fn real_gate_allows_dm32_open_firmware() {
         assert_eq!(
             real_port_decision(&ch340(false), &dm32(), k),
             Ok(Gate0::RealChecked {
-                recovery_only: false
+                // recover is attach-only whatever identify heard (final review, Important 3)
+                recovery_only: k == FlashKind::Recover
             }),
             "{k:?}"
         );
@@ -117,7 +120,8 @@ fn real_gate_refuses_other_cable_without_flag() {
 
 #[test]
 fn real_gate_refuses_stock() {
-    for k in ALL {
+    // recover goes through the boot ROM whatever runs (final review, Important 3: `identify_never_blocks_recover`)
+    for k in ALL.into_iter().filter(|k| *k != FlashKind::Recover) {
         let e = real_port_decision(
             &ch340(false),
             &Heard::Stock {
@@ -134,7 +138,7 @@ fn real_gate_refuses_stock() {
 /// left running (and, for `flash recover`, the boot ROM). The refusal when no loader answers either is the flash
 /// functions', tested on the sim below.
 #[test]
-fn real_gate_refuses_when_identify_fails() {
+fn identify_silence_is_attach_only() {
     for k in [
         FlashKind::Backup,
         FlashKind::Write,
@@ -237,11 +241,13 @@ fn is_dl_stub(b: &[u8]) -> bool {
 }
 
 /// Ruling 3: on a real port where nothing answered identify, a write may only attach to a loader left running. A silent
-/// radio with no loader: refused with the "Web Flasher" text, no `DL_STUB` frame sent, the codec not parked.
+/// radio with no loader: refused with the "Web Flasher" text, no `DL_STUB` frame sent, the codec not parked. (A named
+/// backup: a fresh one is refused before the port is used, `attach_only_write_refuses_a_fresh_backup`.)
 #[test]
 fn silent_radio_no_loader_refuses_write_without_dl_stub() {
     let d = scratch("silent");
     let e = quick(&d);
+    let bundle = a_bundle(&d);
     let img = synthetic_app(NEW_GIT, 0x4000, 1);
     for silent in [true, false] {
         let mut c = SimConfig::firmware_dm32();
@@ -258,7 +264,7 @@ fn silent_radio_no_loader_refuses_write_without_dl_stub() {
         let f = run_flash_write(
             &mut port,
             ATTACH_ONLY,
-            &write_req(&img, BackupChoice::Fresh),
+            &write_req(&img, BackupChoice::Use(bundle.clone())),
             &e,
             &mut Cursor::new(Vec::new()),
             &mut out,
@@ -267,6 +273,9 @@ fn silent_radio_no_loader_refuses_write_without_dl_stub() {
         let err = String::from_utf8(err).unwrap();
         assert_eq!(f.code, EXIT_REFUSED, "silent={silent}: {err}");
         assert!(err.contains(NOTHING_ANSWERED), "silent={silent}: {err}");
+        // minor 4: identify's queries and the attach's HELLO went out, so not "nothing was sent"
+        assert!(err.contains("no loader was sent"), "silent={silent}: {err}");
+        assert!(!err.to_lowercase().contains("nothing was sent"), "{err}");
         assert_eq!(stub.get(), 0, "silent={silent}: DL_STUB sent");
         assert!(sh.h.stub_frames().is_empty(), "silent={silent}");
         assert!(!sh.h.codec_parked(), "silent={silent}");
@@ -520,4 +529,425 @@ fn real_gate_backup_via_rom() {
     )
     .unwrap_err();
     assert!(e.contains("1a86:7523"), "{e}");
+}
+
+// --- final review fixes ---
+
+/// Every `Heard` gate 0 can be given, a DM-32 on the open firmware first.
+fn every_heard() -> Vec<Heard> {
+    vec![
+        dm32(),
+        Heard::OpenFw {
+            board: "RT-10".into(),
+            git: "144fc773".into(),
+        },
+        Heard::Stock {
+            model: "DM-32UV".into(),
+        },
+        Heard::Nothing,
+        Heard::CpsShimOnly,
+        Heard::IdentifyIo("Broken pipe".into()),
+    ]
+}
+
+/// Important 3: identify never blocks `flash recover` (it goes through the boot ROM whatever runs, and is gated by the
+/// journal or `--use-backup`, `use NAME` and the UID check): every outcome is attach-only. The cable is still checked.
+#[test]
+fn identify_never_blocks_recover() {
+    for h in every_heard() {
+        assert_eq!(
+            real_port_decision(&ch340(false), &h, FlashKind::Recover),
+            Ok(Gate0::RealChecked {
+                recovery_only: true
+            }),
+            "{h:?}"
+        );
+    }
+    let ftdi = PortCheck::Real {
+        vid: Some(0x0403),
+        pid: Some(0x6001),
+        any_cable: false,
+    };
+    assert!(real_port_decision(&ftdi, &dm32(), FlashKind::Recover).is_err());
+    // the other commands still refuse what identify could not use
+    for k in [
+        FlashKind::Backup,
+        FlashKind::BackupViaRom,
+        FlashKind::Write,
+        FlashKind::Restore,
+        FlashKind::Verify,
+    ] {
+        let e = real_port_decision(&ch340(false), &Heard::CpsShimOnly, k).unwrap_err();
+        assert!(e.contains("CPS shim"), "{k:?}: {e}");
+        let e = real_port_decision(&ch340(false), &Heard::IdentifyIo("Broken pipe".into()), k)
+            .unwrap_err();
+        assert!(e.contains("Broken pipe"), "{k:?}: {e}");
+    }
+}
+
+/// A backup of a radio on the sim, through `Gate0::Simulator`: a bundle to name with `--use-backup`.
+fn a_bundle(d: &Path) -> PathBuf {
+    let sh = Shared::new(SimConfig::firmware_dm32());
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let f = run_flash_backup(
+        &mut sh.port(|_, _| {}),
+        Gate0::Simulator,
+        &FlashBackupRequest {
+            entry: Entry::DebugLink,
+            data_flash: false,
+        },
+        &quick(d),
+        &mut Cursor::new(Vec::new()),
+        &mut out,
+        &mut err,
+    );
+    assert_eq!(f.code, 0, "{}", String::from_utf8_lossy(&err));
+    f.bundle.unwrap()
+}
+
+/// A loader left running on a radio no journal speaks for (a write failed with the radio powered, and the journal is
+/// gone): what attach-only finds.
+fn loader_left_running(d: &Path, e: &FlashEnv) -> Shared {
+    let sh = Shared::new(SimConfig::firmware_dm32());
+    sh.h.arm_bad_writes(BadWrite { after: 0, count: 3 });
+    let img = synthetic_app(NEW_GIT, 0x8000, 7);
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let f = run_flash_write(
+        &mut sh.port(|_, _| {}),
+        Gate0::RealChecked {
+            recovery_only: false,
+        },
+        &write_req(&img, BackupChoice::Fresh),
+        e,
+        &mut Cursor::new(Vec::new()),
+        &mut out,
+        &mut err,
+    );
+    assert_eq!(
+        f.code,
+        EXIT_WRITE_FAILED,
+        "{}",
+        String::from_utf8_lossy(&err)
+    );
+    assert_eq!(sh.h.line(), Line::Stub);
+    std::fs::remove_file(d.join("flash-journal.json")).unwrap();
+    sh
+}
+
+/// Important 2: identify could not place the radio (nothing answered), so a backup that attaches to a loader left
+/// running is marked as taken during a recovery, journal or not.
+#[test]
+fn attach_only_backup_is_marked_recovery() {
+    let d = scratch("attach-backup");
+    let e = quick(&d);
+    let sh = loader_left_running(&d, &e);
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let f = run_flash_backup(
+        &mut sh.port(|_, _| {}),
+        ATTACH_ONLY,
+        &FlashBackupRequest {
+            entry: Entry::DebugLink,
+            data_flash: false,
+        },
+        &e,
+        &mut Cursor::new(Vec::new()),
+        &mut out,
+        &mut err,
+    );
+    let err = String::from_utf8(err).unwrap();
+    assert_eq!(f.code, 0, "{err}");
+    assert!(err.contains("never satisfies the backup gate"), "{err}");
+    let b = f.bundle.unwrap();
+    assert!(open_bundle(&b).unwrap().meta.taken_during_recovery);
+}
+
+/// Important 2: `flash write --backup` on a radio identify could not place is refused by the backup gate, before
+/// anything is sent.
+#[test]
+fn attach_only_write_refuses_a_fresh_backup() {
+    let d = scratch("attach-fresh");
+    let e = quick(&d);
+    let sh = loader_left_running(&d, &e);
+    let img = synthetic_app(NEW_GIT, 0x8000, 8);
+    let sent = Rc::new(Cell::new(0usize));
+    let s = Rc::clone(&sent);
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let f = run_flash_write(
+        &mut sh.port(move |_, _| s.set(s.get() + 1)),
+        ATTACH_ONLY,
+        &write_req(&img, BackupChoice::Fresh),
+        &e,
+        &mut Cursor::new(Vec::new()),
+        &mut out,
+        &mut err,
+    );
+    let err = String::from_utf8(err).unwrap();
+    assert_eq!(f.code, EXIT_REFUSED, "{err}");
+    assert!(err.contains("a backup of it now is not a backup"), "{err}");
+    assert!(err.contains("identify"), "{err}");
+    assert_eq!(sent.get(), 0, "refused before anything was sent");
+    assert!(f.bundle.is_none());
+}
+
+/// Minor 5: an attach that fails with an I/O error (a cable pulled out) says so, not "nothing answered".
+#[test]
+fn attach_only_io_error_is_reported() {
+    struct Unplugged;
+    impl Transport for Unplugged {
+        fn write_all(&mut self, _: &[u8]) -> std::io::Result<()> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "device not configured",
+            ))
+        }
+        fn read(&mut self, _: &mut [u8], _: Duration) -> std::io::Result<usize> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "device not configured",
+            ))
+        }
+    }
+    let d = scratch("unplugged");
+    let e = quick(&d);
+    let bundle = a_bundle(&d);
+    let img = synthetic_app(NEW_GIT, 0x4000, 9);
+    // not the simulator: no --yes (the typed confirmation would come after the attach)
+    let mut req = write_req(&img, BackupChoice::Use(bundle));
+    req.yes = false;
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let f = run_flash_write(
+        &mut sim_ports::NotSimPort(Unplugged),
+        ATTACH_ONLY,
+        &req,
+        &e,
+        &mut Cursor::new(Vec::new()),
+        &mut out,
+        &mut err,
+    );
+    let err = String::from_utf8(err).unwrap();
+    assert_eq!(f.code, EXIT_REFUSED, "{err}");
+    assert!(err.contains("device not configured"), "{err}");
+    assert!(!err.contains(NOTHING_ANSWERED), "{err}");
+}
+
+/// A typed-answer reader that runs `f` when it is first read (the moment the operator presses Enter).
+struct Operator<F: FnMut()> {
+    typed: Cursor<Vec<u8>>,
+    f: Option<F>,
+}
+
+impl<F: FnMut()> std::io::Read for Operator<F> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if let Some(mut f) = self.f.take() {
+            f();
+        }
+        self.typed.read(buf)
+    }
+}
+
+impl<F: FnMut()> std::io::BufRead for Operator<F> {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        if let Some(mut f) = self.f.take() {
+            f();
+        }
+        self.typed.fill_buf()
+    }
+    fn consume(&mut self, n: usize) {
+        self.typed.consume(n);
+    }
+}
+
+const ROM_REPLY: [u8; 4] = [0x02, 0x14, 0x00, 0x03];
+
+fn rom_cfg() -> SimConfig {
+    let mut c = SimConfig::firmware_dm32();
+    c.rom = dm32_sim::RomTiming {
+        greet_ms: 30,
+        window_ms: 48,
+        boot_ms: 60,
+    };
+    c
+}
+
+/// Important 1: on a real port, every boot ROM entry (`backup --via-rom` with the radio running or silent) says
+/// `SWITCH_OFF`, waits for the operator's Enter on the confirmation reader, then `SWITCH_ON`; nothing (not even slow
+/// cable mode's answers) is sent before the Enter. The radio is switched on after `SWITCH_ON`.
+#[test]
+fn real_port_rom_entry_waits_for_enter() {
+    for gate0 in [
+        ATTACH_ONLY,
+        Gate0::RealChecked {
+            recovery_only: false,
+        },
+    ] {
+        let d = scratch("rom-enter");
+        let mut e = quick(&d);
+        e.timing.rom_repeat = Some(dm32_flash::handoff::ROM_REPEAT);
+        let sh = Shared::new(rom_cfg());
+        let writes = Rc::new(Cell::new(0usize));
+        let answers = Rc::new(Cell::new(0usize));
+        let entered = Rc::new(Cell::new(false));
+        let at_enter = Rc::new(Cell::new(None::<usize>));
+        let (w, a) = (Rc::clone(&writes), Rc::clone(&answers));
+        let en = Rc::clone(&entered);
+        let mut on = false;
+        let mut port = sh.port_with_read(
+            move |b, _| {
+                w.set(w.get() + 1);
+                if b == ROM_REPLY {
+                    a.set(a.get() + 1);
+                }
+            },
+            move |h| {
+                // the operator switches the radio on once told to, after the Enter
+                if en.get() && !on {
+                    on = true;
+                    h.power_cycle();
+                }
+            },
+        );
+        let (w, en, ae) = (
+            Rc::clone(&writes),
+            Rc::clone(&entered),
+            Rc::clone(&at_enter),
+        );
+        let mut typed = Operator {
+            typed: Cursor::new(b"\n".to_vec()),
+            f: Some(move || {
+                ae.set(Some(w.get()));
+                en.set(true);
+            }),
+        };
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let f = run_flash_backup(
+            &mut port,
+            gate0,
+            &FlashBackupRequest {
+                entry: Entry::BootRom,
+                data_flash: false,
+            },
+            &e,
+            &mut typed,
+            &mut out,
+            &mut err,
+        );
+        let err = String::from_utf8(err).unwrap();
+        assert_eq!(f.code, 0, "{gate0:?}: {err}");
+        assert_eq!(
+            at_enter.get(),
+            Some(0),
+            "{gate0:?}: nothing sent before the Enter"
+        );
+        assert!(
+            answers.get() > 0,
+            "slow cable mode answered after the Enter"
+        );
+        let off = err
+            .find(dm32_flash::handoff::SWITCH_OFF)
+            .expect("off prompt");
+        let enter = err.find("press Enter").expect("the Enter prompt");
+        let on = err.find(dm32_flash::handoff::SWITCH_ON).expect("on prompt");
+        assert!(off < enter && enter < on, "{err}");
+        assert!(!err.contains("then on now"), "the old line is gone: {err}");
+        assert!(
+            open_bundle(&f.bundle.unwrap())
+                .unwrap()
+                .meta
+                .taken_during_recovery
+        );
+    }
+}
+
+/// Important 1: piped stdin (an empty reader) is not an Enter: a real port's boot ROM entry is refused (exit 3, a
+/// terminal is needed), with nothing sent past identify: no ROM answer, no write at all. For `backup --via-rom` and
+/// for `flash recover` (a write through the boot ROM), the radio running or silent.
+#[test]
+fn real_port_rom_entry_without_a_terminal_refused() {
+    let d = scratch("rom-no-tty");
+    let mut e = quick(&d);
+    e.timing.rom_repeat = Some(dm32_flash::handoff::ROM_REPEAT);
+    let bundle = a_bundle(&d);
+    let img = synthetic_app(NEW_GIT, 0x4000, 10);
+    for gate0 in [
+        ATTACH_ONLY,
+        Gate0::RealChecked {
+            recovery_only: false,
+        },
+    ] {
+        for recover in [false, true] {
+            let sh = Shared::new(rom_cfg());
+            let writes = Rc::new(Cell::new(0usize));
+            let w = Rc::clone(&writes);
+            let mut port = sh.port_with_read(move |_, _| w.set(w.get() + 1), |h| h.power_cycle());
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let f = if recover {
+                let mut req = write_req(&img, BackupChoice::Use(bundle.clone()));
+                req.entry = Entry::BootRom;
+                run_flash_write(
+                    &mut port,
+                    gate0,
+                    &req,
+                    &e,
+                    &mut std::io::empty(),
+                    &mut out,
+                    &mut err,
+                )
+            } else {
+                run_flash_backup(
+                    &mut port,
+                    gate0,
+                    &FlashBackupRequest {
+                        entry: Entry::BootRom,
+                        data_flash: false,
+                    },
+                    &e,
+                    &mut std::io::empty(),
+                    &mut out,
+                    &mut err,
+                )
+            };
+            let err = String::from_utf8(err).unwrap();
+            assert_eq!(f.code, EXIT_REFUSED, "{gate0:?} recover={recover}: {err}");
+            assert!(
+                err.contains("a terminal is needed to confirm the radio is off"),
+                "{err}"
+            );
+            assert!(!err.contains(dm32_flash::handoff::SWITCH_ON), "{err}");
+            assert_eq!(writes.get(), 0, "{gate0:?} recover={recover}: nothing sent");
+            assert!(f.bundle.is_none());
+        }
+    }
+}
+
+/// Important 1: the simulator keeps its behaviour: no Enter is asked for, an empty reader is fine.
+#[test]
+fn simulator_rom_entry_needs_no_enter() {
+    let d = scratch("rom-sim");
+    let e = quick(&d);
+    let sh = Shared::new(rom_cfg());
+    let mut first = true;
+    let mut port = sh.port_with_read(
+        |_, _| {},
+        move |h| {
+            if std::mem::take(&mut first) {
+                h.power_cycle();
+            }
+        },
+    );
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let f = run_flash_backup(
+        &mut port,
+        Gate0::Simulator,
+        &FlashBackupRequest {
+            entry: Entry::BootRom,
+            data_flash: false,
+        },
+        &e,
+        &mut std::io::empty(),
+        &mut out,
+        &mut err,
+    );
+    let err = String::from_utf8(err).unwrap();
+    assert_eq!(f.code, 0, "{err}");
+    assert!(!err.contains("press Enter"), "{err}");
 }

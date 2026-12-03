@@ -6,8 +6,8 @@
 use std::time::{Duration, Instant};
 
 use dm32_flash::handoff::{
-    Entry, QuietPrompt, ROM_REPEAT, ROM_REPEAT_AFTER, Refusal, RomFailure, RomPrompt, SWITCH_OFF,
-    SWITCH_ON, enter_with,
+    Entry, QuietPrompt, ROM_REPEAT, ROM_REPEAT_AFTER, RadioOff, Refusal, RomFailure, RomPrompt,
+    SWITCH_OFF, SWITCH_ON, enter_with,
 };
 use dm32_flash::stub::Timing;
 use dm32_sim::{RomTiming, SimConfig, SimHandle, SimRadio};
@@ -290,4 +290,128 @@ fn rom_garbled_reported() {
         "reported once the line is quiet"
     );
     assert!(e.to_string().contains("wrong rate"), "{e}");
+}
+
+// --- the operator's Enter on a real port (final review, Important 1) ---
+
+/// The sim radio, counting the boot ROM answers (`02 14 00 03`) the host writes.
+struct Counting {
+    r: SimRadio,
+    answers: std::rc::Rc<std::cell::Cell<usize>>,
+    writes: std::rc::Rc<std::cell::Cell<usize>>,
+}
+
+impl dm32_proto::transport::Transport for Counting {
+    fn write_all(&mut self, b: &[u8]) -> std::io::Result<()> {
+        self.writes.set(self.writes.get() + 1);
+        if b == [0x02, 0x14, 0x00, 0x03] {
+            self.answers.set(self.answers.get() + 1);
+        }
+        self.r.write_all(b)
+    }
+    fn read(&mut self, buf: &mut [u8], timeout: Duration) -> std::io::Result<usize> {
+        self.r.read(buf, timeout)
+    }
+}
+
+/// A real port's operator: after [`SWITCH_OFF`] the prompt waits for Enter (`off`); what was written to the port by
+/// then is noted; the radio is switched on at [`SWITCH_ON`].
+struct EnterOperator {
+    lines: Vec<String>,
+    off: RadioOff,
+    radio: SimHandle,
+    writes: std::rc::Rc<std::cell::Cell<usize>>,
+    writes_at_enter: Option<usize>,
+    lines_at_enter: Vec<String>,
+}
+
+impl RomPrompt for EnterOperator {
+    fn say(&mut self, line: &str) {
+        self.lines.push(line.to_string());
+        if line == SWITCH_ON {
+            self.radio.power_cycle();
+        }
+    }
+    fn countdown(&mut self, _: Duration) {}
+    fn radio_off(&mut self) -> RadioOff {
+        self.writes_at_enter = Some(self.writes.get());
+        self.lines_at_enter = self.lines.clone();
+        self.off
+    }
+}
+
+fn counted(h_cfg: impl FnOnce(&mut SimConfig)) -> (Counting, SimHandle) {
+    let (r, h) = radio(h_cfg);
+    (
+        Counting {
+            r,
+            answers: Default::default(),
+            writes: Default::default(),
+        },
+        h,
+    )
+}
+
+/// Enter after the first prompt: the prompts in order, nothing written before the Enter (not even slow cable mode's
+/// answers), then the greeting and the stub's HELLO.
+#[test]
+fn rom_enter_confirms_the_radio_off() {
+    for repeat in [None, Some(ROM_REPEAT)] {
+        let (mut t, h) = counted(|_| {});
+        let mut op = EnterOperator {
+            lines: Vec::new(),
+            off: RadioOff::Confirmed,
+            radio: h.clone(),
+            writes: t.writes.clone(),
+            writes_at_enter: None,
+            lines_at_enter: Vec::new(),
+        };
+        let mut timing = quick();
+        timing.rom_repeat = repeat;
+        let link = enter_with(&mut t, Entry::BootRom, timing, &mut op).expect("the stub answers");
+        assert_eq!(link.last_hello().version, 7, "{repeat:?}");
+        drop(link);
+        assert_eq!(op.lines, [SWITCH_OFF, SWITCH_ON], "{repeat:?}");
+        assert_eq!(
+            op.lines_at_enter,
+            [SWITCH_OFF],
+            "Enter is asked after the first prompt only"
+        );
+        assert_eq!(
+            op.writes_at_enter,
+            Some(0),
+            "{repeat:?}: nothing sent before the Enter"
+        );
+        if repeat.is_some() {
+            assert!(
+                t.answers.get() > 0,
+                "slow cable mode answers after the Enter"
+            );
+        }
+    }
+}
+
+/// No terminal to press Enter on: refused before anything is sent, and the radio is never told to switch on.
+#[test]
+fn rom_without_a_terminal_is_refused() {
+    let (mut t, h) = counted(|_| {});
+    let mut op = EnterOperator {
+        lines: Vec::new(),
+        off: RadioOff::NoTerminal,
+        radio: h.clone(),
+        writes: t.writes.clone(),
+        writes_at_enter: None,
+        lines_at_enter: Vec::new(),
+    };
+    let mut timing = quick();
+    timing.rom_repeat = Some(ROM_REPEAT);
+    let e = enter_with(&mut t, Entry::BootRom, timing, &mut op)
+        .err()
+        .expect("refused");
+    assert!(matches!(e.refusal, Refusal::NoTerminal), "{e}");
+    assert!(e.to_string().contains("terminal"), "{e}");
+    assert_eq!(op.lines, [SWITCH_OFF]);
+    assert_eq!(t.writes.get(), 0, "nothing sent");
+    assert_eq!(t.answers.get(), 0);
+    assert!(!e.codec_parked);
 }

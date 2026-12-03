@@ -19,8 +19,10 @@
 //! **Not through the read-only guard.** The STUB frames are not on `dm32_proto::guard`'s read allowlist and are not
 //! added to it: BEGIN, DATA and ENTER load code into the radio's RAM and hand the SoC to it, and even INFO parks the
 //! radio's codec until it restarts (the first STUB request does, hardware-dm32.md 17.2). They are not reads. A port
-//! opened behind `ReadOnlyGuard` therefore refuses them (an I/O error here); stage 6 runs on the simulator only, and
-//! the real port's flash path (stage 7) needs its own guard. This is the choice the plan asked to be documented.
+//! opened behind `ReadOnlyGuard` therefore refuses them (an I/O error here). A real port reaches this module only as
+//! a `dm32_proto::guard::StubPort`: the guard taken off by a `StubPortPermit`, minted only by the flash gate
+//! (`rf-tui`'s `gates/flash.rs`, stage 7a) after the cable's USB ID and a read-only identify passed. This is the
+//! choice the plan asked to be documented.
 //!
 //! **The boot ROM** (`stub.js` `loadThroughRom`, `hardware-dm32.md` 13.3): the radio is switched on with the cable in;
 //! the ROM greets with `02 24 00 03` and takes `02 14 00 03` within about 48 ms, then the stub in 256-byte blocks
@@ -28,9 +30,11 @@
 //! again, 3 tries) and the start (`02 1b sum 03` + address). A cable that echoes is allowed for.
 //!
 //! **The boot ROM on a real port** (stage 7a; `stub.js` `waitForRom` 203-335, `c7000ui.js` `powerCycle`): the operator
-//! is told [`SWITCH_OFF`], the line is waited on until it is quiet (`Timing::drain_quiet`, at most
-//! `Timing::drain_limit`), then [`SWITCH_ON`], and the greeting is waited for until `Timing::rom_wait` (120 s) from the
-//! start, the [`RomPrompt`] given the time left every 10 s. A greeting that comes before the second prompt is answered
+//! is told [`SWITCH_OFF`] and, on a real port, presses Enter once the radio is off ([`RomPrompt::radio_off`]; no
+//! terminal refuses with nothing sent); the line is cleared, [`SWITCH_ON`] said, and the greeting waited for until
+//! `Timing::rom_wait` (120 s) from then. Without the Enter (the simulator) the line is waited on until it is quiet
+//! (`Timing::drain_quiet`, at most `Timing::drain_limit`) before [`SWITCH_ON`], and the wait counts from the first
+//! prompt. The [`RomPrompt`] is given the time left every 10 s. A greeting that comes before the second prompt is answered
 //! all the same. **Slow cable mode** (`Timing::rom_repeat`, `--slow-cable`): from the second prompt on, the answer goes
 //! out every [`ROM_REPEAT`] (30 ms), and on for [`ROM_REPEAT_AFTER`] (150 ms) once the greeting is heard (the ROM drops
 //! what reaches it before its greeting), so one is on its way when the ROM's ~48 ms window opens however late the
@@ -102,6 +106,24 @@ pub trait RomPrompt {
     fn say(&mut self, line: &str);
     /// The time left for the greeting: when the radio is to be switched on, then every [`COUNTDOWN_EVERY`].
     fn countdown(&mut self, left: Duration);
+    /// Asked once, right after [`SWITCH_OFF`]: is the radio off? A real port's prompt waits for the operator's Enter
+    /// ([`RadioOff::Confirmed`]), as a running radio's line is already quiet and can't show it switched off. The
+    /// default, [`RadioOff::NotAsked`], keeps the simulator's behaviour: the line going quiet stands for it.
+    fn radio_off(&mut self) -> RadioOff {
+        RadioOff::NotAsked
+    }
+}
+
+/// The operator's answer to [`RomPrompt::radio_off`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RadioOff {
+    /// Not asked (the simulator, tests): [`SWITCH_ON`] follows once the line has been quiet `Timing::drain_quiet`.
+    NotAsked,
+    /// The operator pressed Enter: the radio is off. The line is cleared, [`SWITCH_ON`] said, and only then do the
+    /// wait for the greeting and slow cable mode's answers start.
+    Confirmed,
+    /// No terminal to press Enter on (stdin piped or closed): refused ([`Refusal::NoTerminal`]), nothing sent.
+    NoTerminal,
 }
 
 /// A [`RomPrompt`] that says nothing (tests; the debug link, which never prompts).
@@ -260,6 +282,8 @@ pub enum Refusal {
         failure: RomFailure,
         what: String,
     },
+    /// The boot ROM path needs the operator's Enter to know the radio is off, and there is no terminal to press it on.
+    NoTerminal,
     Io(std::io::Error),
 }
 
@@ -307,6 +331,10 @@ impl fmt::Display for Refusal {
                 "{what} can't be sent without bytes the radio's CPS shim could read as a write or reboot command"
             ),
             Self::BootRom { what, .. } => write!(f, "{what}"),
+            Self::NoTerminal => f.write_str(
+                "a terminal is needed to confirm the radio is off (press Enter when it is) before the boot ROM is \
+                 waited for, and stdin is not one: run the command from a terminal. No loader was sent",
+            ),
             Self::Io(e) => write!(f, "serial: {e}"),
         }
     }
@@ -778,12 +806,24 @@ fn wait_for_rom(
     let repeat = timing.rom_repeat.filter(|r| !r.is_zero());
     seen.repeated = repeat.is_some();
     clear(t).map_err(io)?;
+    prompt.say(SWITCH_OFF);
+    // a real port: the operator's Enter says the radio is off; then the line is cleared, the second prompt said, and
+    // the wait (and slow cable mode's answers) start. Nothing is sent before it
+    let confirmed = match prompt.radio_off() {
+        RadioOff::NotAsked => false,
+        RadioOff::Confirmed => {
+            clear(t).map_err(io)?;
+            prompt.say(SWITCH_ON);
+            true
+        }
+        RadioOff::NoTerminal => return Err(Refusal::NoTerminal),
+    };
     let start = Instant::now();
     let until = start + timing.rom_wait;
-    prompt.say(SWITCH_OFF);
-    // the second prompt once the line has been quiet that long (the radio off), or at the latest `drain_limit` in
+    // otherwise the second prompt once the line has been quiet that long (the radio off), or at the latest
+    // `drain_limit` in
     let mut quiet_from = start;
-    let mut on_said = false;
+    let mut on_said = confirmed;
     let mut next_send = start;
     let mut next_tick = start;
     let mut heard: Option<Instant> = None;
