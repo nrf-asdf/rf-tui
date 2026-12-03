@@ -900,16 +900,28 @@ fn restart(link: StubLink<'_>, err: &mut dyn Write) {
 /// After [`restart`]: the radio's answer, the result's exit code and what it said.
 fn finish(
     t: &mut dyn Transport,
+    done: Done,
     git: Option<&str>,
     env: &FlashEnv,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> (i32, After) {
     let after = ops::verify_after_restart(t, git, &env.restart);
-    (say_after(&after, out, err), after)
+    (say_after(&after, done, out, err), after)
 }
 
-fn say_after(after: &After, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+/// What the run that ends in [`say_after`] did, so its last line says only what happened.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Done {
+    /// A write or restore that wrote sectors, and verified them.
+    Wrote,
+    /// A write or restore whose plan was 0 sectors: the radio already held it.
+    NothingWritten,
+    /// `flash verify`: nothing was sent to the flash.
+    Verified,
+}
+
+fn say_after(after: &After, done: Done, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     match after {
         After::Silent => {
             let _ = writeln!(err, "{POWER_CYCLE}");
@@ -934,16 +946,30 @@ fn say_after(after: &After, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
                 );
             }
             if after.is_success() {
-                let _ = writeln!(
-                    out,
-                    "done: written, verified byte for byte, the radio runs the image with its codec"
-                );
+                let line = match done {
+                    Done::Wrote => {
+                        "done: written, verified byte for byte, the radio runs the image with its codec"
+                    }
+                    Done::NothingWritten => {
+                        "done: nothing written (the radio already held the image); it runs the image with its codec"
+                    }
+                    Done::Verified => {
+                        "done: verified byte for byte, the radio runs the image with its codec"
+                    }
+                };
+                let _ = writeln!(out, "{line}");
                 0
             } else {
-                let _ = writeln!(
-                    err,
-                    "written and verified byte for byte, but not confirmed after the restart (see above)"
-                );
+                let said = match done {
+                    Done::Wrote => {
+                        "written and verified byte for byte, but not confirmed after the restart"
+                    }
+                    Done::NothingWritten => {
+                        "nothing written (the radio already held the image), but not confirmed after the restart"
+                    }
+                    Done::Verified => "verified byte for byte, but not confirmed after the restart",
+                };
+                let _ = writeln!(err, "{said} (see above)");
                 EXIT_NOT_CONFIRMED_AFTER
             }
         }
@@ -1455,7 +1481,7 @@ pub fn run_flash_write<T: Transport + Simulated>(
                 stop!(link, err, with(Flashed::code(c)));
             }
             restart(link, err);
-            let (code, after) = finish(t, plan.git.as_deref(), env, out, err);
+            let (code, after) = finish(t, Done::NothingWritten, plan.git.as_deref(), env, out, err);
             return with(Flashed {
                 code,
                 after: Some(after),
@@ -1474,7 +1500,7 @@ pub fn run_flash_write<T: Transport + Simulated>(
         Ok(r) => r,
         Err(f) => return with(*f),
     };
-    let (code, after) = finish(t, plan.git.as_deref(), env, out, err);
+    let (code, after) = finish(t, Done::Wrote, plan.git.as_deref(), env, out, err);
     with(Flashed {
         code,
         report: Some(report),
@@ -1767,7 +1793,7 @@ pub fn run_flash_restore<T: Transport + Simulated>(
                 stop!(link, err, with(Flashed::code(c)));
             }
             restart(link, err);
-            let (code, after) = finish(t, plan.git.as_deref(), env, out, err);
+            let (code, after) = finish(t, Done::NothingWritten, plan.git.as_deref(), env, out, err);
             return with(Flashed {
                 code,
                 after: Some(after),
@@ -1783,7 +1809,7 @@ pub fn run_flash_restore<T: Transport + Simulated>(
         Ok(r) => r,
         Err(f) => return with(*f),
     };
-    let (code, after) = finish(t, plan.git.as_deref(), env, out, err);
+    let (code, after) = finish(t, Done::Wrote, plan.git.as_deref(), env, out, err);
     with(Flashed {
         code,
         report: Some(report),
@@ -1817,7 +1843,7 @@ pub fn run_flash_verify<T: Transport + Simulated>(
         ..env.restart
     };
     let after = ops::probe(t, image.git.as_deref(), &timing);
-    let code = say_after(&after, out, err);
+    let code = say_after(&after, Done::Verified, out, err);
     Flashed {
         code,
         after: Some(after),
