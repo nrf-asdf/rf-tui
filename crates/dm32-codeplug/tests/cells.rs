@@ -2,10 +2,12 @@
 //! built from, on the CSV conformance corpora.
 use dm32_codeplug::csv::{
     CellError, Changed, CsvTable, ORDER, add_row, cell, columns, duplicate_row, export_all,
-    import_all, import_table, is_read_only, references, remove_row, renumber_table, rows, set_cell,
+    import_all, import_table, is_locked, is_read_only, references, remove_row, renumber_table,
+    rows, set_cell,
 };
 use dm32_codeplug::image::Image;
-use dm32_codeplug::model::{Codeplug, Table, decode};
+use dm32_codeplug::model::{Codeplug, EditError, Table, decode};
+use dm32_codeplug::raw::{self, Number};
 
 mod common;
 
@@ -428,4 +430,193 @@ fn add_and_duplicate() {
             }
         }
     }
+}
+
+/// views.js's RX column: a simplex channel stays simplex (TX follows RX when they were the same); a split one keeps
+/// its TX.
+#[test]
+fn simplex_tx_follows_rx() {
+    let t = CsvTable::Channels;
+    let (rx, tx) = (idx(t, "RX Frequency (MHz)"), idx(t, "TX Frequency (MHz)"));
+    let mut cp = decode(&Image::blank());
+    let r = add_row(&mut cp, t).unwrap();
+    assert_eq!(cell(&cp, t, r, tx), cell(&cp, t, r, rx));
+    set_cell(&mut cp, t, r, rx, "430").unwrap();
+    assert_eq!(cell(&cp, t, r, rx), "430.000");
+    assert_eq!(cell(&cp, t, r, tx), "430.000");
+    set_cell(&mut cp, t, r, tx, "440").unwrap();
+    set_cell(&mut cp, t, r, rx, "435").unwrap();
+    assert_eq!(cell(&cp, t, r, tx), "440.000");
+    // a refused RX changes nothing
+    let before = exported(&cp);
+    assert!(set_cell(&mut cp, t, r, rx, "abc").is_err());
+    assert!(exported(&cp) == before);
+}
+
+/// Each lock: `is_locked` gives the reason, a new value is refused with key `read_only` and that reason and the
+/// codeplug unchanged, the cell's own text is `Changed::No`.
+fn assert_locked(cp: &mut Codeplug, r: usize, header: &str, other: &str, why: &str) {
+    let t = CsvTable::Channels;
+    let c = idx(t, header);
+    assert_eq!(is_locked(cp, t, r, c).as_deref(), Some(why), "{header}");
+    let before = exported(cp);
+    let err = set_cell(cp, t, r, c, other).expect_err(header);
+    assert_eq!(
+        err,
+        CellError {
+            key: "read_only",
+            text: why.to_string()
+        },
+        "{header}"
+    );
+    assert!(exported(cp) == before, "{header}: changed");
+    let own = cell(cp, t, r, c);
+    assert_eq!(set_cell(cp, t, r, c, &own), Ok(Changed::No), "{header}");
+}
+
+/// views.js: a low-FM channel's TX, Mode and RX Only are read-only (its RX is not).
+#[test]
+fn low_fm_channel_locks() {
+    let t = CsvTable::Channels;
+    let mut cp = decode(&Image::blank());
+    let r = add_row(&mut cp, t).unwrap();
+    for c in 0..columns(t).len() {
+        assert_eq!(is_locked(&cp, t, r, c), None, "{}", columns(t)[c]);
+    }
+    set_cell(&mut cp, t, r, idx(t, "RX Frequency (MHz)"), "70.5").unwrap();
+    assert_locked(
+        &mut cp,
+        r,
+        "TX Frequency (MHz)",
+        "440",
+        "TX follows RX on a low-FM channel.",
+    );
+    assert_locked(&mut cp, r, "Mode", "DMR", "A low-FM channel is always FM.");
+    assert_locked(
+        &mut cp,
+        r,
+        "RX Only",
+        "No",
+        "A low-FM channel is always receive only.",
+    );
+    let rx = idx(t, "RX Frequency (MHz)");
+    assert_eq!(is_locked(&cp, t, r, rx), None);
+    // out of the band, unlocked again
+    set_cell(&mut cp, t, r, rx, "430").unwrap();
+    for c in 0..columns(t).len() {
+        assert_eq!(is_locked(&cp, t, r, c), None, "{}", columns(t)[c]);
+    }
+    // only channels lock
+    for tt in ORDER {
+        if tt != t && rows(&cp, tt) > 0 {
+            assert_eq!(is_locked(&cp, tt, 0, 0), None);
+        }
+    }
+}
+
+/// views.js `own`: a channel of a kind without frequencies of its own (T3: its system's) has RX and TX read-only.
+#[test]
+fn trunked_channel_locks_frequencies() {
+    let t = CsvTable::Channels;
+    let mut cp = decode(&Image::blank());
+    let r = add_row(&mut cp, t).unwrap();
+    set_cell(&mut cp, t, r, idx(t, "Mode"), "T3").unwrap();
+    assert_eq!(cell(&cp, t, r, idx(t, "Mode")), "T3");
+    let why = "A trunked channel uses its system's frequencies.";
+    assert_locked(&mut cp, r, "RX Frequency (MHz)", "430", why);
+    assert_locked(&mut cp, r, "TX Frequency (MHz)", "430", why);
+    assert_eq!(is_locked(&cp, t, r, idx(t, "Mode")), None);
+}
+
+/// renumber_table refuses, the codeplug unchanged, when compacting would put a record on a number a reference to no
+/// record holds (the corpus's channel APRS `#2`: APRS 1, 3, 4 would become 1, 2, 3), and when the table holds more
+/// records than numbers.
+#[test]
+fn renumber_table_refusals() {
+    let (_, mut cp) = corpora().into_iter().next().unwrap();
+    let a = CsvTable::Aprs;
+    let nums: Vec<String> = (0..rows(&cp, a)).map(|r| cell(&cp, a, r, 0)).collect();
+    assert_eq!(nums, ["1", "3", "4"]);
+    let before = exported(&cp);
+    assert_eq!(
+        renumber_table(&mut cp, a),
+        Err(EditError::Dangling {
+            table: Table::Aprs,
+            number: 2
+        })
+    );
+    assert!(exported(&cp) == before);
+
+    // nine APRS configurations, eight numbers
+    let mut cp = decode(&Image::blank());
+    for _ in 0..8 {
+        add_row(&mut cp, a).unwrap();
+    }
+    assert_eq!(
+        add_row(&mut cp, a),
+        Err(EditError::NoFreeNumber { table: Table::Aprs })
+    );
+    let extra = cp.aprs()[0].clone();
+    raw::tables(&mut cp).aprs.push(extra);
+    raw::tables(&mut cp).aprs[8].set_number(0);
+    let before = exported(&cp);
+    assert_eq!(
+        renumber_table(&mut cp, a),
+        Err(EditError::NoFreeNumber { table: Table::Aprs })
+    );
+    assert!(exported(&cp) == before);
+}
+
+/// A number two channels share means the first (decode and the exporter resolve it so): removing the first holder
+/// clears the references (and `references` lists them); removing the later one clears nothing.
+#[test]
+fn remove_row_with_a_shared_number() {
+    let t = CsvTable::Channels;
+    let (_, base) = corpora().into_iter().next().unwrap();
+    let zone = base
+        .zones()
+        .iter()
+        .position(|z| z.channels().contains(&5))
+        .expect("a zone holding channel 5");
+    let zone_name = base.zones()[zone].name.clone();
+    let i = base
+        .channels()
+        .iter()
+        .position(|e| e.channel.number() == 1)
+        .unwrap();
+    let j = base
+        .channels()
+        .iter()
+        .position(|e| e.channel.number() == 5)
+        .unwrap();
+    let mut shared = base.clone();
+    raw::tables(&mut shared).channels[i].channel.set_number(5);
+    let (first, later) = (i.min(j), i.max(j));
+    let fives = |cp: &Codeplug| -> usize {
+        cp.zones()
+            .iter()
+            .map(|z| z.channels().iter().filter(|&&c| c == 5).count())
+            .sum()
+    };
+    assert!(fives(&shared) > 0);
+
+    // the later holder: nothing refers to it as its own
+    let mut cp = shared.clone();
+    assert!(references(&cp, t, later).is_empty());
+    let n = rows(&cp, t);
+    remove_row(&mut cp, t, later).unwrap();
+    assert_eq!(rows(&cp, t), n - 1);
+    assert_eq!(fives(&cp), fives(&shared));
+
+    // the first holder: its references go, though the later one still holds 5
+    let mut cp = shared.clone();
+    let refs = references(&cp, t, first);
+    assert!(
+        refs.contains(&format!("zone {zone_name} member")),
+        "{refs:?}"
+    );
+    remove_row(&mut cp, t, first).unwrap();
+    assert_eq!(rows(&cp, t), n - 1);
+    assert_eq!(fives(&cp), 0);
+    assert!(cp.channels().iter().any(|e| e.channel.number() == 5));
 }

@@ -14,7 +14,7 @@ use crate::tags::Kind;
 mod cells;
 mod import;
 pub use cells::{
-    CellError, Changed, add_row, cell, columns, duplicate_row, is_read_only, references,
+    CellError, Changed, add_row, cell, columns, duplicate_row, is_locked, is_read_only, references,
     remove_row, renumber_table, rows, set_cell,
 };
 pub use import::{

@@ -3,15 +3,18 @@
 //! setter accepts the text, so a refused edit leaves the codeplug as it was. Rows are added, duplicated, removed
 //! and renumbered as the web app's editor (`editor/app.js`) does, through the model's own cascading edits.
 //!
-//! Two departures from `import-csv`, both because an edit is interactive: a reference or member-list cell with any
-//! part that does not resolve (or more parts than the list holds) is refused whole, naming the part, where import
-//! drops the part with a side problem; and a channel's RX frequency follows the editor's form (views.js `rxFreq`),
-//! not import's row-level low FM rule.
+//! Where an edit departs from `import-csv`, it is because an edit is interactive: a reference or member-list cell
+//! with any part that does not resolve (or more parts than the list holds) is refused whole, naming the part, where
+//! import drops the part with a side problem; a channel's RX frequency follows the editor's form (views.js `rxFreq`
+//! and the RX column's simplex rule), not import's row-level low FM rule; and a cell the form locks for its record
+//! ([`is_locked`]) is refused, where the form silently ignores the edit.
 
 use super::import::{
     Bad, Col, Cx, apply_low_fm, as_name, new_contact, set_aprs, set_channel, set_contact, set_dtmf,
     spec,
 };
+use std::collections::HashSet;
+
 use super::{CsvTable, headers, js_num, problem_text, record_count, row_cells};
 use crate::model::{ChannelEntry, Codeplug, EditError, Table};
 use crate::modes::kind_codec;
@@ -81,8 +84,9 @@ pub fn is_read_only(t: CsvTable, col: usize) -> bool {
 /// nothing (`Changed::No`, the setter is not run, so a dangling `#n` stays as it is). A reference resolves as import
 /// resolves it (`#n`, an exact name, else a case-insensitive one); a member list resolves every `|` part and is
 /// refused whole on the first that does not. Setting a channel's RX frequency in a receive-only band makes the
-/// channel receive only with TX on RX, and in the low FM band plain FM (views.js `rxFreq`). On error the codeplug is
-/// unchanged. Panics when `row` or `col` is out of range.
+/// channel receive only with TX on RX, and in the low FM band plain FM (views.js `rxFreq`); a simplex channel stays
+/// simplex (TX follows RX when they were the same). A cell [`is_locked`] for its record is refused with key
+/// `read_only` and the reason. On error the codeplug is unchanged. Panics when `row` or `col` is out of range.
 pub fn set_cell(
     cp: &mut Codeplug,
     t: CsvTable,
@@ -98,6 +102,12 @@ pub fn set_cell(
     }
     if text == cell(cp, t, row, col) {
         return Ok(Changed::No);
+    }
+    if let Some(why) = is_locked(cp, t, row, col) {
+        return Err(CellError {
+            key: "read_only",
+            text: why,
+        });
     }
     let spec = spec(t, columns(t)[col]).expect("every exported column is imported");
     match t {
@@ -138,9 +148,14 @@ pub fn set_cell(
         },
         CsvTable::Channels => {
             let mut e = cp.channels[row].clone();
+            let was = e.channel.rx_hz;
             set_channel(&mut e, spec, text, &Cx::of(cp))?;
             if spec.col == Col::RxHz {
                 listen_rule(&mut e);
+                // a simplex channel stays simplex: TX follows RX when they were the same
+                if e.channel.tx_hz == was {
+                    e.channel.tx_hz = e.channel.rx_hz;
+                }
             }
             cp.channels[row] = e;
         }
@@ -148,14 +163,44 @@ pub fn set_cell(
     Ok(Changed::Yes)
 }
 
+/// views.js `ownFreqs`: a channel with frequencies of its own (plain, or a kind whose module does not take them from
+/// its system).
+fn own_freqs(e: &ChannelEntry) -> bool {
+    e.kind_id()
+        .and_then(kind_codec)
+        .is_none_or(|c| c.own_freqs())
+}
+
+/// views.js `isLowFm`: a channel with its own frequencies receiving in the low FM band.
+fn is_low_fm(e: &ChannelEntry) -> bool {
+    own_freqs(e) && listen_band(e.channel.rx_hz) == Some("low_fm")
+}
+
+/// Why cell `col` of row `row` cannot be set now, or `None`: the cells views.js makes read-only for this record
+/// (where the web app ignores the edit, [`set_cell`] refuses it with key `read_only` and this text). A trunked
+/// channel's RX and TX are its system's; a low-FM channel's TX is its RX, its mode FM and it is receive only. The
+/// Number column is always read-only ([`is_read_only`]). Panics when `row` or `col` is out of range.
+pub fn is_locked(cp: &Codeplug, t: CsvTable, row: usize, col: usize) -> Option<String> {
+    if t != CsvTable::Channels {
+        return None;
+    }
+    let e = &cp.channels[row];
+    let why = match columns(t)[col] {
+        "RX Frequency (MHz)" | "TX Frequency (MHz)" if !own_freqs(e) => {
+            "A trunked channel uses its system's frequencies."
+        }
+        "TX Frequency (MHz)" if is_low_fm(e) => "TX follows RX on a low-FM channel.",
+        "Mode" if is_low_fm(e) => "A low-FM channel is always FM.",
+        "RX Only" if is_low_fm(e) => "A low-FM channel is always receive only.",
+        _ => return None,
+    };
+    Some(why.to_string())
+}
+
 /// views.js `rxFreq`: a channel with frequencies of its own receiving in a receive-only band (model.js
 /// `listenBand`) is receive only, TX on RX; in the low FM band it is plain FM too (model.js `applyLowFm`).
 fn listen_rule(e: &mut ChannelEntry) {
-    let own_freqs = e
-        .kind_id()
-        .and_then(kind_codec)
-        .is_none_or(|c| c.own_freqs());
-    if own_freqs && listen_band(e.channel.rx_hz).is_some() {
+    if own_freqs(e) && listen_band(e.channel.rx_hz).is_some() {
         e.channel.flags.rx_only = true;
         e.channel.tx_hz = e.channel.rx_hz;
         apply_low_fm(e);
@@ -362,13 +407,13 @@ pub fn duplicate_row(cp: &mut Codeplug, t: CsvTable, row: usize) -> Result<usize
     Ok(push(cp, t, rec))
 }
 
-/// The number references to row `row` hold, when removing it clears them: `None` for a zone, a record with no
-/// number (nothing can refer to it), or one whose number another record also holds (the references then name that
-/// one and stay).
+/// The number by which references mean row `row`, which removing it clears: `None` for a zone, a record with no
+/// number (nothing can refer to it), or one an earlier record shares its number with (a number two records share
+/// means the first, as decode and the exporter resolve it, so its references are that record's and stay).
 fn cleared_number(cp: &Codeplug, t: CsvTable, row: usize) -> Option<u16> {
     let nums = raw_numbers(cp, t);
     let n = *nums.get(row)?;
-    (n != 0 && nums.iter().filter(|&&x| x == n).count() == 1).then_some(n)
+    (n != 0 && nums.iter().position(|&x| x == n) == Some(row)).then_some(n)
 }
 
 /// `channel 12`, or `channel "Name"` for a channel without a number yet.
@@ -452,8 +497,9 @@ pub fn references(cp: &Codeplug, t: CsvTable, row: usize) -> Vec<String> {
 }
 
 /// Remove row `row` with the model's cascading `remove_*` (zones: `remove_zone`): every reference to it is
-/// cleared (model.js `remove`), as [`references`] lists. A record with no number, or one whose number another
-/// record holds, is removed alone (nothing refers to it as its own).
+/// cleared (model.js `remove`), as [`references`] lists. A number two records share means the first: removing that
+/// one clears the references to the number, removing a later one clears nothing. A record with no number is removed
+/// alone (nothing refers to it).
 pub fn remove_row(cp: &mut Codeplug, t: CsvTable, row: usize) -> Result<(), EditError> {
     if row >= record_count(cp, t) {
         return Err(EditError::NoIndex {
@@ -461,37 +507,50 @@ pub fn remove_row(cp: &mut Codeplug, t: CsvTable, row: usize) -> Result<(), Edit
             index: row,
         });
     }
-    let Some(n) = cleared_number(cp, t, row) else {
-        match t {
-            CsvTable::Contacts => {
-                cp.contacts.remove(row);
-            }
-            CsvTable::RxLists => {
-                cp.rx_lists.remove(row);
-            }
-            CsvTable::DtmfContacts => {
-                cp.dtmf_contacts.remove(row);
-            }
-            CsvTable::Aprs => {
-                cp.aprs.remove(row);
-            }
-            CsvTable::Channels => {
-                cp.channels.remove(row);
-            }
-            CsvTable::Zones => {
-                cp.remove_zone(row)?;
-            }
+    let n = cleared_number(cp, t, row);
+    let shared = n.is_some_and(|n| raw_numbers(cp, t).iter().filter(|&&x| x == n).count() > 1);
+    match (n, numbered(t)) {
+        (Some(n), Some(table)) if shared => {
+            // remove_* would take the first holder and, the number still held, clear nothing
+            remove_at(cp, t, row)?;
+            cp.clear_refs(table, &HashSet::from([n]));
+            Ok(())
         }
-        return Ok(());
-    };
-    match t {
-        CsvTable::Contacts => cp.remove_contact(n),
-        CsvTable::RxLists => cp.remove_rx_list(n as u8),
-        CsvTable::DtmfContacts => cp.remove_dtmf(n as u8),
-        CsvTable::Aprs => cp.remove_aprs(n as u8),
-        CsvTable::Channels => cp.remove_channel(n),
-        CsvTable::Zones => unreachable!("zones have no numbers"),
+        (Some(n), _) => match t {
+            CsvTable::Contacts => cp.remove_contact(n),
+            CsvTable::RxLists => cp.remove_rx_list(n as u8),
+            CsvTable::DtmfContacts => cp.remove_dtmf(n as u8),
+            CsvTable::Aprs => cp.remove_aprs(n as u8),
+            CsvTable::Channels => cp.remove_channel(n),
+            CsvTable::Zones => unreachable!("zones have no numbers"),
+        },
+        (None, _) => remove_at(cp, t, row),
     }
+}
+
+/// Take row `row` out of its table, nothing else changed.
+fn remove_at(cp: &mut Codeplug, t: CsvTable, row: usize) -> Result<(), EditError> {
+    match t {
+        CsvTable::Contacts => {
+            cp.contacts.remove(row);
+        }
+        CsvTable::RxLists => {
+            cp.rx_lists.remove(row);
+        }
+        CsvTable::DtmfContacts => {
+            cp.dtmf_contacts.remove(row);
+        }
+        CsvTable::Aprs => {
+            cp.aprs.remove(row);
+        }
+        CsvTable::Channels => {
+            cp.channels.remove(row);
+        }
+        CsvTable::Zones => {
+            cp.remove_zone(row)?;
+        }
+    }
+    Ok(())
 }
 
 /// editor/app.js `renumber(tab)`: the table's records in number order, numbered 1..n, every reference following
