@@ -973,25 +973,28 @@ fn two_short_calls_are_not_one_long_echo() {
     let o = test_cmd(
         Line::with(&mut r, |f, h| {
             if is_release(f) && !released.replace(true) {
-                // two 1.6 s calls from the target, 1.5 s apart, each shown for ~0.6 s: first to last sighting spans
-                // ~4 s. The first is to another ID (not played, so no `last.*` to end the listening early).
+                // two 2.8 s calls from the target, starting 3.1 s apart, each shown for ~1.8 s (the radio shows a call only
+                // after its first second): first to last sighting spans ~4.9 s, over the 3 s the 8 s PTT needs, while
+                // one call's ~1.8 s is under it. The margins are wide on purpose: under load a poll is late, and a
+                // short window (the old 0.6 s of a 1.6 s call) was missed altogether, which ends "never seen" not
+                // "short of". The first is to another ID (not played, so no `last.*` to end the listening early).
                 let h2 = h.clone();
                 std::thread::spawn(move || {
                     std::thread::sleep(Duration::from_millis(1000));
-                    h2.inject_call(TG, 1111, 1600);
+                    h2.inject_call(TG, 1111, 2800);
                     std::thread::sleep(Duration::from_millis(3100));
-                    h2.inject_call(TG, OWN_ID, 1600);
+                    h2.inject_call(TG, OWN_ID, 2800);
                 });
             }
             Act::Pass
         }),
-        &["parrot", "--channel", "1", "--seconds", "4"],
+        &["parrot", "--channel", "1", "--seconds", "8"],
         "transmit\n",
         (true, true),
         &|| false,
     );
     assert_eq!(o.code, 9, "{}", o.text());
-    assert!(o.out.contains("short of 1000 ms"), "{}", o.out);
+    assert!(o.out.contains("short of 3000 ms"), "{}", o.out);
 }
 
 #[test]
