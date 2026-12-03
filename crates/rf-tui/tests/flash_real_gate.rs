@@ -120,8 +120,9 @@ fn real_gate_refuses_other_cable_without_flag() {
 
 #[test]
 fn real_gate_refuses_stock() {
-    // recover goes through the boot ROM whatever runs (final review, Important 3: `identify_never_blocks_recover`)
-    for k in ALL.into_iter().filter(|k| *k != FlashKind::Recover) {
+    // recover included (coordinator's ruling on the final fix wave): stock heard is not a half-written open-firmware
+    // radio, and recovering it would be a first install from stock, a later stage
+    for k in ALL {
         let e = real_port_decision(
             &ch340(false),
             &Heard::Stock {
@@ -551,10 +552,14 @@ fn every_heard() -> Vec<Heard> {
 }
 
 /// Important 3: identify never blocks `flash recover` (it goes through the boot ROM whatever runs, and is gated by the
-/// journal or `--use-backup`, `use NAME` and the UID check): every outcome is attach-only. The cable is still checked.
+/// journal or `--use-backup`, `use NAME` and the UID check): every outcome is attach-only, except stock firmware
+/// positively heard (coordinator's ruling: refused, `real_gate_refuses_stock`). The cable is still checked.
 #[test]
 fn identify_never_blocks_recover() {
-    for h in every_heard() {
+    for h in every_heard()
+        .into_iter()
+        .filter(|h| !matches!(h, Heard::Stock { .. }))
+    {
         assert_eq!(
             real_port_decision(&ch340(false), &h, FlashKind::Recover),
             Ok(Gate0::RealChecked {

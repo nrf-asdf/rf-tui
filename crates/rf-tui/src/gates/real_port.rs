@@ -22,8 +22,10 @@
 //!      and `flash backup --via-rom` ([`FlashKind::BackupViaRom`]) also through the boot ROM. When no loader answers
 //!      either, the flash functions refuse with [`NOTHING_ANSWERED`].
 //!
-//! `flash recover` is the exception to rule 3: whatever identify heard (a port that would not open is refused before
-//! this), it is [`Gate0::RealChecked`] `{ recovery_only: true }`. It goes through the boot ROM whatever the radio
+//! `flash recover` is the exception to rule 3: whatever identify heard except stock firmware (a port that would not
+//! open is refused before this), it is [`Gate0::RealChecked`] `{ recovery_only: true }`. Stock firmware positively
+//! heard is refused for recover too: that radio is not a half-written open-firmware one, and recovering it would be a
+//! first install from stock, a later stage. It goes through the boot ROM whatever the radio
 //! runs, and is gated by the journal or `--use-backup` (typed `use NAME`) and the UID check, so identify never blocks
 //! it.
 //!
@@ -130,8 +132,10 @@ pub fn real_port_decision(
     }
     cable_check(port)?;
     // `flash recover` goes through the boot ROM whatever runs, and is gated by the journal or `--use-backup` (`use
-    // NAME`) and the UID check: identify never blocks it, and nothing it heard places the radio (final review)
-    if cmd == FlashKind::Recover {
+    // NAME`) and the UID check: identify does not block it, and nothing it heard places the radio (final review).
+    // Except stock firmware positively heard (coordinator's ruling): that radio is not a half-written open-firmware
+    // one, and recovering it would be a first install from stock, a later stage; refused below
+    if cmd == FlashKind::Recover && !matches!(heard, Heard::Stock { .. }) {
         return Ok(Gate0::RealChecked {
             recovery_only: true,
         });

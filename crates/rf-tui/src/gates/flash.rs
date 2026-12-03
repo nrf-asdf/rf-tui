@@ -1872,7 +1872,8 @@ fn port_refusal(path: &str, why: &str, probed: bool) -> String {
 /// Gate 0 on a real port (spec 3.1): the cable's USB ID (before the port is opened), the port opened behind the
 /// read-only guard, a read-only identify, [`real_port_decision`]; only then the stub port's permit, and the guard
 /// taken off for the stub link. `Err`: the exit code, the reason written; nothing but identify's probes was sent.
-/// `flash recover` is never blocked by what identify heard (only by the cable, or a port that will not open).
+/// `flash recover` is not blocked by what identify heard (only by the cable, a port that will not open, or stock
+/// firmware heard).
 pub fn open_real_port(
     path: &str,
     any_cable: bool,
@@ -1935,10 +1936,10 @@ pub fn open_real_port(
             let _ = writeln!(out, "identify: failed part way: {e}");
         }
     }
-    if kind == FlashKind::Recover {
+    if kind == FlashKind::Recover && !matches!(heard, Heard::Stock { .. }) {
         let _ = writeln!(
             out,
-            "flash recover goes through the boot ROM whatever the radio runs: identify does not decide it"
+            "flash recover goes through the boot ROM: identify does not decide it"
         );
     }
     match real_port_decision(&port, &heard, kind) {

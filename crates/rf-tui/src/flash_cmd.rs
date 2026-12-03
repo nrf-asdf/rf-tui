@@ -75,7 +75,7 @@ Through the boot ROM (`flash recover`, `flash backup --via-rom`) the command say
 the cable in.\" On a real port, press Enter once the radio is off (stdin must be a terminal: without one the command
 refuses, exit 3, with no loader sent); the simulator goes on once its line is quiet. Then \"Switch it on.\", and it
 waits up to 120 s for the chip's boot ROM (the time left every 10 s on a terminal). `flash recover` goes through the
-boot ROM whatever identify heard on the port. The ROM takes the answer to its greeting only within about 48 ms; a
+boot ROM whatever identify heard on the port, except stock firmware (refused: a later stage). The ROM takes the answer to its greeting only within about 48 ms; a
 slow cable or USB hub can miss that (\"try again with --slow-cable\"). --slow-cable sends the answer every 30 ms
 from the second prompt on (never before the Enter), so one is already on its way (the web flasher's slow cable mode).";
 
