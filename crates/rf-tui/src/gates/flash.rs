@@ -245,7 +245,8 @@ pub struct PlanShown {
 }
 
 impl Flashed {
-    fn code(code: i32) -> Self {
+    /// An outcome that is only an exit code (a refusal or usage error before any gate ran).
+    pub fn code(code: i32) -> Self {
         Self {
             code,
             ..Self::default()

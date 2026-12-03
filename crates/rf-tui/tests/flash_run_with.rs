@@ -1,0 +1,263 @@
+//! `flash_cmd::run_with` (stage 7b Task 1): the CLI's flash commands with the caller's reader, writers and countdown
+//! choice, returning the gate's outcome (`Flashed`: code, bundle, plan, report) instead of only an exit code; and
+//! `sim_session`, one simulated radio kept across several commands (what the TUI's `--sim` drives).
+//!
+//! The data dir comes from `HOME` (as for the binary). Every test here takes one lock and points `HOME` at its own
+//! scratch dir under it, so no two tests share a journal or run at once in this binary.
+//!
+//! Synthetic images only (`dm32_sim::synthetic_app`).
+
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
+
+use dm32_sim::synthetic_app;
+use rf_tui::flash_cmd::{
+    BackupArgs, FlashCmd, FlashIo, VerifyArgs, WriteArgs, run_with, run_with_session, sim_session,
+};
+use rf_tui::gates::flash::{EXIT_NOT_CONFIRMED_AFTER, Flashed};
+
+const NEW_GIT: &str = "deadbee1";
+
+struct Scratch(PathBuf);
+
+impl std::ops::Deref for Scratch {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The lock every test holds, and `HOME` at a fresh scratch dir for it.
+fn home(name: &str) -> (MutexGuard<'static, ()>, Scratch) {
+    static LOCK: Mutex<()> = Mutex::new(());
+    let g = LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let d = std::env::temp_dir().join(format!("dm32-runwith-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    // SAFETY: every test in this binary holds LOCK while it runs, so no other thread reads the environment meanwhile
+    #[allow(unsafe_code)]
+    unsafe {
+        std::env::set_var("HOME", &d);
+        std::env::remove_var("DM32_ALLOW_SCRIPTED_WRITE");
+    }
+    (g, Scratch(d))
+}
+
+/// What a run returned and printed.
+struct Ran {
+    f: Flashed,
+    out: String,
+    err: String,
+}
+
+impl std::fmt::Debug for Ran {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "code {}\n--- out\n{}--- err\n{}",
+            self.f.code, self.out, self.err
+        )
+    }
+}
+
+fn go(cmd: FlashCmd, typed: &str, rom_countdown: bool) -> Ran {
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let mut confirm = Cursor::new(typed.as_bytes().to_vec());
+    let f = run_with(
+        cmd,
+        FlashIo {
+            confirm: &mut confirm,
+            out: &mut out,
+            err: &mut err,
+            rom_countdown,
+        },
+    );
+    Ran {
+        f,
+        out: String::from_utf8(out).unwrap(),
+        err: String::from_utf8(err).unwrap(),
+    }
+}
+
+fn go_session(cmd: FlashCmd, s: &rf_tui::flash_cmd::SimSession) -> Ran {
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let mut confirm = Cursor::new(Vec::new());
+    let f = run_with_session(
+        cmd,
+        FlashIo {
+            confirm: &mut confirm,
+            out: &mut out,
+            err: &mut err,
+            rom_countdown: false,
+        },
+        s,
+    );
+    Ran {
+        f,
+        out: String::from_utf8(out).unwrap(),
+        err: String::from_utf8(err).unwrap(),
+    }
+}
+
+fn backup_args() -> BackupArgs {
+    BackupArgs {
+        port: "sim".into(),
+        any_cable: false,
+        data_flash: false,
+        via_rom: false,
+        slow_cable: false,
+        out: None,
+    }
+}
+
+fn write_args(img: &Path) -> WriteArgs {
+    WriteArgs {
+        port: "sim".into(),
+        any_cable: false,
+        image: img.to_path_buf(),
+        slow_cable: false,
+        manifest: None,
+        backup: true,
+        use_backup: None,
+        data_flash: false,
+        dry_run: false,
+        yes: false,
+        expect_plan: None,
+    }
+}
+
+fn image(dir: &Path, seed: u32) -> PathBuf {
+    let p = dir.join("fw.bin");
+    std::fs::write(&p, synthetic_app(NEW_GIT, 0x8000, seed)).unwrap();
+    p
+}
+
+#[test]
+fn run_with_backup_on_sim_returns_bundle() {
+    let (_g, h) = home("backup");
+    let r = go(FlashCmd::Backup(backup_args()), "", false);
+    assert_eq!(r.f.code, 0, "{r:?}");
+    let b =
+        r.f.bundle
+            .clone()
+            .unwrap_or_else(|| panic!("no bundle: {r:?}"));
+    assert!(b.is_file(), "{}: {r:?}", b.display());
+    assert!(b.starts_with(&*h), "under HOME: {}", b.display());
+    assert!(r.out.contains(&b.display().to_string()), "{r:?}");
+}
+
+#[test]
+fn run_with_write_dry_run_returns_plan_hash() {
+    let (_g, h) = home("dry");
+    let mut a = write_args(&image(&h, 2));
+    a.dry_run = true;
+    let r = go(FlashCmd::Write(a), "", false);
+    assert_eq!(r.f.code, 0, "{r:?}");
+    let plan = r.f.plan.clone().unwrap_or_else(|| panic!("no plan: {r:?}"));
+    assert_eq!(plan.hash.len(), 64, "{r:?}");
+    assert!(
+        r.out.contains(&plan.hash),
+        "the hash printed is the one returned: {r:?}"
+    );
+    assert!(r.f.report.is_none(), "{r:?}");
+}
+
+#[test]
+fn run_with_eof_at_typed_word_writes_nothing() {
+    let (_g, h) = home("eof");
+    let r = go(FlashCmd::Write(write_args(&image(&h, 3))), "", false);
+    assert_eq!(r.f.code, 0, "{r:?}");
+    assert!(r.f.report.is_none(), "{r:?}");
+    assert!(
+        r.f.plan.is_some(),
+        "the plan was shown before the question: {r:?}"
+    );
+    assert!(
+        r.out.to_lowercase().contains("nothing was written"),
+        "{r:?}"
+    );
+    assert!(!h.join(".local/share/rf-tui/flash-journal.json").exists());
+}
+
+/// `rom_countdown` on the boot ROM path: the first time-left line is said as soon as "Switch it on." is (then every
+/// 10 s), so `true` prints one even on the simulator's short wait and `false` none.
+#[test]
+fn run_with_rom_countdown_flag_is_used() {
+    let (_g, _h) = home("countdown");
+    let mut a = backup_args();
+    a.via_rom = true;
+    let r = go(FlashCmd::Backup(a.clone()), "", false);
+    assert_eq!(r.f.code, 0, "{r:?}");
+    assert!(r.err.contains("Switch it on."), "{r:?}");
+    assert!(!r.err.contains("s left"), "{r:?}");
+    let r = go(FlashCmd::Backup(a), "", true);
+    assert_eq!(r.f.code, 0, "{r:?}");
+    assert!(
+        r.err.contains("waiting for the radio's boot ROM: "),
+        "{r:?}"
+    );
+}
+
+/// One radio across commands: an install, then a verify of the same image on it, passes; a fresh radio (plain
+/// `run_with`) runs its own image, so the same verify does not.
+#[test]
+fn sim_session_persists_flash() {
+    let (_g, h) = home("session");
+    let img = image(&h, 4);
+    let s = sim_session("sim").unwrap();
+    // a dry run for the plan's hash, then the scripted install (the simulator needs no DM32_ALLOW_SCRIPTED_WRITE)
+    let mut a = write_args(&img);
+    a.dry_run = true;
+    let r = go_session(FlashCmd::Write(a.clone()), &s);
+    assert_eq!(r.f.code, 0, "{r:?}");
+    let hash = r.f.plan.unwrap().hash;
+    a.dry_run = false;
+    a.yes = true;
+    a.expect_plan = Some(hash);
+    let r = go_session(FlashCmd::Write(a), &s);
+    // the DM-32UV's link stays silent after the loader's reset: written, then "power-cycle it, then verify"
+    assert_eq!(r.f.code, EXIT_NOT_CONFIRMED_AFTER, "{r:?}");
+    assert!(r.f.report.is_some(), "{r:?}");
+    let verify = || {
+        FlashCmd::Verify(VerifyArgs {
+            port: "sim".into(),
+            any_cable: false,
+            image: img.clone(),
+            manifest: None,
+        })
+    };
+    let r = go_session(verify(), &s);
+    assert_eq!(r.f.code, 0, "{r:?}");
+    assert!(r.out.contains("identity matched"), "{r:?}");
+    let r = go(verify(), "", false);
+    assert_eq!(r.f.code, EXIT_NOT_CONFIRMED_AFTER, "a fresh radio: {r:?}");
+}
+
+#[test]
+fn sim_session_refuses_bad_options_and_real_ports() {
+    let (_g, h) = home("session-bad");
+    assert!(sim_session("sim:nonsense").is_err());
+    assert!(sim_session("/dev/cu.usbserial-0").is_err());
+    let s = sim_session("sim:cut=2,latency=0").unwrap();
+    let mut a = write_args(&image(&h, 5));
+    a.port = "/nonexistent/cu.usbserial-0".into();
+    a.dry_run = true;
+    let r = go_session(FlashCmd::Write(a), &s);
+    assert_eq!(r.f.code, rf_tui::gates::EXIT_USAGE, "{r:?}");
+    assert!(r.out.is_empty(), "{r:?}");
+}
+
+#[test]
+fn sim_session_is_shareable_across_threads() {
+    fn send_sync<T: Send + Sync + Clone>() {}
+    send_sync::<rf_tui::flash_cmd::SimSession>();
+}
