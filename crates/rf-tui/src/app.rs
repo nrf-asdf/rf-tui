@@ -6,13 +6,15 @@ use dm32_proto::ports::{PortInfo, list_ports};
 use dm32_proto::serial::open_readonly;
 
 use std::path::PathBuf;
-use std::sync::mpsc::TryRecvError;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use crate::compat::{Access, access_for};
 use crate::flash_cmd::{FlashCmd, SimSession, sim_session};
 use crate::gates::flash::Flashed;
 use crate::sim;
+use crate::tui::flasher::{self, Flasher, LOG_CAP, LOG_PAGE, RESULT_ERRORS};
 use crate::tui::op::{Op, OpEvent};
+use dm32_flash::handoff::{SWITCH_OFF, SWITCH_ON};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,21 +44,14 @@ impl Tab {
         }
     }
 
+    /// The tab `by` places further on, wrapping (`Tab::ALL.len() - 1` is the previous one).
     fn step(self, by: usize) -> Tab {
         let i = Tab::ALL.iter().position(|t| *t == self).unwrap_or(0);
         Tab::ALL[(i + by) % Tab::ALL.len()]
     }
 }
 
-/// The flasher step an operation belongs to (Task 5 builds the forms; the step names the result line to show).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Step {
-    Backup,
-    Install,
-    Restore,
-    Recover,
-    Verify,
-}
+pub use crate::tui::flasher::Step;
 
 /// One line of the log pane: stdout plain, stderr (`err`) marked.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,10 +60,14 @@ pub struct LogLine {
     pub err: bool,
 }
 
-/// The operation in flight: its [`Op`] (kept until its `Done` arrives) and the step it belongs to.
+/// The operation in flight: its [`Op`] (kept until its `Done` arrives), the step it belongs to, its command, the
+/// command that runs after it succeeds (an install's write after its `flash check`), and its last error lines.
 pub struct RunningOp {
     pub op: Op,
     pub step: Step,
+    pub cmd: FlashCmd,
+    pub then: Option<FlashCmd>,
+    pub errors: Vec<String>,
 }
 
 /// The one-line input for an operation's question. Text is accepted only while `open`, which an
@@ -80,13 +79,22 @@ pub struct InputLine {
 }
 
 pub const OP_RUNNING: &str = "an operation is running: wait for it to finish";
+/// Said when an operation is asked for while the radio is identified after the last one.
+pub const IDENTIFYING: &str = "the radio is being identified after the operation: wait a moment";
 
 pub struct App {
     pub tab: Tab,
     /// The operation in flight; `None` once its `Done` has been drained.
     pub op: Option<RunningOp>,
-    /// Every line every operation has streamed, in order (answers typed at a question are echoed in).
+    /// The lines operations have streamed, in order (answers typed at a question are echoed in): at most
+    /// [`LOG_CAP`], the oldest dropped first.
     pub log: Vec<LogLine>,
+    /// How many lines were dropped from the start of `log`.
+    pub log_dropped: usize,
+    /// The Flasher tab: steps, forms, backups, result.
+    pub flasher: Flasher,
+    /// The identify that refreshes the status bar and Radio tab after an operation, while it runs.
+    pub identifying: Option<Receiver<Result<Firmware, String>>>,
     pub input: InputLine,
     /// The last operation's step and outcome.
     pub last_done: Option<(Step, Flashed)>,
@@ -120,6 +128,9 @@ pub enum Action {
     /// A typed character for the input line (ignored unless it is open).
     Char(char),
     Backspace,
+    /// Scroll the log up / down a page.
+    PageUp,
+    PageDown,
 }
 
 /// Maps a terminal key event to an action; `None` for keys we ignore.
@@ -140,15 +151,18 @@ pub fn action_for(key: KeyEvent) -> Option<Action> {
         KeyCode::Tab => Some(Action::NextTab),
         KeyCode::BackTab => Some(Action::PrevTab),
         KeyCode::Backspace => Some(Action::Backspace),
+        KeyCode::PageUp => Some(Action::PageUp),
+        KeyCode::PageDown => Some(Action::PageDown),
         _ => None,
     }
 }
 
-/// [`action_for`] for the running app: while the input line is open every character is text (so `q` and `j` type),
-/// otherwise the navigation keys apply. Ctrl-C always means quit.
+/// [`action_for`] for the running app: while the input line is open, or a Flasher path is being typed, every character
+/// is text (so `q` and `j` type), otherwise the navigation keys apply. Ctrl-C always means quit.
 pub fn action_for_app(app: &App, key: KeyEvent) -> Option<Action> {
+    let typing = app.input.open || (app.tab == Tab::Flasher && app.flasher.edit.is_some());
     if key.kind == KeyEventKind::Press
-        && app.input.open
+        && typing
         && !key.modifiers.contains(KeyModifiers::CONTROL)
         && let KeyCode::Char(c) = key.code
     {
@@ -173,6 +187,9 @@ impl App {
             tab: Tab::Radio,
             op: None,
             log: Vec::new(),
+            log_dropped: 0,
+            flasher: Flasher::default(),
+            identifying: None,
             input: InputLine::default(),
             last_done: None,
             session: sim.then(|| sim_session("sim").expect("`sim` is a simulator port")),
@@ -191,45 +208,206 @@ impl App {
         app
     }
 
+    /// An operation runs, or the radio is being identified after one: nothing else may use the port.
+    pub fn busy(&self) -> bool {
+        self.op.is_some() || self.identifying.is_some()
+    }
+
     /// Start `cmd` on a worker. In sim mode on the app's one session. Refused (`Err`, and the status message) while
     /// another operation runs. The log gets the equivalent command line first.
     pub fn start_op(&mut self, step: Step, cmd: FlashCmd) -> Result<(), String> {
-        if self.op.is_some() {
-            self.message = Some(OP_RUNNING.into());
-            return Err(OP_RUNNING.into());
+        self.start_chain(step, cmd, None)
+    }
+
+    /// [`App::start_op`], with `then` started when `cmd` ends with exit 0 (an install: `flash check`, then the write).
+    pub fn start_chain(
+        &mut self,
+        step: Step,
+        cmd: FlashCmd,
+        then: Option<FlashCmd>,
+    ) -> Result<(), String> {
+        let refused = if self.op.is_some() {
+            OP_RUNNING
+        } else if self.identifying.is_some() {
+            IDENTIFYING
+        } else {
+            ""
+        };
+        if !refused.is_empty() {
+            self.message = Some(refused.into());
+            return Err(refused.into());
         }
-        self.log.push(LogLine {
-            text: format!("$ rf-tui flash {}", cmd.command_line()),
+        self.flasher.result = None;
+        self.flasher.scroll = 0;
+        self.launch(step, cmd, then);
+        Ok(())
+    }
+
+    fn launch(&mut self, step: Step, cmd: FlashCmd, then: Option<FlashCmd>) {
+        self.push_log(LogLine {
+            text: format!("$ {}", cmd.command_line()),
             err: false,
         });
         self.input = InputLine::default();
-        let op = Op::start_in(cmd, self.session.clone(), self.data_dir.clone());
-        self.op = Some(RunningOp { op, step });
-        Ok(())
+        self.flasher.progress = None;
+        self.flasher.rom_box.clear();
+        let op = Op::start_in(cmd.clone(), self.session.clone(), self.data_dir.clone());
+        self.op = Some(RunningOp {
+            op,
+            step,
+            cmd,
+            then,
+            errors: Vec::new(),
+        });
+    }
+
+    /// Append a line to the log, dropping the oldest past [`LOG_CAP`].
+    pub fn push_log(&mut self, line: LogLine) {
+        self.log.push(line);
+        if self.log.len() > LOG_CAP {
+            let extra = self.log.len() - LOG_CAP;
+            self.log.drain(..extra);
+            self.log_dropped += extra;
+        }
+    }
+
+    /// An operation's output line: logged, and read for the progress count and the boot ROM's instructions (and,
+    /// on stderr, kept for the result's error lines).
+    pub fn push_op_line(&mut self, text: String, err: bool) {
+        let f = &mut self.flasher;
+        if let Some(p) = flasher::progress_of(&text) {
+            f.progress = Some(p);
+            // the radio answered: the switch-off / switch-on instruction is done with
+            f.rom_box.clear();
+        }
+        if text.contains(SWITCH_OFF) || text.contains(SWITCH_ON) {
+            f.rom_box = vec![text.trim().to_string()];
+        } else if !f.rom_box.is_empty() && text.contains("waiting for the radio's boot ROM") {
+            f.rom_box.truncate(1);
+            f.rom_box.push(text.trim().to_string());
+        }
+        if err
+            && !text.trim().is_empty()
+            && let Some(run) = &mut self.op
+        {
+            run.errors.push(text.clone());
+            if run.errors.len() > RESULT_ERRORS {
+                run.errors.remove(0);
+            }
+        }
+        self.push_log(LogLine { text, err });
+    }
+
+    /// The operation ended: the next command of its chain, or its result line, the backups list read again, and the
+    /// radio identified again (the status bar and Radio tab).
+    fn finish(&mut self, run: RunningOp, f: Flashed) {
+        self.input = InputLine::default();
+        self.flasher.progress = None;
+        self.flasher.rom_box.clear();
+        let RunningOp {
+            step,
+            cmd,
+            then,
+            errors,
+            ..
+        } = run;
+        if let Some(next) = then {
+            if f.code == 0 {
+                self.launch(step, next, None);
+                return;
+            }
+            // `flash check` refused the image: the radio was not touched
+            self.flasher.result = Some(flasher::check_refused(&f, errors));
+            self.last_done = Some((step, f));
+            return;
+        }
+        self.flasher.result = Some(flasher::result_for(step, &cmd, &f, errors));
+        if let (Step::Install, FlashCmd::Write(w), Some(_)) = (step, &cmd, &f.report) {
+            // Verify's default: the image just written
+            let v = &mut self.flasher.forms.verify;
+            v.image = w.image.display().to_string();
+            v.manifest = w
+                .manifest
+                .as_ref()
+                .map(|m| m.display().to_string())
+                .unwrap_or_default();
+        }
+        self.last_done = Some((step, f));
+        flasher::refresh_backups(self);
+        self.refresh_identity();
+    }
+
+    /// Identify the radio again on a worker (the session's radio in sim mode, else the port): the status bar and the
+    /// Radio tab then show what it runs now. Only between operations.
+    fn refresh_identity(&mut self) {
+        let Some(port) = self.port.clone() else {
+            return;
+        };
+        if self.op.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        match self.session.clone() {
+            Some(s) => std::thread::spawn(move || {
+                let _ = tx.send(s.identify());
+            }),
+            None => std::thread::spawn(move || {
+                let _ = tx.send(connect_port(&port));
+            }),
+        };
+        self.identifying = Some(rx);
+    }
+
+    fn poll_identity(&mut self) {
+        let Some(rx) = &self.identifying else { return };
+        let got = match rx.try_recv() {
+            Ok(r) => r,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err("the identify stopped unexpectedly".into()),
+        };
+        self.identifying = None;
+        match got {
+            Ok(fw) => {
+                self.access = Some(access_for(&fw));
+                self.firmware = Some(fw);
+                self.screen = Screen::Identity;
+            }
+            Err(msg) => {
+                self.access = None;
+                self.firmware = None;
+                self.screen = Screen::Error(format!(
+                    "after the operation the radio did not identify: {msg}. Switch it off and on, then press Esc \
+                     and pick the port again"
+                ));
+            }
+        }
     }
 
     /// Move everything the operation has sent so far into the log (never blocks; main calls it every tick, also
     /// while the terminal is too small to draw the log). `WantsInput` opens the input line and brings the Flasher
     /// tab up so the question is seen; `Done` ends the operation.
     pub fn drain_events(&mut self) {
+        self.poll_identity();
         loop {
             let Some(run) = &self.op else { return };
             let ev = match run.op.events.try_recv() {
                 Ok(ev) => ev,
                 Err(TryRecvError::Empty) => return,
                 Err(TryRecvError::Disconnected) => {
-                    self.log.push(LogLine {
+                    self.push_log(LogLine {
                         text: "the operation's worker went away without a result".into(),
                         err: true,
                     });
                     self.op = None;
                     self.input = InputLine::default();
+                    self.flasher.progress = None;
+                    self.flasher.rom_box.clear();
                     return;
                 }
             };
             match ev {
-                OpEvent::Out(text) => self.log.push(LogLine { text, err: false }),
-                OpEvent::Err(text) => self.log.push(LogLine { text, err: true }),
+                OpEvent::Out(text) => self.push_op_line(text, false),
+                OpEvent::Err(text) => self.push_op_line(text, true),
                 OpEvent::WantsInput => {
                     self.input = InputLine {
                         open: true,
@@ -238,11 +416,11 @@ impl App {
                     self.tab = Tab::Flasher;
                 }
                 OpEvent::Done(f) => {
-                    let step = run.step;
-                    self.op = None;
-                    self.input = InputLine::default();
-                    self.last_done = Some((step, f));
-                    return;
+                    let run = self.op.take().expect("an operation was running");
+                    self.finish(run, f);
+                    if self.op.is_none() {
+                        return;
+                    }
                 }
             }
         }
@@ -252,6 +430,9 @@ impl App {
     /// second line); ignored unless the line is open.
     pub fn paste(&mut self, text: &str) {
         if !self.input.open {
+            if self.tab == Tab::Flasher {
+                flasher::paste(self, text);
+            }
             return;
         }
         let first = text.split(['\n', '\r']).next().unwrap_or("");
@@ -288,26 +469,42 @@ pub fn update(
         Action::NextTab | Action::PrevTab => {
             if app.input.open {
                 app.message = Some("answer the question or press Esc first".into());
+            } else if app.flasher.edit.is_some() {
+                app.message = Some("Enter keeps the path, Esc drops it".into());
             } else {
-                app.tab = app.tab.step(if action == Action::NextTab { 1 } else { 2 });
+                let by = if action == Action::NextTab {
+                    1
+                } else {
+                    Tab::ALL.len() - 1
+                };
+                app.tab = app.tab.step(by);
             }
         }
-        Action::Char(c) => {
-            if app.input.open && !c.is_control() {
+        Action::PageUp | Action::PageDown => {
+            if app.tab == Tab::Flasher {
+                let total = app.log.len() + usize::from(app.log_dropped > 0);
+                let s = &mut app.flasher.scroll;
+                *s = if action == Action::PageUp {
+                    (*s + LOG_PAGE).min(total)
+                } else {
+                    s.saturating_sub(LOG_PAGE)
+                };
+            }
+        }
+        Action::Char(c) if app.input.open => {
+            if !c.is_control() {
                 app.input.text.push(c);
             }
         }
-        Action::Backspace => {
-            if app.input.open {
-                app.input.text.pop();
-            }
+        Action::Backspace if app.input.open => {
+            app.input.text.pop();
         }
         Action::Back if app.input.open => {
             // end of input: the gate takes it as no answer
             if let Some(run) = &app.op {
                 run.op.cancel_input();
             }
-            app.log.push(LogLine {
+            app.push_log(LogLine {
                 text: "(no answer)".into(),
                 err: false,
             });
@@ -319,11 +516,13 @@ pub fn update(
             if let Some(run) = &app.op {
                 run.op.answer(line.clone());
             }
-            app.log.push(LogLine {
+            app.push_log(LogLine {
                 text: line,
                 err: false,
             });
         }
+        _ if app.tab == Tab::Flasher => flasher::update(app, action),
+        Action::Char(_) | Action::Backspace => {}
         Action::Up => {
             if radio && app.screen == Screen::PortPicker {
                 app.selected = app.selected.saturating_sub(1);
@@ -352,8 +551,15 @@ pub fn update(
             if !radio || app.screen != Screen::PortPicker {
                 return;
             }
-            if app.op.is_some() {
-                app.message = Some(OP_RUNNING.into());
+            if app.busy() {
+                app.message = Some(
+                    if app.op.is_some() {
+                        OP_RUNNING
+                    } else {
+                        IDENTIFYING
+                    }
+                    .into(),
+                );
                 return;
             }
             let Some(p) = app.ports.get(app.selected) else {

@@ -60,8 +60,10 @@ fn run_tui(sim: bool) -> io::Result<()> {
     // `init` enters raw mode and the alternate screen, and installs a panic
     // hook that restores the terminal before the default hook prints.
     let mut terminal = ratatui::init();
-    // after `init`, so it wraps ratatui's hook: a panic on the flash worker is caught there and shown in the log, and
-    // must not print over the alternate screen
+    // a panic here leaves no bracketed paste behind either: wraps ratatui's hook (which restores the rest)
+    disable_paste_on_panic();
+    // after both, so it wraps them: a panic on the flash worker is caught there and shown in the log, and must not
+    // print over the alternate screen (nor touch the terminal's modes)
     quiet_worker_panics();
     // a paste arrives as one `Event::Paste` (the input line keeps its first line) instead of key presses
     let _ = execute!(io::stdout(), EnableBracketedPaste);
@@ -69,6 +71,15 @@ fn run_tui(sim: bool) -> io::Result<()> {
     let _ = execute!(io::stdout(), DisableBracketedPaste);
     ratatui::restore();
     result
+}
+
+/// Wrap the current panic hook so a panic turns bracketed paste off before the hook restores the terminal.
+fn disable_paste_on_panic() {
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = execute!(io::stdout(), DisableBracketedPaste);
+        prev(info);
+    }));
 }
 
 fn event_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Result<()> {
@@ -117,7 +128,7 @@ fn event_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Result<()> {
             && app.tab == Tab::Radio
             && app.screen == Screen::PortPicker
             && !app.input.open
-            && app.op.is_none()
+            && !app.busy()
         {
             if let Some(p) = app.ports.get(app.selected) {
                 let path = p.path.clone();

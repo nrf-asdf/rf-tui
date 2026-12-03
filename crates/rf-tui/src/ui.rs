@@ -41,7 +41,7 @@ pub fn render(app: &App, frame: &mut Frame) {
         tabs,
     );
     match app.tab {
-        Tab::Flasher => flasher(app, frame, body),
+        Tab::Flasher => crate::tui::flasher_ui::render(app, frame, body),
         Tab::Radio => radio(app, frame, body),
         Tab::About => about(frame, body),
     }
@@ -73,40 +73,6 @@ fn radio(app: &App, frame: &mut Frame, body: Rect) {
                 .block(Block::bordered().title("Error")),
             body,
         ),
-    }
-}
-
-/// Placeholder until the step forms: the log (its tail) and, while a question is open, the input line.
-fn flasher(app: &App, frame: &mut Frame, body: Rect) {
-    let input_h = if app.input.open { 3 } else { 0 };
-    let [log, input] =
-        Layout::vertical([Constraint::Min(1), Constraint::Length(input_h)]).areas(body);
-    let rows = log.height.saturating_sub(2) as usize;
-    let lines: Vec<Line> = if app.log.is_empty() {
-        vec![Line::from("no operation has run yet")]
-    } else {
-        let from = app.log.len().saturating_sub(rows);
-        app.log[from..]
-            .iter()
-            .map(|l| {
-                if l.err {
-                    Line::styled(l.text.clone(), Style::new().add_modifier(Modifier::BOLD))
-                } else {
-                    Line::from(l.text.clone())
-                }
-            })
-            .collect()
-    };
-    frame.render_widget(
-        Paragraph::new(lines).block(Block::bordered().title("Flasher")),
-        log,
-    );
-    if app.input.open {
-        frame.render_widget(
-            Paragraph::new(format!("> {}_", app.input.text))
-                .block(Block::bordered().title("Enter: answer   Esc: no answer")),
-            input,
-        );
     }
 }
 

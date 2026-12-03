@@ -1,0 +1,562 @@
+//! The Flasher tab (stage 7b Task 5), driven by key actions against the TUI's simulated radio (one `SimSession` per
+//! app), rendered on a `TestBackend`. Every operation uses a scratch data dir; nothing touches a real port or the
+//! network. Every wait on the worker has a deadline.
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use dm32_proto::identify::Firmware;
+use rf_tui::app::{Action, App, LogLine, Screen, Tab, update};
+use rf_tui::flash_cmd::SIM_DIR;
+use rf_tui::gates::flash::EXIT_NOT_CONFIRMED_AFTER;
+use rf_tui::tui::flasher::{Field, Focus, LOG_CAP, NO_PORT, Step};
+use rf_tui::{sim, ui};
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+
+const WAIT: Duration = Duration::from_secs(120);
+
+fn screen(app: &App) -> Vec<String> {
+    let mut term = Terminal::new(TestBackend::new(140, 40)).unwrap();
+    term.draw(|f| ui::render(app, f)).unwrap();
+    let buf = term.backend().buffer().clone();
+    (0..buf.area.height)
+        .map(|y| {
+            (0..buf.area.width)
+                .map(|x| buf[(x, y)].symbol().to_string())
+                .collect::<String>()
+        })
+        .collect()
+}
+
+fn scratch(name: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("dm32-flasher-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn no_connect(_: &str) -> Result<Firmware, String> {
+    unreachable!("no identify from the Flasher tab's keys")
+}
+
+fn act(app: &mut App, a: Action) {
+    update(app, a, &mut no_connect);
+}
+
+/// A sim app with a scratch data dir and the sim port picked on the Radio tab, on the Flasher tab.
+fn sim_app(name: &str) -> (App, PathBuf) {
+    let dir = scratch(name);
+    let mut app = App::new(true);
+    app.data_dir = Some(dir.clone());
+    update(&mut app, Action::Select, &mut sim::connect);
+    assert_eq!(app.port.as_deref(), Some(sim::SIM_PORT));
+    app.tab = Tab::Flasher;
+    (app, dir)
+}
+
+/// Select `step` in the list and move into its form.
+fn open_step(app: &mut App, step: Step) {
+    if app.flasher.focus == Focus::Form {
+        act(app, Action::Back);
+    }
+    for _ in 0..Step::ALL.len() {
+        act(app, Action::Up);
+    }
+    while app.flasher.step != step {
+        act(app, Action::Down);
+    }
+    act(app, Action::Select);
+    assert_eq!(app.flasher.focus, Focus::Form);
+}
+
+/// Move the form's selection onto `field` with the arrow keys.
+fn go_to(app: &mut App, field: Field) {
+    for _ in 0..10 {
+        act(app, Action::Up);
+    }
+    for _ in 0..10 {
+        if app.flasher.current_field() == Some(field) {
+            return;
+        }
+        act(app, Action::Down);
+    }
+    panic!("no {field:?} on {:?}", app.flasher.step);
+}
+
+/// Type `text` into a path field (Enter, the text, Enter).
+fn type_path(app: &mut App, field: Field, text: &str) {
+    go_to(app, field);
+    act(app, Action::Select);
+    assert!(app.flasher.edit.is_some(), "Enter opens the field");
+    while app
+        .flasher
+        .edit
+        .as_ref()
+        .is_some_and(|e| !e.text.is_empty())
+    {
+        act(app, Action::Backspace);
+    }
+    app.paste(text);
+    act(app, Action::Select);
+    assert!(app.flasher.edit.is_none());
+}
+
+fn run(app: &mut App) {
+    go_to(app, Field::Run);
+    act(app, Action::Select);
+}
+
+/// Drain until the operation's question opens the input line (or it ends).
+fn wait_for_input(app: &mut App) {
+    let until = Instant::now() + WAIT;
+    while !app.input.open && app.op.is_some() {
+        app.drain_events();
+        assert!(Instant::now() < until, "no question: {:?}", app.log);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Drain until the operation chain and the identify after it are done.
+fn wait_done(app: &mut App) {
+    let until = Instant::now() + WAIT;
+    while app.busy() {
+        app.drain_events();
+        assert!(Instant::now() < until, "no Done: {:?}", app.log);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The word the last `Type `X` (…)` prompt asks for.
+fn asked_word(app: &App) -> String {
+    let l = app
+        .log
+        .iter()
+        .rev()
+        .find(|l| l.text.contains("Type `"))
+        .expect("a typed-word prompt");
+    let rest = &l.text[l.text.find("Type `").unwrap() + 6..];
+    rest[..rest.find('`').unwrap()].to_string()
+}
+
+fn answer(app: &mut App, text: &str) {
+    for c in text.chars() {
+        act(app, Action::Char(c));
+    }
+    act(app, Action::Select);
+}
+
+/// Answer every question with the word it asks for, until the chain ends.
+fn answer_all(app: &mut App) {
+    loop {
+        wait_for_input(app);
+        if !app.input.open {
+            break;
+        }
+        let w = asked_word(app);
+        answer(app, &w);
+    }
+    wait_done(app);
+}
+
+fn test_image(dir: &Path, git: &str, seed: u32) -> PathBuf {
+    let img = dir.join(format!("{git}.bin"));
+    std::fs::write(&img, dm32_sim::synthetic_app(git, 0x8000, seed)).unwrap();
+    img
+}
+
+fn git_of(app: &App) -> Option<String> {
+    match &app.firmware {
+        Some(Firmware::OpenFw { version, .. }) => Some(version.git.clone()),
+        _ => None,
+    }
+}
+
+fn result_text(app: &App) -> String {
+    app.flasher
+        .result
+        .as_ref()
+        .map(|r| r.text.clone())
+        .unwrap_or_default()
+}
+
+fn install(app: &mut App, img: &Path) {
+    open_step(app, Step::Install);
+    type_path(app, Field::Image, &img.display().to_string());
+    run(app);
+    assert!(app.op.is_some(), "{:?}", app.message);
+}
+
+#[test]
+fn no_port_runs_nothing() {
+    let mut app = App::new(true);
+    app.data_dir = Some(scratch("noport"));
+    app.tab = Tab::Flasher;
+    for step in [
+        Step::Backup,
+        Step::Install,
+        Step::Restore,
+        Step::Recover,
+        Step::Verify,
+    ] {
+        open_step(&mut app, step);
+        let all = screen(&app).join("\n");
+        assert!(all.contains(NO_PORT), "{step:?}: {all}");
+        run(&mut app);
+        assert!(app.op.is_none(), "{step:?} started an operation");
+        assert_eq!(app.message.as_deref(), Some(NO_PORT), "{step:?}");
+        assert!(app.log.is_empty(), "{step:?}: {:?}", app.log);
+    }
+}
+
+#[test]
+fn backup_step_runs_and_lists_bundle() {
+    let (mut app, dir) = sim_app("backup");
+    open_step(&mut app, Step::Backup);
+    run(&mut app);
+    wait_done(&mut app);
+    let (step, f) = app.last_done.take().expect("done");
+    assert_eq!((step, f.code), (Step::Backup, 0), "{:?}", app.log);
+    let bundle = f.bundle.expect("a bundle");
+    assert!(
+        bundle.starts_with(dir.join(SIM_DIR).join("backups")),
+        "{bundle:?}"
+    );
+    assert!(
+        result_text(&app).starts_with("backup saved:"),
+        "{}",
+        result_text(&app)
+    );
+    // the status bar was read again after the operation
+    assert_eq!(git_of(&app).as_deref(), Some("144fc773"));
+    assert_eq!(app.screen, Screen::Identity);
+
+    open_step(&mut app, Step::Backups);
+    assert_eq!(app.flasher.backups.len(), 1);
+    let row = &app.flasher.backups[0];
+    assert_eq!(row.path, bundle);
+    assert_eq!(row.git, "144fc773");
+    assert!(!row.recovery);
+    let all = screen(&app).join("\n");
+    let name = bundle.file_name().unwrap().to_string_lossy().into_owned();
+    let line = all
+        .lines()
+        .find(|l| l.contains(&name))
+        .unwrap_or_else(|| panic!("{name} not listed: {all}"));
+    assert!(line.contains("144fc773"), "{line}");
+    assert!(line.contains(&row.created[..10]), "{line}");
+    assert!(line.contains(row.calibration), "{line}");
+}
+
+#[test]
+fn install_custom_file_typed_word_writes() {
+    let (mut app, dir) = sim_app("install");
+    let s = app.session.clone().unwrap();
+    let before = s.handle().program_flash();
+    let img = test_image(&dir, "deadbee1", 7);
+    install(&mut app, &img);
+    // `flash check` first, its lines in the log, then the write
+    wait_for_input(&mut app);
+    let texts: Vec<&str> = app.log.iter().map(|l| l.text.as_str()).collect();
+    let check = texts
+        .iter()
+        .position(|t| t.starts_with("$ rf-tui flash check"))
+        .expect("check ran");
+    let write = texts
+        .iter()
+        .position(|t| t.starts_with("$ rf-tui flash write"))
+        .expect("write ran");
+    assert!(check < write);
+    assert!(
+        texts[check..write]
+            .iter()
+            .any(|t| t.starts_with("git: deadbee1")),
+        "{texts:?}"
+    );
+    assert!(
+        texts.iter().any(|t| t.contains("--backup")),
+        "a new backup by default"
+    );
+    // the plan is in the log before the typed word
+    assert!(asked_word(&app).starts_with("write "), "{texts:?}");
+    let w = asked_word(&app);
+    answer(&mut app, &w);
+    wait_done(&mut app);
+    let (_, f) = app.last_done.take().unwrap();
+    assert!(f.report.is_some(), "{:?}", app.log);
+    assert!(
+        f.code == 0 || f.code == EXIT_NOT_CONFIRMED_AFTER,
+        "{}",
+        f.code
+    );
+    assert!(s.handle().program_flash() != before, "written");
+    assert!(
+        result_text(&app).starts_with("written"),
+        "{}",
+        result_text(&app)
+    );
+    // the status bar now names what the radio runs
+    assert_eq!(git_of(&app).as_deref(), Some("deadbee1"));
+    assert!(
+        screen(&app)[39].contains("fw deadbee1"),
+        "{}",
+        screen(&app)[39]
+    );
+}
+
+#[test]
+fn install_check_refusal_stops_the_step() {
+    let (mut app, dir) = sim_app("refuse");
+    let img = dir.join("empty.bin");
+    std::fs::write(&img, b"").unwrap();
+    install(&mut app, &img);
+    wait_done(&mut app);
+    assert!(
+        !app.log
+            .iter()
+            .any(|l| l.text.starts_with("$ rf-tui flash write")),
+        "{:?}",
+        app.log
+    );
+    let r = app.flasher.result.clone().unwrap();
+    assert!(r.text.starts_with("flash check refused it"), "{}", r.text);
+    assert!(!r.errors.is_empty());
+}
+
+#[test]
+fn install_esc_writes_nothing() {
+    let (mut app, dir) = sim_app("esc");
+    let s = app.session.clone().unwrap();
+    let before = s.handle().program_flash();
+    let img = test_image(&dir, "deadbee1", 8);
+    install(&mut app, &img);
+    wait_for_input(&mut app);
+    assert!(app.input.open);
+    act(&mut app, Action::Back);
+    wait_done(&mut app);
+    let (_, f) = app.last_done.take().unwrap();
+    assert_eq!(f.code, 0);
+    assert!(f.report.is_none());
+    assert!(s.handle().program_flash() == before, "nothing written");
+    assert_eq!(result_text(&app), "not confirmed: nothing written");
+    assert_eq!(git_of(&app).as_deref(), Some("144fc773"));
+}
+
+#[test]
+fn plan_only_with_an_existing_bundle_writes_nothing() {
+    let (mut app, dir) = sim_app("plan");
+    open_step(&mut app, Step::Backup);
+    run(&mut app);
+    wait_done(&mut app);
+    let s = app.session.clone().unwrap();
+    let before = s.handle().program_flash();
+    open_step(&mut app, Step::Install);
+    let img = test_image(&dir, "deadbee1", 9);
+    type_path(&mut app, Field::Image, &img.display().to_string());
+    assert!(
+        !app.flasher
+            .forms
+            .fields(Step::Install)
+            .contains(&Field::PlanOnly)
+    );
+    go_to(&mut app, Field::Backup);
+    act(&mut app, Action::Select);
+    assert!(app.flasher.forms.install.backup.is_some());
+    go_to(&mut app, Field::PlanOnly);
+    act(&mut app, Action::Select);
+    answer_all(&mut app);
+    let write = app
+        .log
+        .iter()
+        .find(|l| l.text.starts_with("$ rf-tui flash write"))
+        .unwrap();
+    assert!(write.text.contains("--use-backup") && write.text.contains("--dry-run"));
+    // the gate stops a dry run right after the plan, before any typed word (`use NAME` included)
+    assert!(
+        app.log
+            .iter()
+            .any(|l| l.text.contains("dry run: nothing was written")),
+        "{:?}",
+        app.log
+    );
+    assert!(!app.log.iter().any(|l| l.text.contains("Type `")));
+    let (_, f) = app.last_done.take().unwrap();
+    assert_eq!(f.code, 0, "{:?}", app.log);
+    assert!(f.report.is_none());
+    assert!(s.handle().program_flash() == before);
+    assert_eq!(result_text(&app), "plan only: nothing written");
+}
+
+#[test]
+fn restore_from_backups_list() {
+    let (mut app, dir) = sim_app("restore");
+    open_step(&mut app, Step::Backup);
+    run(&mut app);
+    wait_done(&mut app);
+    let first = app.last_done.take().unwrap().1.bundle.unwrap();
+    let img = test_image(&dir, "deadbee1", 10);
+    install(&mut app, &img);
+    answer_all(&mut app);
+    assert_eq!(git_of(&app).as_deref(), Some("deadbee1"));
+
+    open_step(&mut app, Step::Backups);
+    assert!(app.flasher.backups.len() >= 2, "{:?}", app.flasher.backups);
+    while app.flasher.backups[app.flasher.row].path != first {
+        let row = app.flasher.row;
+        act(&mut app, Action::Down);
+        assert_ne!(row, app.flasher.row, "the first backup is listed");
+    }
+    act(&mut app, Action::Select);
+    assert_eq!(app.flasher.step, Step::Restore);
+    assert_eq!(app.flasher.forms.restore.bundle.as_ref(), Some(&first));
+    let all = screen(&app).join("\n");
+    assert!(all.contains("$ rf-tui flash restore"), "{all}");
+    act(&mut app, Action::Select); // Run is selected
+    assert!(app.op.is_some(), "{:?}", app.message);
+    answer_all(&mut app);
+    let (step, f) = app.last_done.take().unwrap();
+    assert_eq!(step, Step::Restore);
+    assert!(f.report.is_some(), "{:?}", app.log);
+    assert!(
+        result_text(&app).starts_with("restored"),
+        "{}",
+        result_text(&app)
+    );
+    assert_eq!(git_of(&app).as_deref(), Some("144fc773"));
+}
+
+#[test]
+fn verify_after_install_passes() {
+    let (mut app, dir) = sim_app("verify");
+    let img = test_image(&dir, "deadbee1", 11);
+    install(&mut app, &img);
+    answer_all(&mut app);
+    assert!(app.last_done.as_ref().unwrap().1.report.is_some());
+    open_step(&mut app, Step::Verify);
+    assert_eq!(
+        app.flasher.forms.verify.image,
+        img.display().to_string(),
+        "Verify defaults to the image just installed"
+    );
+    run(&mut app);
+    wait_done(&mut app);
+    let (step, f) = app.last_done.take().unwrap();
+    assert_eq!((step, f.code), (Step::Verify, 0), "{:?}", app.log);
+    assert!(
+        result_text(&app).starts_with("verified"),
+        "{}",
+        result_text(&app)
+    );
+
+    // another image than the radio runs: not matched
+    let other = test_image(&dir, "deadbee2", 12);
+    type_path(&mut app, Field::Image, &other.display().to_string());
+    run(&mut app);
+    wait_done(&mut app);
+    assert_eq!(
+        app.last_done.as_ref().unwrap().1.code,
+        EXIT_NOT_CONFIRMED_AFTER
+    );
+    assert_eq!(result_text(&app), "not matched or no codec");
+}
+
+#[test]
+fn boot_rom_box_shown() {
+    let (mut app, _dir) = sim_app("rom");
+    open_step(&mut app, Step::Backup);
+    go_to(&mut app, Field::ViaRom);
+    act(&mut app, Action::Select);
+    assert!(app.flasher.forms.backup.via_rom);
+    run(&mut app);
+    wait_done(&mut app);
+    assert_eq!(app.last_done.as_ref().unwrap().1.code, 0, "{:?}", app.log);
+    // the operation's real lines, as they arrived: replayed through a fresh app's log handling, one at a time, the
+    // box shows each instruction (the sim never asks for the Enter, so it is the text that is detected)
+    let lines: Vec<LogLine> = app.log.clone();
+    assert!(lines.iter().any(|l| {
+        l.text
+            .contains("Switch the radio off now. Keep the cable in.")
+    }));
+    assert!(lines.iter().any(|l| l.text.contains("Switch it on.")));
+    let mut seen_off = false;
+    let mut seen_on = false;
+    let mut replay = App::new(true);
+    replay.tab = Tab::Flasher;
+    for l in lines {
+        replay.push_op_line(l.text, l.err);
+        let all = screen(&replay).join("\n");
+        if all.contains("Boot ROM") {
+            seen_off |= all.contains("Switch the radio off now. Keep the cable in.");
+            seen_on |= all.contains("Switch it on.");
+        }
+    }
+    assert!(seen_off && seen_on, "the box showed both instructions");
+    // and the backup it made is marked as taken during a recovery
+    open_step(&mut app, Step::Backups);
+    assert!(app.flasher.backups[0].recovery);
+    assert!(screen(&app).join("\n").contains("recovery"));
+}
+
+#[test]
+fn command_line_shown_matches_op() {
+    let (mut app, _dir) = sim_app("cmdline");
+    open_step(&mut app, Step::Backup);
+    go_to(&mut app, Field::DataFlash);
+    act(&mut app, Action::Select);
+    let all = screen(&app);
+    let shown = all
+        .iter()
+        .find_map(|l| {
+            l.find("$ rf-tui flash")
+                .map(|i| l[i..].trim_end_matches([' ', '│']).to_string())
+        })
+        .expect("the form shows its command line");
+    assert!(shown.contains("--data-flash"), "{shown}");
+    run(&mut app);
+    assert_eq!(app.log[0].text, shown);
+    wait_done(&mut app);
+    // the CLI parses it back to the same command
+    let words: Vec<&str> = shown.trim_start_matches("$ ").split(' ').collect();
+    assert_eq!(words[..3], ["rf-tui", "flash", "backup"]);
+}
+
+#[test]
+fn log_is_capped_at_5000() {
+    let mut app = App::new(true);
+    app.tab = Tab::Flasher;
+    for i in 0..6000 {
+        app.push_log(LogLine {
+            text: format!("line {i}"),
+            err: false,
+        });
+    }
+    assert_eq!(app.log.len(), LOG_CAP);
+    assert_eq!(app.log_dropped, 1000);
+    assert_eq!(app.log[0].text, "line 1000");
+    assert_eq!(app.log[LOG_CAP - 1].text, "line 5999");
+    let all = screen(&app).join("\n");
+    assert!(all.contains("line 5999") && !all.contains("earlier lines"));
+    // PgUp all the way: the marker row first
+    for _ in 0..1000 {
+        act(&mut app, Action::PageUp);
+    }
+    let all = screen(&app).join("\n");
+    assert!(all.contains("… 1000 earlier lines"), "{all}");
+    assert!(all.contains("line 1000") && !all.contains("line 5999"));
+    for _ in 0..1000 {
+        act(&mut app, Action::PageDown);
+    }
+    assert_eq!(app.flasher.scroll, 0);
+    assert!(screen(&app).join("\n").contains("line 5999"));
+}
+
+#[test]
+fn progress_gauge_from_counts() {
+    let mut app = App::new(true);
+    app.tab = Tab::Flasher;
+    app.push_op_line("write: sector 0x08010000 (3/5)".into(), true);
+    assert_eq!(app.flasher.progress, Some((3, 5)));
+    assert!(screen(&app).join("\n").contains("3/5"));
+    app.push_op_line("unrelated (a/b) text".into(), false);
+    assert_eq!(app.flasher.progress, Some((3, 5)));
+}

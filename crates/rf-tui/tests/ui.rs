@@ -338,11 +338,20 @@ fn small_terminal_keeps_operation() {
         .collect();
     assert!(small.contains("make the window bigger"), "{small}");
     assert!(small.contains("needs 80x24"), "{small}");
-    drain_until_done(&mut app);
-    assert!(app.log.iter().any(|l| l.text.contains("backup saved:")));
+    // drained while small: the log grows while the operation still runs
+    let before = app.log.len();
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while app.log.len() == before {
+        app.drain_events();
+        assert!(std::time::Instant::now() < until, "nothing streamed");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert!(app.op.is_some(), "still running after the first lines");
     let all = text(&app).join("\n");
     assert!(!all.contains("make the window bigger"));
     assert!(all.contains("Radio"));
+    drain_until_done(&mut app);
+    assert!(app.log.iter().any(|l| l.text.contains("backup saved:")));
 }
 
 #[test]
@@ -417,7 +426,7 @@ fn esc_cancels_input_and_sim_uses_one_session() {
     std::fs::write(&img, dm32_sim::synthetic_app("deadbee1", 0x8000, 8)).unwrap();
     let w = write_args(&img);
     let s = app.session.clone().expect("sim mode has one session");
-    let before = s.handle().flash();
+    let before = s.handle().program_flash();
     app.start_op(Step::Install, FlashCmd::Write(w)).unwrap();
     let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
     while !app.input.open {
@@ -428,6 +437,6 @@ fn esc_cancels_input_and_sim_uses_one_session() {
     update(&mut app, Action::Back, &mut |_| unreachable!());
     drain_until_done(&mut app);
     assert_eq!(app.last_done.as_ref().map(|(_, f)| f.code), Some(0));
-    assert!(s.handle().flash() == before, "nothing written");
+    assert!(s.handle().program_flash() == before, "nothing written");
     assert!(App::new(false).session.is_none());
 }

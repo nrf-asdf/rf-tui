@@ -853,6 +853,24 @@ impl SimSession {
     pub fn handle(&self) -> SimHandle {
         self.handle.clone()
     }
+
+    /// Identify the session's radio behind the read-only guard: what the TUI's status bar and Radio tab read after an
+    /// operation. The operator's step between commands comes first (a radio silent after the loader's reset is
+    /// switched off and on, as before the next command), so the answer is the firmware the radio now runs.
+    pub fn identify(&self) -> Result<dm32_proto::identify::Firmware, String> {
+        let mut radio = self
+            .radio
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        session_operator(&mut radio, &self.handle);
+        let mut t = dm32_proto::guard::ReadOnlyGuard::new(SessionPort::new(
+            &mut radio,
+            &self.handle,
+            false,
+        ));
+        dm32_proto::identify::identify(&mut t, &dm32_proto::identify::Timing::default())
+            .map_err(|e| e.to_string())
+    }
 }
 
 /// [`run_with`] on the session's radio instead of a fresh one, with the backups and journal under
