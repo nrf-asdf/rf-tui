@@ -337,8 +337,10 @@ impl App {
             return;
         }
         self.flasher.result = Some(flasher::result_for(step, &cmd, &f, errors));
-        if let (Step::Install, FlashCmd::Write(w), Some(_)) = (step, &cmd, &f.report) {
-            // Verify's default: the image just written
+        if let (Step::Install, FlashCmd::Write(w)) = (step, &cmd)
+            && (f.report.is_some() || flasher::already_held(&cmd, &f))
+        {
+            // Verify's default: the image just written (or found already on the radio)
             let v = &mut self.flasher.forms.verify;
             v.image = w.image.display().to_string();
             v.manifest = w
@@ -362,14 +364,16 @@ impl App {
             return;
         }
         let (tx, rx) = mpsc::channel();
-        match self.session.clone() {
-            Some(s) => std::thread::spawn(move || {
-                let _ = tx.send(s.identify());
-            }),
-            None => std::thread::spawn(move || {
-                let _ = tx.send(connect_port(&port));
-            }),
-        };
+        let session = self.session.clone();
+        // a thread that cannot be started drops `tx`: `poll_identity` reports it as the identify stopping
+        let _ = std::thread::Builder::new()
+            .name(crate::tui::op::IDENTIFY_THREAD.into())
+            .spawn(move || {
+                let _ = tx.send(match session {
+                    Some(s) => s.identify(),
+                    None => connect_port(&port),
+                });
+            });
         self.identifying = Some(rx);
     }
 

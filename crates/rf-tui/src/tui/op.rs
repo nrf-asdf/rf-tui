@@ -21,18 +21,30 @@ use crate::gates::flash::Flashed;
 
 /// The name of the worker thread (see [`quiet_worker_panics`]).
 pub const WORKER_THREAD: &str = "dm32-flash-op";
+/// The name of the release list / download worker (`tui::picker`; see [`quiet_worker_panics`]).
+pub const NET_THREAD: &str = "dm32-net";
+/// The name of the identify-after-an-operation worker (`App::refresh_identity`; see [`quiet_worker_panics`]).
+pub const IDENTIFY_THREAD: &str = "dm32-identify";
 
-/// Wrap the current panic hook so a panic on the operation's worker prints nothing. While the TUI owns the terminal
-/// a message written to stderr would garble the alternate screen; the worker catches its own panic and streams its
-/// payload as an [`OpEvent::Err`] line (so it lands in the log), then `Done` with [`EXIT_PANICKED`]. Panics on any
-/// other thread still reach the previous hook (ratatui's, which restores the terminal first).
+/// Wrap the current panic hook so a panic on one of the TUI's workers ([`WORKER_THREAD`], [`NET_THREAD`],
+/// [`IDENTIFY_THREAD`]) prints nothing. While the TUI owns the terminal a message written to stderr would garble the
+/// alternate screen, and ratatui's hook would restore the terminal while the app keeps running. Each worker's failure
+/// still reaches the UI: the flash worker catches its own panic and streams its payload as an [`OpEvent::Err`] line
+/// (so it lands in the log), then `Done` with [`EXIT_PANICKED`]; the network and identify workers' channels
+/// disconnect, which the app reports (a message and a log line; the error screen). Panics on any other thread still
+/// reach the previous hook (ratatui's, which restores the terminal first).
 pub fn quiet_worker_panics() {
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        if std::thread::current().name() != Some(WORKER_THREAD) {
+        if !is_quiet_worker(std::thread::current().name()) {
             prev(info);
         }
     }));
+}
+
+/// Whether a thread of this name is one of the workers [`quiet_worker_panics`] silences.
+pub fn is_quiet_worker(name: Option<&str>) -> bool {
+    matches!(name, Some(WORKER_THREAD | NET_THREAD | IDENTIFY_THREAD))
 }
 
 /// The exit code of an operation whose worker panicked (Rust's own for a panicking process): no gate's meaning.
@@ -464,7 +476,7 @@ mod tests {
     fn cancel_input_writes_nothing() {
         let d = scratch("cancel");
         let s = sim_session("sim").unwrap();
-        let before = s.handle().flash();
+        let before = s.handle().program_flash();
         let cmd = FlashCmd::Write(write_args(&image(&d.0, 8)));
         let r = drive(start(cmd, Some(s.clone()), &d.0), |op, _| op.cancel_input());
         assert_eq!(r.f.code, 0, "{r:?}");
@@ -473,7 +485,7 @@ mod tests {
         assert_eq!(r.asked, 1, "{r:?}");
         assert!(r.log().contains("nothing was written"), "{r:?}");
         assert!(
-            s.handle().flash() == before,
+            s.handle().program_flash() == before,
             "the radio's flash changed: {r:?}"
         );
     }

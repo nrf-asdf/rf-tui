@@ -9,13 +9,19 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use dm32_flash::ops::After;
 use dm32_proto::identify::Firmware;
 use rf_tui::app::{Action, App, LogLine, Screen, Tab, action_for_app, update};
 use rf_tui::flash_cmd::{BackupArgs, FlashCmd, SIM_DIR};
-use rf_tui::gates::flash::EXIT_NOT_CONFIRMED_AFTER;
+use rf_tui::gates::flash::{EXIT_NOT_CONFIRMED_AFTER, Flashed, PlanShown};
 use rf_tui::releases::{Asset, Release, ReleaseSource, git_of_tag};
-use rf_tui::tui::flasher::{Field, Focus, LOG_CAP, NO_PORT, Source, Step};
-use rf_tui::tui::picker::DOWNLOADING;
+use rf_tui::tui::flasher::{
+    ALREADY_HELD, Field, Focus, LOG_CAP, NO_PORT, RUN_RECOVER, Source, Step, result_for,
+};
+use rf_tui::tui::op::{
+    EXIT_PANICKED, IDENTIFY_THREAD, NET_THREAD, WORKER_THREAD, is_quiet_worker,
+};
+use rf_tui::tui::picker::{DOWNLOADING, WORKER_GONE};
 use rf_tui::{sim, ui};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -1229,4 +1235,171 @@ fn download_counts_as_busy() {
     wait_net(&mut app);
     assert!(!app.busy());
     assert!(app.flasher.forms.install.image.ends_with(".bin"));
+}
+
+// --- fix wave (whole-branch review) ---
+
+/// Installing the image the radio already holds: the gate plans 0 sectors, asks nothing, writes nothing, restarts the
+/// radio and reads its answer. The result says so (not "written", not "not confirmed"), and Verify is filled with the
+/// image and passes.
+#[test]
+fn install_the_image_already_held_writes_nothing() {
+    let (mut app, dir) = sim_app("held");
+    let s = app.session.clone().unwrap();
+    let img = test_image(&dir, "deadbee1", 13);
+    install(&mut app, &img);
+    answer_all(&mut app);
+    assert!(app.last_done.as_ref().unwrap().1.report.is_some());
+    assert_eq!(git_of(&app).as_deref(), Some("deadbee1"));
+
+    // the radio now holds `img`: install it again
+    app.flasher.forms.verify.image.clear();
+    app.flasher.forms.verify.manifest.clear();
+    let before = s.handle().program_flash();
+    install(&mut app, &img);
+    let until = Instant::now() + WAIT;
+    while app.busy() {
+        app.drain_events();
+        assert!(
+            !app.input.open,
+            "nothing is asked at 0 sectors: {:?}",
+            app.log
+        );
+        assert!(Instant::now() < until, "no Done: {:?}", app.log);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let (step, f) = app.last_done.take().unwrap();
+    assert_eq!(step, Step::Install);
+    assert!(f.report.is_none(), "{:?}", app.log);
+    assert!(f.after.is_some(), "{:?}", app.log);
+    assert_eq!(f.plan.as_ref().map(|p| p.sectors), Some(0), "{:?}", app.log);
+    assert!(
+        app.log.iter().any(|l| l
+            .text
+            .contains("the radio already holds this image: nothing to write")),
+        "{:?}",
+        app.log
+    );
+    assert!(s.handle().program_flash() == before, "nothing written");
+    let text = result_text(&app);
+    if f.code == 0 {
+        assert_eq!(text, ALREADY_HELD);
+    } else {
+        assert_eq!(f.code, EXIT_NOT_CONFIRMED_AFTER, "{:?}", app.log);
+        assert!(text.starts_with(ALREADY_HELD), "{text}");
+        assert!(text.ends_with("power-cycle it, then Verify"), "{text}");
+    }
+    assert!(!text.contains("written,"), "{text}");
+    assert_eq!(
+        app.flasher.forms.verify.image,
+        img.display().to_string(),
+        "Verify defaults to the image found on the radio"
+    );
+
+    open_step(&mut app, Step::Verify);
+    run(&mut app);
+    wait_done(&mut app);
+    let (step, f) = app.last_done.take().unwrap();
+    assert_eq!((step, f.code), (Step::Verify, 0), "{:?}", app.log);
+}
+
+fn not_dry_run() -> FlashCmd {
+    FlashCmd::Backup(BackupArgs {
+        port: sim::SIM_PORT.into(),
+        any_cable: false,
+        data_flash: false,
+        via_rom: false,
+        slow_cable: false,
+        out: None,
+    })
+}
+
+/// The 0-sector outcome whose answer after the restart was not a success keeps the power-cycle advice; a real write
+/// with the same answer still says it was written.
+#[test]
+fn already_held_not_confirmed_after_keeps_the_advice() {
+    let held = Flashed {
+        code: EXIT_NOT_CONFIRMED_AFTER,
+        plan: Some(PlanShown {
+            hash: "h".into(),
+            sectors: 0,
+        }),
+        after: Some(After::Silent),
+        ..Flashed::default()
+    };
+    for step in [Step::Install, Step::Restore, Step::Recover] {
+        let r = result_for(step, &not_dry_run(), &held, Vec::new());
+        assert_eq!(
+            r.text,
+            format!(
+                "{ALREADY_HELD}; the radio's answer after the restart was not a success: power-cycle it, then \
+                 Verify"
+            ),
+            "{step:?}"
+        );
+        assert!(!r.ok);
+    }
+    let ok = Flashed { code: 0, ..held };
+    assert_eq!(
+        result_for(Step::Install, &not_dry_run(), &ok, Vec::new()).text,
+        ALREADY_HELD
+    );
+}
+
+/// A panicked worker on a writing step says to run Recover; on a step that writes nothing it does not.
+#[test]
+fn panic_on_a_writing_step_advises_recover() {
+    let f = Flashed::code(EXIT_PANICKED);
+    for step in [Step::Install, Step::Restore, Step::Recover] {
+        let r = result_for(step, &not_dry_run(), &f, Vec::new());
+        assert!(!r.ok);
+        assert_eq!(
+            r.text,
+            format!("the operation stopped on an internal error; {RUN_RECOVER}"),
+            "{step:?}"
+        );
+    }
+    for step in [Step::Backup, Step::Verify] {
+        let r = result_for(step, &not_dry_run(), &f, Vec::new());
+        assert!(!r.text.contains(RUN_RECOVER), "{step:?}: {}", r.text);
+    }
+}
+
+/// A release source whose list panics (on the network worker).
+struct PanicNet;
+
+impl ReleaseSource for PanicNet {
+    fn list(&self) -> Result<Vec<Release>, String> {
+        panic!("a release source bug")
+    }
+    fn fetch(&self, url: &str) -> Result<Vec<u8>, String> {
+        panic!("a release source bug: {url}")
+    }
+}
+
+/// The network and identify workers are named, and their panics are the ones the TUI's hook silences.
+#[test]
+fn tui_workers_are_silenced() {
+    for name in [WORKER_THREAD, NET_THREAD, IDENTIFY_THREAD] {
+        assert!(is_quiet_worker(Some(name)), "{name}");
+    }
+    assert!(!is_quiet_worker(Some("main")));
+    assert!(!is_quiet_worker(None));
+}
+
+/// A panic on the network worker still reaches the UI: a message and a log line; the app goes on.
+#[test]
+fn network_worker_panic_shows_a_message() {
+    let (mut app, _dir) = sim_app_with("netpanic", Box::new(PanicNet));
+    open_step(&mut app, Step::Install);
+    go_to(&mut app, Field::Source);
+    act(&mut app, Action::Select);
+    wait_net(&mut app);
+    assert_eq!(app.message.as_deref(), Some(WORKER_GONE));
+    assert!(
+        app.log.iter().any(|l| l.err && l.text == WORKER_GONE),
+        "{:?}",
+        app.log
+    );
+    assert!(app.fetching.is_none());
 }

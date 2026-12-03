@@ -20,6 +20,8 @@ use crate::tui::flasher::Field;
 
 /// Said while network work runs, for whatever it refuses (an operation, quitting, leaving the port).
 pub const DOWNLOADING: &str = "a download is running: wait for it to finish";
+/// What the UI says (message and log) when the network worker ends without a result (it panicked).
+pub const WORKER_GONE: &str = "the download's worker stopped without a result";
 
 /// The release source every worker shares (`GitHub` in the binary, a fake in tests).
 pub type SharedSource = Arc<dyn ReleaseSource + Send + Sync>;
@@ -194,13 +196,19 @@ fn spawn(
     };
     let (tx, rx) = mpsc::channel();
     let src = Arc::clone(&app.releases);
-    std::thread::spawn(move || {
-        let logged = Logged {
-            inner: &*src,
-            tx: &tx,
-        };
-        work(&logged, &Cache::new(dir), &tx);
-    });
+    let started = std::thread::Builder::new()
+        .name(crate::tui::op::NET_THREAD.into())
+        .spawn(move || {
+            let logged = Logged {
+                inner: &*src,
+                tx: &tx,
+            };
+            work(&logged, &Cache::new(dir), &tx);
+        });
+    if let Err(e) = started {
+        app.message = Some(format!("the download's worker could not be started: {e}"));
+        return;
+    }
     app.fetching = Some(NetJob {
         events: rx,
         done: false,
@@ -349,9 +357,10 @@ pub fn poll(app: &mut App) {
             Err(TryRecvError::Disconnected) => {
                 if !job.done {
                     app.push_log(LogLine {
-                        text: "the download's worker stopped without a result".into(),
+                        text: WORKER_GONE.into(),
                         err: true,
                     });
+                    app.message = Some(WORKER_GONE.into());
                 }
                 app.fetching = None;
                 return;

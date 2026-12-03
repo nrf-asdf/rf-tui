@@ -172,7 +172,7 @@ fn parse_release(v: &serde_json::Value) -> Release {
 
 /// The GitHub `releases` response. Anything that is not a JSON array (an HTML error page, a `{"message": ...}`
 /// object) is an error; inside the array, one malformed release or asset is marked `unusable` with its reason and
-/// the rest of the list stands.
+/// the rest of the list stands. Drafts and pre-releases are left out (spec §1: neither is installed).
 pub fn parse_releases(body: &[u8]) -> Result<Vec<Release>, String> {
     let v: serde_json::Value = serde_json::from_slice(body)
         .map_err(|e| format!("the release list is not valid JSON ({e})"))?;
@@ -181,7 +181,11 @@ pub fn parse_releases(body: &[u8]) -> Result<Vec<Release>, String> {
         .ok_or_else(|| "the release list is not a JSON array".to_string())?;
     Ok(arr
         .iter()
-        .filter(|r| r.get("draft").and_then(|d| d.as_bool()) != Some(true))
+        .filter(|r| {
+            ["draft", "prerelease"]
+                .iter()
+                .all(|k| r.get(k).and_then(|d| d.as_bool()) != Some(true))
+        })
         .map(parse_release)
         .collect())
 }
@@ -772,6 +776,19 @@ mod tests {
         let odd =
             parse_releases(br#"[{"tag_name":"v9-zzz","published_at":"x","assets":[]}]"#).unwrap();
         assert_eq!(odd[0].git, None);
+    }
+
+    #[test]
+    fn drafts_and_prereleases_are_left_out() {
+        let rs = parse_releases(
+            br#"[{"tag_name":"v4-dddddddd","published_at":"x","prerelease":true,"assets":[]},
+                 {"tag_name":"v3-cccccccc","published_at":"x","draft":true,"assets":[]},
+                 {"tag_name":"v2-bbbbbbbb","published_at":"x","prerelease":false,"draft":false,"assets":[]},
+                 {"tag_name":"v1-aaaaaaaa","published_at":"x","assets":[]}]"#,
+        )
+        .unwrap();
+        let tags: Vec<&str> = rs.iter().map(|r| r.tag.as_str()).collect();
+        assert_eq!(tags, ["v2-bbbbbbbb", "v1-aaaaaaaa"]);
     }
 
     #[test]

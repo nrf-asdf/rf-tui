@@ -397,8 +397,7 @@ Scripted writes take `--yes --expect-plan` and `DM32_ALLOW_SCRIPTED_WRITE=1` exa
 command except `check` and `bench` takes `--port P`: `sim[:cut=N,latency=MS]` is one fresh simulated radio per process
 (`cut=N` cuts the power during the N+1th sector write, to try `recover`), and a real port is checked first (the DM-32's
 cable, 1a86:7523 unless `--any-cable`; a read-only identify must find the open firmware; stock firmware is refused).
-The real-radio ladder (stage 7a): no rung has been run yet, so no real DM-32UV has been flashed
-by this tool.
+The real-radio ladder (stage 7a): every rung, 1 to 7, passed on a real DM-32UV on 2026-12-03, and the radio ended on release 144fc773, as it started.
 
 - `check` is offline: it prints the image's size and sectors, the git string the radio's VERSION will report (or
   "none: identity can't be checked after a write"), whether the manifest was supplied or built from the image ("no

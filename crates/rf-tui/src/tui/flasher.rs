@@ -727,6 +727,21 @@ pub fn progress_of(line: &str) -> Option<(usize, usize)> {
     })
 }
 
+/// The result line of a write, restore or recovery that found the radio already holding what it would write (a
+/// 0-sector plan: the gate wrote nothing, restarted the radio and read its answer).
+pub const ALREADY_HELD: &str = "the radio already holds this image: nothing written";
+/// What a writing step's result adds when its worker panicked.
+pub const RUN_RECOVER: &str = "if a write was under way: run Recover";
+
+/// The gate found nothing to write (its plan had 0 sectors), restarted the radio and read its answer: not a dry run,
+/// no write report, an answer after the restart.
+pub fn already_held(cmd: &FlashCmd, f: &Flashed) -> bool {
+    !is_dry_run(cmd)
+        && f.report.is_none()
+        && f.after.is_some()
+        && f.plan.as_ref().is_none_or(|p| p.sectors == 0)
+}
+
 fn is_dry_run(cmd: &FlashCmd) -> bool {
     match cmd {
         FlashCmd::Write(a) => a.dry_run,
@@ -773,7 +788,16 @@ pub fn result_for(step: Step, cmd: &FlashCmd, f: &Flashed, errors: Vec<String>) 
             match code {
                 0 if f.report.is_some() => ok(format!("{verb} and confirmed after the restart")),
                 0 if is_dry_run(cmd) => ok("plan only: nothing written".into()),
+                0 if already_held(cmd, f) => ok(ALREADY_HELD.into()),
                 0 => ok("not confirmed: nothing written".into()),
+                EXIT_NOT_CONFIRMED_AFTER if already_held(cmd, f) => StepResult {
+                    text: format!(
+                        "{ALREADY_HELD}; the radio's answer after the restart was not a success: power-cycle it, \
+                         then Verify"
+                    ),
+                    errors: Vec::new(),
+                    ok: false,
+                },
                 EXIT_NOT_CONFIRMED_AFTER => StepResult {
                     text: format!(
                         "{verb}, but the radio's answer after the restart was not a success: power-cycle it, then \
@@ -782,6 +806,7 @@ pub fn result_for(step: Step, cmd: &FlashCmd, f: &Flashed, errors: Vec<String>) 
                     errors: Vec::new(),
                     ok: false,
                 },
+                EXIT_PANICKED => failed(format!("{}; {RUN_RECOVER}", generic(EXIT_PANICKED))),
                 c => failed(generic(c)),
             }
         }
