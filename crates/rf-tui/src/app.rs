@@ -160,7 +160,8 @@ pub fn action_for(key: KeyEvent) -> Option<Action> {
 /// [`action_for`] for the running app: while the input line is open, or a Flasher path is being typed, every character
 /// is text (so `q` and `j` type), otherwise the navigation keys apply. Ctrl-C always means quit.
 pub fn action_for_app(app: &App, key: KeyEvent) -> Option<Action> {
-    let typing = app.input.open || (app.tab == Tab::Flasher && app.flasher.edit.is_some());
+    let typing = app.input.open
+        || (app.tab == Tab::Flasher && app.op.is_none() && app.flasher.edit.is_some());
     if key.kind == KeyEventKind::Press
         && typing
         && !key.modifiers.contains(KeyModifiers::CONTROL)
@@ -239,6 +240,8 @@ impl App {
         }
         self.flasher.result = None;
         self.flasher.scroll = 0;
+        // the form is hidden while it runs: a path half typed is dropped, so no key goes to it unseen
+        self.flasher.edit = None;
         self.launch(step, cmd, then);
         Ok(())
     }
@@ -451,6 +454,15 @@ impl App {
     }
 }
 
+/// What the Radio tab says while the port is in use: an operation, or the identify after it.
+fn busy_message(app: &App) -> &'static str {
+    if app.op.is_some() {
+        OP_RUNNING
+    } else {
+        IDENTIFYING
+    }
+}
+
 pub fn update(
     app: &mut App,
     action: Action,
@@ -521,6 +533,8 @@ pub fn update(
                 err: false,
             });
         }
+        // while an operation runs the form is hidden: it takes no keys (PgUp/PgDn and the input line are above)
+        _ if app.tab == Tab::Flasher && app.op.is_some() => {}
         _ if app.tab == Tab::Flasher => flasher::update(app, action),
         Action::Char(_) | Action::Backspace => {}
         Action::Up => {
@@ -542,6 +556,11 @@ pub fn update(
             if !radio {
                 return;
             }
+            // the port stays the one an operation (or the identify after it) runs on
+            if app.busy() {
+                app.message = Some(busy_message(app).into());
+                return;
+            }
             app.screen = Screen::PortPicker;
             app.port = None;
             app.firmware = None;
@@ -552,14 +571,7 @@ pub fn update(
                 return;
             }
             if app.busy() {
-                app.message = Some(
-                    if app.op.is_some() {
-                        OP_RUNNING
-                    } else {
-                        IDENTIFYING
-                    }
-                    .into(),
-                );
+                app.message = Some(busy_message(app).into());
                 return;
             }
             let Some(p) = app.ports.get(app.selected) else {

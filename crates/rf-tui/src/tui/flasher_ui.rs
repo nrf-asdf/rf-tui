@@ -165,7 +165,7 @@ fn form_lines(app: &App) -> Vec<Line<'static>> {
     let check = |b: bool| if b { "[x]" } else { "[ ]" };
     let choice = |c: &Option<std::path::PathBuf>, none: &str| match c {
         None => none.to_string(),
-        Some(p) => format!("existing {} (asks `use NAME`)", name(p)),
+        Some(p) => format!("existing {} (the write asks `use NAME`)", name(p)),
     };
     let mut lines = Vec::new();
     for (i, field) in forms.fields(f.step).into_iter().enumerate() {
@@ -235,7 +235,9 @@ fn form_lines(app: &App) -> Vec<Line<'static>> {
                 text(&forms.verify.manifest, "none (optional)")
             ),
             (_, Field::Run) => "[ Run ]".into(),
-            (_, Field::PlanOnly) => "[ Plan only ]  the plan, nothing written".into(),
+            (_, Field::PlanOnly) => {
+                "[ Plan only ]  shows the plan and stops: asks nothing, writes nothing".into()
+            }
             _ => String::new(),
         };
         let selected = f.focus == Focus::Form && f.field == i;
@@ -249,7 +251,12 @@ fn form_lines(app: &App) -> Vec<Line<'static>> {
     lines.push(Line::from(""));
     match &app.port {
         None => lines.push(Line::from(NO_PORT)),
-        Some(port) => match forms.command(f.step, port, false) {
+        // the command of the action selected: Plan only's own `--dry-run --use-backup` when it is the one
+        Some(port) => match forms.command(
+            f.step,
+            port,
+            f.focus == Focus::Form && f.current_field() == Some(Field::PlanOnly),
+        ) {
             Ok(cmd) => {
                 if f.step == Step::Install {
                     lines.push(Line::from("flash check runs first; then:"));

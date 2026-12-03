@@ -6,18 +6,24 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use dm32_proto::identify::Firmware;
-use rf_tui::app::{Action, App, LogLine, Screen, Tab, update};
-use rf_tui::flash_cmd::SIM_DIR;
+use rf_tui::app::{Action, App, LogLine, Screen, Tab, action_for_app, update};
+use rf_tui::flash_cmd::{BackupArgs, FlashCmd, SIM_DIR};
 use rf_tui::gates::flash::EXIT_NOT_CONFIRMED_AFTER;
 use rf_tui::tui::flasher::{Field, Focus, LOG_CAP, NO_PORT, Step};
 use rf_tui::{sim, ui};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 const WAIT: Duration = Duration::from_secs(120);
 
 fn screen(app: &App) -> Vec<String> {
-    let mut term = Terminal::new(TestBackend::new(140, 40)).unwrap();
+    screen_w(app, 140)
+}
+
+/// The screen `width` columns wide (wide enough that a long command line is one row).
+fn screen_w(app: &App, width: u16) -> Vec<String> {
+    let mut term = Terminal::new(TestBackend::new(width, 40)).unwrap();
     term.draw(|f| ui::render(app, f)).unwrap();
     let buf = term.backend().buffer().clone();
     (0..buf.area.height)
@@ -53,6 +59,17 @@ fn sim_app(name: &str) -> (App, PathBuf) {
     assert_eq!(app.port.as_deref(), Some(sim::SIM_PORT));
     app.tab = Tab::Flasher;
     (app, dir)
+}
+
+/// The `$ …` command line the form shows, read from a wide screen.
+fn shown_command(app: &App) -> String {
+    screen_w(app, 400)
+        .iter()
+        .find_map(|l| {
+            l.find("$ rf-tui flash")
+                .map(|i| l[i..].trim_end_matches([' ', '│']).to_string())
+        })
+        .expect("the form shows its command line")
 }
 
 /// Select `step` in the list and move into its form.
@@ -362,7 +379,21 @@ fn plan_only_with_an_existing_bundle_writes_nothing() {
     go_to(&mut app, Field::Backup);
     act(&mut app, Action::Select);
     assert!(app.flasher.forms.install.backup.is_some());
+    // Run shows the write that asks `use NAME`; Plan only shows its own dry run
+    go_to(&mut app, Field::Run);
+    let run_cmd = shown_command(&app);
+    assert!(!run_cmd.contains("--dry-run"), "{run_cmd}");
+    assert!(
+        screen(&app)
+            .join("\n")
+            .contains("the write asks `use NAME`")
+    );
     go_to(&mut app, Field::PlanOnly);
+    let plan_cmd = shown_command(&app);
+    assert!(
+        plan_cmd.contains("--use-backup") && plan_cmd.contains("--dry-run"),
+        "{plan_cmd}"
+    );
     act(&mut app, Action::Select);
     answer_all(&mut app);
     let write = app
@@ -370,6 +401,7 @@ fn plan_only_with_an_existing_bundle_writes_nothing() {
         .iter()
         .find(|l| l.text.starts_with("$ rf-tui flash write"))
         .unwrap();
+    assert_eq!(write.text, plan_cmd, "the command shown is the one run");
     assert!(write.text.contains("--use-backup") && write.text.contains("--dry-run"));
     // the gate stops a dry run right after the plan, before any typed word (`use NAME` included)
     assert!(
@@ -559,4 +591,103 @@ fn progress_gauge_from_counts() {
     assert!(screen(&app).join("\n").contains("3/5"));
     app.push_op_line("unrelated (a/b) text".into(), false);
     assert_eq!(app.flasher.progress, Some((3, 5)));
+}
+
+#[test]
+fn radio_esc_keeps_the_port_while_busy() {
+    let (mut app, dir) = sim_app("radioesc");
+    let fw_before = format!("{:?}", app.firmware);
+    let img = test_image(&dir, "deadbee1", 13);
+    install(&mut app, &img);
+    // during the install's `flash check` (or its write): Esc on the Radio tab changes nothing
+    act(&mut app, Action::NextTab);
+    assert_eq!(app.tab, Tab::Radio);
+    act(&mut app, Action::Back);
+    assert_eq!(
+        app.message.as_deref(),
+        Some("an operation is running: wait for it to finish")
+    );
+    assert_eq!(app.port.as_deref(), Some(sim::SIM_PORT));
+    assert_eq!(format!("{:?}", app.firmware), fw_before);
+    assert_eq!(app.screen, Screen::Identity);
+    answer_all(&mut app);
+    let write = app
+        .log
+        .iter()
+        .find(|l| l.text.starts_with("$ rf-tui flash write"))
+        .expect("the chained write ran");
+    assert!(
+        write.text.contains(&format!("--port {}", sim::SIM_PORT)),
+        "on the port shown: {}",
+        write.text
+    );
+    assert_eq!(app.port.as_deref(), Some(sim::SIM_PORT));
+
+    // while the identify after an operation runs: refused too
+    let (_tx, rx) = std::sync::mpsc::channel();
+    app.identifying = Some(rx);
+    app.tab = Tab::Radio;
+    act(&mut app, Action::Back);
+    assert_eq!(app.message.as_deref(), Some(rf_tui::app::IDENTIFYING));
+    assert_eq!(app.port.as_deref(), Some(sim::SIM_PORT));
+    assert!(app.firmware.is_some());
+}
+
+#[test]
+fn form_takes_no_keys_while_op_runs() {
+    let (mut app, _dir) = sim_app("hidden");
+    open_step(&mut app, Step::Install);
+    go_to(&mut app, Field::Image);
+    act(&mut app, Action::Select);
+    app.paste("half");
+    assert!(app.flasher.edit.is_some());
+    let backup = FlashCmd::Backup(BackupArgs {
+        port: sim::SIM_PORT.into(),
+        any_cable: false,
+        data_flash: false,
+        via_rom: false,
+        slow_cable: false,
+        out: None,
+    });
+    app.start_op(Step::Backup, backup).unwrap();
+    assert!(app.flasher.edit.is_none(), "the hidden edit is closed");
+    let (step, focus, field) = (app.flasher.step, app.flasher.focus, app.flasher.field);
+    let forms = app.flasher.forms.clone();
+    for a in [
+        Action::Up,
+        Action::Down,
+        Action::Select,
+        Action::Back,
+        Action::Refresh,
+    ] {
+        act(&mut app, a);
+        assert_eq!(
+            (app.flasher.step, app.flasher.focus, app.flasher.field),
+            (step, focus, field),
+            "{a:?}"
+        );
+        assert_eq!(app.flasher.forms, forms, "{a:?}");
+        assert!(app.flasher.edit.is_none(), "{a:?}");
+    }
+    // `q` is quit, refused with the message: it neither quits nor types
+    let q = KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE);
+    let a = action_for_app(&app, q).unwrap();
+    assert_eq!(a, Action::Quit);
+    act(&mut app, a);
+    assert!(!app.quit);
+    assert_eq!(
+        app.message.as_deref(),
+        Some("an operation is running: wait for it to finish")
+    );
+    assert_eq!(app.flasher.forms, forms);
+    // PgUp still scrolls the log
+    for i in 0..30 {
+        app.push_log(LogLine {
+            text: format!("x {i}"),
+            err: false,
+        });
+    }
+    act(&mut app, Action::PageUp);
+    assert!(app.flasher.scroll > 0);
+    wait_done(&mut app);
 }
