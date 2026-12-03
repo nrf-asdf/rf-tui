@@ -2,17 +2,60 @@
 
 use dm32_proto::identify::{Firmware, Link};
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Layout};
+use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::Line;
-use ratatui::widgets::{Block, List, ListItem, ListState, Paragraph, Wrap};
+use ratatui::widgets::{Block, List, ListItem, ListState, Paragraph, Tabs, Wrap};
 
-use crate::app::{App, Screen};
-use crate::compat::{Access, describe};
+use crate::app::{App, Screen, Tab};
+use crate::compat::{Access, describe, known_gits};
+use crate::gates::flash::default_data_dir;
+
+/// The smallest terminal the layout is drawn for.
+pub const MIN_WIDTH: u16 = 80;
+pub const MIN_HEIGHT: u16 = 24;
 
 pub fn render(app: &App, frame: &mut Frame) {
-    let [body, status] =
-        Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(frame.area());
+    let area = frame.area();
+    if area.width < MIN_WIDTH || area.height < MIN_HEIGHT {
+        frame.render_widget(
+            Paragraph::new(format!(
+                "make the window bigger (needs {MIN_WIDTH}x{MIN_HEIGHT})"
+            ))
+            .wrap(Wrap { trim: false }),
+            area,
+        );
+        return;
+    }
+    let [tabs, body, status] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(1),
+        Constraint::Length(1),
+    ])
+    .areas(area);
+    let selected = Tab::ALL.iter().position(|t| *t == app.tab).unwrap_or(0);
+    frame.render_widget(
+        Tabs::new(Tab::ALL.iter().map(|t| t.title()))
+            .select(selected)
+            .highlight_style(Style::new().add_modifier(Modifier::BOLD | Modifier::REVERSED)),
+        tabs,
+    );
+    match app.tab {
+        Tab::Flasher => crate::tui::flasher_ui::render(app, frame, body),
+        Tab::Radio => radio(app, frame, body),
+        Tab::About => about(frame, body),
+    }
+    frame.render_widget(
+        Paragraph::new(match &app.message {
+            Some(m) => format!(" {m}"),
+            None => status_text(app),
+        })
+        .style(Style::new().add_modifier(Modifier::REVERSED)),
+        status,
+    );
+}
+
+fn radio(app: &App, frame: &mut Frame, body: Rect) {
     match &app.screen {
         Screen::PortPicker => picker(app, frame, body),
         Screen::Identifying => {
@@ -31,13 +74,27 @@ pub fn render(app: &App, frame: &mut Frame) {
             body,
         ),
     }
+}
+
+fn about(frame: &mut Frame, body: Rect) {
+    let data = default_data_dir()
+        .map(|d| d.display().to_string())
+        .unwrap_or_else(|| "unknown (no home directory)".into());
+    let lines = vec![
+        Line::from(format!("rf-tui {}", env!("CARGO_PKG_VERSION"))),
+        Line::from(format!("firmware it knows: {}", known_gits().join(", "))),
+        Line::from(format!("release repo: {}", env!("DM32_FW_REPO"))),
+        Line::from(format!("data dir: {data}")),
+    ];
     frame.render_widget(
-        Paragraph::new(status_text(app)).style(Style::new().add_modifier(Modifier::REVERSED)),
-        status,
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .block(Block::bordered().title("About")),
+        body,
     );
 }
 
-fn picker(app: &App, frame: &mut Frame, area: ratatui::layout::Rect) {
+fn picker(app: &App, frame: &mut Frame, area: Rect) {
     let items: Vec<ListItem> = if app.ports.is_empty() {
         vec![ListItem::new(
             "no serial ports found; plug in the cable and press r",
@@ -71,7 +128,7 @@ fn picker(app: &App, frame: &mut Frame, area: ratatui::layout::Rect) {
     frame.render_stateful_widget(list, area, &mut state);
 }
 
-fn identity(app: &App, frame: &mut Frame, area: ratatui::layout::Rect) {
+fn identity(app: &App, frame: &mut Frame, area: Rect) {
     let mut lines: Vec<Line> = Vec::new();
     match &app.firmware {
         Some(Firmware::OpenFw { version, info, .. }) => {
@@ -108,26 +165,35 @@ fn identity(app: &App, frame: &mut Frame, area: ratatui::layout::Rect) {
     );
 }
 
+/// `port <path|none> · <link> · fw <git> <preset> · <read & write|read-only> · sim`; unknown fields are left out.
 pub fn status_text(app: &App) -> String {
-    let port = app.port.as_deref().unwrap_or("no port");
-    let (link, board_git) = match &app.firmware {
-        Some(Firmware::OpenFw { version, via, .. }) => (
-            match via {
-                Link::DebugLink => "debug link",
-                Link::CpsShim => "CPS shim",
-            },
-            format!("{} {}", version.board, version.git)
-                .trim()
-                .to_string(),
-        ),
-        Some(Firmware::Stock { model }) => ("stock", model.clone()),
-        None => ("—", "—".to_string()),
-    };
-    let access = match &app.access {
-        Some(Access::ReadWrite) => "RW",
-        Some(Access::ReadOnly(_)) => "RO",
-        None => "—",
-    };
-    let sim = if app.sim { " | SIM" } else { "" };
-    format!(" {port} | {link} | {board_git} | {access}{sim}")
+    let mut f = vec![format!("port {}", app.port.as_deref().unwrap_or("none"))];
+    match &app.firmware {
+        Some(Firmware::OpenFw { version, via, .. }) => {
+            f.push(
+                match via {
+                    Link::DebugLink => "debug link",
+                    Link::CpsShim => "CPS shim",
+                }
+                .into(),
+            );
+            let fw = format!(
+                "{} {}",
+                version.git,
+                version.preset.as_deref().unwrap_or("")
+            );
+            f.push(format!("fw {}", fw.trim()));
+        }
+        Some(Firmware::Stock { .. }) => f.push("stock".into()),
+        None => {}
+    }
+    match &app.access {
+        Some(Access::ReadWrite) => f.push("read & write".into()),
+        Some(Access::ReadOnly(_)) => f.push("read-only".into()),
+        None => {}
+    }
+    if app.sim {
+        f.push("sim".into());
+    }
+    format!(" {}", f.join(" · "))
 }

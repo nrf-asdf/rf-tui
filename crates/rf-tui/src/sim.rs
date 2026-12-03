@@ -58,3 +58,41 @@ impl dm32_proto::transport::Transport for SimPort {
 impl crate::gates::Simulated for SimPort {
     const SIMULATED: bool = true;
 }
+
+/// One command's port over a radio that outlives it (`flash_cmd::SimSession`, a TUI `--sim` session): as [`SimPort`],
+/// the radio is switched on at the first read for the boot ROM path.
+pub struct SessionPort<'a> {
+    inner: &'a mut SimRadio,
+    handle: &'a dm32_sim::SimHandle,
+    switch_on: bool,
+}
+
+impl<'a> SessionPort<'a> {
+    pub(crate) fn new(
+        inner: &'a mut SimRadio,
+        handle: &'a dm32_sim::SimHandle,
+        boot_rom: bool,
+    ) -> Self {
+        Self {
+            inner,
+            handle,
+            switch_on: boot_rom,
+        }
+    }
+}
+
+impl dm32_proto::transport::Transport for SessionPort<'_> {
+    fn write_all(&mut self, b: &[u8]) -> std::io::Result<()> {
+        self.inner.write_all(b)
+    }
+    fn read(&mut self, buf: &mut [u8], timeout: std::time::Duration) -> std::io::Result<usize> {
+        if std::mem::take(&mut self.switch_on) {
+            self.handle.power_cycle();
+        }
+        self.inner.read(buf, timeout)
+    }
+}
+
+impl crate::gates::Simulated for SessionPort<'_> {
+    const SIMULATED: bool = true;
+}

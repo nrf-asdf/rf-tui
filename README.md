@@ -8,7 +8,7 @@ Upstream revisions are pinned in `UPSTREAM.lock`.
 
 ## Usage
 
-    rf-tui                              # the terminal UI: pick a port, see the radio's identity
+    rf-tui                              # the terminal UI: back up, install firmware, restore, recover, verify
     rf-tui --sim                        # the TUI against a simulated radio (no hardware)
     rf-tui ports [--json]               # list serial ports, likely programming cables first
     rf-tui identify --port PATH [--json]  # identify the firmware and report access
@@ -30,7 +30,7 @@ Upstream revisions are pinned in `UPSTREAM.lock`.
     rf-tui flash backup|write|restore|recover|verify --port P ...          # P: a serial port, or sim
 
 `--sim` only applies to the TUI; combining it with a subcommand is a usage error. In the
-TUI, `q` or Ctrl-C quits, `Esc` goes back, `r` refreshes the port list.
+TUI, `q` or Ctrl-C quits, `Esc` goes back, `r` refreshes the port list. See [The terminal UI](#the-terminal-ui).
 
 Every command but `codeplug write` and `iddb write` is read-only towards the radio: the guard in `dm32-proto` refuses to send anything
 but identification and read requests, and every port is opened read-only, so these commands cannot change the radio.
@@ -39,6 +39,36 @@ writes the codeplug, and only after its eight gates have passed (see [`codeplug 
 writes the DMR ID database through the same gates (see [`iddb`](#iddb-the-dmr-id-database)). `live` changes what the
 radio is doing (never its stored settings or codeplug) and never transmits: see [`live`](#live). `test` is the one
 command that transmits, and only after you type `transmit` at a terminal: see [`test`](#test-on-air-tests).
+
+### The terminal UI
+
+    rf-tui          # a real port
+    rf-tui --sim    # a simulated radio: its backups and firmware cache live under <data_dir>/sim
+
+Three tabs, switched with Tab / Shift-Tab: **Flasher**, **Radio** and **About**. A status bar always shows the port,
+the link, the radio's firmware (git, preset), its access (read & write / read-only) and `sim`. Keys: `j`/`k` or the
+arrows move, Enter picks or runs, Esc goes back, `r` refreshes, PgUp/PgDn scroll the log. Needs a terminal of at least
+80x24.
+
+- **Radio**: pick the port; the radio is identified read-only. Every Flasher step runs on this port, so pick it first.
+- **Flasher**: the steps Backup, Install, Restore, Recover, Verify, and the Backups list (Enter on a backup takes it to
+  Restore). Each step's form shows the exact `rf-tui flash …` command it runs; the command runs the same code as the
+  CLI, its output streams into the log, and its result is shown above the log.
+- **Install** takes its firmware from one of two sources (Enter on `source` switches):
+  - **release**: the fork's GitHub releases (`UPSTREAM.lock` `[firmware] repo`), one request per `r`, never on a
+    timer. Each release shows its tag, date, git and labels (on the radio, known to this rf-tui, newer or older than
+    this rf-tui knows). Offline, the last list is shown with `offline: cached list from <time>`. Enter on a release
+    lists its firmwares, the one for the radio's preset first; Enter on one downloads its `.bin` and `.json` into
+    `<data_dir>/firmware/<tag>/` and uses it only after its SHA-256 equals both its `SHA256SUMS` line and its
+    manifest, and `flash check` accepts it. A release this rf-tui does not know is labelled before Run (codeplug
+    editing becomes read-only until rf-tui is updated). A release or firmware that can't be used is listed with
+    the reason and can't be picked.
+  - **custom file**: type (or paste) the `.bin`'s path and, optionally, its manifest's.
+- **Writes still need the typed word.** Run on Install runs `flash check`, then `flash write --backup` (a fresh
+  backup, then the plan); the log asks for `write N` and nothing is written until you type it in the input line.
+  Esc there is no answer: nothing is written. The TUI never passes `--yes`. Restore and Recover ask their typed words
+  (`write N`, `restore NAME` for an unproven bundle, `use NAME` for an existing backup) the same way.
+- While an operation or a download runs, `q` and Ctrl-C only say to wait for it, and the port can't be changed.
 
 ### Exit codes (`identify`, `info`, `dump`, `codeplug`)
 
@@ -367,8 +397,7 @@ Scripted writes take `--yes --expect-plan` and `DM32_ALLOW_SCRIPTED_WRITE=1` exa
 command except `check` and `bench` takes `--port P`: `sim[:cut=N,latency=MS]` is one fresh simulated radio per process
 (`cut=N` cuts the power during the N+1th sector write, to try `recover`), and a real port is checked first (the DM-32's
 cable, 1a86:7523 unless `--any-cable`; a read-only identify must find the open firmware; stock firmware is refused).
-The real-radio ladder (stage 7a): no rung has been run yet, so no real DM-32UV has been flashed
-by this tool.
+The real-radio ladder (stage 7a): every rung, 1 to 7, passed on a real DM-32UV on 2026-12-03, and the radio ended on release 144fc773, as it started.
 
 - `check` is offline: it prints the image's size and sectors, the git string the radio's VERSION will report (or
   "none: identity can't be checked after a write"), whether the manifest was supplied or built from the image ("no

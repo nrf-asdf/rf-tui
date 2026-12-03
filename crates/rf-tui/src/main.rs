@@ -7,11 +7,14 @@ use std::time::Duration;
 use clap::error::ErrorKind;
 use clap::{CommandFactory, Parser};
 use dm32_proto::identify::Firmware;
-use rf_tui::app::{Action, App, Screen, action_for, connect_port, update};
+use rf_tui::app::{Action, App, Screen, Tab, action_for_app, connect_port, update};
 use rf_tui::cli::{self, Command};
+use rf_tui::releases::GitHub;
+use rf_tui::tui::op::quiet_worker_panics;
 use rf_tui::ui;
 use ratatui::DefaultTerminal;
-use ratatui::crossterm::event::{self, Event};
+use ratatui::crossterm::event::{self, DisableBracketedPaste, EnableBracketedPaste, Event};
+use ratatui::crossterm::execute;
 
 /// Terminal programmer and flasher for the Baofeng DM-32UV.
 #[derive(Parser)]
@@ -58,14 +61,32 @@ fn run_tui(sim: bool) -> io::Result<()> {
     // `init` enters raw mode and the alternate screen, and installs a panic
     // hook that restores the terminal before the default hook prints.
     let mut terminal = ratatui::init();
-    let result = event_loop(&mut terminal, App::new(sim));
+    // a panic here leaves no bracketed paste behind either: wraps ratatui's hook (which restores the rest)
+    disable_paste_on_panic();
+    // after both, so it wraps them: a panic on the flash worker is caught there and shown in the log, and must not
+    // print over the alternate screen (nor touch the terminal's modes)
+    quiet_worker_panics();
+    // a paste arrives as one `Event::Paste` (the input line keeps its first line) instead of key presses
+    let _ = execute!(io::stdout(), EnableBracketedPaste);
+    let result = event_loop(&mut terminal, App::new(sim, Box::new(GitHub)));
+    let _ = execute!(io::stdout(), DisableBracketedPaste);
     ratatui::restore();
     result
+}
+
+/// Wrap the current panic hook so a panic turns bracketed paste off before the hook restores the terminal.
+fn disable_paste_on_panic() {
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = execute!(io::stdout(), DisableBracketedPaste);
+        prev(info);
+    }));
 }
 
 fn event_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Result<()> {
     let mut pending: Option<Pending> = None;
     while !app.quit {
+        app.drain_events();
         terminal.draw(|f| ui::render(&app, f))?;
 
         if let Some(rx) = &pending {
@@ -86,10 +107,15 @@ fn event_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Result<()> {
         if !event::poll(Duration::from_millis(100))? {
             continue;
         }
-        let Event::Key(key) = event::read()? else {
-            continue;
+        let key = match event::read()? {
+            Event::Key(key) => key,
+            Event::Paste(text) => {
+                app.paste(&text);
+                continue;
+            }
+            _ => continue,
         };
-        let Some(action) = action_for(key) else {
+        let Some(action) = action_for_app(&app, key) else {
             continue;
         };
         if pending.is_some() {
@@ -99,7 +125,12 @@ fn event_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Result<()> {
             }
             continue;
         }
-        if action == Action::Select && app.screen == Screen::PortPicker {
+        if action == Action::Select
+            && app.tab == Tab::Radio
+            && app.screen == Screen::PortPicker
+            && !app.input.open
+            && !app.busy()
+        {
             if let Some(p) = app.ports.get(app.selected) {
                 let path = p.path.clone();
                 let (tx, rx) = mpsc::channel();

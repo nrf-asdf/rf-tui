@@ -124,6 +124,10 @@ pub struct Manifest {
     pub toolchain: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dev_build: bool,
+    /// The release's build variant (e.g. `"full"`), matched against the radio's preset when a release is picked.
+    /// Absent in older or custom manifests; no check reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variant: Option<String>,
 }
 
 /// Where a checked image's manifest came from.
@@ -374,6 +378,7 @@ pub fn dev_build_manifest(image: &[u8]) -> Manifest {
         features: Some(String::new()),
         toolchain: None,
         dev_build: true,
+        variant: None,
     }
 }
 
@@ -438,4 +443,26 @@ fn git_at<'a>(b: &'a [u8], post: &[u8]) -> Option<&'a [u8]> {
 
 fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The release manifests' `"variant"` (e.g. `"full"`): optional, absent in older or custom manifests, and not
+    /// written back when absent.
+    #[test]
+    fn manifest_variant_parses() {
+        let m: Manifest = serde_json::from_str(r#"{"variant":"full"}"#).unwrap();
+        assert_eq!(m.variant.as_deref(), Some("full"));
+        let m: Manifest = serde_json::from_str(r#"{"git":"144fc773"}"#).unwrap();
+        assert_eq!(m.variant, None);
+        let back = serde_json::to_string(&m).unwrap();
+        assert!(!back.contains("variant"), "{back}");
+        assert!(
+            !serde_json::to_string(&dev_build_manifest(&[0u8; 16]))
+                .unwrap()
+                .contains("variant")
+        );
+    }
 }

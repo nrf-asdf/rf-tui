@@ -5,8 +5,9 @@
 //!
 //! `--port sim[:options]` is one fresh simulated radio per process (so a write's result is not there for the next
 //! command; the library entry [`run_on`] takes any simulated port, which is how the tests carry one radio from command
-//! to command). Options, comma-separated: `dm32-144fc773` (the default radio, accepted for the TUI's port name),
-//! `cut=N` (the power fails during the N+1th sector WRITE: exit 6 and a journal, for trying `flash recover`) and
+//! to command, and [`sim_session`] keeps one for a TUI `--sim` session, run through [`run_with_session`]). [`run_with`]
+//! is the CLI with the caller's reader and writers, returning the gate's outcome. Options, comma-separated:
+//! `dm32-144fc773` (the default radio, accepted for the TUI's port name), `cut=N` (the power fails during the N+1th sector WRITE: exit 6 and a journal, for trying `flash recover`) and
 //! `latency=MS` (the cable carries what is written to the boot ROM MS ms late: past the ROM's 48 ms window the answer
 //! to its greeting misses it, for trying `--slow-cable`). The
 //! simulated radio's host link stays silent after the loader's reset, as a real DM-32UV's does every time
@@ -25,7 +26,7 @@ use dm32_flash::map;
 use dm32_flash::ops::RestartTiming;
 use dm32_flash::stub::{ROM_REPEAT, ROM_REPEAT_AFTER, Timing};
 use dm32_proto::transport::Transport;
-use dm32_sim::{RomTiming, SimConfig};
+use dm32_sim::{Line, RomTiming, SimConfig, SimHandle, SimRadio};
 
 use crate::gates::flash::{
     BackupChoice, FlashBackupRequest, FlashEnv, FlashRestoreRequest, FlashWriteRequest, Flashed,
@@ -34,9 +35,9 @@ use crate::gates::flash::{
 };
 use crate::gates::real_port::{FlashKind, Gate0};
 use crate::gates::{ALLOW_SCRIPTED_WRITE, EXIT_REFUSED, EXIT_USAGE, EXIT_WRITE_FAILED, Simulated};
-use crate::sim::SimPort;
+use crate::sim::{SessionPort, SimPort};
 
-#[derive(Subcommand)]
+#[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
 pub enum FlashCmd {
     /// What an image is and whether it would be accepted: size, sectors, git string, manifest. Offline.
     #[command(after_help = check_help())]
@@ -215,7 +216,7 @@ fn recover_help() -> String {
     .join("\n\n")
 }
 
-#[derive(Args, Clone)]
+#[derive(Args, Clone, Debug, PartialEq, Eq)]
 pub struct CheckArgs {
     /// The firmware image (.bin).
     pub image: PathBuf,
@@ -224,7 +225,7 @@ pub struct CheckArgs {
     pub manifest: Option<PathBuf>,
 }
 
-#[derive(Args, Clone)]
+#[derive(Args, Clone, Debug, PartialEq, Eq)]
 pub struct BackupArgs {
     /// The radio's serial port, or `sim[:options]` for the simulated radio.
     #[arg(long)]
@@ -247,7 +248,7 @@ pub struct BackupArgs {
     pub out: Option<PathBuf>,
 }
 
-#[derive(Args, Clone)]
+#[derive(Args, Clone, Debug, PartialEq, Eq)]
 pub struct WriteArgs {
     /// The radio's serial port, or `sim[:options]` for the simulated radio.
     #[arg(long)]
@@ -283,7 +284,7 @@ pub struct WriteArgs {
     pub expect_plan: Option<String>,
 }
 
-#[derive(Args, Clone)]
+#[derive(Args, Clone, Debug, PartialEq, Eq)]
 pub struct RestoreArgs {
     /// The radio's serial port, or `sim[:options]` for the simulated radio.
     #[arg(long)]
@@ -313,7 +314,7 @@ pub struct RestoreArgs {
     pub accept_unproven: bool,
 }
 
-#[derive(Args, Clone)]
+#[derive(Args, Clone, Debug, PartialEq, Eq)]
 pub struct RecoverArgs {
     /// The radio's serial port, or `sim[:options]` for the simulated radio.
     #[arg(long)]
@@ -344,7 +345,7 @@ pub struct RecoverArgs {
     pub accept_unproven: bool,
 }
 
-#[derive(Args, Clone)]
+#[derive(Args, Clone, Debug, PartialEq, Eq)]
 pub struct VerifyArgs {
     /// The radio's serial port, or `sim[:options]` for the simulated radio.
     #[arg(long)]
@@ -418,6 +419,138 @@ impl FlashCmd {
             FlashCmd::Recover(a) => !a.yes && !a.dry_run,
             _ => false,
         }
+    }
+}
+
+impl FlashCmd {
+    /// The equivalent `rf-tui flash ...` line, shell-quoted where a word needs it: what each TUI step screen shows,
+    /// and what the CLI parses back to this same value. The options in the order clap prints them (as declared), the
+    /// positional last (after `--` when it starts with `-`). A path that is not UTF-8 is shown lossily.
+    pub fn command_line(&self) -> String {
+        self.command_words()
+            .iter()
+            .map(|w| shell_word(w))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// [`FlashCmd::command_line`]'s words, unquoted.
+    pub fn command_words(&self) -> Vec<String> {
+        let mut l = CmdLine::default();
+        let path = |p: &Path| p.to_string_lossy().into_owned();
+        let sub = match self {
+            FlashCmd::Check(a) => {
+                l.arg(path(&a.image));
+                l.value("manifest", a.manifest.as_deref().map(path));
+                "check"
+            }
+            FlashCmd::Backup(a) => {
+                l.value("port", Some(a.port.clone()));
+                l.flag("any-cable", a.any_cable);
+                l.flag("data-flash", a.data_flash);
+                l.flag("via-rom", a.via_rom);
+                l.flag("slow-cable", a.slow_cable);
+                l.value("out", a.out.as_deref().map(path));
+                "backup"
+            }
+            FlashCmd::Write(a) => {
+                l.value("port", Some(a.port.clone()));
+                l.flag("any-cable", a.any_cable);
+                l.arg(path(&a.image));
+                l.flag("slow-cable", a.slow_cable);
+                l.value("manifest", a.manifest.as_deref().map(path));
+                l.flag("backup", a.backup);
+                l.value("use-backup", a.use_backup.as_deref().map(path));
+                l.flag("data-flash", a.data_flash);
+                l.flag("dry-run", a.dry_run);
+                l.flag("yes", a.yes);
+                l.value("expect-plan", a.expect_plan.clone());
+                "write"
+            }
+            FlashCmd::Restore(a) => {
+                l.value("port", Some(a.port.clone()));
+                l.flag("any-cable", a.any_cable);
+                l.arg(path(&a.bundle));
+                l.flag("slow-cable", a.slow_cable);
+                l.flag("backup", a.backup);
+                l.value("use-backup", a.use_backup.as_deref().map(path));
+                l.flag("dry-run", a.dry_run);
+                l.flag("yes", a.yes);
+                l.value("expect-plan", a.expect_plan.clone());
+                l.flag("accept-unproven", a.accept_unproven);
+                "restore"
+            }
+            FlashCmd::Recover(a) => {
+                l.value("port", Some(a.port.clone()));
+                l.flag("any-cable", a.any_cable);
+                l.arg(path(&a.file));
+                l.flag("slow-cable", a.slow_cable);
+                l.value("manifest", a.manifest.as_deref().map(path));
+                l.value("use-backup", a.use_backup.as_deref().map(path));
+                l.flag("dry-run", a.dry_run);
+                l.flag("yes", a.yes);
+                l.value("expect-plan", a.expect_plan.clone());
+                l.flag("accept-unproven", a.accept_unproven);
+                "recover"
+            }
+            FlashCmd::Verify(a) => {
+                l.value("port", Some(a.port.clone()));
+                l.flag("any-cable", a.any_cable);
+                l.arg(path(&a.image));
+                l.value("manifest", a.manifest.as_deref().map(path));
+                "verify"
+            }
+            FlashCmd::Bench => "bench",
+        };
+        l.words(sub)
+    }
+}
+
+/// A command line being built: its options in order, then its positionals.
+#[derive(Default)]
+struct CmdLine {
+    opts: Vec<String>,
+    args: Vec<String>,
+}
+
+impl CmdLine {
+    fn flag(&mut self, name: &str, on: bool) {
+        if on {
+            self.opts.push(format!("--{name}"));
+        }
+    }
+
+    /// `--name VALUE`, or `--name=VALUE` when the value starts with `-` (clap would take it for a flag).
+    fn value(&mut self, name: &str, v: Option<String>) {
+        match v {
+            Some(v) if v.starts_with('-') => self.opts.push(format!("--{name}={v}")),
+            Some(v) => self.opts.extend([format!("--{name}"), v]),
+            None => {}
+        }
+    }
+
+    fn arg(&mut self, v: String) {
+        self.args.push(v);
+    }
+
+    fn words(self, sub: &str) -> Vec<String> {
+        let mut w: Vec<String> = ["rf-tui", "flash", sub].map(String::from).into();
+        w.extend(self.opts);
+        if self.args.iter().any(|a| a.starts_with('-')) {
+            w.push("--".into());
+        }
+        w.extend(self.args);
+        w
+    }
+}
+
+/// `w` as one POSIX shell word: as it is when it needs no quoting, else in single quotes.
+fn shell_word(w: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "_-./:=,@%+".contains(c);
+    if !w.is_empty() && w.chars().all(plain) {
+        w.to_string()
+    } else {
+        format!("'{}'", w.replace('\'', "'\\''"))
     }
 }
 
@@ -496,30 +629,77 @@ fn parse_sim(port: &str) -> Result<SimOpts, String> {
     Ok(o)
 }
 
-/// The command on a real run: files, the port, the terminal. Returns the exit code.
-pub fn run(cmd: FlashCmd, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
-    if let FlashCmd::Check(a) = &cmd {
-        return run_check(a, out, err);
-    }
-    if let FlashCmd::Bench = &cmd {
-        return run_bench(out, err);
-    }
-    let (port, any_cable, kind) = cmd.port().expect("every other subcommand has a port");
+/// What a flash command reads its answers from and writes to, and whether the boot ROM's wait prints the time left.
+/// [`run`] fills it from the terminal; the TUI from its own input line and log pane.
+pub struct FlashIo<'a> {
+    /// The typed confirmations and the boot ROM's Enter. End of input is no answer: at a typed word a dry run
+    /// (nothing written), at the boot ROM's Enter on a real port a refusal.
+    pub confirm: &'a mut dyn BufRead,
+    pub out: &'a mut dyn Write,
+    pub err: &'a mut dyn Write,
+    /// On the boot ROM path, print the time left every 10 s (overrides what [`FlashEnv::new`] decides).
+    pub rom_countdown: bool,
+}
+
+/// The environment a command runs with: a real port's ([`FlashEnv::new`], the real timings) or the simulator's
+/// ([`sim_env`]), with the caller's countdown choice.
+pub(crate) fn env_for(dir: PathBuf, real: bool, rom_countdown: bool) -> FlashEnv {
+    let mut env = if real {
+        FlashEnv::new(dir)
+    } else {
+        sim_env(dir)
+    };
+    env.rom_countdown = rom_countdown;
+    env
+}
+
+/// A command past its usage checks: where it runs (a real port, or the simulator with its options) and the data dir.
+struct Prepared {
+    sim: Option<SimOpts>,
+    dir: PathBuf,
+}
+
+/// The checks every command with a port makes before anything else: the simulator's options, the data dir (`dir`, or
+/// the default one under `HOME` when `None`).
+fn prepare(cmd: &FlashCmd, err: &mut dyn Write, dir: Option<PathBuf>) -> Result<Prepared, i32> {
+    let (port, _, _) = cmd.port().expect("every other subcommand has a port");
     let sim = match parse_sim(port) {
         Ok(c) => Some(c),
-        // not a simulator: a real port, for gate 0 below
+        // not a simulator: a real port, for gate 0
         Err(msg) if msg.is_empty() => None,
         Err(msg) => {
             let _ = writeln!(err, "{msg}");
-            return EXIT_USAGE;
+            return Err(EXIT_USAGE);
         }
     };
-    let Some(dir) = default_data_dir() else {
+    let Some(dir) = dir.or_else(default_data_dir) else {
         let _ = writeln!(
             err,
             "no data directory (no home directory): the backups and the journal have nowhere to live"
         );
-        return EXIT_USAGE;
+        return Err(EXIT_USAGE);
+    };
+    Ok(Prepared { sim, dir })
+}
+
+/// The command on a real run: files, the port, the terminal. Returns the exit code.
+pub fn run(cmd: FlashCmd, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    if matches!(cmd, FlashCmd::Check(_) | FlashCmd::Bench) {
+        let mut none = std::io::empty();
+        return run_with(
+            cmd,
+            FlashIo {
+                confirm: &mut none,
+                out,
+                err,
+                rom_countdown: false,
+            },
+        )
+        .code;
+    }
+    let p = match prepare(&cmd, err, None) {
+        Ok(p) => p,
+        Err(code) => return code,
     };
     if cmd.may_ask() && !std::io::stdout().is_terminal() && std::io::stdin().is_terminal() {
         let _ = writeln!(
@@ -540,16 +720,41 @@ pub fn run(cmd: FlashCmd, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         // Enter (the radio is off), which refuses
         &mut none
     };
-    let Some(opts) = sim else {
-        // gate 0 on a real port: the cable, a read-only identify, the decision; then the real timings
-        let (mut t, gate0, git) = match open_real_port(port, any_cable, kind, out, err) {
-            Ok(x) => x,
-            Err(code) => return code,
-        };
-        let mut env = FlashEnv::new(dir);
-        env.git = git;
-        return run_on_gated(&cmd, &mut t, gate0, &env, confirm, out, err);
+    // the time left on a terminal, as before: a real port's (`FlashEnv::new`); never the simulator's
+    let rom_countdown = p.sim.is_none() && std::io::stderr().is_terminal();
+    let io = FlashIo {
+        confirm,
+        out,
+        err,
+        rom_countdown,
     };
+    run_prepared(&cmd, p, io).code
+}
+
+/// [`run`] with the caller's reader, writers and countdown choice, and none of its terminal checks: what the TUI runs.
+/// The same steps otherwise (`check` and `bench`, the simulator's options, the data dir, gate 0 on a real port, a
+/// fresh simulated radio for `--port sim`), and the gate's outcome instead of only the exit code.
+pub fn run_with(cmd: FlashCmd, io: FlashIo<'_>) -> Flashed {
+    run_with_in(cmd, io, None)
+}
+
+/// [`run_with`] with the data dir given (`None`: the default one under `HOME`, as [`run_with`]): for the TUI's worker
+/// tests, which must not change `HOME` in a test binary other tests share.
+pub(crate) fn run_with_in(cmd: FlashCmd, io: FlashIo<'_>, dir: Option<PathBuf>) -> Flashed {
+    match &cmd {
+        FlashCmd::Check(a) => return Flashed::code(run_check(a, io.out, io.err)),
+        FlashCmd::Bench => return Flashed::code(run_bench(io.out, io.err)),
+        _ => {}
+    }
+    match prepare(&cmd, io.err, dir) {
+        Ok(p) => run_prepared(&cmd, p, io),
+        Err(code) => Flashed::code(code),
+    }
+}
+
+/// The simulated radio `--port sim[:options]` gives a command: the DM-32's firmware profile, its link silent after the
+/// loader's reset, short boot ROM timings, and the options' cable latency and power cut.
+fn sim_radio_config(opts: SimOpts) -> SimConfig {
     let mut cfg = SimConfig::firmware_dm32();
     // the DM-32UV's link is silent after the loader's reset every time (c7000ui.js:1309): the sim the CLI drives is too
     cfg.faults.silent_after_reset = true;
@@ -559,11 +764,205 @@ pub fn run(cmd: FlashCmd, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         boot_ms: 60,
     };
     cfg.cable_latency_ms = opts.latency_ms;
-    let mut t = SimPort::new(cfg, cmd.boot_rom());
+    cfg
+}
+
+fn run_prepared(cmd: &FlashCmd, p: Prepared, io: FlashIo<'_>) -> Flashed {
+    let (port, any_cable, kind) = cmd.port().expect("every other subcommand has a port");
+    let FlashIo {
+        confirm,
+        out,
+        err,
+        rom_countdown,
+    } = io;
+    let Some(opts) = p.sim else {
+        // gate 0 on a real port: the cable, a read-only identify, the decision; then the real timings
+        let (mut t, gate0, git) = match open_real_port(port, any_cable, kind, out, err) {
+            Ok(x) => x,
+            Err(code) => return Flashed::code(code),
+        };
+        let mut env = env_for(p.dir, true, rom_countdown);
+        env.git = git;
+        return run_on_gated_flashed(cmd, &mut t, gate0, &env, confirm, out, err);
+    };
+    let mut t = SimPort::new(sim_radio_config(opts), cmd.boot_rom());
     if let Some(k) = opts.cut {
         t.handle().arm_power_cut_after_writes(k);
     }
-    run_on(&cmd, &mut t, &sim_env(dir), confirm, out, err)
+    run_on_flashed(
+        cmd,
+        &mut t,
+        &env_for(p.dir, false, rom_countdown),
+        confirm,
+        out,
+        err,
+    )
+}
+
+/// One simulated radio kept across several commands, as one radio on one cable is: what a TUI `--sim` session drives
+/// through [`run_with_session`], so an install's result is there for the verify after it (plain [`run_with`] gives
+/// every `--port sim` command a fresh radio). Built by [`sim_session`] with the radio `--port sim[:options]` gives;
+/// cheap to clone (the clones are the same radio), and one command runs on it at a time.
+///
+/// Between commands it stands in for the operator: a radio whose link went silent after the loader's reset (as a real
+/// DM-32UV's does every time, so after every command that ran the loader) is switched off and on before the next
+/// command, and one still restarting is given the time to finish ("wait about 10 s").
+///
+/// Its backups and journal live under `<data_dir>/sim` ([`SIM_DIR`]), never the real data dir: a simulated interrupted
+/// write must never leave a journal that a later real `flash recover` acts on.
+#[derive(Clone)]
+pub struct SimSession {
+    radio: std::sync::Arc<std::sync::Mutex<SimRadio>>,
+    handle: SimHandle,
+    /// The options it was opened with: a command asking for others is refused.
+    opts: SimOpts,
+    /// The port it was opened as, for that refusal's message.
+    port: String,
+}
+
+/// The subdirectory of the data dir a [`SimSession`] keeps its backups and journal in.
+pub const SIM_DIR: &str = "sim";
+
+/// A [`SimSession`] for `port`, which must be `sim` or `sim:OPTIONS` (the options as for `--port`; a `cut=N` is armed
+/// once, for the session's first writes). `Err`: what is wrong with `port`.
+pub fn sim_session(port: &str) -> Result<SimSession, String> {
+    let opts = match parse_sim(port) {
+        Ok(o) => o,
+        Err(msg) if msg.is_empty() => {
+            return Err(format!(
+                "{port} is not the simulator: a simulated session takes `sim` or `sim:OPTIONS`"
+            ));
+        }
+        Err(msg) => return Err(msg),
+    };
+    let radio = SimRadio::new(sim_radio_config(opts));
+    let handle = radio.handle();
+    if let Some(k) = opts.cut {
+        handle.arm_power_cut_after_writes(k);
+    }
+    Ok(SimSession {
+        radio: std::sync::Arc::new(std::sync::Mutex::new(radio)),
+        handle,
+        opts,
+        port: port.to_string(),
+    })
+}
+
+impl SimSession {
+    /// The radio's state (the test API): its flash, its line.
+    pub fn handle(&self) -> SimHandle {
+        self.handle.clone()
+    }
+
+    /// Identify the session's radio behind the read-only guard: what the TUI's status bar and Radio tab read after an
+    /// operation. The operator's step between commands comes first (a radio silent after the loader's reset is
+    /// switched off and on, as before the next command), so the answer is the firmware the radio now runs.
+    pub fn identify(&self) -> Result<dm32_proto::identify::Firmware, String> {
+        let mut radio = self
+            .radio
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        session_operator(&mut radio, &self.handle);
+        let mut t = dm32_proto::guard::ReadOnlyGuard::new(SessionPort::new(
+            &mut radio,
+            &self.handle,
+            false,
+        ));
+        dm32_proto::identify::identify(&mut t, &dm32_proto::identify::Timing::default())
+            .map_err(|e| e.to_string())
+    }
+}
+
+/// [`run_with`] on the session's radio instead of a fresh one, with the backups and journal under
+/// `<data_dir>/sim`. The command's `--port` must be a simulator port with the session's own options (`sim` and
+/// `sim:dm32-144fc773` are the same radio); a real port, or other options, is a usage error, exit 2, nothing sent.
+pub fn run_with_session(cmd: FlashCmd, io: FlashIo<'_>, session: &SimSession) -> Flashed {
+    run_with_session_in(cmd, io, session, None)
+}
+
+/// [`run_with_session`] with the data dir given (`None`: the default one; the session's is `sim` under it).
+pub(crate) fn run_with_session_in(
+    cmd: FlashCmd,
+    io: FlashIo<'_>,
+    session: &SimSession,
+    dir: Option<PathBuf>,
+) -> Flashed {
+    match &cmd {
+        FlashCmd::Check(a) => return Flashed::code(run_check(a, io.out, io.err)),
+        FlashCmd::Bench => return Flashed::code(run_bench(io.out, io.err)),
+        _ => {}
+    }
+    let mut p = match prepare(&cmd, io.err, dir) {
+        Ok(p) => p,
+        Err(code) => return Flashed::code(code),
+    };
+    let (port, _, _) = cmd.port().expect("every other subcommand has a port");
+    match p.sim {
+        None => {
+            let _ = writeln!(
+                io.err,
+                "--port {port} is not the simulator: a simulated session runs only `--port sim` commands. Nothing \
+                 was sent"
+            );
+            return Flashed::code(EXIT_USAGE);
+        }
+        Some(o) if o != session.opts => {
+            let _ = writeln!(
+                io.err,
+                "--port {port} asks for other simulator options than this session's ({}): the session's radio is \
+                 the one it was opened with. Nothing was sent",
+                session.port
+            );
+            return Flashed::code(EXIT_USAGE);
+        }
+        Some(_) => {}
+    }
+    // the session's own backups and journal, never the real ones
+    p.dir = p.dir.join(SIM_DIR);
+    let mut radio = session
+        .radio
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let boot_rom = cmd.boot_rom();
+    if !boot_rom {
+        session_operator(&mut radio, &session.handle);
+    }
+    let mut t = SessionPort::new(&mut radio, &session.handle, boot_rom);
+    let FlashIo {
+        confirm,
+        out,
+        err,
+        rom_countdown,
+    } = io;
+    run_on_flashed(
+        &cmd,
+        &mut t,
+        &env_for(p.dir, false, rom_countdown),
+        confirm,
+        out,
+        err,
+    )
+}
+
+/// What the operator does between commands on a session's radio: waits for a radio still restarting (in real time,
+/// which the sim's clock follows; at most 3 s: the CLI's "wait about 10 s"), and switches off and on one whose link
+/// stayed silent after the loader's reset (the CLI's "power-cycle it"), then waits for it to start. A radio that is
+/// off, dark or running the loader is left as it is.
+fn session_operator(radio: &mut SimRadio, h: &SimHandle) {
+    let settle = |radio: &mut SimRadio| {
+        let until = std::time::Instant::now() + Duration::from_secs(3);
+        let mut buf = [0u8; 256];
+        while matches!(h.line(), Line::Rom | Line::EnterPending | Line::Booting)
+            && std::time::Instant::now() < until
+        {
+            let _ = radio.read(&mut buf, Duration::from_millis(5));
+        }
+    };
+    settle(radio);
+    if h.line() == Line::SilentFirmware {
+        h.power_cycle();
+        settle(radio);
+    }
 }
 
 /// `flash bench`: the summary of `<data_dir>/bench.jsonl`.
@@ -599,7 +998,19 @@ pub fn run_on<T: Transport + Simulated>(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> i32 {
-    run_on_gated(cmd, t, Gate0::Simulator, env, confirm, out, err)
+    run_on_flashed(cmd, t, env, confirm, out, err).code
+}
+
+/// [`run_on`], returning the gate's outcome (code, bundle, plan, report) rather than only the exit code.
+pub fn run_on_flashed<T: Transport + Simulated>(
+    cmd: &FlashCmd,
+    t: &mut T,
+    env: &FlashEnv,
+    confirm: &mut dyn BufRead,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Flashed {
+    run_on_gated_flashed(cmd, t, Gate0::Simulator, env, confirm, out, err)
 }
 
 /// [`run_on`] with gate 0's answer given: a real port's comes from `gates::flash::open_real_port`.
@@ -612,13 +1023,25 @@ pub fn run_on_gated<T: Transport + Simulated>(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> i32 {
+    run_on_gated_flashed(cmd, t, gate0, env, confirm, out, err).code
+}
+
+fn run_on_gated_flashed<T: Transport + Simulated>(
+    cmd: &FlashCmd,
+    t: &mut T,
+    gate0: Gate0,
+    env: &FlashEnv,
+    confirm: &mut dyn BufRead,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Flashed {
     let _ = crate::bench::take_warnings();
-    let code = run_gated(cmd, t, gate0, env, confirm, out, err);
+    let f = run_gated(cmd, t, gate0, env, confirm, out, err);
     // the bench log could not be written: said once, after the command, and the exit code stands
     for w in crate::bench::take_warnings() {
         let _ = writeln!(err, "{w}");
     }
-    code
+    f
 }
 
 fn run_gated<T: Transport + Simulated>(
@@ -629,7 +1052,7 @@ fn run_gated<T: Transport + Simulated>(
     confirm: &mut dyn BufRead,
     out: &mut dyn Write,
     err: &mut dyn Write,
-) -> i32 {
+) -> Flashed {
     let allow_scripted = std::env::var(ALLOW_SCRIPTED_WRITE).is_ok_and(|v| v == "1");
     // slow cable mode on whatever timings are in use (the real ones, or the sim's)
     let slow;
@@ -642,15 +1065,15 @@ fn run_gated<T: Transport + Simulated>(
         env
     };
     let f: Flashed = match cmd {
-        FlashCmd::Check(a) => return run_check(a, out, err),
-        FlashCmd::Bench => return run_bench(out, err),
+        FlashCmd::Check(a) => return Flashed::code(run_check(a, out, err)),
+        FlashCmd::Bench => return Flashed::code(run_bench(out, err)),
         FlashCmd::Backup(a) => {
             if let Some(p) = &a.out
                 && let Err(c) = free_path(p, err)
             {
-                return c;
+                return Flashed::code(c);
             }
-            let f = run_flash_backup(
+            let mut f = run_flash_backup(
                 t,
                 gate0,
                 &FlashBackupRequest {
@@ -674,7 +1097,8 @@ fn run_gated<T: Transport + Simulated>(
                     }
                     Err(e) => {
                         let _ = writeln!(err, "{}: {e}", to.display());
-                        return EXIT_REFUSED;
+                        f.code = EXIT_REFUSED;
+                        return f;
                     }
                 }
             }
@@ -683,7 +1107,7 @@ fn run_gated<T: Transport + Simulated>(
         FlashCmd::Write(a) => {
             let (image, manifest) = match load_image(&a.image, a.manifest.as_deref(), err) {
                 Ok(x) => x,
-                Err(c) => return c,
+                Err(c) => return Flashed::code(c),
             };
             run_flash_write(
                 t,
@@ -728,7 +1152,7 @@ fn run_gated<T: Transport + Simulated>(
                 Ok(j) => j,
                 Err(e) => {
                     let _ = writeln!(err, "{e}. Nothing was written (the loader was not sent)");
-                    return EXIT_REFUSED;
+                    return Flashed::code(EXIT_REFUSED);
                 }
             };
             let restore = match &journal {
@@ -751,7 +1175,7 @@ fn run_gated<T: Transport + Simulated>(
                          Nothing was written (the loader was not sent)",
                         env.journal().path().display()
                     );
-                    return EXIT_REFUSED;
+                    return Flashed::code(EXIT_REFUSED);
                 }
                 None => {
                     let _ = writeln!(
@@ -785,7 +1209,7 @@ fn run_gated<T: Transport + Simulated>(
             } else {
                 let (image, manifest) = match load_image(&a.file, a.manifest.as_deref(), err) {
                     Ok(x) => x,
-                    Err(c) => return c,
+                    Err(c) => return Flashed::code(c),
                 };
                 run_flash_write(
                     t,
@@ -811,7 +1235,7 @@ fn run_gated<T: Transport + Simulated>(
         FlashCmd::Verify(a) => {
             let (image, manifest) = match load_image(&a.image, a.manifest.as_deref(), err) {
                 Ok(x) => x,
-                Err(c) => return c,
+                Err(c) => return Flashed::code(c),
             };
             run_flash_verify(t, gate0, &image, manifest.as_ref(), env, out, err)
         }
@@ -827,7 +1251,7 @@ fn run_gated<T: Transport + Simulated>(
             file.display()
         );
     }
-    f.code
+    f
 }
 
 fn backup_choice(fresh: bool, named: Option<&Path>) -> BackupChoice {
@@ -991,6 +1415,28 @@ pub fn run_check(a: &CheckArgs, out: &mut dyn Write, err: &mut dyn Write) -> i32
                 let _ = writeln!(err, "refused: {r}");
             }
             EXIT_REFUSED
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The caller's countdown choice reaches the environment, a real port's and the simulator's; the timings stay
+    /// each one's own.
+    #[test]
+    fn env_for_takes_the_countdown_choice() {
+        let d = PathBuf::from("/nonexistent/data");
+        for countdown in [false, true] {
+            let real = env_for(d.clone(), true, countdown);
+            assert_eq!(real.rom_countdown, countdown);
+            assert_eq!(real.timing.rom_wait, Timing::default().rom_wait);
+            assert_eq!(real.data_dir, d);
+            let sim = env_for(d.clone(), false, countdown);
+            assert_eq!(sim.rom_countdown, countdown);
+            assert_eq!(sim.timing.rom_wait, sim_env(d.clone()).timing.rom_wait);
+            assert_eq!(sim.data_dir, d);
         }
     }
 }

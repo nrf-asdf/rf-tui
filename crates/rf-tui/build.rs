@@ -17,4 +17,5 @@ fn main() {
         get("web_app", "commit")
     );
     println!("cargo:rustc-env=DM32_FW_GIT={}", get("firmware", "git"));
+    println!("cargo:rustc-env=DM32_FW_REPO={}", get("firmware", "repo"));
 }
