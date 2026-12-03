@@ -55,9 +55,10 @@ arrows move, Enter picks or runs, Esc goes back, `r` refreshes, PgUp/PgDn scroll
   Restore). Each step's form shows the exact `rf-tui flash …` command it runs; the command runs the same code as the
   CLI, its output streams into the log, and its result is shown above the log.
 - **Install** takes its firmware from one of two sources (Enter on `source` switches):
-  - **release**: the fork's GitHub releases (`UPSTREAM.lock` `[firmware] repo`), one request per `r`, never on a
-    timer. Each release shows its tag, date, git and labels (on the radio, known to this rf-tui, newer or older than
-    this rf-tui knows). Offline, the last list is shown with `offline: cached list from <time>`. Enter on a release
+  - **release**: the fork's GitHub releases (`UPSTREAM.lock` `[firmware] repo`), fetched when you pick this source
+    or press `r`, never on a timer: pages of 100 until one holds a release this rf-tui knows, at most ten. Each
+    release shows its tag, date, git and labels (on the radio, known to this rf-tui, newer or older than this
+    rf-tui knows). Offline, the last list is shown with `offline: cached list from <time>`. Enter on a release
     lists its firmwares, the one for the radio's preset first; Enter on one downloads its `.bin` and `.json` into
     `<data_dir>/firmware/<tag>/` and uses it only after its SHA-256 equals both its `SHA256SUMS` line and its
     manifest, and `flash check` accepts it. A release this rf-tui does not know is labelled before Run (codeplug

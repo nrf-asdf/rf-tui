@@ -215,7 +215,7 @@ fn spawn(
     });
 }
 
-/// Ask for the release list (`Cache::list`: one request, the cached list when it fails).
+/// Ask for the release list (`Cache::list`: the release pages, the cached list when it fails).
 pub fn refresh(app: &mut App) {
     app.flasher.picker.listed = true;
     spawn(app, |src, cache, tx| {

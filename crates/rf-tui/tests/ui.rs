@@ -2,7 +2,9 @@ use dm32_proto::cps::RadioInfo;
 use dm32_proto::identify::{Firmware, Link};
 use dm32_proto::ports::PortInfo;
 use dm32_proto::version::VersionInfo;
-use rf_tui::app::{Action, App, Screen, Step, Tab, action_for, action_for_app, update};
+use rf_tui::app::{
+    Action, App, Screen, Step, Tab, action_for, action_for_app, identify_settled, update,
+};
 use rf_tui::flash_cmd::{BackupArgs, FlashCmd, WriteArgs};
 use rf_tui::releases::{Release, ReleaseSource};
 use rf_tui::{sim, ui};
@@ -456,4 +458,84 @@ fn esc_cancels_input_and_sim_uses_one_session() {
     assert_eq!(app.last_done.as_ref().map(|(_, f)| f.code), Some(0));
     assert!(s.handle().program_flash() == before, "nothing written");
     assert!(App::new(false, no_net()).session.is_none());
+}
+
+fn via(git: &str, link: Link) -> Firmware {
+    match fw(git) {
+        Firmware::OpenFw { version, info, .. } => Firmware::OpenFw {
+            version,
+            info,
+            via: link,
+        },
+        other => other,
+    }
+}
+
+#[test]
+fn identify_after_an_operation_waits_for_the_debug_link() {
+    // the radio restarting: nothing, then the CPS shim (read-only), then its debug link
+    let mut answers = vec![
+        Err("no answer".to_string()),
+        Ok(via("144fc773", Link::CpsShim)),
+        Ok(via("144fc773", Link::DebugLink)),
+        Ok(via("144fc773", Link::CpsShim)),
+    ]
+    .into_iter();
+    let mut asked = 0;
+    let got = identify_settled(
+        || {
+            asked += 1;
+            answers.next().unwrap()
+        },
+        8,
+        std::time::Duration::ZERO,
+    );
+    assert_eq!(asked, 3);
+    assert!(matches!(
+        got,
+        Ok(Firmware::OpenFw {
+            via: Link::DebugLink,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn identify_after_an_operation_gives_the_last_answer_when_it_never_settles() {
+    let mut asked = 0;
+    let got = identify_settled(
+        || {
+            asked += 1;
+            Ok(via("144fc773", Link::CpsShim))
+        },
+        4,
+        std::time::Duration::ZERO,
+    );
+    assert_eq!(asked, 4);
+    assert!(matches!(
+        got,
+        Ok(Firmware::OpenFw {
+            via: Link::CpsShim,
+            ..
+        })
+    ));
+    let mut asked = 0;
+    let stock = identify_settled(
+        || {
+            asked += 1;
+            Ok(Firmware::Stock {
+                model: "DM-32UV".into(),
+            })
+        },
+        4,
+        std::time::Duration::ZERO,
+    );
+    assert_eq!(asked, 1);
+    assert!(matches!(stock, Ok(Firmware::Stock { .. })));
+    let never = identify_settled(
+        || Err("no answer".to_string()),
+        2,
+        std::time::Duration::ZERO,
+    );
+    assert_eq!(never.unwrap_err(), "no answer");
 }

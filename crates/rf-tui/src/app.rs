@@ -1,12 +1,13 @@
 //! TUI state and its synchronous `update`. Connecting is injected so tests
 //! need no serial port; the real app runs it on a worker thread (main.rs).
 
-use dm32_proto::identify::{Firmware, Timing, identify};
+use dm32_proto::identify::{Firmware, Link, Timing, identify};
 use dm32_proto::ports::{PortInfo, list_ports};
 use dm32_proto::serial::open_readonly;
 
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::time::Duration;
 
 use crate::compat::{Access, access_for};
 use crate::flash_cmd::{FlashCmd, SimSession, sim_session};
@@ -371,7 +372,11 @@ impl App {
             .spawn(move || {
                 let _ = tx.send(match session {
                     Some(s) => s.identify(),
-                    None => connect_port(&port),
+                    None => identify_settled(
+                        || connect_port(&port),
+                        SETTLE_TRIES,
+                        Duration::from_secs(2),
+                    ),
                 });
             });
         self.identifying = Some(rx);
@@ -610,6 +615,36 @@ pub fn update(
             }
         }
     }
+}
+
+/// Identifies a real port gets after an operation: the radio restarts (about 10 s), and until its debug link is up
+/// it answers nothing or only through the CPS shim, which would show it read-only.
+const SETTLE_TRIES: u32 = 8;
+
+/// `probe` until the radio answers on its debug link (or as stock firmware), at most `tries` times `pause` apart;
+/// else the last answer. After an operation the radio is restarting, and an early answer is not what it runs.
+pub fn identify_settled(
+    mut probe: impl FnMut() -> Result<Firmware, String>,
+    tries: u32,
+    pause: Duration,
+) -> Result<Firmware, String> {
+    let mut last = Err("the radio was not identified".to_string());
+    for i in 0..tries.max(1) {
+        if i > 0 {
+            std::thread::sleep(pause);
+        }
+        last = probe();
+        if matches!(
+            last,
+            Ok(Firmware::OpenFw {
+                via: Link::DebugLink,
+                ..
+            } | Firmware::Stock { .. })
+        ) {
+            break;
+        }
+    }
+    last
 }
 
 /// The real connect: open the port behind the read-only guard and identify.

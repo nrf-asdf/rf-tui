@@ -18,8 +18,11 @@ use crate::flash_cmd::{CheckArgs, run_check};
 
 /// The release repo, from `UPSTREAM.lock` `[firmware] repo` (build.rs).
 pub const REPO: &str = env!("DM32_FW_REPO");
-/// The newest releases one refresh asks for.
-const PER_PAGE: u32 = 30;
+/// Releases per page of the list (GitHub's maximum).
+const PER_PAGE: usize = 100;
+/// Pages one refresh may ask for. The fork publishes several releases a day, so the release this rf-tui knows
+/// can be far down the list; paging stops at the first page that holds one (or a short page, or this cap).
+const MAX_PAGES: u32 = 10;
 /// Largest download accepted (an image is under 1 MB; the biggest release asset is a zip of a few MB).
 const MAX_BODY: u64 = 32 * 1024 * 1024;
 
@@ -52,7 +55,7 @@ pub trait ReleaseSource {
     fn fetch(&self, url: &str) -> Result<Vec<u8>, String>;
 }
 
-/// The fork's GitHub releases, over HTTPS (rustls). One request per call, never on a timer; the User-Agent is
+/// The fork's GitHub releases, over HTTPS (rustls). Fetched only when asked, never on a timer; the User-Agent is
 /// `rf-tui/<version>` and nothing else identifies the user.
 pub struct GitHub;
 
@@ -90,6 +93,11 @@ fn http_get(url: &str, accept: Option<&str>) -> Result<Vec<u8>, String> {
         .map_err(|e| e.to_string())
 }
 
+/// Page `n` (from 1) of the release list.
+fn page_url(n: u32) -> Result<String, String> {
+    Ok(format!("{}&page={n}", api_url()?))
+}
+
 fn api_url() -> Result<String, String> {
     let path = REPO
         .strip_prefix("https://github.com/")
@@ -100,10 +108,45 @@ fn api_url() -> Result<String, String> {
     ))
 }
 
+/// The release list, page by page (`get(n)` is the body of page `n`, from 1): pages are read until one holds a
+/// release whose git is in `known`, a page is short (the end of the list), or `MAX_PAGES` were read. A failure on
+/// any page is the error, so the cached list is shown instead (a list cut short before a known release would label
+/// every release "not known" and replace the cached list). A tag already read (the list moved between pages) is
+/// not added twice.
+pub fn list_paged(
+    get: &dyn Fn(u32) -> Result<Vec<u8>, String>,
+    known: &[String],
+) -> Result<Vec<Release>, String> {
+    let mut out: Vec<Release> = Vec::new();
+    for page in 1..=MAX_PAGES {
+        let got = get(page).and_then(|b| parse_page(&b));
+        let (rs, raw) = match got {
+            Ok(x) => x,
+            Err(e) if page == 1 => return Err(e),
+            Err(e) => return Err(format!("page {page} of the release list: {e}")),
+        };
+        let found = rs
+            .iter()
+            .any(|r| r.git.as_ref().is_some_and(|g| known.contains(g)));
+        for r in rs {
+            if !out.iter().any(|o| o.tag == r.tag) {
+                out.push(r);
+            }
+        }
+        if found || raw < PER_PAGE {
+            break;
+        }
+    }
+    Ok(out)
+}
+
 impl ReleaseSource for GitHub {
     fn list(&self) -> Result<Vec<Release>, String> {
-        let body = http_get(&api_url()?, Some("application/vnd.github+json"))?;
-        parse_releases(&body)
+        let known = crate::compat::known_gits();
+        list_paged(
+            &|n| http_get(&page_url(n)?, Some("application/vnd.github+json")),
+            &known,
+        )
     }
     fn fetch(&self, url: &str) -> Result<Vec<u8>, String> {
         http_get(url, None)
@@ -174,12 +217,17 @@ fn parse_release(v: &serde_json::Value) -> Release {
 /// object) is an error; inside the array, one malformed release or asset is marked `unusable` with its reason and
 /// the rest of the list stands. Drafts and pre-releases are left out (spec §1: neither is installed).
 pub fn parse_releases(body: &[u8]) -> Result<Vec<Release>, String> {
+    parse_page(body).map(|(rs, _)| rs)
+}
+
+/// [`parse_releases`], plus how many entries the page held before drafts and pre-releases were left out.
+fn parse_page(body: &[u8]) -> Result<(Vec<Release>, usize), String> {
     let v: serde_json::Value = serde_json::from_slice(body)
         .map_err(|e| format!("the release list is not valid JSON ({e})"))?;
     let arr = v
         .as_array()
         .ok_or_else(|| "the release list is not a JSON array".to_string())?;
-    Ok(arr
+    let rs = arr
         .iter()
         .filter(|r| {
             ["draft", "prerelease"]
@@ -187,7 +235,8 @@ pub fn parse_releases(body: &[u8]) -> Result<Vec<Release>, String> {
                 .all(|k| r.get(k).and_then(|d| d.as_bool()) != Some(true))
         })
         .map(parse_release)
-        .collect())
+        .collect();
+    Ok((rs, arr.len()))
 }
 
 /// One firmware of a release: `<stem>.bin` and its `<stem>.json` manifest, with the release's `SHA256SUMS`.
@@ -407,7 +456,7 @@ impl Cache {
         serde_json::from_slice(&fs::read(self.list_path()).ok()?).ok()
     }
 
-    /// Fetch the list (one request) and keep it as the last good one. A failed fetch (offline, 403, 5xx, malformed)
+    /// Fetch the list ([`ReleaseSource::list`]) and keep it as the last good one. A failed fetch (offline, 403, 5xx, malformed)
     /// gives the cached list with `offline` set, or `no releases cached yet: <why>` when there is none.
     pub fn list(&self, src: &dyn ReleaseSource) -> Result<ListResult, String> {
         match src.list() {
@@ -1177,5 +1226,141 @@ mod tests {
         let n = g.fetches.get();
         assert!(c.usable(&g, &gw).is_ok());
         assert_eq!(g.fetches.get(), n);
+    }
+
+    /// A page of `n` releases whose gits are `{page:02x}{i:06x}` (none known), with `extra` appended.
+    fn page_json(page: u32, n: usize, extra: &[&str]) -> Vec<u8> {
+        let mut v: Vec<String> = (0..n)
+            .map(|i| format!(r#"{{"tag_name":"v2026.12.01-{page:02x}{i:06x}","published_at":"2026-12-01T00:00:00Z","assets":[]}}"#))
+            .collect();
+        v.extend(extra.iter().map(|t| {
+            format!(r#"{{"tag_name":"{t}","published_at":"2026-11-29T21:00:00Z","assets":[]}}"#)
+        }));
+        format!("[{}]", v.join(",")).into_bytes()
+    }
+
+    #[test]
+    fn list_pages_until_a_known_release() {
+        let known = vec!["144fc773".to_string()];
+        let asked = RefCell::new(Vec::new());
+        let get = |n: u32| {
+            asked.borrow_mut().push(n);
+            Ok(match n {
+                1 => page_json(1, PER_PAGE, &[]),
+                2 => page_json(2, PER_PAGE - 1, &["v2026.11.29-144fc773"]),
+                _ => page_json(n, PER_PAGE, &[]),
+            })
+        };
+        let rs = list_paged(&get, &known).unwrap();
+        assert_eq!(*asked.borrow(), vec![1, 2]);
+        assert_eq!(rs.len(), 2 * PER_PAGE);
+        let k = rs
+            .iter()
+            .find(|r| r.git.as_deref() == Some("144fc773"))
+            .unwrap();
+        assert_eq!(label(&rs[0], None, &known, &rs), vec![Known::Newer]);
+        assert_eq!(label(k, None, &known, &rs), vec![Known::Known]);
+    }
+
+    #[test]
+    fn list_pages_stop_at_short_page_and_cap() {
+        let none: Vec<String> = vec![];
+        let asked = RefCell::new(Vec::new());
+        let short = |n: u32| {
+            asked.borrow_mut().push(n);
+            Ok(page_json(n, if n == 1 { PER_PAGE } else { 3 }, &[]))
+        };
+        assert_eq!(list_paged(&short, &none).unwrap().len(), PER_PAGE + 3);
+        assert_eq!(*asked.borrow(), vec![1, 2]);
+        asked.borrow_mut().clear();
+        let full = |n: u32| {
+            asked.borrow_mut().push(n);
+            Ok(page_json(n, PER_PAGE, &[]))
+        };
+        assert_eq!(
+            list_paged(&full, &none).unwrap().len(),
+            MAX_PAGES as usize * PER_PAGE
+        );
+        assert_eq!(asked.borrow().len(), MAX_PAGES as usize);
+    }
+
+    #[test]
+    fn list_pages_any_failure_is_the_error() {
+        // a list cut short would label everything "not known" and replace the cache: the cached list is shown instead
+        let none: Vec<String> = vec![];
+        let first_fails = |_: u32| -> Result<Vec<u8>, String> { Err("HTTP 403".into()) };
+        assert_eq!(list_paged(&first_fails, &none).unwrap_err(), "HTTP 403");
+        let bad_first = |_: u32| Ok(b"<html>".to_vec());
+        assert!(list_paged(&bad_first, &none).is_err());
+        let second_fails = |n: u32| {
+            if n == 1 {
+                Ok(page_json(1, PER_PAGE, &[]))
+            } else {
+                Err("HTTP 502".into())
+            }
+        };
+        assert_eq!(
+            list_paged(&second_fails, &none).unwrap_err(),
+            "page 2 of the release list: HTTP 502"
+        );
+        let second_bad = |n: u32| {
+            Ok(if n == 1 {
+                page_json(1, PER_PAGE, &[])
+            } else {
+                b"{}".to_vec()
+            })
+        };
+        assert!(
+            list_paged(&second_bad, &none)
+                .unwrap_err()
+                .starts_with("page 2 of the release list: ")
+        );
+    }
+
+    #[test]
+    fn list_pages_drop_a_repeated_tag() {
+        // a release published between two pages pushes page 1's last entry onto page 2
+        let known = vec!["144fc773".to_string()];
+        let get = |n: u32| {
+            Ok(if n == 1 {
+                page_json(1, PER_PAGE, &[])
+            } else {
+                let last = format!(
+                    r#"{{"tag_name":"v2026.12.01-01{:06x}","published_at":"2026-12-01T00:00:00Z","assets":[]}}"#,
+                    PER_PAGE - 1
+                );
+                let k = r#"{"tag_name":"v2026.11.29-144fc773","published_at":"2026-11-29T21:00:00Z","assets":[]}"#;
+                format!("[{last},{k}]").into_bytes()
+            })
+        };
+        let rs = list_paged(&get, &known).unwrap();
+        assert_eq!(rs.len(), PER_PAGE + 1);
+        assert_eq!(rs.last().unwrap().git.as_deref(), Some("144fc773"));
+    }
+
+    #[test]
+    fn page_url_asks_for_one_page_of_100() {
+        let u = page_url(3).unwrap();
+        assert!(u.starts_with("https://api.github.com/repos/"), "{u}");
+        assert!(u.ends_with("/releases?per_page=100&page=3"), "{u}");
+    }
+
+    #[test]
+    fn prereleases_count_toward_a_full_page() {
+        // page 1 is full (99 releases and a pre-release): it is not the end of the list
+        let none: Vec<String> = vec![];
+        let asked = RefCell::new(Vec::new());
+        let get = |n: u32| {
+            asked.borrow_mut().push(n);
+            if n == 1 {
+                let b = String::from_utf8(page_json(1, PER_PAGE - 1, &[])).unwrap();
+                let pre = r#"{"tag_name":"v2026.12.01-pre","prerelease":true,"assets":[]}"#;
+                Ok(format!("{},{pre}]", b.trim_end_matches(']')).into_bytes())
+            } else {
+                Ok(page_json(n, 1, &[]))
+            }
+        };
+        assert_eq!(list_paged(&get, &none).unwrap().len(), PER_PAGE);
+        assert_eq!(*asked.borrow(), vec![1, 2]);
     }
 }
