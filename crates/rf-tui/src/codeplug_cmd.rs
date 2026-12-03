@@ -937,34 +937,7 @@ fn write_new(
 
 /// JS `editor.csv.err.<code>` (and `row_skipped`) with `{placeholders}` filled from the problem's params.
 pub fn import_problem_message(p: &ImportProblem) -> String {
-    let t = match p.code.as_str() {
-        "bad_bool" => "Use Yes or No.",
-        "range" => "Use a number from {min} to {max}.",
-        "no_name" => "The name is empty.",
-        "too_long" => "Longer than {max} characters.",
-        "bad_freq" => "Not a frequency. Use MHz, for example 446.00625.",
-        "bad_tone" => {
-            "Not a tone. Use a CTCSS frequency such as 88.5, a DCS code such as D023N, or leave it empty."
-        }
-        "id_range" => "Not a DMR ID (1 to 16777215).",
-        "bad_value" => "\"{value}\" is not one of: {allowed}.",
-        "bad_dtmf" => "Use 1 to 16 of 0-9, A-D, * and #.",
-        "bad_path" => "Not a path. Use a call sign with an optional SSID, such as WIDE1-1.",
-        "unknown_ref" => "No record named \"{name}\".",
-        "ambiguous_ref" => "More than one record is named \"{name}\". Use #number instead.",
-        "too_many" => "{count} entries; the most is {max}. The rest were dropped.",
-        other => return format!("editor.csv.err.{other}"),
-    };
-    let mut s = t.to_string();
-    if let Some(o) = p.params.as_object() {
-        for (k, v) in o {
-            let v = match v {
-                serde_json::Value::String(x) => x.clone(),
-                x => x.to_string(),
-            };
-            s = s.replace(&format!("{{{k}}}"), &v);
-        }
-    }
+    let mut s = dm32_codeplug::csv::problem_text(&p.code, &p.params);
     if p.skipped == Some(true) {
         s.push_str(" The row was skipped.");
     }

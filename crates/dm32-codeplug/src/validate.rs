@@ -432,7 +432,7 @@ fn jslen(s: &str) -> usize {
 }
 
 /// model.js `listenBand`.
-fn listen_band(hz: u32) -> Option<&'static str> {
+pub(crate) fn listen_band(hz: u32) -> Option<&'static str> {
     if (66_000_000..=88_000_000).contains(&hz) {
         Some("low_fm")
     } else if (108_000_000..137_000_000).contains(&hz) {

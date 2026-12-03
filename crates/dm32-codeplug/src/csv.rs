@@ -6,14 +6,20 @@ use crate::fields::mhz;
 use crate::model::{ChannelEntry, Codeplug};
 use crate::modes::Params;
 use crate::records::{
-    CallType, MAX_APRS, MAX_CHANNELS, MAX_CONTACTS, MAX_DTMF, MAX_RX_LISTS, member_dangling,
+    AprsConfig, CallType, Contact, DtmfContact, MAX_APRS, MAX_CHANNELS, MAX_CONTACTS, MAX_DTMF,
+    MAX_RX_LISTS, RxList, Zone, member_dangling,
 };
 use crate::tags::Kind;
 
+mod cells;
 mod import;
+pub use cells::{
+    CellError, Changed, add_row, cell, columns, duplicate_row, is_read_only, references,
+    remove_row, renumber_table, rows, set_cell,
+};
 pub use import::{
     CsvTable, ImportAll, ImportError, ImportProblem, ImportResult, NamedResult, ORDER, detect,
-    import_all, import_table, parse, parse_freq, parse_tone,
+    import_all, import_table, parse, parse_freq, parse_tone, problem_text,
 };
 
 /// One exported file.
@@ -51,14 +57,64 @@ const SEP: &str = "|";
 
 /// csv.js `exportAll`: the six files, in its `ORDER`.
 pub fn export_all(cp: &Codeplug) -> Vec<CsvFile> {
-    vec![
-        file("contacts.csv", contacts(cp)),
-        file("rx-group-lists.csv", rx_lists(cp)),
-        file("dtmf-contacts.csv", dtmf_contacts(cp)),
-        file("aprs.csv", aprs(cp)),
-        file("channels.csv", channels(cp)),
-        file("zones.csv", zones(cp)),
-    ]
+    ORDER
+        .into_iter()
+        .map(|t| file(file_name(t), table(cp, t)))
+        .collect()
+}
+
+fn file_name(t: CsvTable) -> &'static str {
+    match t {
+        CsvTable::Contacts => "contacts.csv",
+        CsvTable::RxLists => "rx-group-lists.csv",
+        CsvTable::DtmfContacts => "dtmf-contacts.csv",
+        CsvTable::Aprs => "aprs.csv",
+        CsvTable::Channels => "channels.csv",
+        CsvTable::Zones => "zones.csv",
+    }
+}
+
+/// The exported headers of table `t`, in the file's order.
+pub(crate) fn headers(t: CsvTable) -> &'static [&'static str] {
+    match t {
+        CsvTable::Contacts => &CONTACT_HEADERS,
+        CsvTable::RxLists => &RX_LIST_HEADERS,
+        CsvTable::DtmfContacts => &DTMF_HEADERS,
+        CsvTable::Aprs => &APRS_HEADERS,
+        CsvTable::Channels => &CHANNEL_HEADERS,
+        CsvTable::Zones => &ZONE_HEADERS,
+    }
+}
+
+/// The number of records (rows below the header) table `t` exports.
+pub(crate) fn record_count(cp: &Codeplug, t: CsvTable) -> usize {
+    match t {
+        CsvTable::Contacts => cp.contacts.len(),
+        CsvTable::RxLists => cp.rx_lists.len(),
+        CsvTable::DtmfContacts => cp.dtmf_contacts.len(),
+        CsvTable::Aprs => cp.aprs.len(),
+        CsvTable::Channels => cp.channels.len(),
+        CsvTable::Zones => cp.zones.len(),
+    }
+}
+
+/// The exported cells of record `i` of table `t` (the file's row `i + 1`), in [`headers`] order.
+pub(crate) fn row_cells(cp: &Codeplug, t: CsvTable, i: usize) -> Vec<String> {
+    match t {
+        CsvTable::Contacts => contact_row(&cp.contacts[i]),
+        CsvTable::RxLists => rx_list_row(cp, &cp.rx_lists[i]),
+        CsvTable::DtmfContacts => dtmf_row(&cp.dtmf_contacts[i]),
+        CsvTable::Aprs => aprs_row(&cp.aprs[i]),
+        CsvTable::Channels => channel_row(cp, &cp.channels[i]),
+        CsvTable::Zones => zone_row(cp, &cp.zones[i]),
+    }
+}
+
+/// A table's rows: the headers, then a row per record.
+fn table(cp: &Codeplug, t: CsvTable) -> Vec<Vec<String>> {
+    let mut rows = vec![headers(t).iter().map(|h| h.to_string()).collect()];
+    rows.extend((0..record_count(cp, t)).map(|i| row_cells(cp, t, i)));
+    rows
 }
 
 /// JS `Number(s)` on a string: `None` for NaN. Leading and trailing JS whitespace is dropped, a blank string is 0,
@@ -156,7 +212,7 @@ pub fn js_space(c: char) -> bool {
     )
 }
 
-fn cell(s: &str) -> String {
+fn quote(s: &str) -> String {
     let quote = s.contains(['"', ',', '\r', '\n'])
         || s.chars().next().is_some_and(js_space)
         || s.chars().next_back().is_some_and(js_space);
@@ -171,7 +227,7 @@ fn cell(s: &str) -> String {
 fn stringify(rows: &[Vec<String>]) -> String {
     let mut out = String::new();
     for r in rows {
-        out.push_str(&r.iter().map(|v| cell(v)).collect::<Vec<_>>().join(","));
+        out.push_str(&r.iter().map(|v| quote(v)).collect::<Vec<_>>().join(","));
         out.push_str("\r\n");
     }
     out
@@ -225,24 +281,18 @@ fn ref_by_number<'a>(
     }
 }
 
-fn contacts(cp: &Codeplug) -> Vec<Vec<String>> {
-    let mut rows = vec![
-        ["Number", "Name", "ID", "Call Type", "Timeslot"]
-            .map(String::from)
-            .to_vec(),
-    ];
-    for c in &cp.contacts {
-        rows.push(vec![
-            number_text(c.number, MAX_CONTACTS),
-            c.name.clone(),
-            c.id.to_string(),
-            call_text(c.call).to_string(),
-            c.ts.filter(|&t| t != 0)
-                .map(|t| t.to_string())
-                .unwrap_or_default(),
-        ]);
-    }
-    rows
+const CONTACT_HEADERS: [&str; 5] = ["Number", "Name", "ID", "Call Type", "Timeslot"];
+
+fn contact_row(c: &Contact) -> Vec<String> {
+    vec![
+        number_text(c.number, MAX_CONTACTS),
+        c.name.clone(),
+        c.id.to_string(),
+        call_text(c.call).to_string(),
+        c.ts.filter(|&t| t != 0)
+            .map(|t| t.to_string())
+            .unwrap_or_default(),
+    ]
 }
 
 fn call_text(c: CallType) -> &'static str {
@@ -276,25 +326,23 @@ fn aprs_pool(cp: &Codeplug) -> impl Iterator<Item = (u32, &str)> + Clone {
     cp.aprs.iter().map(|a| (a.number as u32, a.name.as_str()))
 }
 
-fn rx_lists(cp: &Codeplug) -> Vec<Vec<String>> {
-    let mut rows = vec![["Number", "Name", "Contacts"].map(String::from).to_vec()];
-    for l in &cp.rx_lists {
-        let members: Vec<String> = l
-            .members
-            .iter()
-            .enumerate()
-            .map(|(i, &m)| {
-                loose_ref(member_dangling(&l.dangling, i), m as u32)
-                    .unwrap_or_else(|| ref_member(m as u32, MAX_CONTACTS, contact_pool(cp)))
-            })
-            .collect();
-        rows.push(vec![
-            number_text(l.number as u16, MAX_RX_LISTS as u16),
-            l.name.clone(),
-            members.join(SEP),
-        ]);
-    }
-    rows
+const RX_LIST_HEADERS: [&str; 3] = ["Number", "Name", "Contacts"];
+
+fn rx_list_row(cp: &Codeplug, l: &RxList) -> Vec<String> {
+    let members: Vec<String> = l
+        .members
+        .iter()
+        .enumerate()
+        .map(|(i, &m)| {
+            loose_ref(member_dangling(&l.dangling, i), m as u32)
+                .unwrap_or_else(|| ref_member(m as u32, MAX_CONTACTS, contact_pool(cp)))
+        })
+        .collect();
+    vec![
+        number_text(l.number as u16, MAX_RX_LISTS as u16),
+        l.name.clone(),
+        members.join(SEP),
+    ]
 }
 
 /// csv.js `refText` of a reference that is a number (JS `typeof x === "number"`): `#n`.
@@ -310,33 +358,29 @@ fn ref_member<'a>(n: u32, max: u16, pool: impl Iterator<Item = (u32, &'a str)> +
     ref_by_number(n, max, pool)
 }
 
-fn zones(cp: &Codeplug) -> Vec<Vec<String>> {
-    let mut rows = vec![["Name", "Channels"].map(String::from).to_vec()];
-    for z in &cp.zones {
-        let members: Vec<String> = z
-            .channels
-            .iter()
-            .enumerate()
-            .map(|(i, &m)| {
-                loose_ref(member_dangling(&z.dangling, i), m as u32)
-                    .unwrap_or_else(|| ref_member(m as u32, MAX_CHANNELS, channel_pool(cp)))
-            })
-            .collect();
-        rows.push(vec![z.name.clone(), members.join(SEP)]);
-    }
-    rows
+const ZONE_HEADERS: [&str; 2] = ["Name", "Channels"];
+
+fn zone_row(cp: &Codeplug, z: &Zone) -> Vec<String> {
+    let members: Vec<String> = z
+        .channels
+        .iter()
+        .enumerate()
+        .map(|(i, &m)| {
+            loose_ref(member_dangling(&z.dangling, i), m as u32)
+                .unwrap_or_else(|| ref_member(m as u32, MAX_CHANNELS, channel_pool(cp)))
+        })
+        .collect();
+    vec![z.name.clone(), members.join(SEP)]
 }
 
-fn dtmf_contacts(cp: &Codeplug) -> Vec<Vec<String>> {
-    let mut rows = vec![["Number", "Name", "Code"].map(String::from).to_vec()];
-    for d in &cp.dtmf_contacts {
-        rows.push(vec![
-            number_text(d.number as u16, MAX_DTMF as u16),
-            d.name.clone(),
-            d.code.clone(),
-        ]);
-    }
-    rows
+const DTMF_HEADERS: [&str; 3] = ["Number", "Name", "Code"];
+
+fn dtmf_row(d: &DtmfContact) -> Vec<String> {
+    vec![
+        number_text(d.number as u16, MAX_DTMF as u16),
+        d.name.clone(),
+        d.code.clone(),
+    ]
 }
 
 const APRS_HEADERS: [&str; 16] = [
@@ -358,33 +402,29 @@ const APRS_HEADERS: [&str; 16] = [
     "Ambiguity",
 ];
 
-fn aprs(cp: &Codeplug) -> Vec<Vec<String>> {
-    let mut rows = vec![APRS_HEADERS.map(String::from).to_vec()];
-    for a in &cp.aprs {
-        rows.push(vec![
-            number_text(a.number as u16, MAX_APRS as u16),
-            a.name.clone(),
-            a.ssid.to_string(),
-            a.path1.clone(),
-            a.path2.clone(),
-            a.sym_table.clone(),
-            a.sym_code.clone(),
-            a.comment.clone(),
-            if a.tx_hz != 0 {
-                mhz(a.tx_hz)
-            } else {
-                String::new()
-            },
-            yes_no(a.baud300),
-            yes_no(a.use_fixed),
-            coord_text(a.lat),
-            coord_text(a.lon),
-            yes_no(a.qsy),
-            yes_no(a.silent),
-            a.ambiguity.to_string(),
-        ]);
-    }
-    rows
+fn aprs_row(a: &AprsConfig) -> Vec<String> {
+    vec![
+        number_text(a.number as u16, MAX_APRS as u16),
+        a.name.clone(),
+        a.ssid.to_string(),
+        a.path1.clone(),
+        a.path2.clone(),
+        a.sym_table.clone(),
+        a.sym_code.clone(),
+        a.comment.clone(),
+        if a.tx_hz != 0 {
+            mhz(a.tx_hz)
+        } else {
+            String::new()
+        },
+        yes_no(a.baud300),
+        yes_no(a.use_fixed),
+        coord_text(a.lat),
+        coord_text(a.lon),
+        yes_no(a.qsy),
+        yes_no(a.silent),
+        a.ambiguity.to_string(),
+    ]
 }
 
 const CHANNEL_HEADERS: [&str; 49] = [
@@ -549,90 +589,85 @@ fn param_cells(e: &ChannelEntry) -> [String; 13] {
     out
 }
 
-fn channels(cp: &Codeplug) -> Vec<Vec<String>> {
-    let mut rows = vec![CHANNEL_HEADERS.map(String::from).to_vec()];
-    for e in &cp.channels {
-        let c = &e.channel;
-        let f = &c.flags;
-        let [
-            rx_ran,
-            tx_ran,
-            m17_can,
-            m17_dest,
-            ysf_dt,
-            ysf_dev,
-            rx_dgid,
-            tx_dgid,
-            ysf_dest,
-            ur,
-            rpt1,
-            rpt2,
-            key_id,
-        ] = param_cells(e);
-        rows.push(vec![
-            number_text(c.number, MAX_CHANNELS),
-            c.name.clone(),
-            mode_text(e),
-            mhz(c.rx_hz),
-            mhz(c.tx_hz),
-            power_text(c.power),
-            c.tot_seconds().to_string(),
-            if f.wide_25k { "25" } else { "12.5" }.to_string(),
-            c.rx_tone.to_string(),
-            c.tx_tone.to_string(),
-            c.squelch.to_string(),
-            c.color_code.to_string(),
-            if c.ts2 { "2" } else { "1" }.to_string(),
-            rx_ran,
-            tx_ran,
-            m17_can,
-            m17_dest,
-            if e.kind() == Some(Kind::T3) {
-                yes_no(f.accept_bad_crc)
-            } else {
-                String::new()
-            },
-            ysf_dt,
-            ysf_dev,
-            rx_dgid,
-            tx_dgid,
-            ysf_dest,
-            ur,
-            rpt1,
-            rpt2,
-            loose_ref(c.dangling.contact, c.tx_contact as u32).unwrap_or_else(|| {
-                ref_by_number(c.tx_contact as u32, MAX_CONTACTS, contact_pool(cp))
-            }),
-            loose_ref(c.dangling.rx_list, c.rx_list as u32).unwrap_or_else(|| {
-                ref_by_number(c.rx_list as u32, MAX_RX_LISTS as u16, rx_list_pool(cp))
-            }),
-            loose_ref(c.dangling.aprs, c.aprs as u32)
-                .unwrap_or_else(|| ref_by_number(c.aprs as u32, MAX_APRS as u16, aprs_pool(cp))),
-            c.dmr_id_override.map(|v| v.to_string()).unwrap_or_default(),
-            yes_no(rx_only(e)),
-            key_id,
-            if e.kind() == Some(Kind::NxdnS) {
-                yes_no(e.tag_tx())
-            } else {
-                String::new()
-            },
-            yes_no(f.all_skip),
-            yes_no(f.zone_skip),
-            yes_no(f.vox),
-            yes_no(f.tone_burst),
-            yes_no(f.no_beep),
-            yes_no(f.no_eco),
-            yes_no(f.dmo),
-            yes_no(f.roam),
-            f.talker_alias_ts1.to_string(),
-            f.talker_alias_ts2.to_string(),
-            yes_no(f.use_location),
-            coord_text(c.lat),
-            coord_text(c.lon),
-            yes_no(f.sfr),
-            f.sfr_a.to_string(),
-            f.sfr_b.to_string(),
-        ]);
-    }
-    rows
+fn channel_row(cp: &Codeplug, e: &ChannelEntry) -> Vec<String> {
+    let c = &e.channel;
+    let f = &c.flags;
+    let [
+        rx_ran,
+        tx_ran,
+        m17_can,
+        m17_dest,
+        ysf_dt,
+        ysf_dev,
+        rx_dgid,
+        tx_dgid,
+        ysf_dest,
+        ur,
+        rpt1,
+        rpt2,
+        key_id,
+    ] = param_cells(e);
+    vec![
+        number_text(c.number, MAX_CHANNELS),
+        c.name.clone(),
+        mode_text(e),
+        mhz(c.rx_hz),
+        mhz(c.tx_hz),
+        power_text(c.power),
+        c.tot_seconds().to_string(),
+        if f.wide_25k { "25" } else { "12.5" }.to_string(),
+        c.rx_tone.to_string(),
+        c.tx_tone.to_string(),
+        c.squelch.to_string(),
+        c.color_code.to_string(),
+        if c.ts2 { "2" } else { "1" }.to_string(),
+        rx_ran,
+        tx_ran,
+        m17_can,
+        m17_dest,
+        if e.kind() == Some(Kind::T3) {
+            yes_no(f.accept_bad_crc)
+        } else {
+            String::new()
+        },
+        ysf_dt,
+        ysf_dev,
+        rx_dgid,
+        tx_dgid,
+        ysf_dest,
+        ur,
+        rpt1,
+        rpt2,
+        loose_ref(c.dangling.contact, c.tx_contact as u32)
+            .unwrap_or_else(|| ref_by_number(c.tx_contact as u32, MAX_CONTACTS, contact_pool(cp))),
+        loose_ref(c.dangling.rx_list, c.rx_list as u32).unwrap_or_else(|| {
+            ref_by_number(c.rx_list as u32, MAX_RX_LISTS as u16, rx_list_pool(cp))
+        }),
+        loose_ref(c.dangling.aprs, c.aprs as u32)
+            .unwrap_or_else(|| ref_by_number(c.aprs as u32, MAX_APRS as u16, aprs_pool(cp))),
+        c.dmr_id_override.map(|v| v.to_string()).unwrap_or_default(),
+        yes_no(rx_only(e)),
+        key_id,
+        if e.kind() == Some(Kind::NxdnS) {
+            yes_no(e.tag_tx())
+        } else {
+            String::new()
+        },
+        yes_no(f.all_skip),
+        yes_no(f.zone_skip),
+        yes_no(f.vox),
+        yes_no(f.tone_burst),
+        yes_no(f.no_beep),
+        yes_no(f.no_eco),
+        yes_no(f.dmo),
+        yes_no(f.roam),
+        f.talker_alias_ts1.to_string(),
+        f.talker_alias_ts2.to_string(),
+        yes_no(f.use_location),
+        coord_text(c.lat),
+        coord_text(c.lon),
+        yes_no(f.sfr),
+        f.sfr_a.to_string(),
+        f.sfr_b.to_string(),
+    ]
 }
