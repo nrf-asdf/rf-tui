@@ -442,6 +442,19 @@ pub struct Cache {
     dir: PathBuf,
 }
 
+/// Newest `published` first. GitHub does not list strictly by date. The sort is stable, so a tie keeps the source
+/// order; an empty `published` sorts last.
+fn sort_newest_first(releases: &mut [Release]) {
+    releases.sort_by(
+        |a, b| match (a.published.is_empty(), b.published.is_empty()) {
+            (true, true) => std::cmp::Ordering::Equal,
+            (true, false) => std::cmp::Ordering::Greater,
+            (false, true) => std::cmp::Ordering::Less,
+            (false, false) => b.published.cmp(&a.published),
+        },
+    );
+}
+
 impl Cache {
     /// `dir` is `<data_dir>/firmware` (tests pass a temp dir).
     pub fn new(dir: PathBuf) -> Self {
@@ -460,7 +473,8 @@ impl Cache {
     /// gives the cached list with `offline` set, or `no releases cached yet: <why>` when there is none.
     pub fn list(&self, src: &dyn ReleaseSource) -> Result<ListResult, String> {
         match src.list() {
-            Ok(releases) => {
+            Ok(mut releases) => {
+                sort_newest_first(&mut releases);
                 let now = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .map_or(0, |d| d.as_secs());
@@ -483,10 +497,15 @@ impl Cache {
                 })
             }
             Err(why) => match self.read_list() {
-                Some(f) => Ok(ListResult {
-                    offline: Some(format!("offline: cached list from {}", fmt_time(f.fetched))),
-                    releases: f.releases,
-                }),
+                Some(f) => {
+                    // a list cached before the sort existed
+                    let mut releases = f.releases;
+                    sort_newest_first(&mut releases);
+                    Ok(ListResult {
+                        offline: Some(format!("offline: cached list from {}", fmt_time(f.fetched))),
+                        releases,
+                    })
+                }
                 None => Err(format!("no releases cached yet: {why}")),
             },
         }
@@ -858,6 +877,34 @@ mod tests {
         // no known release in the list: nothing to compare against
         let none: Vec<String> = vec![];
         assert_eq!(label(&list[0], None, &none, &list), vec![Known::NotInList]);
+    }
+
+    #[test]
+    fn list_is_newest_published_first() {
+        let order = |rs: &[Release]| rs.iter().map(|r| r.tag.clone()).collect::<Vec<_>>();
+        let (mut f, _, _) = good();
+        f.list = Ok(vec![
+            rel("v2026.11.01-00000001", ""),
+            rel("v2026.11.29-c70c7700", "2026-11-29T01:13:45Z"),
+            rel("v2026.11.29-a62baffb", "2026-11-29T23:21:03Z"),
+            rel("v2026.11.20-00000002", "2026-11-20T00:00:00Z"),
+            rel("v2026.11.20-00000003", "2026-11-20T00:00:00Z"),
+        ]);
+        let want = [
+            "v2026.11.29-a62baffb",
+            "v2026.11.29-c70c7700",
+            "v2026.11.20-00000002",
+            "v2026.11.20-00000003", // a tie keeps the source order
+            "v2026.11.01-00000001", // no date: last
+        ];
+        let d = tempfile::tempdir().unwrap();
+        let c = Cache::new(d.path().to_path_buf());
+        assert_eq!(order(&c.list(&f).unwrap().releases), want);
+        // the cached list comes back in the same order
+        f.list = Err("offline".into());
+        let again = c.list(&f).unwrap();
+        assert!(again.offline.is_some());
+        assert_eq!(order(&again.releases), want);
     }
 
     #[test]

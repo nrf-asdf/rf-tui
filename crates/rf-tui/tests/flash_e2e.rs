@@ -416,6 +416,14 @@ fn verify_after_write() {
     let r = write(&sh, &write_req(&img, BackupChoice::Fresh), &e, "");
     assert_eq!(r.f.code, 0, "{r:?}");
     assert!(r.out.contains("already holds this image"), "{r:?}");
+    // nothing was written, and the last line says so
+    assert!(
+        r.out.contains(
+            "done: nothing written (the radio already held the image); it runs the image with its codec"
+        ),
+        "{r:?}"
+    );
+    assert!(!r.out.contains("done: written"), "{r:?}");
     assert!(writes_in(&frames_since(&sh.h, from)).is_empty());
     assert!(matched(&r.f.after));
 }
@@ -894,6 +902,13 @@ fn silent_after_reset_asks_power_cycle() {
     let r = run(f, out, err);
     assert_eq!(r.f.code, 0, "{r:?}");
     assert!(matched(&r.f.after));
+    // a verify wrote nothing: its last line does not say "written"
+    assert!(
+        r.out
+            .contains("done: verified byte for byte, the radio runs the image with its codec"),
+        "{r:?}"
+    );
+    assert!(!r.out.contains("written"), "{r:?}");
 }
 
 /// Design 5.7: success needs VERSION's git= to be the git string read from the image itself; an image without one is

@@ -1059,6 +1059,24 @@ fn unusable_firmware_shown_not_selectable() {
 }
 
 #[test]
+fn release_install_form_shows_the_whole_command_line() {
+    let (mut app, _dir) = sim_app_with("rel-cmdline", Box::new(fake_releases()));
+    open_releases(&mut app);
+    pick_release(&mut app, NEW_TAG);
+    pick_variant(&mut app, &stem(NEW_TAG, "full"));
+    assert!(!app.flasher.picker.open, "the form is back");
+    // 80 columns (the app's minimum): the sim cache dir is shorter than the real one, so this wraps as the real path does at 120.
+    // The right pane only (past the 14-column step list), borders and wrap breaks removed
+    let right: String = screen_w(&app, 80)
+        .iter()
+        .flat_map(|l| l.chars().skip(14))
+        .filter(|c| !c.is_whitespace() && *c != '\u{2502}')
+        .collect();
+    let bin = format!("{}.bin", stem(NEW_TAG, "full"));
+    assert!(right.contains(&bin), "the .bin path is cut off: {right}");
+}
+
+#[test]
 fn release_newer_label_before_run() {
     let (mut app, dir) = sim_app_with("rel-newer", Box::new(fake_releases()));
     open_releases(&mut app);
