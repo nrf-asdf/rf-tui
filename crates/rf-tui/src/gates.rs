@@ -115,6 +115,7 @@ use crate::write::{
 pub mod fast;
 pub mod flash;
 pub mod iddb;
+pub mod real_port;
 
 /// `--yes` refused (on a real port without `DM32_ALLOW_SCRIPTED_WRITE=1`), or another flag that cannot be met.
 pub const EXIT_USAGE: i32 = 2;
@@ -193,6 +194,11 @@ pub trait Simulated {
 }
 
 impl Simulated for SerialTransport {
+    const SIMULATED: bool = false;
+}
+
+/// A real port with the read-only guard off, for the flasher's stub link (`gates/flash.rs`, gate 0).
+impl<T: Transport> Simulated for dm32_proto::guard::StubPort<T> {
     const SIMULATED: bool = false;
 }
 

@@ -47,8 +47,8 @@ pub enum Command {
     /// The DMR ID database: build one from RadioID's user.csv (offline), show, look up, write it to the radio.
     #[command(subcommand)]
     Iddb(crate::iddb_cmd::IddbCmd),
-    /// Firmware flasher: check an image (offline), back up, write, restore, recover. Simulator only in this stage
-    /// (--port sim); a real port exits 2 and flashing a real radio comes in stage 7.
+    /// Firmware flasher: check an image (offline), back up, write, restore, recover. A real port is checked
+    /// first (the DM-32's cable, a read-only identify); `--port sim` is the simulated radio.
     #[command(subcommand)]
     Flash(crate::flash_cmd::FlashCmd),
 }

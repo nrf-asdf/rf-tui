@@ -24,9 +24,10 @@ use dm32_sim::{
 };
 use rf_tui::gates::flash::{
     BackupChoice, EXIT_NOT_CONFIRMED_AFTER, FlashBackupRequest, FlashEnv, FlashRestoreRequest,
-    FlashWriteRequest, Flashed, POWER_CYCLE, REAL_PORT_REFUSED, run_flash_backup,
+    FlashWriteRequest, Flashed, NOT_THE_SIMULATOR, POWER_CYCLE, run_flash_backup,
     run_flash_restore, run_flash_verify, run_flash_write,
 };
+use rf_tui::gates::real_port::Gate0;
 use rf_tui::gates::{EXIT_NOT_CONFIRMED, EXIT_REFUSED, EXIT_USAGE, EXIT_WRITE_FAILED};
 use sha2::{Digest, Sha256};
 
@@ -91,6 +92,8 @@ fn quick() -> Timing {
         attach_drain: Duration::from_millis(5),
         rom_wait: Duration::from_millis(5000),
         rom_ack: Duration::from_millis(1000),
+        rom_repeat: None,
+        rom_repeat_after: Duration::from_millis(150),
     }
 }
 
@@ -110,6 +113,8 @@ fn env(dir: &Path) -> FlashEnv {
             reply: Duration::from_millis(300),
         },
         data_dir: dir.to_path_buf(),
+        rom_countdown: false,
+        git: None,
     }
 }
 
@@ -175,6 +180,7 @@ fn write(sh: &Shared, req: &FlashWriteRequest, e: &FlashEnv, typed: &str) -> Run
     let mut port = port_for(sh, req.entry);
     let f = run_flash_write(
         &mut port,
+        Gate0::Simulator,
         req,
         e,
         &mut Cursor::new(typed.as_bytes().to_vec()),
@@ -189,6 +195,7 @@ fn restore(sh: &Shared, req: &FlashRestoreRequest, e: &FlashEnv, typed: &str) ->
     let mut port = port_for(sh, req.entry);
     let f = run_flash_restore(
         &mut port,
+        Gate0::Simulator,
         req,
         e,
         &mut Cursor::new(typed.as_bytes().to_vec()),
@@ -203,11 +210,13 @@ fn backup(sh: &Shared, e: &FlashEnv) -> Run {
     let mut port = sh.port(|_, _| {});
     let f = run_flash_backup(
         &mut port,
+        Gate0::Simulator,
         &FlashBackupRequest {
             entry: Entry::DebugLink,
             data_flash: false,
         },
         e,
+        &mut Cursor::new(Vec::new()),
         &mut out,
         &mut err,
     );
@@ -460,6 +469,7 @@ fn verify_mismatch_after_the_writes_fails_the_write() {
     });
     let f = run_flash_write(
         &mut port,
+        Gate0::Simulator,
         &req,
         &e,
         &mut Cursor::new(Vec::new()),
@@ -613,6 +623,7 @@ fn no_frame_sent_for_refused_image() {
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let f = run_flash_write(
             &mut port,
+            Gate0::Simulator,
             &write_req(&img, BackupChoice::Fresh),
             &e,
             &mut Cursor::new(Vec::new()),
@@ -629,7 +640,7 @@ fn no_frame_sent_for_refused_image() {
         assert!(h.stub_frames().is_empty(), "{what}");
         assert!(!h.codec_parked(), "{what}");
     }
-    // a port that is not the simulator: refused before anything is sent, every flash function
+    // gate 0 naming the simulator for a port that is not one: refused before anything is sent, every flash function
     let img = synthetic_app(NEW_GIT, 0x4000, 14);
     let sh = Shared::new(cfg());
     let sent = Rc::new(Cell::new(0usize));
@@ -640,6 +651,7 @@ fn no_frame_sent_for_refused_image() {
     let codes = [
         run_flash_write(
             &mut port,
+            Gate0::Simulator,
             &write_req(&img, BackupChoice::Fresh),
             &e,
             &mut none,
@@ -649,6 +661,7 @@ fn no_frame_sent_for_refused_image() {
         .code,
         run_flash_restore(
             &mut port,
+            Gate0::Simulator,
             &restore_req(Path::new("x.zip")),
             &e,
             &mut none,
@@ -658,21 +671,31 @@ fn no_frame_sent_for_refused_image() {
         .code,
         run_flash_backup(
             &mut port,
+            Gate0::Simulator,
             &FlashBackupRequest {
                 entry: Entry::DebugLink,
                 data_flash: false,
             },
             &e,
+            &mut Cursor::new(Vec::new()),
             &mut out,
             &mut err,
         )
         .code,
-        run_flash_verify(&mut port, &img, None, &e, &mut out, &mut err).code,
+        run_flash_verify(
+            &mut port,
+            Gate0::Simulator,
+            &img,
+            None,
+            &e,
+            &mut out,
+            &mut err,
+        )
+        .code,
     ];
     assert_eq!(codes, [EXIT_USAGE; 4]);
     let err = String::from_utf8(err).unwrap();
-    assert_eq!(err.matches(REAL_PORT_REFUSED).count(), 4, "{err}");
-    assert!(REAL_PORT_REFUSED.contains("stage 7"));
+    assert_eq!(err.matches(NOT_THE_SIMULATOR).count(), 4, "{err}");
     assert_eq!(sent.get(), 0);
     assert!(sh.h.stub_frames().is_empty());
 }
@@ -859,7 +882,15 @@ fn silent_after_reset_asks_power_cycle() {
     sh.h.power_cycle();
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let mut port = sh.port(|_, _| {});
-    let f = run_flash_verify(&mut port, &img, None, &e, &mut out, &mut err);
+    let f = run_flash_verify(
+        &mut port,
+        Gate0::Simulator,
+        &img,
+        None,
+        &e,
+        &mut out,
+        &mut err,
+    );
     let r = run(f, out, err);
     assert_eq!(r.f.code, 0, "{r:?}");
     assert!(matched(&r.f.after));
@@ -887,7 +918,15 @@ fn identity_matched_mismatch_not_checked() {
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let mut port = sh.port(|_, _| {});
     let r = run(
-        run_flash_verify(&mut port, &other, None, &e, &mut out, &mut err),
+        run_flash_verify(
+            &mut port,
+            Gate0::Simulator,
+            &other,
+            None,
+            &e,
+            &mut out,
+            &mut err,
+        ),
         out,
         err,
     );
@@ -934,7 +973,15 @@ fn identity_matched_mismatch_not_checked() {
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let mut port = sh.port(|_, _| {});
     let r = run(
-        run_flash_verify(&mut port, &running, None, &e, &mut out, &mut err),
+        run_flash_verify(
+            &mut port,
+            Gate0::Simulator,
+            &running,
+            None,
+            &e,
+            &mut out,
+            &mut err,
+        ),
         out,
         err,
     );
@@ -1428,11 +1475,13 @@ fn a_backup_taken_during_recovery_never_satisfies_the_gate() {
     let mut port = port_for(&sh2, Entry::BootRom);
     let f = run_flash_backup(
         &mut port,
+        Gate0::Simulator,
         &FlashBackupRequest {
             entry: Entry::BootRom,
             data_flash: false,
         },
         &e,
+        &mut Cursor::new(Vec::new()),
         &mut out,
         &mut err,
     );
@@ -1595,7 +1644,15 @@ fn a_change_while_the_prompt_waits_refuses() {
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let mut port = sh.port(|_, _| {});
     let from = sh.h.stub_frames().len();
-    let f = run_flash_write(&mut port, &req, &e, &mut typed, &mut out, &mut err);
+    let f = run_flash_write(
+        &mut port,
+        Gate0::Simulator,
+        &req,
+        &e,
+        &mut typed,
+        &mut out,
+        &mut err,
+    );
     let r = run(f, out, err);
     assert_eq!(r.f.code, EXIT_REFUSED, "{r:?}");
     assert!(r.err.contains("changed since the plan was made"), "{r:?}");
@@ -1628,6 +1685,7 @@ fn a_failure_before_the_first_sector_says_nothing_was_written() {
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let f = run_flash_write(
         &mut port,
+        Gate0::Simulator,
         &write_req(&img, BackupChoice::Use(bundle)),
         &e,
         &mut Cursor::new(Vec::new()),
@@ -1673,6 +1731,7 @@ fn a_changed_bootloader_is_recorded_and_blocks_reruns() {
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let f = run_flash_write(
         &mut port,
+        Gate0::Simulator,
         &write_req(&img, BackupChoice::Use(bundle.clone())),
         &e,
         &mut Cursor::new(Vec::new()),
@@ -1765,6 +1824,7 @@ fn a_changed_bootloader_that_cannot_be_recorded_says_so() {
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let f = run_flash_write(
         &mut port,
+        Gate0::Simulator,
         &write_req(&img, BackupChoice::Use(bundle)),
         &e,
         &mut Cursor::new(Vec::new()),

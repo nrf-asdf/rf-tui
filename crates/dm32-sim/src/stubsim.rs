@@ -28,7 +28,11 @@
 //! and the greeting and the sign-off never come in one read. After the answer it waits for ever: `0x18` blocks (address, `00 00 00
 //! 40`, 256 bytes; ACK `02 05 00 03`, a bad checksum NAK `02 0a 00 03`), a second answer NAKed, `0x1B` starts what was
 //! loaded at its address. Each block costs its wire time plus 10 ms of the ROM's own (measured 28 to 40 ms an ack for
-//! 268 bytes, 23 ms of it wire: the 10 ms is an assumption inside that range).
+//! 268 bytes, 23 ms of it wire: the 10 ms is an assumption inside that range). With [`SimConfig::cable_latency_ms`]
+//! what the host writes while the boot ROM has the line is in flight that long (plus its wire time) and reaches the
+//! ROM in order when it arrives, interleaved in time with the ROM's own steps: an answer that arrives before the
+//! greeting is dropped, one that arrives after the window's end finds the ROM signed off. A cable that echoes
+//! (`rom_echo`) sends the bytes back as they are written.
 //!
 //! **Starting from flash**: with no answer the ROM checks flash 0 for the Dahua flag (`thd\x0c`, hardware-dm32.md 1.2)
 //! and runs the Baofeng bootloader, which starts the application at 0x0300C000 directly with code (1.2: no header, no
@@ -93,7 +97,7 @@
 //! erases, then programs; the cut is put halfway through the program), the rest of it `FF`; no reply; nothing
 //! answers until a power cycle.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use dm32_proto::lz4::{crc32, lz4_encode_block};
 
@@ -287,6 +291,8 @@ pub(crate) struct FlashSide {
     // the boot ROM
     rom_in: Vec<u8>,
     rom_blocks: BTreeMap<u32, Vec<u8>>,
+    /// What the host wrote that the cable still carries (`cable_latency_ms`): (arrival on the clock, bytes), in order.
+    in_flight: VecDeque<(u64, Vec<u8>)>,
     // the stub
     stub: Option<Stub>,
     stub_in: Vec<u8>,
@@ -329,6 +335,7 @@ impl FlashSide {
             received: 0,
             rom_in: Vec::new(),
             rom_blocks: BTreeMap::new(),
+            in_flight: VecDeque::new(),
             stub: None,
             stub_in: Vec::new(),
             baudr: 4,
@@ -361,6 +368,7 @@ impl FlashSide {
         self.received = 0;
         self.rom_in.clear();
         self.rom_blocks.clear();
+        self.in_flight.clear();
         self.stub = None;
         self.stub_in.clear();
         self.soft_reset = false;
@@ -479,6 +487,16 @@ impl Sim {
         loop {
             let now = self.clock_us;
             let due = now >= self.fs.at_us;
+            // bytes the cable carried here by now, unless a step of the line falls due before they arrive
+            let timed = matches!(self.fs.line, Line::EnterPending | Line::Rom | Line::Booting);
+            if let Some(&(arrives, _)) = self.fs.in_flight.front()
+                && arrives <= now
+                && !(timed && due && self.fs.at_us < arrives)
+            {
+                let (arrives, bytes) = self.fs.in_flight.pop_front().expect("a front");
+                self.flash_take(&bytes, arrives);
+                continue;
+            }
             match self.fs.line {
                 Line::EnterPending if due => {
                     // stub_entry.c 142-154: after the delay, on air drops the jump; else flush, tx off, jump
@@ -539,6 +557,8 @@ impl Sim {
             self.fs.line = Line::Dark;
             return;
         }
+        // the clock starts again from zero below: what the cable still carries goes to the firmware's start, unread
+        self.fs.in_flight.clear();
         let git = image_git(app).unwrap_or_else(|| "unknown".into());
         let mut text = set_key(&self.cfg.version_text, "git", &git);
         let codec = codec_id(&self.prog[SLOT..]);
@@ -695,14 +715,30 @@ impl Sim {
 
     // ---- the line, off the firmware
 
-    /// Bytes from the host while the flash side has the line.
+    /// Bytes from the host while the flash side has the line. A cable that echoes sends them back now; with a cable
+    /// latency they reach the boot ROM when they arrive ([`Sim::flash_tick`]), and anything written while earlier
+    /// bytes are still in flight waits behind them.
     pub(crate) fn flash_write(&mut self, bytes: &[u8]) {
+        let rom = matches!(self.fs.line, Line::Rom | Line::RomLoad);
+        if rom && self.cfg.faults.rom_echo {
+            self.out.extend(bytes.iter().copied());
+        }
+        let latency = u64::from(self.cfg.cable_latency_ms) * 1000;
+        if (rom && latency > 0) || !self.fs.in_flight.is_empty() {
+            let arrives = self.clock_us + wire_us(bytes.len()) + latency;
+            self.fs.in_flight.push_back((arrives, bytes.to_vec()));
+            return;
+        }
+        let arrives =
+            self.clock_us + wire_us(bytes.len()) + u64::from(self.cfg.faults.slow_cable) * 1000;
+        self.flash_take(bytes, arrives);
+    }
+
+    /// Bytes reaching the radio at `arrives` (on the clock), as the line takes them.
+    fn flash_take(&mut self, bytes: &[u8], arrives: u64) {
         match self.fs.line {
-            Line::Rom => self.rom_answer(bytes),
+            Line::Rom => self.rom_answer(bytes, arrives),
             Line::RomLoad => {
-                if self.cfg.faults.rom_echo {
-                    self.out.extend(bytes.iter().copied());
-                }
                 self.fs.rom_in.extend_from_slice(bytes);
                 self.rom_feed();
             }
@@ -715,16 +751,11 @@ impl Sim {
         }
     }
 
-    /// The boot ROM before its answer: only the answer, inside the window, counts.
-    fn rom_answer(&mut self, bytes: &[u8]) {
-        if self.cfg.faults.rom_echo {
-            self.out.extend(bytes.iter().copied());
-        }
+    /// The boot ROM before its answer: only the answer, arriving inside the window, counts.
+    fn rom_answer(&mut self, bytes: &[u8], arrives: u64) {
         if !self.fs.greeted {
             return; // bytes before the greeting are dropped (13.3)
         }
-        let arrives =
-            self.clock_us + wire_us(bytes.len()) + u64::from(self.cfg.faults.slow_cable) * 1000;
         if arrives > self.fs.at_us {
             return; // too late: the window closes (the sign-off comes at its end)
         }

@@ -633,5 +633,7 @@ pub fn fast() -> Timing {
         attach_drain: Duration::from_millis(2),
         rom_wait: Duration::from_millis(200),
         rom_ack: Duration::from_millis(50),
+        rom_repeat: None,
+        rom_repeat_after: Duration::from_millis(150),
     }
 }

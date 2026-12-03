@@ -7,7 +7,7 @@ mod common;
 
 use common::{Fake, fast};
 use dm32_flash::handoff::{
-    self, CHUNK_MAX, DL_STUB, Entry, STUB_MAGIC, dl, parse_info, parse_received,
+    self, CHUNK_MAX, DL_STUB, Entry, QuietPrompt, STUB_MAGIC, dl, parse_info, parse_received,
 };
 use dm32_flash::stub::{self, BoardProfile, Mem, SECTOR, StubError, frame, op, sum8};
 use dm32_flash::stub_bin::{self, STUB, STUB_SHA256};
@@ -300,7 +300,8 @@ fn stub_frame_layout_and_checksum() {
 }
 
 fn link_on(fake: &mut Fake) -> dm32_flash::stub::StubLink<'_> {
-    handoff::enter_with(fake, Entry::AlreadyRunning, fast()).expect("the stub answers")
+    handoff::enter_with(fake, Entry::AlreadyRunning, fast(), &mut QuietPrompt)
+        .expect("the stub answers")
 }
 
 #[test]
@@ -833,4 +834,26 @@ fn timing_default_is_the_trees() {
         (t.timer_span, t.attach_drain, t.rom_ack),
         (ms(300), ms(300), ms(1000))
     );
+}
+
+/// The observer hears only outermost operations: READ's SUMS verify and CONFIG's HELLO are inside them; a top-level
+/// SUMS or HELLO is its own record.
+#[test]
+fn observer_reports_only_outermost_ops() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    let mut fake = Fake::stub();
+    let mut link = link_on(&mut fake);
+    let seen: Rc<RefCell<Vec<&'static str>>> = Rc::default();
+    let s2 = Rc::clone(&seen);
+    link.set_observer(Box::new(move |r| s2.borrow_mut().push(r.op)));
+    link.config(&BoardProfile::DM32).unwrap();
+    assert_eq!(*seen.borrow(), ["INFO"], "no HELLO from inside CONFIG");
+    seen.borrow_mut().clear();
+    link.read(Mem::Prog, 0x20000, 3).unwrap();
+    assert_eq!(*seen.borrow(), ["READ"], "no SUMS from inside READ");
+    seen.borrow_mut().clear();
+    link.sums(Mem::Prog, 0x20000, 2).unwrap();
+    link.hello().unwrap();
+    assert_eq!(*seen.borrow(), ["SUMS", "HELLO"]);
 }

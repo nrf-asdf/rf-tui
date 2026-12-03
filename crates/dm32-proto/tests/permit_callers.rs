@@ -325,6 +325,85 @@ fn a_planted_flash_mint_fails_the_scan() {
     );
 }
 
+/// The stub port's permit (`dm32-proto/src/guard.rs`, stage 7a): the read-only guard comes off a real port for the
+/// flasher's stub link only with a `StubPortPermit`, minted only in the flash gate file, from its private proof
+/// `RealPortChecked`, after a real port's gate 0 (the cable's USB ID and identify) passed.
+const STUB_PORT_MINTS: [(&str, &[&str]); 2] = [
+    ("StubPortPermit::new", &[FLASH_GATES]),
+    ("RealPortChecked for", &[FLASH_GATES]),
+];
+
+/// `(file, needle)` for each file in `files` whose code holds a stub port needle outside its allowed files.
+fn stub_port_violations(files: &[(String, String)]) -> Vec<(String, &'static str)> {
+    let mut out = Vec::new();
+    for (needle, allowed) in STUB_PORT_MINTS {
+        for (f, text) in files {
+            if code_has(text, needle) && !allowed.contains(&f.as_str()) {
+                out.push((f.clone(), needle));
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn only_the_flash_gate_takes_the_guard_off_a_port() {
+    let v = stub_port_violations(&sources());
+    assert!(
+        v.is_empty(),
+        "{v:?}: a StubPortPermit is minted, and RealPortChecked implemented, only in {FLASH_GATES} (after a real \
+         port's gate 0 passed)"
+    );
+    for (needle, _) in STUB_PORT_MINTS {
+        assert!(
+            users(needle).iter().any(|f| f == FLASH_GATES),
+            "{FLASH_GATES} no longer holds {needle}, or the scan misses it"
+        );
+    }
+    // a needle planted anywhere else fails the scan; in the gate file, or in a comment, it does not
+    let real = sources();
+    for (file, line) in [
+        (
+            "crates/rf-tui/src/flash_cmd.rs",
+            "let p = StubPortPermit::new(Ok);",
+        ),
+        (
+            "crates/rf-tui/src/gates.rs",
+            "let p = dm32_proto::guard::StubPortPermit::new(Ok);",
+        ),
+        (
+            "crates/rf-tui/tests/flash_real_gate.rs",
+            "unsafe impl RealPortChecked for Ok {}",
+        ),
+        (
+            "crates/dm32-proto/src/guard.rs",
+            "unsafe impl<T> RealPortChecked for W<T> {}",
+        ),
+    ] {
+        let mut copy = real.clone();
+        copy.push((file.to_string(), format!("fn f() {{\n    {line}\n}}\n")));
+        assert!(
+            stub_port_violations(&copy).iter().any(|(f, _)| f == file),
+            "{line} planted in {file} passed the scan"
+        );
+    }
+    let mut copy = real.clone();
+    copy.push((
+        FLASH_GATES.to_string(),
+        "unsafe impl RealPortChecked for Ok {}\nlet p = StubPortPermit::new(Ok);".to_string(),
+    ));
+    assert!(stub_port_violations(&copy).is_empty(), "{FLASH_GATES} may");
+    let mut copy = real;
+    copy.push((
+        "crates/rf-tui/src/x.rs".into(),
+        "// StubPortPermit::new(Ok)".into(),
+    ));
+    assert!(
+        stub_port_violations(&copy).is_empty(),
+        "a comment is not code"
+    );
+}
+
 /// The flash tests' token (`dm32-flash/src/permit.rs`, feature `test-util`): a `FlashPermit` no gate passed. Tests
 /// only, as `OperatorOk::for_test`: no shipped file names it, and no target that names it names a port.
 const FLASH_TEST_TOKEN: &str = "FlashPermit::for_test";

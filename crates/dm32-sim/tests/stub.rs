@@ -6,7 +6,7 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::{Duration, Instant};
 
-use dm32_flash::handoff::{self, Entry, Refusal, dl};
+use dm32_flash::handoff::{self, Entry, QuietPrompt, Refusal, dl};
 use dm32_flash::permit::FlashPermit;
 use dm32_flash::stub::{
     BoardProfile, Mem, SECTOR, StubError, StubLink, StubWriter, Timing, frame, sum8,
@@ -46,6 +46,8 @@ fn quick() -> Timing {
         attach_drain: Duration::from_millis(5),
         rom_wait: Duration::from_millis(5000),
         rom_ack: Duration::from_millis(1000),
+        rom_repeat: None,
+        rom_repeat_after: Duration::from_millis(150),
     }
 }
 
@@ -154,19 +156,21 @@ fn write_frame(addr: u32, data: &[u8]) -> Vec<u8> {
 
 /// RadioFoundry hands over to the stub through the debug link; the link is dropped, the stub left running.
 fn into_stub(r: &mut SimRadio) {
-    let link = handoff::enter_with(r, Entry::DebugLink, quick()).expect("the hand-off");
+    let link =
+        handoff::enter_with(r, Entry::DebugLink, quick(), &mut QuietPrompt).expect("the hand-off");
     drop(link);
 }
 
 /// The stub entered and sent CONFIG for the DM-32, as the host does before any write; the link dropped.
 fn into_configured_stub(r: &mut SimRadio) {
-    let mut link = handoff::enter_with(r, Entry::DebugLink, quick()).expect("the hand-off");
+    let mut link =
+        handoff::enter_with(r, Entry::DebugLink, quick(), &mut QuietPrompt).expect("the hand-off");
     link.config(&BoardProfile::DM32)
         .expect("CONFIG and its echo");
 }
 
 fn configured(r: &mut SimRadio, how: Entry) -> StubLink<'_> {
-    let mut link = handoff::enter_with(r, how, quick()).expect("the hand-off");
+    let mut link = handoff::enter_with(r, how, quick(), &mut QuietPrompt).expect("the hand-off");
     link.config(&BoardProfile::DM32)
         .expect("CONFIG and its echo");
     link
@@ -475,7 +479,7 @@ fn ptt_down_in_the_enter_delay_drops_the_jump() {
     let mut c = cfg();
     c.faults.ptt_after_enter = true;
     let (mut r, h) = radio(c);
-    let e = handoff::enter_with(&mut r, Entry::DebugLink, quick())
+    let e = handoff::enter_with(&mut r, Entry::DebugLink, quick(), &mut QuietPrompt)
         .err()
         .expect("refused");
     assert!(matches!(e.refusal, Refusal::PttDown), "{e}");
@@ -499,7 +503,7 @@ fn stub_less_firmware_answers_unavailable() {
     assert_eq!(status(&mut r, &dl::info()), 4);
     assert_eq!(status(&mut r, &dl::enter()), 4);
     assert!(!h.codec_parked());
-    let e = handoff::enter_with(&mut r, Entry::DebugLink, quick())
+    let e = handoff::enter_with(&mut r, Entry::DebugLink, quick(), &mut QuietPrompt)
         .err()
         .expect("refused");
     assert!(matches!(e.refusal, Refusal::StubLess { .. }), "{e}");
@@ -514,7 +518,8 @@ fn host_enters_from_debug_link_and_reads_both_chips() {
     let (mut r, h) = radio(cfg());
     let prog = h.program_flash();
     let data = h.flash();
-    let mut link = handoff::enter_with(&mut r, Entry::DebugLink, quick()).expect("the hand-off");
+    let mut link = handoff::enter_with(&mut r, Entry::DebugLink, quick(), &mut QuietPrompt)
+        .expect("the hand-off");
     let v6 = link.last_hello().v6.expect("the universal stub");
     assert_eq!(link.last_hello().version, 7);
     assert_eq!(
@@ -762,7 +767,8 @@ fn boot_rom_entry_after_power_cycle() {
     c.boot_rom = true;
     let (mut r, h) = radio(c);
     assert_eq!(h.line(), Line::Rom);
-    handoff::enter_with(&mut r, Entry::BootRom, quick()).expect("the boot ROM load");
+    handoff::enter_with(&mut r, Entry::BootRom, quick(), &mut QuietPrompt)
+        .expect("the boot ROM load");
     // no answer: the ROM signs off and starts the firmware
     h.power_cycle();
     let signed = drain(&mut r, Duration::from_millis(150));
@@ -810,7 +816,8 @@ fn flip_damages_a_reply_and_the_host_reads_on() {
     );
     assert_eq!(stub_raw(&mut r, 0x01, &[]), clean, "once");
     // the host asks again and reads on: a damaged READ frame resumes where it stopped
-    let mut link = handoff::enter_with(&mut r, Entry::AlreadyRunning, quick()).unwrap();
+    let mut link =
+        handoff::enter_with(&mut r, Entry::AlreadyRunning, quick(), &mut QuietPrompt).unwrap();
     link.config(&BoardProfile::DM32).unwrap();
     set(&h, |f| f.flip = vec![h.stub_replies() + 1]);
     let got = link.read(Mem::Prog, APP as u32, 4).unwrap().concat();
@@ -836,7 +843,8 @@ fn misplace_answers_the_next_sector_once() {
     let (_, body) = stub_req(&mut r, 0x07, &p).unwrap();
     assert_eq!(&body[..4], &crc(APP), "once");
     // a READ record too, which the host catches by SUMS and reads again
-    let mut link = handoff::enter_with(&mut r, Entry::AlreadyRunning, quick()).unwrap();
+    let mut link =
+        handoff::enter_with(&mut r, Entry::AlreadyRunning, quick(), &mut QuietPrompt).unwrap();
     link.config(&BoardProfile::DM32).unwrap();
     set(&h, |f| f.misplace = vec![APP as u32 + SECTOR as u32]);
     let got = link.read(Mem::Prog, APP as u32, 3).unwrap().concat();
@@ -931,7 +939,7 @@ fn slow_cable_misses_the_rom_window() {
     c.faults.slow_cable = 100;
     let (mut r, h) = radio(c);
     h.power_cycle();
-    let e = handoff::enter_with(&mut r, Entry::BootRom, quick())
+    let e = handoff::enter_with(&mut r, Entry::BootRom, quick(), &mut QuietPrompt)
         .err()
         .expect("too slow");
     assert!(matches!(e.refusal, Refusal::BootRom { .. }), "{e}");
@@ -940,7 +948,7 @@ fn slow_cable_misses_the_rom_window() {
     // a cable inside the window loads
     set(&h, |f| f.slow_cable = 20);
     h.power_cycle();
-    handoff::enter_with(&mut r, Entry::BootRom, quick()).expect("in time");
+    handoff::enter_with(&mut r, Entry::BootRom, quick(), &mut QuietPrompt).expect("in time");
 }
 
 /// `fakec7000.js` `deafCable`: nothing written reaches the radio, which is still heard.
@@ -949,13 +957,13 @@ fn deaf_cable_reaches_nothing() {
     let mut c = cfg();
     c.faults.deaf_cable = true;
     let (mut r, h) = radio(c);
-    let e = handoff::enter_with(&mut r, Entry::DebugLink, quick())
+    let e = handoff::enter_with(&mut r, Entry::DebugLink, quick(), &mut QuietPrompt)
         .err()
         .unwrap();
     assert!(matches!(e.refusal, Refusal::NoAnswer { .. }), "{e}");
     assert!(!h.codec_parked());
     h.power_cycle();
-    let e = handoff::enter_with(&mut r, Entry::BootRom, quick())
+    let e = handoff::enter_with(&mut r, Entry::BootRom, quick(), &mut QuietPrompt)
         .err()
         .unwrap();
     assert!(
@@ -971,12 +979,13 @@ fn rom_echo_and_rom_nak() {
     c.faults.rom_echo = true;
     let (mut r, h) = radio(c);
     h.power_cycle();
-    handoff::enter_with(&mut r, Entry::BootRom, quick()).expect("an echoing cable loads");
+    handoff::enter_with(&mut r, Entry::BootRom, quick(), &mut QuietPrompt)
+        .expect("an echoing cable loads");
     let mut c = cfg();
     c.faults.rom_nak = true;
     let (mut r, h) = radio(c);
     h.power_cycle();
-    let e = handoff::enter_with(&mut r, Entry::BootRom, quick())
+    let e = handoff::enter_with(&mut r, Entry::BootRom, quick(), &mut QuietPrompt)
         .err()
         .unwrap();
     assert!(e.to_string().contains("not acknowledged"), "{e}");
@@ -1271,7 +1280,8 @@ fn old_stub_and_wrong_config_echo() {
     c.strict = false;
     let (mut r, h) = radio(c);
     let before = h.program_flash();
-    let mut link = handoff::enter_with(&mut r, Entry::DebugLink, quick()).unwrap();
+    let mut link =
+        handoff::enter_with(&mut r, Entry::DebugLink, quick(), &mut QuietPrompt).unwrap();
     assert_eq!(link.last_hello().version, 6);
     let e = link.config(&BoardProfile::DM32).unwrap_err();
     assert!(matches!(e, StubError::OldStub { version: 6 }), "{e}");
@@ -1287,7 +1297,8 @@ fn old_stub_and_wrong_config_echo() {
     let mut c = cfg();
     c.faults.wrong_config_echo = true;
     let (mut r, _h) = radio(c);
-    let mut link = handoff::enter_with(&mut r, Entry::DebugLink, quick()).unwrap();
+    let mut link =
+        handoff::enter_with(&mut r, Entry::DebugLink, quick(), &mut QuietPrompt).unwrap();
     let e = link.config(&BoardProfile::DM32).unwrap_err();
     assert!(matches!(e, StubError::ConfigNotTaken { .. }), "{e}");
 }

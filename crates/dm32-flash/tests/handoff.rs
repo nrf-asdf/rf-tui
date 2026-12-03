@@ -5,7 +5,8 @@ mod common;
 
 use common::{Fake, Mode, fast};
 use dm32_flash::handoff::{
-    self, CHUNK_MAX, DL_STUB, EnterError, Entry, ROM_REPLY, Refusal, enter_with, rom_frames,
+    self, CHUNK_MAX, DL_STUB, EnterError, Entry, QuietPrompt, ROM_REPLY, Refusal, RomFailure,
+    enter_with, rom_frames,
 };
 use dm32_flash::stub::{BoardProfile, Mem, op};
 use dm32_flash::stub_bin::{self, STUB};
@@ -14,7 +15,7 @@ use dm32_proto::lz4::crc32;
 
 /// The refusal; and nothing reached the radio's flash on the way (no stub WRITE, no write counted).
 fn refused(fake: &mut Fake, how: Entry) -> EnterError {
-    let e = match enter_with(fake, how, fast()) {
+    let e = match enter_with(fake, how, fast(), &mut QuietPrompt) {
         Ok(_) => panic!("the hand-off went through"),
         Err(e) => e,
     };
@@ -31,7 +32,7 @@ fn stub_ops(fake: &Fake) -> Vec<u8> {
 #[test]
 fn debug_link_hands_over_and_the_stub_answers() {
     let mut fake = Fake::firmware();
-    let link = enter_with(&mut fake, Entry::DebugLink, fast()).unwrap();
+    let link = enter_with(&mut fake, Entry::DebugLink, fast(), &mut QuietPrompt).unwrap();
     let o = link.origin().clone();
     assert_eq!(o.how, Entry::DebugLink);
     assert_eq!(o.version.as_ref().unwrap().board, "DM-32UV");
@@ -66,7 +67,7 @@ fn debug_link_hands_over_and_the_stub_answers() {
 #[test]
 fn every_debug_link_frame_is_hazard_free() {
     let mut fake = Fake::firmware();
-    enter_with(&mut fake, Entry::DebugLink, fast()).unwrap();
+    enter_with(&mut fake, Entry::DebugLink, fast(), &mut QuietPrompt).unwrap();
     assert!(fake.dl_frames.len() > 100);
     for f in &fake.dl_frames {
         assert_eq!(stream_hazard(f), None, "{f:02x?}");
@@ -78,7 +79,7 @@ fn chunk_clamped_to_59() {
     for (offered, want) in [(200u16, CHUNK_MAX), (64, CHUNK_MAX), (59, 59), (30, 30)] {
         let mut fake = Fake::firmware();
         fake.info_chunk = offered;
-        enter_with(&mut fake, Entry::DebugLink, fast()).unwrap();
+        enter_with(&mut fake, Entry::DebugLink, fast(), &mut QuietPrompt).unwrap();
         let data: Vec<usize> = fake
             .stub_ops
             .iter()
@@ -103,7 +104,7 @@ fn the_span_is_infos_and_a_stub_that_does_not_fit_is_not_sent() {
     // the other span the tree names: taken, because the radio says it
     let mut fake = Fake::firmware();
     fake.span = (0x17000, 0x19000);
-    let link = enter_with(&mut fake, Entry::DebugLink, fast()).unwrap();
+    let link = enter_with(&mut fake, Entry::DebugLink, fast(), &mut QuietPrompt).unwrap();
     assert_eq!(link.origin().offer.unwrap().load, 0x17000);
     drop(link);
     let begin = &fake.stub_ops[1].1;
@@ -254,7 +255,7 @@ fn the_stub_silent_after_the_jump_says_power_cycle() {
         }
     }
     let mut m = Mute(Fake::firmware());
-    let e = match enter_with(&mut m, Entry::DebugLink, fast()) {
+    let e = match enter_with(&mut m, Entry::DebugLink, fast(), &mut QuietPrompt) {
         Ok(_) => panic!("went through"),
         Err(e) => e,
     };
@@ -266,7 +267,7 @@ fn the_stub_silent_after_the_jump_says_power_cycle() {
 #[test]
 fn a_stub_already_running_is_met_with_one_hello() {
     let mut fake = Fake::configured_stub();
-    let mut link = enter_with(&mut fake, Entry::AlreadyRunning, fast()).unwrap();
+    let mut link = enter_with(&mut fake, Entry::AlreadyRunning, fast(), &mut QuietPrompt).unwrap();
     assert_eq!(link.origin().how, Entry::AlreadyRunning);
     assert_eq!(link.last_hello().v6.unwrap().board, 1);
     link.config(&BoardProfile::DM32).unwrap();
@@ -286,7 +287,7 @@ fn a_stub_already_running_is_met_with_one_hello() {
 #[test]
 fn boot_rom_loads_the_stub_and_starts_it() {
     let mut fake = Fake::rom();
-    let mut link = enter_with(&mut fake, Entry::BootRom, fast()).unwrap();
+    let mut link = enter_with(&mut fake, Entry::BootRom, fast(), &mut QuietPrompt).unwrap();
     assert_eq!(link.origin().how, Entry::BootRom);
     link.config(&BoardProfile::DM32).unwrap();
     assert_eq!(link.read(Mem::Prog, 0, 1).unwrap().len(), 1);
@@ -316,7 +317,7 @@ fn boot_rom_through_an_echoing_cable_and_a_nak() {
     let mut fake = Fake::rom();
     fake.faults.echo = true;
     fake.faults.rom_nak = 2;
-    enter_with(&mut fake, Entry::BootRom, fast()).unwrap();
+    enter_with(&mut fake, Entry::BootRom, fast(), &mut QuietPrompt).unwrap();
     // the two NAKed blocks were sent again
     assert_eq!(fake.rom_frames.len(), 32 + 2);
     assert_eq!(fake.rom_frames[0], fake.rom_frames[1]);
@@ -327,7 +328,16 @@ fn boot_rom_failures_name_the_case() {
     // no greeting
     let mut fake = Fake::off();
     let e = refused(&mut fake, Entry::BootRom);
-    assert!(matches!(e.refusal, Refusal::NoAnswer { .. }));
+    assert!(
+        matches!(
+            e.refusal,
+            Refusal::BootRom {
+                failure: RomFailure::Silent,
+                ..
+            }
+        ),
+        "{e:?}"
+    );
     assert!(e.to_string().contains("boot ROM did not answer"));
     assert!(!e.codec_parked);
     // the ROM's sign-off and a quiet line: it started the firmware instead
@@ -346,7 +356,12 @@ fn boot_rom_failures_name_the_case() {
             Ok(4)
         }
     }
-    let e = match enter_with(&mut SignOff(false), Entry::BootRom, fast()) {
+    let e = match enter_with(
+        &mut SignOff(false),
+        Entry::BootRom,
+        fast(),
+        &mut QuietPrompt,
+    ) {
         Ok(_) => panic!(),
         Err(e) => e,
     };
@@ -367,7 +382,7 @@ fn boot_rom_failures_name_the_case() {
 fn every_stub_request_is_dl_stub() {
     // the hand-off sends VERSION, INFO_CHIP and DL_STUB only; the STUB command is 0x1A
     let mut fake = Fake::firmware();
-    enter_with(&mut fake, Entry::DebugLink, fast()).unwrap();
+    enter_with(&mut fake, Entry::DebugLink, fast(), &mut QuietPrompt).unwrap();
     let cmds: std::collections::BTreeSet<u8> = fake.dl_frames.iter().map(|f| f[2]).collect();
     assert_eq!(cmds.into_iter().collect::<Vec<_>>(), [0x02, 0x0B, DL_STUB]);
 }
@@ -385,7 +400,8 @@ fn stub_requests_answered_on_the_fourth_try_and_no_fifth() {
     for sop in [0u8, 1, 2] {
         let mut fake = Fake::firmware();
         fake.faults.dl_lost = (sop, 3);
-        enter_with(&mut fake, Entry::DebugLink, fast()).unwrap_or_else(|e| panic!("op {sop}: {e}"));
+        enter_with(&mut fake, Entry::DebugLink, fast(), &mut QuietPrompt)
+            .unwrap_or_else(|e| panic!("op {sop}: {e}"));
         let want = if sop == 2 {
             handoff::plan_data(STUB, CHUNK_MAX).unwrap().len() + 3
         } else {
@@ -396,7 +412,7 @@ fn stub_requests_answered_on_the_fourth_try_and_no_fifth() {
     // damaged replies count the same as lost ones
     let mut fake = Fake::firmware();
     fake.faults.dl_damaged = (1, 3);
-    enter_with(&mut fake, Entry::DebugLink, fast()).unwrap();
+    enter_with(&mut fake, Entry::DebugLink, fast(), &mut QuietPrompt).unwrap();
     assert_eq!(count(&fake, 1), 4);
     // four lost: refused, and a fifth is never sent
     for sop in [0u8, 1, 2] {
@@ -423,7 +439,7 @@ fn a_data_resend_lands_the_same_bytes() {
     let mut fake = Fake::firmware();
     // the first DATA's reply is lost twice: the radio takes the same chunk three times
     fake.faults.dl_lost = (2, 2);
-    enter_with(&mut fake, Entry::DebugLink, fast()).unwrap();
+    enter_with(&mut fake, Entry::DebugLink, fast(), &mut QuietPrompt).unwrap();
     let data: Vec<&Vec<u8>> = fake
         .stub_ops
         .iter()
@@ -442,7 +458,7 @@ fn a_data_resend_lands_the_same_bytes() {
 fn enter_reply_lost_after_the_jump_still_reaches_hello() {
     let mut fake = Fake::firmware();
     fake.faults.dl_lost = (3, 1);
-    let link = enter_with(&mut fake, Entry::DebugLink, fast()).unwrap();
+    let link = enter_with(&mut fake, Entry::DebugLink, fast(), &mut QuietPrompt).unwrap();
     assert_eq!(link.last_hello().version, 7);
     drop(link);
     assert_eq!(count(&fake, 3), 1, "the radio jumped on the first ENTER");

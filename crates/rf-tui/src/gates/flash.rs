@@ -3,28 +3,45 @@
 //! (`check_scripted`: `--expect-plan`'s shape, `--yes` on a real port only with `DM32_ALLOW_SCRIPTED_WRITE=1` and
 //! `--expect-plan`), its exit codes and its typed `write N` confirmation.
 //!
-//! # Simulator only
+//! # Gate 0: the port (stage 7a)
 //!
-//! Every function here refuses a transport that is not the simulated radio ([`Simulated`]) before anything is sent,
-//! with exit 2 and [`REAL_PORT_REFUSED`]: even a backup loads the stub into the radio's RAM and parks its codec. The
-//! refusal is here, not only in the CLI. The first real flash is stage 7's.
+//! Every function here takes gate 0's answer ([`Gate0`], decided by [`super::real_port::real_port_decision`]):
+//!
+//! - [`Gate0::Simulator`]: the transport must be the simulated radio ([`Simulated`]); another is refused with exit 2
+//!   and [`NOT_THE_SIMULATOR`] before anything is sent.
+//! - [`Gate0::RealChecked`]: a real port whose cable (USB ID) and read-only identify passed. A real port is opened only
+//!   by [`open_real_port`], which runs that decision and only then mints the [`StubPortPermit`] that takes the
+//!   read-only guard off for the stub link (`dm32-flash`'s `handoff.rs`: the `DL_STUB` frames are not reads). With
+//!   `recovery_only` (nothing answered identify, or `flash recover` whatever it heard) the loader is reached only by
+//!   attaching to one left running (and, for `flash recover`, through the boot ROM); never through the debug link. No
+//!   loader answering is refused with [`NOTHING_ANSWERED`], no loader sent. A radio identify could not place is never
+//!   backed up as a backup: a backup taken then is marked `taken_during_recovery`, and `--backup` is refused.
+//!
+//! A real port uses the real timings ([`FlashEnv::new`]); the CLI's simulator its short ones.
 //!
 //! # The write gates, in order
 //!
-//! 0. **Simulator only** (above), and the scripted-write flags.
+//! 0. **The port** (above), and the scripted-write flags.
 //! 1. **The image** (`check_image`: manifest, size, board string, stock magic): before anything is sent, so a refused
 //!    image sends no frame at all.
 //! 2. **The journal and the backup gate's route**, before anything is sent. A journal holding a recorded failure (a
 //!    changed bootloader) refuses everything until a person removes it. With no journal: a backup made now
-//!    (`--backup`, not through the boot ROM, whose radio may be half-written) or a typed override naming an existing
-//!    bundle (`--use-backup BUNDLE`), else refused. With a journal of this same image (an interrupted write): the
+//!    (`--backup`, not through the boot ROM nor on a radio gate 0's identify could not place, either of which may be
+//!    half-written) or a typed override naming an existing bundle (`--use-backup BUNDLE`), else refused. With a journal of this same image (an interrupted write): the
 //!    journal's bundle (or a named one); a fresh backup is refused, because a backup of a half-written radio is never
 //!    a backup. With a journal of anything else: only a named bundle. A named bundle must open, hold a whole program
 //!    memory whose bootloader names a DM-32UV, not name another board, and not be marked `taken_during_recovery`
-//!    (`flash backup` marks what it takes while a journal is recorded or through the boot ROM).
+//!    (`flash backup` marks what it takes while a journal is recorded, through the boot ROM, or on a radio gate 0
+//!    could not place).
 //! 3. **The loader**: the hand-off, CONFIG and its echo, the chips' IDs. On the debug-link path a loader left running
 //!    (a write that failed with the radio still powered) is met first, as `stub.js` attach does (a quiet line, one
-//!    HELLO); the boot ROM path says "switch the radio off, then on now" and waits up to `Timing::rom_wait` (120 s).
+//!    HELLO); the boot ROM path (`flash recover`, `flash backup --via-rom`) gives the operator's two prompts on stderr
+//!    (`dm32_flash::handoff::SWITCH_OFF`, then `SWITCH_ON`). On a real port the operator presses Enter between them,
+//!    read from the same reader as the typed confirmation, once the radio is off (a running radio's line is already
+//!    quiet, so it can't show that); a reader with no line (piped stdin) is no terminal and refuses, exit 3, with
+//!    no loader sent. The simulator goes on once the line is quiet. Then the greeting is waited for up to
+//!    `Timing::rom_wait` (120 s), the time left every 10 s when `FlashEnv::rom_countdown`; slow cable mode when
+//!    `Timing::rom_repeat` is set (`--slow-cable`), its answers only after the second prompt.
 //!    From here every refusal restarts the radio (the loader parked its codec).
 //! 4. **Which radio**: a journal's or a named bundle's chip UID against the connection's, when both have one; a typed
 //!    override's bootloader (its recorded SHA-256, else that of its program memory's first 0xC000 bytes) against the
@@ -72,9 +89,10 @@
 //!
 //! # Exit codes
 //!
-//! 0 written, verified, identity matched and codec present; or nothing sent (a dry run, no confirmation); 2 a real
-//! port, or flags that cannot be met; 3 refused before anything was written (a failure before the first sector
-//! too: it says nothing was written and restarts the radio); 5 the typed answer was wrong, nothing written; 6 the
+//! 0 written, verified, identity matched and codec present; or nothing sent (a dry run, no confirmation); 2 flags that
+//! cannot be met (or gate 0 naming the simulator for a port that is not one); 3 refused before anything was written
+//! (a real port's gate 0 among the reasons; a failure before the first sector too: it says nothing was written and
+//! restarts the radio); 5 the typed answer was wrong, nothing written; 6 the
 //! write or its verify failed after sectors were sent (the journal stays: run it again, which attaches to the
 //! loader still running, or recover through the boot ROM);
 //! [`EXIT_NOT_CONFIRMED_AFTER`] written and verified, but the radio's answer after the restart is not a success
@@ -84,28 +102,35 @@ use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
 use dm32_flash::bundle::{Bundle, Calibration, What, open_bundle};
-use dm32_flash::handoff::{Entry, enter_with};
+use dm32_flash::handoff::{Entry, QuietPrompt, RadioOff, Refusal, RomPrompt, enter_with};
 use dm32_flash::image::{CheckedImage, Manifest, check_image};
 use dm32_flash::journal::{Journal, JournalStore};
 use dm32_flash::map;
 use dm32_flash::ops::{self, After, BackupOpts, Progress, RestartTiming, WriteReport};
 use dm32_flash::permit::{FlashGatesPassed, FlashPermit};
 use dm32_flash::plan::{self, APP_OFF, SLOT_OFF, WritePlan};
-use dm32_flash::stub::{BoardProfile, SECTOR, SectorSum, StubLink, StubWriter, Timing};
+use dm32_flash::stub::{BoardProfile, OpRecord, SECTOR, SectorSum, StubLink, StubWriter, Timing};
+use dm32_proto::guard::{RealPortChecked, StubPort, StubPortPermit};
+use dm32_proto::identify::{Firmware, IdentifyError, Link, Timing as IdTiming, identify};
+use dm32_proto::ports::list_ports;
+use dm32_proto::serial::{SerialTransport, open_readonly};
 use dm32_proto::transport::Transport;
 use sha2::{Digest, Sha256};
 
+use super::real_port::{
+    FlashKind, Gate0, Heard, NOTHING_ANSWERED, PortCheck, cable_check, real_port_decision,
+};
 use super::{
     EXIT_NOT_CONFIRMED, EXIT_REFUSED, EXIT_USAGE, EXIT_WRITE_FAILED, Simulated, check_scripted,
 };
+use crate::bench;
 
 /// Written and verified, but what the radio said after the restart is not a success (see the module docs).
 pub const EXIT_NOT_CONFIRMED_AFTER: i32 = 7;
 
-/// What every flash function says to a real port in this stage.
-pub const REAL_PORT_REFUSED: &str = "flashing a real radio comes in stage 7: in this stage every flash command runs on \
-     the simulated radio only (--port sim), backup included, because even a backup loads the loader into the radio's \
-     RAM and parks its codec. Nothing was sent";
+/// Said when gate 0 names the simulator and the transport is not the simulated radio.
+pub const NOT_THE_SIMULATOR: &str = "gate 0 names the simulated radio, but this port is not the simulator: a real port \
+     goes through its own gate (the cable's USB ID and identify). Nothing was sent";
 
 /// Said when the radio did not answer after the restart.
 pub const POWER_CYCLE: &str = "the radio does not answer after the restart. The DM-32UV's host link stays silent \
@@ -124,14 +149,21 @@ pub struct FlashEnv {
     pub timing: Timing,
     pub restart: RestartTiming,
     pub data_dir: PathBuf,
+    /// On the boot ROM path, print the time left every 10 s (the CLI on a real port, when stderr is a terminal).
+    pub rom_countdown: bool,
+    /// The firmware git string gate 0's identify heard (a real port), for the bench log.
+    pub git: Option<String>,
 }
 
 impl FlashEnv {
+    /// A real port's: the real timings, and the boot ROM's countdown when stderr is a terminal.
     pub fn new(data_dir: PathBuf) -> Self {
         Self {
             timing: Timing::default(),
             restart: RestartTiming::default(),
             data_dir,
+            rom_countdown: std::io::IsTerminal::is_terminal(&std::io::stderr()),
+            git: None,
         }
     }
 
@@ -223,8 +255,12 @@ impl Flashed {
 
 // --- the gates' tokens: each built in one place, after its gate passed; all taken by `permit` / `permit_restore` ---
 
-/// Gate 0: the transport is the simulated radio.
-struct SimulatorOnly;
+/// Gate 0: the simulated radio, or a real port whose cable and identify passed (`recovery_only`: nothing answered).
+struct PortChecked {
+    recovery_only: bool,
+    /// A real port: its operations are timed into the bench log (the simulator's never are).
+    real: bool,
+}
 /// Gate 1: the image passed `check_image`.
 struct ImageChecked;
 /// Gate 1 of a restore: the bundle opened, its program memory whole, which radio settled (UID or typed).
@@ -253,7 +289,7 @@ unsafe impl FlashGatesPassed for Passed {}
 /// Every write gate passed: the flash permit. With [`permit_restore`], the only calls of `FlashPermit::new` in the
 /// workspace.
 fn permit(
-    _gate0_sim: &SimulatorOnly,
+    _gate0_port: &PortChecked,
     _gate1_image: &ImageChecked,
     _gate5_backed_up: &BackedUp,
     _gate6_slot: &SlotKept,
@@ -265,7 +301,7 @@ fn permit(
 
 /// Every restore gate passed (no slot gate: a restore writes the backup's slot back).
 fn permit_restore(
-    _gate0_sim: &SimulatorOnly,
+    _gate0_port: &PortChecked,
     _gate1_bundle: &RestoreChecked,
     _gate5_backed_up: &BackedUp,
     _gate7_planned: &Planned,
@@ -285,12 +321,21 @@ macro_rules! stop {
     }};
 }
 
-fn simulator_only<T: Simulated>(err: &mut dyn Write) -> Option<SimulatorOnly> {
-    if T::SIMULATED {
-        Some(SimulatorOnly)
-    } else {
-        let _ = writeln!(err, "{REAL_PORT_REFUSED}");
-        None
+/// Gate 0's token from its answer: the simulator only on the simulated radio.
+fn port_checked<T: Simulated>(gate0: Gate0, err: &mut dyn Write) -> Option<PortChecked> {
+    match gate0 {
+        Gate0::Simulator if T::SIMULATED => Some(PortChecked {
+            recovery_only: false,
+            real: false,
+        }),
+        Gate0::Simulator => {
+            let _ = writeln!(err, "{NOT_THE_SIMULATOR}");
+            None
+        }
+        Gate0::RealChecked { recovery_only } => Some(PortChecked {
+            recovery_only,
+            real: true,
+        }),
     }
 }
 
@@ -316,6 +361,45 @@ fn name_of(p: &Path) -> String {
     )
 }
 
+/// The entry route as the bench log names it.
+fn bench_entry(e: Entry) -> &'static str {
+    match e {
+        Entry::DebugLink => "debug-link",
+        Entry::BootRom => "boot-rom",
+        Entry::AlreadyRunning => "already-running",
+    }
+}
+
+/// On a real port, hand the link a bench-log observer (its UID known from the hand-off) and note the time the entry
+/// took when it waited on the boot ROM. The simulator's link gets none. Nothing here touches the wire.
+fn observe(
+    link: &mut StubLink<'_>,
+    port: &PortChecked,
+    env: &FlashEnv,
+    command: &str,
+    how: Entry,
+    rom: Option<std::time::Duration>,
+) {
+    if !port.real {
+        return;
+    }
+    link.set_observer(bench::observer(bench::Context {
+        path: env.data_dir.join("bench.jsonl"),
+        command: command.to_string(),
+        entry: bench_entry(how).to_string(),
+        uid: link.origin().chip_uid.as_ref().map(ops::uid_string),
+        git: env.git.clone(),
+    }));
+    if let Some(d) = rom {
+        link.note(OpRecord {
+            op: "ROM-WAIT",
+            sectors: 0,
+            bytes: 0,
+            ms: d.as_millis() as u64,
+        });
+    }
+}
+
 fn entry_name(e: Entry) -> &'static str {
     match e {
         Entry::DebugLink => "the debug link",
@@ -324,18 +408,100 @@ fn entry_name(e: Entry) -> &'static str {
     }
 }
 
+/// The operator on the boot ROM path: the two prompts on stderr, and the time left every 10 s when `countdown`. On a
+/// real port (`enter`: the confirmation reader) the operator's Enter after the first prompt says the radio is off; a
+/// reader with no line (piped stdin is an empty reader) is no terminal, and refuses.
+struct ErrPrompt<'a> {
+    err: &'a mut dyn Write,
+    countdown: bool,
+    enter: Option<&'a mut dyn BufRead>,
+}
+
+impl RomPrompt for ErrPrompt<'_> {
+    fn radio_off(&mut self) -> RadioOff {
+        let Some(confirm) = self.enter.as_deref_mut() else {
+            return RadioOff::NotAsked;
+        };
+        let _ = write!(self.err, "  press Enter once the radio is off: ");
+        let _ = self.err.flush();
+        let mut line = String::new();
+        match confirm.read_line(&mut line) {
+            Ok(0) | Err(_) => {
+                let _ = writeln!(self.err);
+                RadioOff::NoTerminal
+            }
+            Ok(_) => RadioOff::Confirmed,
+        }
+    }
+    fn say(&mut self, line: &str) {
+        let _ = writeln!(self.err, "{line}");
+        let _ = self.err.flush();
+    }
+    fn countdown(&mut self, left: std::time::Duration) {
+        if self.countdown {
+            let _ = writeln!(
+                self.err,
+                "  waiting for the radio's boot ROM: {} s left",
+                left.as_secs()
+            );
+            let _ = self.err.flush();
+        }
+    }
+}
+
 /// The loader, configured for the DM-32 (CONFIG, its echo, both chips' IDs).
 fn connect<'t>(
     t: &'t mut dyn Transport,
     entry: Entry,
+    port: &PortChecked,
     env: &FlashEnv,
+    command: &str,
+    confirm: &mut dyn BufRead,
     err: &mut dyn Write,
 ) -> Result<StubLink<'t>, Box<Flashed>> {
+    if port.recovery_only && entry == Entry::DebugLink {
+        // gate 0 heard nothing on the debug link: only a loader left running may be met (ruling 3), never DL_STUB
+        let mut link = match enter_with(
+            t,
+            Entry::AlreadyRunning,
+            env.timing.clone(),
+            &mut QuietPrompt,
+        ) {
+            Ok(l) => l,
+            // identify's queries and one HELLO went out: not "nothing was sent"
+            Err(e) => {
+                let why = match &e.refusal {
+                    Refusal::NoAnswer { .. } => NOTHING_ANSWERED.to_string(),
+                    Refusal::Io(io) if io.kind() == std::io::ErrorKind::TimedOut => {
+                        NOTHING_ANSWERED.to_string()
+                    }
+                    other => format!("attaching to a loader left running: {other}"),
+                };
+                return Err(Box::new(refused(
+                    err,
+                    &format!("{why} (no loader was sent)"),
+                )));
+            }
+        };
+        observe(&mut link, port, env, command, Entry::AlreadyRunning, None);
+        if let Err(e) = link.config(&BoardProfile::DM32) {
+            let f = Box::new(refused(err, &e.to_string()));
+            leave(link, err);
+            return Err(f);
+        }
+        return Ok(link);
+    }
     // A loader left running (a write that failed with the radio still powered) is met first, as `stub.js` attach does
     // (a quiet line, one HELLO): the debug link spoken to a running stub gets no answer. Asked once to decide, then
     // entered for real (a link found here can't be handed out of this branch and the transport borrowed again below).
     let how = if entry == Entry::DebugLink
-        && enter_with(&mut *t, Entry::AlreadyRunning, env.timing.clone()).is_ok()
+        && enter_with(
+            &mut *t,
+            Entry::AlreadyRunning,
+            env.timing.clone(),
+            &mut QuietPrompt,
+        )
+        .is_ok()
     {
         Entry::AlreadyRunning
     } else {
@@ -344,14 +510,32 @@ fn connect<'t>(
     if how == Entry::BootRom {
         let _ = writeln!(
             err,
-            "waiting up to {} s for the radio's boot ROM: switch the radio off, then on now (cable in)",
-            env.timing.rom_wait.as_secs()
+            "the loader goes through the radio's boot ROM: follow the prompts below; once the radio is to be switched \
+             on, its greeting is waited for up to {} s{}",
+            env.timing.rom_wait.as_secs(),
+            if env.timing.rom_repeat.is_some() {
+                "; slow cable mode: the answer goes out ahead of the greeting"
+            } else {
+                ""
+            }
         );
     }
-    let mut link = match enter_with(t, how, env.timing.clone()) {
+    let started = std::time::Instant::now();
+    let entered = {
+        let mut prompt = ErrPrompt {
+            err: &mut *err,
+            countdown: env.rom_countdown,
+            // a real port: the operator's Enter says the radio is off (a running radio's line is already quiet)
+            enter: port.real.then_some(confirm),
+        };
+        enter_with(t, how, env.timing.clone(), &mut prompt)
+    };
+    let mut link = match entered {
         Ok(l) => l,
         Err(e) => return Err(Box::new(refused(err, &e.to_string()))),
     };
+    let rom = (how == Entry::BootRom).then(|| started.elapsed());
+    observe(&mut link, port, env, command, how, rom);
     if let Err(e) = link.config(&BoardProfile::DM32) {
         let f = Box::new(refused(err, &e.to_string()));
         leave(link, err);
@@ -549,7 +733,9 @@ enum Route {
 }
 
 /// The backup gate's route (module docs). `kind` and `sha` name what is being put on the radio; `restored` is the
-/// bundle a restore writes back (`None` for a write).
+/// bundle a restore writes back (`None` for a write); `unplaced`: gate 0's identify could not place the radio
+/// (`recovery_only`), so a backup of it now is not a backup either.
+#[allow(clippy::too_many_arguments)]
 fn route(
     journal: Option<&Journal>,
     store: &JournalStore,
@@ -557,6 +743,7 @@ fn route(
     sha: &str,
     choice: &BackupChoice,
     entry: Entry,
+    unplaced: bool,
     restored: Option<&Path>,
 ) -> Result<Route, String> {
     let named = |p: &Path, how: How| -> Result<Route, String> {
@@ -595,6 +782,11 @@ fn route(
         ))),
         (BackupChoice::Fresh, None) if entry == Entry::BootRom => Err(not_a_backup(
             "the radio is reached through its boot ROM (recovery), so it may hold a half-written image".to_string(),
+        )),
+        (BackupChoice::Fresh, None) if unplaced => Err(not_a_backup(
+            "identify could not place the radio (nothing answered on the debug link, so only a loader left running is \
+             attached to): it may hold a half-written image"
+                .to_string(),
         )),
         (BackupChoice::Fresh, None) => Ok(Route::Fresh),
         (BackupChoice::Use(p), _) => named(p, How::Override),
@@ -1013,19 +1205,23 @@ fn write_tail(
 /// marked `taken_during_recovery` and never satisfies the backup gate.
 pub fn run_flash_backup<T: Transport + Simulated>(
     t: &mut T,
+    gate0: Gate0,
     req: &FlashBackupRequest,
     env: &FlashEnv,
+    confirm: &mut dyn BufRead,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Flashed {
-    if simulator_only::<T>(err).is_none() {
+    let Some(port) = port_checked::<T>(gate0, err) else {
         return Flashed::code(EXIT_USAGE);
-    }
+    };
     let journal = match env.journal().load() {
         Ok(j) => j,
         Err(e) => return refused(err, &e.to_string()),
     };
-    let during_recovery = journal.is_some() || req.entry == Entry::BootRom;
+    // identify could not place the radio (gate 0's `recovery_only`): a loader left running is attached to, and what it
+    // holds may be half-written
+    let during_recovery = journal.is_some() || req.entry == Entry::BootRom || port.recovery_only;
     if during_recovery {
         let _ = writeln!(
             err,
@@ -1037,11 +1233,15 @@ pub fn run_flash_backup<T: Transport + Simulated>(
                     j.kind,
                     env.journal().path().display()
                 ),
-                None => "the radio is reached through its boot ROM".to_string(),
+                None if req.entry == Entry::BootRom => {
+                    "the radio is reached through its boot ROM".to_string()
+                }
+                None => "identify could not place the radio (nothing answered on the debug link)"
+                    .to_string(),
             }
         );
     }
-    let mut link = match connect(t, req.entry, env, err) {
+    let mut link = match connect(t, req.entry, &port, env, "backup", confirm, err) {
         Ok(l) => l,
         Err(f) => return *f,
     };
@@ -1084,6 +1284,7 @@ pub fn run_flash_backup<T: Transport + Simulated>(
 /// and the identity check. See the module docs.
 pub fn run_flash_write<T: Transport + Simulated>(
     t: &mut T,
+    gate0: Gate0,
     req: &FlashWriteRequest,
     env: &FlashEnv,
     confirm: &mut dyn BufRead,
@@ -1091,7 +1292,7 @@ pub fn run_flash_write<T: Transport + Simulated>(
     err: &mut dyn Write,
 ) -> Flashed {
     // --- before anything is sent ---
-    let Some(sim) = simulator_only::<T>(err) else {
+    let Some(port) = port_checked::<T>(gate0, err) else {
         return Flashed::code(EXIT_USAGE);
     };
     if let Err(c) = check_scripted::<T>(
@@ -1121,6 +1322,7 @@ pub fn run_flash_write<T: Transport + Simulated>(
         &image_sha,
         &req.backup,
         req.entry,
+        port.recovery_only,
         None,
     ) {
         Ok(r) => r,
@@ -1128,7 +1330,7 @@ pub fn run_flash_write<T: Transport + Simulated>(
     };
 
     // --- the loader, and which radio ---
-    let mut link = match connect(&mut *t, req.entry, env, err) {
+    let mut link = match connect(&mut *t, req.entry, &port, env, "write", &mut *confirm, err) {
         Ok(l) => l,
         Err(f) => return *f,
     };
@@ -1263,7 +1465,9 @@ pub fn run_flash_write<T: Transport + Simulated>(
     };
 
     // --- every gate passed ---
-    let p = permit(&sim, &image_ok, &backed_up, &slot_kept, &planned, confirmed);
+    let p = permit(
+        &port, &image_ok, &backed_up, &slot_kept, &planned, confirmed,
+    );
     let entry = Journal::new_write(image_sha, plan.hash.clone(), backed_up.path.clone(), uid);
     let report = match write_tail(link, p, &plan, &store, &entry, out, err) {
         Ok(r) => r,
@@ -1282,13 +1486,14 @@ pub fn run_flash_write<T: Transport + Simulated>(
 /// See the module docs for the backup gate and which radio it may go to.
 pub fn run_flash_restore<T: Transport + Simulated>(
     t: &mut T,
+    gate0: Gate0,
     req: &FlashRestoreRequest,
     env: &FlashEnv,
     confirm: &mut dyn BufRead,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Flashed {
-    let Some(sim) = simulator_only::<T>(err) else {
+    let Some(port) = port_checked::<T>(gate0, err) else {
         return Flashed::code(EXIT_USAGE);
     };
     if let Err(c) = check_scripted::<T>(
@@ -1352,6 +1557,7 @@ pub fn run_flash_restore<T: Transport + Simulated>(
         &pm_sha,
         &req.backup,
         req.entry,
+        port.recovery_only,
         Some(&req.bundle),
     ) {
         Ok(r) => r,
@@ -1368,7 +1574,15 @@ pub fn run_flash_restore<T: Transport + Simulated>(
     }
 
     // --- the loader, and which radio ---
-    let mut link = match connect(&mut *t, req.entry, env, err) {
+    let mut link = match connect(
+        &mut *t,
+        req.entry,
+        &port,
+        env,
+        "restore",
+        &mut *confirm,
+        err,
+    ) {
         Ok(l) => l,
         Err(f) => return *f,
     };
@@ -1561,7 +1775,7 @@ pub fn run_flash_restore<T: Transport + Simulated>(
         Next::Go(p, c) => (p, c),
     };
 
-    let p = permit_restore(&sim, &restore_ok, &backed_up, &planned, confirmed);
+    let p = permit_restore(&port, &restore_ok, &backed_up, &planned, confirmed);
     let entry = Journal::new_restore(pm_sha, plan.hash.clone(), backed_up.path.clone(), uid);
     let report = match write_tail(link, p, &plan, &store, &entry, out, err) {
         Ok(r) => r,
@@ -1580,13 +1794,16 @@ pub fn run_flash_restore<T: Transport + Simulated>(
 /// contents were verified before the restart; this checks the rest of the success rule.
 pub fn run_flash_verify<T: Transport + Simulated>(
     t: &mut T,
+    gate0: Gate0,
     image: &[u8],
     manifest: Option<&Manifest>,
     env: &FlashEnv,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Flashed {
-    if simulator_only::<T>(err).is_none() {
+    // attach-only (nothing answered identify) does not stop a verify: it loads no loader, and a silent radio is
+    // reported as silent below
+    if port_checked::<T>(gate0, err).is_none() {
         return Flashed::code(EXIT_USAGE);
     }
     let image = match check_image(image, manifest) {
@@ -1603,5 +1820,160 @@ pub fn run_flash_verify<T: Transport + Simulated>(
         code,
         after: Some(after),
         ..Flashed::default()
+    }
+}
+
+// --- gate 0 on a real port ---
+
+/// Gate 0 passed on a real port: the one `RealPortChecked`, private to this file, built only in [`open_real_port`]
+/// after [`real_port_decision`] returned `Ok`.
+struct RealPortOk {
+    _sealed: (),
+}
+
+// SAFETY (the trait's contract, radio safety): a `RealPortOk` is built only in `open_real_port`, after the cable's USB
+// ID and a read-only identify passed `real_port_decision`.
+#[allow(unsafe_code)]
+unsafe impl RealPortChecked for RealPortOk {}
+
+/// What a read-only identify heard, as gate 0 takes it ([`real_port_decision`] decides what each means for a command).
+fn heard(fw: Result<Firmware, IdentifyError>) -> Heard {
+    match fw {
+        Ok(Firmware::OpenFw {
+            version,
+            via: Link::DebugLink,
+            ..
+        }) => Heard::OpenFw {
+            board: version.board,
+            git: version.git,
+        },
+        Ok(Firmware::OpenFw {
+            via: Link::CpsShim, ..
+        }) => Heard::CpsShimOnly,
+        Ok(Firmware::Stock { model }) => Heard::Stock { model },
+        Err(IdentifyError::NoAnswer) => Heard::Nothing,
+        Err(IdentifyError::Io(e)) => Heard::IdentifyIo(e.to_string()),
+    }
+}
+
+/// A real port's refusal line. `probed`: the port opened and identify's read-only queries went out, so "nothing was
+/// sent" would be false.
+fn port_refusal(path: &str, why: &str, probed: bool) -> String {
+    format!(
+        "{path}: refusing to flash: {why}. {}",
+        if probed {
+            "Only identify's read-only queries were sent; no loader was sent"
+        } else {
+            "Nothing was sent"
+        }
+    )
+}
+
+/// Gate 0 on a real port (spec 3.1): the cable's USB ID (before the port is opened), the port opened behind the
+/// read-only guard, a read-only identify, [`real_port_decision`]; only then the stub port's permit, and the guard
+/// taken off for the stub link. `Err`: the exit code, the reason written; nothing but identify's probes was sent.
+/// `flash recover` is not blocked by what identify heard (only by the cable, a port that will not open, or stock
+/// firmware heard).
+pub fn open_real_port(
+    path: &str,
+    any_cable: bool,
+    kind: FlashKind,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<(StubPort<SerialTransport>, Gate0, Option<String>), i32> {
+    let refuse = |err: &mut dyn Write, why: &str, probed: bool| {
+        let _ = writeln!(err, "{}", port_refusal(path, why, probed));
+        EXIT_REFUSED
+    };
+    let listed = list_ports().into_iter().find(|p| {
+        if cfg!(windows) {
+            p.path.eq_ignore_ascii_case(path)
+        } else {
+            p.path == path
+        }
+    });
+    let port = PortCheck::Real {
+        vid: listed.as_ref().and_then(|p| p.vid),
+        pid: listed.as_ref().and_then(|p| p.pid),
+        any_cable,
+    };
+    if let Err(why) = cable_check(&port) {
+        return Err(refuse(err, &why, false));
+    }
+    let mut guarded = match open_readonly(path) {
+        Ok(g) => g,
+        Err(e) => return Err(refuse(err, &e.to_string(), false)),
+    };
+    let heard = heard(identify(&mut guarded, &IdTiming::default()));
+    match &heard {
+        Heard::OpenFw { board, git } => {
+            let _ = writeln!(out, "identify: the open firmware on a {board}, git={git}");
+        }
+        Heard::Stock { model } => {
+            let _ = writeln!(out, "identify: stock firmware ({model})");
+        }
+        Heard::Nothing if kind == FlashKind::Recover => {
+            let _ = writeln!(out, "identify: nothing answered");
+        }
+        Heard::Nothing => {
+            let _ = writeln!(
+                out,
+                "identify: nothing answered: only a loader left running may be attached to{}",
+                if kind == FlashKind::BackupViaRom {
+                    ", or the boot ROM"
+                } else {
+                    ""
+                }
+            );
+        }
+        Heard::CpsShimOnly => {
+            let _ = writeln!(
+                out,
+                "identify: the open firmware, answering only through the CPS shim"
+            );
+        }
+        Heard::IdentifyIo(e) => {
+            let _ = writeln!(out, "identify: failed part way: {e}");
+        }
+    }
+    if kind == FlashKind::Recover && !matches!(heard, Heard::Stock { .. }) {
+        let _ = writeln!(
+            out,
+            "flash recover goes through the boot ROM: identify does not decide it"
+        );
+    }
+    match real_port_decision(&port, &heard, kind) {
+        Ok(g @ Gate0::RealChecked { .. }) => Ok((
+            guarded.into_stub_port(StubPortPermit::new(RealPortOk { _sealed: () })),
+            g,
+            match heard {
+                Heard::OpenFw { git, .. } if !git.is_empty() => Some(git),
+                _ => None,
+            },
+        )),
+        Ok(Gate0::Simulator) => Err(refuse(err, "a real port can't pass as the simulator", true)),
+        Err(why) => Err(refuse(err, &why, true)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::port_refusal;
+
+    /// Minor 4: once the port opened, identify's read-only queries went out: the refusal must not say nothing was.
+    #[test]
+    fn a_refusal_after_identify_does_not_say_nothing_was_sent() {
+        let before = port_refusal("/dev/x", "the cable", false);
+        assert!(before.ends_with("Nothing was sent"), "{before}");
+        let after = port_refusal("/dev/x", "stock firmware", true);
+        assert!(
+            !after.to_lowercase().contains("nothing was sent"),
+            "{after}"
+        );
+        assert!(
+            after.contains("Only identify's read-only queries were sent"),
+            "{after}"
+        );
+        assert!(after.contains("no loader was sent"), "{after}");
     }
 }

@@ -213,6 +213,11 @@ pub struct SimConfig {
     /// The stub refuses SUMS and READ of more than 16 sectors (TOOLONG) and WRITE before CONFIG (BADOP). Stricter
     /// than `fakec7000.js`, which takes both; the real stub's limits are not confirmed in the tree (stubsim.rs).
     pub strict: bool,
+    /// Milliseconds the cable takes to carry what the host writes to the boot ROM (`--port sim:latency=MS`): the bytes
+    /// are in flight that long, in order, and reach the ROM when they arrive, so an answer sent before the greeting
+    /// can still land inside its window (slow cable mode) and one sent on the greeting arrives late once this passes
+    /// the window (stubsim.rs). Modelled while the boot ROM has the line, as [`Faults::slow_cable`] is; 0: none.
+    pub cable_latency_ms: u32,
 }
 
 impl SimConfig {
@@ -258,6 +263,7 @@ impl SimConfig {
             stub_span: crate::stubsim::STUB_SPAN,
             rom: crate::stubsim::RomTiming::default(),
             strict: true,
+            cable_latency_ms: 0,
         }
     }
 

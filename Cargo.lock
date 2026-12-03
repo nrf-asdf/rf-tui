@@ -497,6 +497,7 @@ version = "0.1.0"
 dependencies = [
  "dm32-flash",
  "dm32-proto",
+ "dm32-sim",
  "serde",
  "serde_json",
  "sha2",

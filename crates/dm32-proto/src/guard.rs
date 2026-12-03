@@ -328,6 +328,82 @@ impl fmt::Debug for WritePermit {
     }
 }
 
+// --- The flasher's stub link: the port without the read-only guard ---
+
+/// The proof a [`StubPortPermit`] is minted from: a value of a type that implements this exists only once a real
+/// port's own flash gate (gate 0 of `crates/rf-tui/src/gates/flash.rs`) has passed: the cable's USB ID checked, and
+/// a read-only identify (through this guard) found a DM-32UV on the open firmware, or nothing (recovery only).
+///
+/// # Safety
+///
+/// Not memory safety: radio safety, as [`GatesPassed`]. Implement it only for a private type that the flash gate
+/// file constructs after that decision passed, and nowhere else; `dm32-proto/tests/permit_callers.rs` fails if
+/// `StubPortPermit::new` or an implementation of this trait turns up in any other file.
+#[allow(unsafe_code)] // declaring it, which is the point; implementing it is what the lints fence
+pub unsafe trait RealPortChecked {}
+
+/// Permission to take the read-only guard off one open port for the flasher's stub link ([`ReadOnlyGuard::
+/// into_stub_port`]). Not `Clone`, not `Copy`, no `Default`: consumed by `into_stub_port`.
+///
+/// Why the flasher needs the guard off at all: its `DL_STUB` frames (`dm32-flash`'s `handoff.rs`) load code into the
+/// radio's RAM and hand the SoC to it, and the stub's own frames after that are not debug-link frames; neither is a
+/// read, so neither is on [`allowed`]. What stands between those frames and the radio instead is the flash gates in
+/// `crates/rf-tui/src/gates/flash.rs` (gate 0, the cable and identify, mints this; the flash permit, minted there
+/// too, is what `StubWriter` takes to write). The same layers as [`WritePermit`]'s protect it.
+#[must_use = "a permit does nothing until a port is converted with it"]
+pub struct StubPortPermit {
+    _sealed: (),
+}
+
+impl StubPortPermit {
+    /// Mint a permit from gate 0's proof. Only the flash gate file may call this (see the type's docs).
+    pub fn new<G: RealPortChecked>(proof: G) -> Self {
+        drop(proof);
+        Self { _sealed: () }
+    }
+}
+
+impl fmt::Debug for StubPortPermit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("StubPortPermit")
+    }
+}
+
+/// An open port with the read-only guard taken off for the flasher's stub link (see [`StubPortPermit`]). Every byte
+/// goes through as written; the first write still waits out [`MIN_WRITE_GAP`] after the guard's last one.
+pub struct StubPort<T: Transport> {
+    inner: T,
+    last_write_end: Option<Instant>,
+}
+
+impl<T: Transport> ReadOnlyGuard<T> {
+    /// The port without the read-only guard, for the flasher's stub link. Takes a [`StubPortPermit`], which only the
+    /// flash gate file mints after a real port's gate 0 passed.
+    pub fn into_stub_port(self, permit: StubPortPermit) -> StubPort<T> {
+        drop(permit);
+        let (inner, last_write_end) = self.into_parts();
+        StubPort {
+            inner,
+            last_write_end,
+        }
+    }
+}
+
+impl<T: Transport> Transport for StubPort<T> {
+    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        if let Some(t) = self.last_write_end.take() {
+            let left = MIN_WRITE_GAP.saturating_sub(t.elapsed());
+            if !left.is_zero() {
+                std::thread::sleep(left);
+            }
+        }
+        self.inner.write_all(bytes)
+    }
+    fn read(&mut self, buf: &mut [u8], timeout: Duration) -> io::Result<usize> {
+        self.inner.read(buf, timeout)
+    }
+}
+
 /// A transport that is not a serial port: the only kind `WriteGuard::new_for_test` (feature `test-util`) takes. Implemented by
 /// `testutil`'s scripted transports and by the sim's radio; test files implement it for their own wrappers.
 ///
