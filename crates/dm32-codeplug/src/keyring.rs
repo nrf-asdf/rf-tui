@@ -386,6 +386,16 @@ pub(crate) fn apply_keyring(out: &mut Entries, ring: &Keyring) -> Vec<Option<u16
     slots
 }
 
+/// Where a DMR channel record keeps its Basic Privacy key: the byte `redact_dmr_basic_keys` zeroes and
+/// `restore_secrets` puts back.
+const BASIC_KEY_OFFSET: usize = 0x36;
+
+/// Whether a channel record is a digital one whose privacy marker says Basic, i.e. whose byte at
+/// [`BASIC_KEY_OFFSET`] is a secret. The one test strip and restore share.
+fn is_dmr_basic(r: &[u8]) -> bool {
+    r[0x18] == 1 && privacy_kind(r) == Some(PrivacyKind::Basic)
+}
+
 /// records.js `redactDmrBasicKeys`: the key byte of every digital channel record whose privacy marker says Basic is
 /// zeroed, deleted channels' records included (a record keeps its key after the channel is deleted).
 fn redact_dmr_basic_keys(b: &mut [u8]) {
@@ -394,8 +404,8 @@ fn redact_dmr_basic_keys(b: &mut [u8]) {
         let Some(r) = b.get_mut(at..at + CH_SIZE) else {
             continue;
         };
-        if r[0x18] == 1 && privacy_kind(r) == Some(PrivacyKind::Basic) {
-            r[0x36] = 0;
+        if is_dmr_basic(r) {
+            r[BASIC_KEY_OFFSET] = 0;
         }
     }
 }
@@ -565,10 +575,9 @@ pub fn restore_secrets(cp: &mut Codeplug, from: &Image) -> Result<Restored, NotR
         ) else {
             continue;
         };
-        let basic = |r: &[u8]| r[0x18] == 1 && privacy_kind(r) == Some(PrivacyKind::Basic);
-        if basic(have) && basic(was) {
-            let key = was[0x36];
-            w.base.bytes_mut()[at + 0x36] = key;
+        if is_dmr_basic(have) && is_dmr_basic(was) {
+            let key = was[BASIC_KEY_OFFSET];
+            w.base.bytes_mut()[at + BASIC_KEY_OFFSET] = key;
         }
     }
 
@@ -577,11 +586,19 @@ pub fn restore_secrets(cp: &mut Codeplug, from: &Image) -> Result<Restored, NotR
     // follows the key). One a restored key or secret does not claim is dropped on encode as it is without the
     // restore (a deleted system's secret, a key the model no longer has).
     if w.kv.state == AreaState::Valid && src.kv.state == AreaState::Valid {
-        for (k, v) in &src.kv.entries {
-            if is_secret_key(*k) && !w.kv.entries.iter().any(|(x, _)| x == k) {
-                w.kv.entries.push((*k, v.clone()));
+        // in the source's order, so the area stores what it stored: the model's records stay where they are, a
+        // secret it lacks goes where the source had it
+        let mut rest = std::mem::take(&mut w.kv.entries);
+        let mut merged = Vec::with_capacity(rest.len());
+        for (k, v) in dedupe(&src.kv.entries) {
+            if let Some(i) = rest.iter().position(|(x, _)| *x == k) {
+                merged.push(rest.remove(i));
+            } else if is_secret_key(k) {
+                merged.push((k, v));
             }
         }
+        merged.extend(rest);
+        w.kv.entries = merged;
     }
 
     *cp = w;

@@ -74,6 +74,27 @@ fn restore_after_edit() {
     assert!(basic_key_bytes(&have) == basic_key_bytes(&want));
 }
 
+/// Restore changes nothing outside the secret locations: after an edit, the restored model encodes to exactly what
+/// the source, decoded and given the same edit, encodes to.
+#[test]
+fn restore_changes_nothing_but_secrets() {
+    let src = source();
+    let edit = |cp: &mut Codeplug| {
+        let n = cp.channels()[0].channel.number();
+        cp.edit_channel(n, |c| c.name = "Renamed".to_string())
+            .expect("edits");
+    };
+    let mut cp = stripped();
+    edit(&mut cp);
+    restore_secrets(&mut cp, &src).expect("restores");
+    let mut want = decode(&src);
+    edit(&mut want);
+    assert!(
+        encode(&cp).unwrap().bytes() == encode(&want).unwrap().bytes(),
+        "the restored model's image differs from the edited source's"
+    );
+}
+
 #[test]
 fn missing_match_is_mismatch() {
     let src = decode(&source());
