@@ -14,6 +14,7 @@ use dm32_codeplug::kv::{KV_ADDR, KV_SIZE, dedupe, encode_area, parse_area};
 use dm32_codeplug::records::channel_offset;
 use dm32_codeplug::validate::{Level, ProblemTable};
 use rf_tui::app::{Action, App, FIELD_DROPPED, OP_RUNNING, Step, Tab, on_key, update};
+use rf_tui::codeplug_cmd::DRAFT_MAGIC;
 use rf_tui::compat::Access;
 use rf_tui::flash_cmd::{FlashCmd, WriteArgs};
 use rf_tui::gates::EXIT_NOT_CONFIRMED;
@@ -521,7 +522,7 @@ fn edit_saves_draft() {
         wait_for(&bin, &mut app),
         "the draft is saved within the debounce"
     );
-    let draft = Image::from_bytes(&std::fs::read(&bin).unwrap());
+    let draft = draft_image(&bin);
     assert_eq!(secret_entries(&draft), 0, "no key bytes in the draft");
     assert!(
         without_secrets(&draft).bytes() == draft.bytes(),
@@ -535,7 +536,7 @@ fn edit_saves_draft() {
     std::fs::remove_file(&bin).unwrap();
     edit_field(&mut app, "Again");
     assert!(wait_for(&bin, &mut app), "the debounced save happens");
-    let draft = Image::from_bytes(&std::fs::read(&bin).unwrap());
+    let draft = draft_image(&bin);
     assert_eq!(
         csv::cell(&dm32_codeplug::model::decode(&draft), t, 0, col(t, "Name")),
         "Again"
@@ -656,8 +657,14 @@ fn on_key_routes_codeplug_keys() {
     assert!(app.quit);
 }
 
+/// The draft file's image (after its marker).
+fn draft_image(bin: &Path) -> Image {
+    let b = std::fs::read(bin).unwrap();
+    Image::from_bytes(b.strip_prefix(DRAFT_MAGIC).expect("the draft's marker"))
+}
+
 fn drafted_name(bin: &Path) -> String {
-    let draft = Image::from_bytes(&std::fs::read(bin).unwrap());
+    let draft = draft_image(bin);
     let t = CsvTable::Channels;
     csv::cell(&dm32_codeplug::model::decode(&draft), t, 0, col(t, "Name"))
 }
@@ -1676,4 +1683,88 @@ fn wrong_typed_word_stays_dirty() {
 
 fn ed_mut(app: &mut App) -> &mut Editor {
     app.editor.as_mut().expect("an editor")
+}
+
+// --- final review fix wave ---
+
+/// A renamed copy of a draft, outside both drafts dirs and unlike the current draft, is refused by the loader itself
+/// (its marker), not only by the drafts-dir check (R27). The draft itself still restores.
+#[test]
+fn open_refuses_a_renamed_copy_of_a_draft() {
+    let (mut app, dir) = app("open-draft-copy");
+    rename_channel(&mut app, "Copied");
+    editor_ui::flush(&mut app);
+    let copy = scratch("open-draft-copy-elsewhere").join("codeplug.bin");
+    std::fs::copy(drafts(&dir).join("current.bin"), &copy).unwrap();
+    // another data dir: no drafts there, so only the marker can tell
+    let mut other = App::new(true, Box::new(NoNet));
+    other.data_dir = Some(scratch("open-draft-copy-other"));
+    other.tab = Tab::Codeplug;
+    real_ch(&mut other, 'o');
+    real_line(&mut other, copy.to_str().unwrap());
+    assert!(other.editor.is_none(), "the copy was opened");
+    let m = other.codeplug.message.clone().unwrap();
+    assert!(
+        m.contains("autosaved draft") && m.contains("restore it in the TUI"),
+        "{m}"
+    );
+    // the draft restores as before
+    let r = Draft { dir: drafts(&dir) }.restore().unwrap();
+    assert_eq!(
+        csv::cell(
+            r.cp(),
+            CsvTable::Channels,
+            0,
+            col(CsvTable::Channels, "Name")
+        ),
+        "Copied"
+    );
+}
+
+/// When the draft could not be saved, the quit question says so, and that quitting loses the edits.
+#[test]
+fn quit_question_says_when_the_draft_is_not_saved() {
+    let (mut a, dir) = app("quit-no-draft");
+    // the data dir is a file: the drafts dir cannot be made
+    let file = dir.join("not-a-dir");
+    std::fs::write(&file, b"x").unwrap();
+    a.data_dir = Some(file);
+    rename_channel(&mut a, "Lost");
+    real_ch(&mut a, 'q');
+    assert!(!a.quit);
+    assert_eq!(a.codeplug.question, Some(Question::Quit));
+    let all = screen(&a, 120, 40).join("\n");
+    assert!(all.contains("Quit with unsaved edits?"), "{all}");
+    assert!(all.contains("could not be saved"), "{all}");
+    assert!(
+        all.contains("so quitting") && all.contains("loses them"),
+        "{all}"
+    );
+    assert!(!all.contains("The draft is saved"), "{all}");
+
+    // a saved draft: the question says it is
+    let (mut saved, _) = app("quit-draft-saved");
+    rename_channel(&mut saved, "Kept");
+    real_ch(&mut saved, 'q');
+    let all = screen(&saved, 120, 40).join("\n");
+    assert!(all.contains("The draft is saved"), "{all}");
+}
+
+/// An edit undone back to the saved state leaves the model clean: the draft is cleared, not saved (R29).
+#[test]
+fn clean_model_keeps_no_draft() {
+    let (mut app, dir) = app("clean-no-draft");
+    let bin = drafts(&dir).join("current.bin");
+    rename_channel(&mut app, "Undone");
+    editor_ui::flush(&mut app);
+    assert!(bin.exists());
+    real_ch(&mut app, 'u');
+    assert!(!ed(&app).dirty(), "{:?}", app.codeplug.message);
+    editor_ui::flush(&mut app);
+    assert!(!bin.exists(), "a clean model's draft is cleared");
+    assert!(Draft { dir: drafts(&dir) }.offer().is_none());
+    assert!(app.codeplug.draft_error.is_none());
+    // and a quit asks nothing
+    real_ch(&mut app, 'q');
+    assert!(app.quit);
 }

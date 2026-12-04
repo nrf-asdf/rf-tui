@@ -5,12 +5,12 @@ use std::path::Path;
 
 use dm32_codeplug::csv::{Changed, CsvTable, columns, rows};
 use dm32_codeplug::image::Image;
-use dm32_codeplug::keyring::{is_secret_key, without_secrets};
+use dm32_codeplug::keyring::{is_secret_key, restore_secrets, without_secrets};
 use dm32_codeplug::kv::{KV_ADDR, KV_SIZE, dedupe, parse_area};
 use dm32_codeplug::model::{decode, encode};
-use dm32_codeplug::records::{MAX_CHANNELS, channel_offset};
+use dm32_codeplug::records::{CH_SIZE, MAX_CHANNELS, PrivacyKind, channel_offset};
 use dm32_codeplug::validate::{Level, ProblemTable};
-use rf_tui::codeplug_cmd::classify_file;
+use rf_tui::codeplug_cmd::{DRAFT_MAGIC, classify_file};
 use rf_tui::tui::editor::{Draft, Editor, EditorSource, UNDO_CAP, WriteImageError};
 
 const MODES_CORPUS: &[u8] = include_bytes!("../../../conformance/codeplug/modes-corpus.bin");
@@ -269,7 +269,10 @@ fn draft_has_no_key_bytes() {
     let full = ed.encode().unwrap();
     assert!(!secret_entries(&full).is_empty(), "the model holds secrets");
     let bin = std::fs::read(dir.path().join("drafts/current.bin")).unwrap();
-    let have = Image::from_bytes(&bin);
+    let have = Image::from_bytes(
+        bin.strip_prefix(DRAFT_MAGIC)
+            .expect("the draft starts with its marker"),
+    );
     assert!(
         have == without_secrets(&full),
         "the draft is not the stripped model"
@@ -462,4 +465,143 @@ fn draft_of_a_radio_read_names_the_radio() {
     let r = draft.restore().unwrap();
     assert!(matches!(r.source(), EditorSource::Draft { from } if **from == source));
     assert!(!r.keys_missing());
+}
+
+// --- final review fix wave: a draft's keys come back only when they would be the model's (R28) ---
+
+/// The modes corpus with a second Basic channel: channel 14 a copy of channel 13 (Basic) with another (fake) key,
+/// so a key restored by channel number alone can be a wrong non-zero key.
+fn two_basic_source(dir: &Path) -> (std::path::PathBuf, Image) {
+    let mut b = MODES_CORPUS.to_vec();
+    let (a13, a14) = (channel_offset(13).2, channel_offset(14).2);
+    let rec = b[a13..a13 + CH_SIZE].to_vec();
+    b[a14..a14 + CH_SIZE].copy_from_slice(&rec);
+    b[a14 + 0x36] ^= 0x5A;
+    let p = dir.join("two-basic.bin");
+    std::fs::write(&p, &b).unwrap();
+    let (img, _) = classify_file(&b).unwrap();
+    let basic: Vec<_> = decode(&img)
+        .channels()
+        .iter()
+        .filter(|e| {
+            e.channel
+                .privacy
+                .is_some_and(|p| p.kind == PrivacyKind::Basic)
+        })
+        .map(|e| e.channel.number())
+        .collect();
+    assert_eq!(basic, [13, 14], "the source has two Basic channels");
+    (p, img)
+}
+
+/// Whether two images carry the same secrets (traffic keys, system secrets, every record's Basic key byte).
+fn same_secrets(a: &Image, b: &Image) -> bool {
+    secret_entries(a) == secret_entries(b) && basic_key_bytes(a) == basic_key_bytes(b)
+}
+
+/// After an edit that moves a Basic channel's number, a restore by channel number would put another channel's key
+/// (or none) in it, and still report its keys back. The draft says its keys are not restorable: the offer and the
+/// restore are keys-missing, so Write refuses it.
+#[test]
+fn draft_of_moved_basic_channels_is_keys_missing() {
+    type Edit = fn(&mut Editor);
+    let cases: [(&str, Edit); 3] = [
+        ("renumber after a delete", |ed| {
+            ed.remove_row(CsvTable::Channels, 0).unwrap();
+            ed.renumber_table(CsvTable::Channels).unwrap();
+        }),
+        ("duplicate a Basic channel", |ed| {
+            ed.duplicate_row(CsvTable::Channels, 12).unwrap();
+        }),
+        ("delete, then re-create at the same number", |ed| {
+            // channel 13 deleted; the copy of channel 14 takes number 13, with channel 14's key
+            ed.remove_row(CsvTable::Channels, 12).unwrap();
+            let row = ed.duplicate_row(CsvTable::Channels, 12).unwrap();
+            assert_eq!(ed.cp().channels()[row].channel.number(), 13);
+        }),
+    ];
+    for (case, edit) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let (src, img) = two_basic_source(dir.path());
+        let draft = Draft {
+            dir: dir.path().join("drafts"),
+        };
+        let mut ed = Editor::open(img.clone(), EditorSource::File(src));
+        edit(&mut ed);
+        let live = ed.encode().unwrap();
+        // the hazard: restored by number, the keys are not the model's
+        let mut naive = decode(&without_secrets(&live));
+        restore_secrets(&mut naive, &img).expect("restore_secrets reports success");
+        assert!(
+            !same_secrets(&naive.encode_in_place().unwrap(), &live),
+            "{case}: the number-matched restore is not wrong here (the test needs it to be)"
+        );
+
+        draft.save(&ed).unwrap();
+        let info = draft.offer().expect("the draft offers itself");
+        assert!(!info.keys_ok, "{case}: offered with its keys");
+        let r = draft.restore().unwrap();
+        assert!(r.keys_missing(), "{case}: restored with wrong keys");
+        assert!(
+            matches!(r.encode_for_write(), Err(WriteImageError::KeysMissing)),
+            "{case}: a model with wrong keys reached an image for writing"
+        );
+    }
+}
+
+/// Edits that leave every Basic channel at its number restore exactly the model's keys: a rename, and a non-Basic
+/// channel deleted and added again at the same number.
+#[test]
+fn draft_of_unmoved_basic_channels_restores_exactly() {
+    type Edit = fn(&mut Editor);
+    let cases: [(&str, Edit); 2] = [
+        ("rename", |ed| {
+            ed.set_cell(CsvTable::Channels, 12, name_col(), "Renamed")
+                .unwrap();
+        }),
+        ("delete channel 14, add one", |ed| {
+            ed.remove_row(CsvTable::Channels, 13).unwrap();
+            let row = ed.add_row(CsvTable::Channels).unwrap();
+            assert_eq!(ed.cp().channels()[row].channel.number(), 14);
+        }),
+    ];
+    for (case, edit) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let (src, img) = two_basic_source(dir.path());
+        let draft = Draft {
+            dir: dir.path().join("drafts"),
+        };
+        let mut ed = Editor::open(img, EditorSource::File(src));
+        edit(&mut ed);
+        draft.save(&ed).unwrap();
+        assert!(draft.offer().unwrap().keys_ok, "{case}");
+        let r = draft.restore().unwrap();
+        assert!(!r.keys_missing(), "{case}");
+        let have = r.encode_for_write().expect("may be written");
+        assert!(
+            same_secrets(&have, &ed.encode().unwrap()),
+            "{case}: the restored keys are not the model's"
+        );
+    }
+}
+
+/// A `current.json` without `keys_restorable` (none this build writes) is not trusted: keys missing.
+#[test]
+fn draft_without_the_restorable_mark_is_keys_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (src, img) = source_file(dir.path());
+    let d = dir.path().join("drafts");
+    let draft = Draft { dir: d.clone() };
+    let mut ed = Editor::open(img, EditorSource::File(src));
+    ed.set_cell(CsvTable::Channels, 0, name_col(), "Old")
+        .unwrap();
+    draft.save(&ed).unwrap();
+    assert!(draft.offer().unwrap().keys_ok);
+    let mut meta: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(d.join("current.json")).unwrap()).unwrap();
+    assert_eq!(meta["keys_restorable"], serde_json::Value::Bool(true));
+    meta.as_object_mut().unwrap().remove("keys_restorable");
+    std::fs::write(d.join("current.json"), serde_json::to_vec(&meta).unwrap()).unwrap();
+    assert!(!draft.offer().unwrap().keys_ok);
+    assert!(draft.restore().unwrap().keys_missing());
 }

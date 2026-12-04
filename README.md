@@ -92,7 +92,16 @@ arrows move, Enter picks or runs, Esc goes back, `r` refreshes, PgUp/PgDn scroll
     `<data_dir>/drafts/current.bin` and `current.json`; a crash or quit loses nothing. At the next start it asks
     whether to restore it, and says whether its key bytes come back (from the image it was opened from, when that is
     unchanged). A draft restored without them can be edited but not saved or written: open from the radio, then redo
-    the edits. Quitting with unsaved edits asks y/n (the draft is saved either way; a second Ctrl-C quits).
+    the edits, and so is one whose edits moved a Basic Privacy channel's number (a renumber, a duplicate, a delete
+    then a new channel at that number), whose key could not be put back for certain. A draft declined at start stays
+    on disk until your next edit replaces it; an undo back to the state saved or written removes it. The draft file
+    starts with a `DM32-TUI DRAFT, NO KEY BYTES` line: every `codeplug --file` command (and `o`) refuses a copy of it
+    wherever it is. Quitting with unsaved edits asks y/n (the question says whether the draft was saved; when it
+    could not be, quitting loses the edits; a second Ctrl-C quits). Edits made in the last second before the TUI is
+    killed by a signal may not reach the draft.
+  - **Key bytes on disk.** The images under `<data_dir>/codeplugs/` (`-from-radio.bin` read by `o`, `-to-radio.bin`
+    written by `w`, and your saves) hold the radio's full key bytes. They are mode 0600 and are never removed: they
+    accumulate, so delete the ones you no longer need.
 
 ### Exit codes (`identify`, `info`, `dump`, `codeplug`)
 

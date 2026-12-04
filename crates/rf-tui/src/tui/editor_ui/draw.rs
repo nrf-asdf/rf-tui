@@ -115,7 +115,7 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App) {
         Some(wrapped(format!("> {}_", app.input.text)).block(Block::bordered().title(title)))
     } else if let Some(q) = &v.question {
         Some(
-            wrapped(format!("{} (y/n)", q.text()))
+            wrapped(format!("{} (y/n)", q.text(v.draft_error.as_deref())))
                 .style(bold())
                 .block(Block::bordered().title("Question")),
         )

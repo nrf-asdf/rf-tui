@@ -93,7 +93,9 @@ pub enum Question {
 }
 
 impl Question {
-    fn text(&self) -> String {
+    /// The question's words; `draft_error`: the last draft save's error, if it failed (the quit question says the
+    /// edits are lost then).
+    fn text(&self, draft_error: Option<&str>) -> String {
         match self {
             Question::Delete { text, .. } => text.clone(),
             Question::Renumber(t) => {
@@ -109,9 +111,15 @@ impl Question {
                  Save anyway?"
             ),
             Question::Overwrite(p) => format!("{} exists. Overwrite it?", p.display()),
-            Question::Quit => {
-                "Quit with unsaved edits? The draft is saved and offered at the next start.".into()
-            }
+            Question::Quit => match draft_error {
+                None => {
+                    "Quit with unsaved edits? The draft is saved and offered at the next start."
+                        .into()
+                }
+                Some(e) => format!(
+                    "Quit with unsaved edits? The draft could not be saved ({e}), so quitting loses them."
+                ),
+            },
             Question::RestoreDraft(d) => {
                 let keys = if d.keys_ok {
                     "its key bytes come back from the source image"
@@ -120,7 +128,8 @@ impl Question {
                      not saved or written"
                 };
                 format!(
-                    "Restore the draft from {} (of {})? {keys}. n leaves it on disk.",
+                    "Restore the draft from {} (of {})? {keys}. n leaves it on disk until your next edit, which \
+                     replaces it.",
                     d.at, d.source
                 )
             }
@@ -300,12 +309,18 @@ pub fn flush(app: &mut App) {
     }
 }
 
+/// Saves the model's draft; a clean model (an undo back to the state saved or written) keeps none, so its draft is
+/// cleared instead (nothing in it would be lost).
 fn save_draft(app: &mut App) {
     let Some(ed) = &app.editor else {
         app.codeplug.draft_due = false;
         return;
     };
     let result = match drafts_dir(app) {
+        Some(dir) if !ed.dirty() => {
+            Draft { dir }.clear();
+            Ok(())
+        }
         Some(dir) => Draft { dir }.save(ed).map_err(|e| e.to_string()),
         None => Err("no data dir (no home directory)".into()),
     };

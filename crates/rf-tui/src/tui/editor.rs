@@ -10,6 +10,15 @@
 //! keys is never handed to a write. The Codeplug tab refuses to save it to a file too (ruling R17): a saved file has no
 //! mark that it lacks keys, so opening it again would make a normal editor of a stripped model.
 //!
+//! `restore_secrets` matches a channel's Basic Privacy key by channel number, so after an edit that moves one (a
+//! renumber, a duplicate, a delete then a new record at that number) it would put back another channel's key, or
+//! none, and still succeed: [`Draft::save`] checks, while the editor still holds the real keys, that a restore from
+//! the source would give exactly the model's secrets, and records `keys_restorable: false` when it would not; such a
+//! draft restores keys-missing (ruling R28).
+//!
+//! **The draft file is marked** ([`DRAFT_MAGIC`] first): `classify_file` refuses it, so a copy of it elsewhere is
+//! never opened, shown or written as a codeplug (ruling R27).
+//!
 //! **Every source is opened from its file** ([`Editor::open_path`]): the SHA-256 the draft records is of exactly the
 //! image `classify_file` makes of that file's bytes, which is what the restore checks it against.
 
@@ -19,13 +28,13 @@ use std::time::SystemTime;
 
 use dm32_codeplug::csv::{self, CellError, Changed, CsvTable};
 use dm32_codeplug::image::{CODEPLUG_SPAN, Image};
-use dm32_codeplug::keyring::{restore_secrets, without_secrets};
+use dm32_codeplug::keyring::{restore_secrets, same_secrets, without_secrets};
 use dm32_codeplug::model::{Codeplug, EditError, EncodeError, decode};
 use dm32_codeplug::validate::{Level, Problem, ProblemTable, ValidateOpts, validate};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::codeplug_cmd::classify_file;
+use crate::codeplug_cmd::{DRAFT_MAGIC, classify_file};
 use crate::safe_write::{commit_no_replace, create_partial, exists_message, hex, partial_path};
 
 /// How many undo steps are kept; the oldest is dropped past it.
@@ -105,6 +114,9 @@ pub struct Editor {
     source: EditorSource,
     /// SHA-256 (hex) of the source image as loaded (`classify_file`'s image), carried into the draft.
     source_sha256: String,
+    /// That image, when the editor has it (a restored draft has it only when its SHA-256 still matches): what a draft
+    /// restore would take the secrets from, so [`Draft::save`] can check the restore would be exact.
+    source_image: Option<Image>,
     undo: std::collections::VecDeque<State>,
     redo: Vec<State>,
     next_rev: u64,
@@ -138,7 +150,7 @@ impl Editor {
     /// An editor on `image` (the source's image as loaded), clean.
     pub fn open(image: Image, source: EditorSource) -> Editor {
         let sha = sha256_hex(image.bytes());
-        Editor::with(decode(&image), source, sha, Some(0), false)
+        Editor::with(decode(&image), source, sha, Some(image), Some(0), false)
     }
 
     /// An editor on the image file `source` names ([`EditorSource::image_path`]), loaded as `codeplug --file` loads
@@ -157,6 +169,7 @@ impl Editor {
         cp: Codeplug,
         source: EditorSource,
         source_sha256: String,
+        source_image: Option<Image>,
         saved: Option<u64>,
         keys_missing: bool,
     ) -> Editor {
@@ -164,6 +177,7 @@ impl Editor {
             now: State { rev: 0, cp },
             source,
             source_sha256,
+            source_image,
             undo: Default::default(),
             redo: Vec::new(),
             next_rev: 1,
@@ -289,6 +303,7 @@ impl Editor {
         }
         let (image, _) = load_image(source.image_path())?;
         self.source_sha256 = sha256_hex(image.bytes());
+        self.source_image = Some(image);
         self.source = source;
         Ok(())
     }
@@ -386,6 +401,10 @@ struct Meta {
     /// A radio source's read time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     source_at: Option<String>,
+    /// A restore from the source gives exactly the model's secrets (checked at save, ruling R28). Absent (no draft
+    /// this build writes): false, so the draft restores keys-missing.
+    #[serde(default)]
+    keys_restorable: bool,
 }
 
 impl Meta {
@@ -402,8 +421,9 @@ impl Meta {
     }
 }
 
-/// The autosaved draft: `<dir>/current.bin` (the encoded model, secrets stripped) and `<dir>/current.json`
-/// ([`Meta`]). The caller picks `dir`: `<data_dir>/drafts`, or `<data_dir>/sim/drafts` in sim mode.
+/// The autosaved draft: `<dir>/current.bin` ([`DRAFT_MAGIC`], then the encoded model, secrets stripped) and
+/// `<dir>/current.json` ([`Meta`]). The caller picks `dir`: `<data_dir>/drafts`, or `<data_dir>/sim/drafts` in sim
+/// mode.
 pub struct Draft {
     pub dir: PathBuf,
 }
@@ -419,10 +439,16 @@ impl Draft {
 
     /// Writes the draft of `ed`: each file through `.partial` + rename, mode 0600. `current.json` is removed before
     /// `current.bin` is replaced, so a crash between the two renames leaves no draft rather than a model paired with
-    /// another source's hash.
+    /// another source's hash. `keys_restorable` is whether a restore from the editor's source image would give the
+    /// model's secrets exactly; a keys-missing editor's never would.
     pub fn save(&self, ed: &Editor) -> io::Result<()> {
         let image = ed.encode().map_err(io::Error::other)?;
         let stripped = without_secrets(&image);
+        let keys_restorable = !ed.keys_missing
+            && ed
+                .source_image
+                .as_ref()
+                .is_some_and(|src| restores_exactly(&stripped, src, &image));
         let (kind, path, source_at) = match ed.source.origin() {
             EditorSource::Radio { at, image } => ("radio", image, Some(at.clone())),
             EditorSource::File(p) => ("file", p, None),
@@ -434,12 +460,16 @@ impl Draft {
             source_path: path.to_string_lossy().into_owned(),
             source_sha256: ed.source_sha256.clone(),
             source_at,
+            keys_restorable,
         };
         let json = serde_json::to_vec_pretty(&meta).map_err(io::Error::other)?;
 
         create_private_dir(&self.dir)?;
         let (bin, js) = (self.bin(), self.json());
-        let bin_p = write_partial(&bin, stripped.bytes())?;
+        let mut bytes = Vec::with_capacity(DRAFT_MAGIC.len() + stripped.bytes().len());
+        bytes.extend_from_slice(DRAFT_MAGIC);
+        bytes.extend_from_slice(stripped.bytes());
+        let bin_p = write_partial(&bin, &bytes)?;
         let js_p = match write_partial(&js, &json) {
             Ok(p) => p,
             Err(e) => {
@@ -473,14 +503,17 @@ impl Draft {
     fn load(&self) -> Result<(Meta, Image), String> {
         let json = std::fs::read(self.json()).map_err(|e| format!("current.json: {e}"))?;
         let meta: Meta = serde_json::from_slice(&json).map_err(|e| format!("current.json: {e}"))?;
-        let bin = std::fs::read(self.bin()).map_err(|e| format!("current.bin: {e}"))?;
+        let file = std::fs::read(self.bin()).map_err(|e| format!("current.bin: {e}"))?;
+        let bin = file
+            .strip_prefix(DRAFT_MAGIC)
+            .ok_or("current.bin: not a rf-tui draft (no draft header)")?;
         if bin.len() < CODEPLUG_SPAN {
             return Err(format!(
                 "current.bin: {} bytes, not a codeplug image",
                 bin.len()
             ));
         }
-        Ok((meta, Image::from_bytes(&bin)))
+        Ok((meta, Image::from_bytes(bin)))
     }
 
     /// The editor the draft holds, dirty, its source `Draft { from }`. Its secrets come back from the source image
@@ -492,12 +525,14 @@ impl Draft {
             Some(cp) => (cp, false),
             None => (decode(&image), true),
         };
+        let source_image = source_image(&meta);
         Ok(Editor::with(
             cp,
             EditorSource::Draft {
                 from: Box::new(from),
             },
             meta.source_sha256,
+            source_image,
             None,
             keys_missing,
         ))
@@ -512,12 +547,26 @@ impl Draft {
     }
 }
 
-/// The draft's model with its secrets put back from its source image, when they can be.
+/// The draft's model with its secrets put back from its source image, when they can be: the draft was saved as
+/// restorable (`keys_restorable`), and the source image is there with its SHA-256.
 fn secrets_back(meta: &Meta, draft: &Image) -> Option<Codeplug> {
+    if !meta.keys_restorable {
+        return None;
+    }
     let src = source_image(meta)?;
     let mut cp = decode(draft);
     restore_secrets(&mut cp, &src).ok()?;
     Some(cp)
+}
+
+/// `stripped` (the draft's image) with its secrets restored from `src` encodes to an image with exactly the secrets of
+/// `model` (the model's own image): a restore would not put a key where the model has another, or none.
+fn restores_exactly(stripped: &Image, src: &Image, model: &Image) -> bool {
+    let mut cp = decode(stripped);
+    restore_secrets(&mut cp, src).is_ok()
+        && cp
+            .encode_in_place()
+            .is_ok_and(|img| same_secrets(&img, model))
 }
 
 /// The source image `meta` names, loaded as the editor loads a file, when its SHA-256 is the one recorded.

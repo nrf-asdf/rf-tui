@@ -275,7 +275,9 @@ fn question_key(app: &mut App, k: KeyEvent) {
     if !yes {
         app.codeplug.message = Some(
             match q {
-                Question::RestoreDraft(_) => "the draft is left on disk",
+                Question::RestoreDraft(_) => {
+                    "the draft is left on disk; your next edit replaces it"
+                }
                 Question::Quit => "not quitting",
                 _ => "nothing changed",
             }

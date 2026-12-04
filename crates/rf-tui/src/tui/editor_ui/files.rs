@@ -538,13 +538,17 @@ pub(super) fn restore_draft(app: &mut App) {
     }
 }
 
-/// Quitting with unsaved edits asks first (on the Codeplug tab), after saving the draft: it is on disk whatever the
-/// answer. A second quit at that question quits. `true`: asked (the app does not quit yet).
+/// Quitting with unsaved edits asks first (on the Codeplug tab), after saving the draft (again, when the last save
+/// failed): it is on disk whatever the answer, or the question says it is not. A second quit at that question quits.
+/// `true`: asked (the app does not quit yet).
 pub fn ask_quit(app: &mut App) -> bool {
     if !app.editor.as_ref().is_some_and(|e| e.dirty())
         || app.codeplug.question == Some(Question::Quit)
     {
         return false;
+    }
+    if app.codeplug.draft_error.is_some() {
+        app.codeplug.draft_due = true;
     }
     flush(app);
     if app.codeplug.editing() {

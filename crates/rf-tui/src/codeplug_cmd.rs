@@ -241,6 +241,16 @@ pub enum Source {
 /// The USB network `codeplug.bin` (editor/files.js `TFTP_SIZE`).
 const TFTP_SIZE: usize = 0xAEE60;
 
+/// The first bytes of the TUI's autosaved draft (`<data_dir>/drafts/current.bin`): its model with every key byte
+/// taken out. [`classify_file`] refuses a file that starts with them, wherever it is and whatever its name, so a copy
+/// of a draft is never loaded as a codeplug (a stripped image is otherwise indistinguishable from a keyless radio's,
+/// and a write of it would zero the radio's keys).
+pub const DRAFT_MAGIC: &[u8] = b"DM32-TUI DRAFT, NO KEY BYTES\n";
+
+/// [`classify_file`]'s refusal of a draft.
+pub const DRAFT_REFUSED: &str =
+    "this is rf-tui's autosaved draft, which holds no key bytes: restore it in the TUI instead";
+
 /// Classifies a file by length, as editor/files.js `openFile` does, and returns the codeplug image plus a
 /// warning (several are joined with `; `). Never refuses a file that has a recognised length: a file with no
 /// codeplug records in it only draws the warning.
@@ -252,7 +262,12 @@ const TFTP_SIZE: usize = 0xAEE60;
 /// - `TFTP_SIZE` (0xAEE60, the USB network `codeplug.bin`) or larger: the image, padded with 0xFF up to
 ///   `CODEPLUG_SPAN` if shorter, as is otherwise;
 /// - anything else: an error.
+///
+/// A file that starts with [`DRAFT_MAGIC`] is refused whatever its length.
 pub fn classify_file(bytes: &[u8]) -> Result<(Image, Option<String>), String> {
+    if bytes.starts_with(DRAFT_MAGIC) {
+        return Err(DRAFT_REFUSED.into());
+    }
     let base = DM32_PHYS_BASE as usize;
     let mut warns: Vec<String> = Vec::new();
     let img = match bytes.len() {

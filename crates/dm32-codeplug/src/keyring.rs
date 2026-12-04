@@ -444,6 +444,45 @@ pub fn without_secrets(img: &Image) -> Image {
     out
 }
 
+/// Whether two images carry the same secrets: every channel record's DMR Basic Privacy key (which records are Basic,
+/// and their key bytes), and the settings area's system secrets and traffic keys (deduped, the first of each key, in
+/// any order). A settings area that is not valid in either is compared whole. Nothing is printed or returned of them.
+pub fn same_secrets(a: &Image, b: &Image) -> bool {
+    fn basic(img: &Image) -> Vec<Option<u8>> {
+        (1..=MAX_CHANNELS)
+            .map(|n| {
+                let at = channel_offset(n).2;
+                img.bytes()
+                    .get(at..at + CH_SIZE)
+                    .filter(|r| is_dmr_basic(r))
+                    .map(|r| r[BASIC_KEY_OFFSET])
+            })
+            .collect()
+    }
+    fn kv(img: &Image) -> Option<Vec<(u16, Vec<u8>)>> {
+        let sector: [u8; KV_SIZE] = img
+            .bytes()
+            .get(KV_ADDR..KV_ADDR + KV_SIZE)?
+            .try_into()
+            .ok()?;
+        let area = parse_area(&sector);
+        if area.state != AreaState::Valid {
+            return None;
+        }
+        let mut s: Vec<_> = dedupe(&area.entries)
+            .into_iter()
+            .filter(|(k, _)| is_secret_key(*k))
+            .collect();
+        s.sort();
+        Some(s)
+    }
+    let areas = match (kv(a), kv(b)) {
+        (Some(x), Some(y)) => x == y,
+        _ => a.bytes().get(KV_ADDR..KV_ADDR + KV_SIZE) == b.bytes().get(KV_ADDR..KV_ADDR + KV_SIZE),
+    };
+    areas && basic(a) == basic(b)
+}
+
 /// What [`restore_secrets`] put back, by kind.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Restored {
