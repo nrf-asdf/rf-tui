@@ -132,9 +132,11 @@ fn work(
     let (mut out, mut err, mut reader) = pipes(events.clone(), answers);
     let panicked = match &cmd {
         OpCmd::Flash(_) => OpDone::Flash(Flashed::code(EXIT_PANICKED)),
-        OpCmd::Codeplug(_) => OpDone::Codeplug(CodeplugDone {
+        OpCmd::Codeplug(c) => OpDone::Codeplug(CodeplugDone {
             code: EXIT_PANICKED,
-            outcome: None,
+            // a write's outcome is always given: one that panicked came to nothing the editor may count on
+            outcome: matches!(c, CodeplugCmd::Write(_))
+                .then_some(crate::codeplug_cmd::WriteOutcome::Refused),
         }),
     };
     let ran = catch_unwind(AssertUnwindSafe(|| match cmd {

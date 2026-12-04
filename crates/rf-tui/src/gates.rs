@@ -587,8 +587,9 @@ pub enum WriteOutcome {
     DryRun,
     /// Nothing sent (exit 0): [`NOTHING_TO_WRITE`].
     AlreadyHeld,
-    /// Any other exit (non-zero): a gate refused, the answer was wrong, or the write, its verify or its close failed.
-    /// The exit code says which.
+    /// Any other non-zero exit but [`EXIT_CLOSE_FAILED`]: a gate refused, the answer was wrong, or the write or its
+    /// verify failed. The exit code says which. (Exit 7, written and verified but the session's close failed, is
+    /// `Written`: the radio holds the verified codeplug and loads it when its session ends.)
     Refused,
 }
 
@@ -608,7 +609,7 @@ pub fn run_write_with<T: Transport + Simulated>(
 }
 
 /// [`run_write_with`], and what it came to ([`WriteOutcome`]): the same gates, the same output, the same exit code.
-/// Any non-zero exit is [`WriteOutcome::Refused`].
+/// Any non-zero exit is [`WriteOutcome::Refused`], but [`EXIT_CLOSE_FAILED`], which keeps the `Written` it reached.
 #[allow(clippy::too_many_arguments)]
 pub fn run_write_outcome<T: Transport + Simulated>(
     open: impl FnOnce(&str) -> Result<ReadOnlyGuard<T>, OpenError>,
@@ -621,7 +622,7 @@ pub fn run_write_outcome<T: Transport + Simulated>(
 ) -> (i32, WriteOutcome) {
     let mut outcome = WriteOutcome::Refused;
     let code = run_write_gates(open, port, req, env, confirm, out, err, &mut outcome);
-    if code != 0 {
+    if code != 0 && code != EXIT_CLOSE_FAILED {
         outcome = WriteOutcome::Refused;
     }
     (code, outcome)
@@ -862,7 +863,8 @@ fn run_write_gates<T: Transport + Simulated>(
         return c;
     }
     let confirmed = Confirmed;
-    // from here an exit 0 is the write done and verified
+    // from here an exit 0 (or EXIT_CLOSE_FAILED, every one of which comes after the verify) is the write done and
+    // verified
     *outcome = WriteOutcome::Written { sectors: n_sectors };
 
     // --- every gate passed ---

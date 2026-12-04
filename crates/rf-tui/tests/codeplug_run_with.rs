@@ -18,9 +18,11 @@ use rf_tui::codeplug_cmd::{
     WriteArgs, WriteOutcome, run_with, run_with_session,
 };
 use rf_tui::flash_cmd::{SimSession, sim_session, sim_session_with_codeplug};
-use rf_tui::gates::{EXIT_NOT_CONFIRMED, EXIT_USAGE, NOTHING_TO_WRITE};
+use rf_tui::gates::{EXIT_CLOSE_FAILED, EXIT_NOT_CONFIRMED, EXIT_USAGE, NOTHING_TO_WRITE};
 
 const CORPUS: &[u8] = include_bytes!("../../../conformance/codeplug/corpus.bin");
+/// The fast protocol's COMMIT request.
+const COMMIT: u8 = 7;
 
 struct Scratch(PathBuf);
 
@@ -214,6 +216,36 @@ fn write_with_typed_word_writes() {
     );
     assert!(r.err.contains(&format!("Type `write {n}`")), "{r:?}");
     assert_eq!(radio_name(&s), "RENAMED", "{r:?}");
+}
+
+/// Written and verified, but the fast protocol's COMMIT failed (every COMMIT frame lost on the line): exit 7 as the
+/// CLI, and the outcome stays `Written`: the radio holds the verified codeplug and loads it when its session ends.
+#[test]
+fn close_failed_is_still_written() {
+    let (_g, h) = home("commit");
+    let s = seeded();
+    let f = file(&h, "renamed.bin", &renamed("RENAMED"));
+    let a = write_args(&f);
+    let n = planned(&a, &h, &s);
+    let hd = s.handle();
+    let mut faults = hd.faults();
+    faults.drop_fast_frame = (1..=16).map(|k| (COMMIT, k)).collect();
+    hd.set_faults(faults);
+    let a = WriteArgs {
+        backup: Some(backup(&h)),
+        ..a
+    };
+    let r = go(CodeplugCmd::Write(a), &format!("write {n}\n"), &s);
+    assert_eq!(r.done.code, EXIT_CLOSE_FAILED, "{r:?}");
+    assert!(
+        r.err.contains("written and verified, but COMMIT failed"),
+        "{r:?}"
+    );
+    assert_eq!(
+        r.done.outcome,
+        Some(WriteOutcome::Written { sectors: n }),
+        "{r:?}"
+    );
 }
 
 #[test]
