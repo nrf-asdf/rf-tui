@@ -86,6 +86,25 @@ fn type_text(app: &mut App, s: &str) {
     }
 }
 
+/// The screen's words in reading order, box borders dropped and line breaks as single spaces: a phrase the layout
+/// wraps (e.g. after a long temp path) still matches.
+fn words(app: &App, w: u16, h: u16) -> String {
+    screen(app, w, h)
+        .join(" ")
+        .chars()
+        .map(|c| {
+            if ('\u{2500}'..='\u{257F}').contains(&c) {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn screen(app: &App, w: u16, h: u16) -> Vec<String> {
     let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
     term.draw(|f| ui::render(app, f)).unwrap();
@@ -1469,13 +1488,13 @@ fn draft_offered_at_start() {
         panic!("no offer: {:?}", app.codeplug.question)
     };
     assert!(info.keys_ok);
-    let all = screen(&app, 80, 24).join("\n");
+    let all = words(&app, 80, 24);
     assert!(all.contains("Restore the draft from"), "{all}");
     assert!(
         all.contains("(y/n)"),
         "the whole question fits at 80x24:\n{all}"
     );
-    let all = screen(&app, 120, 40).join("\n");
+    let all = words(&app, 120, 40);
     assert!(all.contains("key bytes come back"), "{all}");
     // n leaves it
     real_ch(&mut app, 'n');
@@ -1502,7 +1521,7 @@ fn draft_offered_at_start() {
         panic!("no offer")
     };
     assert!(!info.keys_ok);
-    let all = screen(&app, 120, 40).join("\n");
+    let all = words(&app, 120, 40);
     assert!(all.contains("without key bytes"), "{all}");
     real_ch(&mut app, 'y');
     assert!(ed(&app).keys_missing());
