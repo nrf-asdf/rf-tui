@@ -85,6 +85,9 @@ pub struct InputLine {
     pub text: String,
 }
 
+/// Said when an operation's question takes the input line from a Codeplug field being typed.
+pub const FIELD_DROPPED: &str =
+    "an operation asked a question: the codeplug field being typed was dropped";
 pub const OP_RUNNING: &str = "an operation is running: wait for it to finish";
 /// Said when an operation is asked for while the radio is identified after the last one.
 pub const IDENTIFYING: &str = "the radio is being identified after the operation: wait a moment";
@@ -185,6 +188,44 @@ pub fn action_for_app(app: &App, key: KeyEvent) -> Option<Action> {
         return Some(Action::Char(c));
     }
     action_for(key)
+}
+
+/// One key press from the terminal, routed as the running app routes it: the Codeplug tab reads its own keys
+/// ([`editor_ui::key`]); elsewhere the key's [`Action`] goes to [`update`]. While a port is being `identifying` on
+/// the caller's worker only quitting counts. Enter on the port picker is not run here: it returns the port to
+/// identify, which the caller starts on a worker (the picker then shows "Identifying"). When the key ends the app,
+/// a draft held back by the editor's debounce is saved first ([`editor_ui::flush`]).
+pub fn on_key(app: &mut App, key: KeyEvent, identifying: bool) -> Option<String> {
+    let mut identify = None;
+    if app.tab == Tab::Codeplug && !identifying {
+        editor_ui::key(app, key);
+    } else if let Some(action) = action_for_app(app, key) {
+        if identifying {
+            if action == Action::Quit {
+                app.quit = true;
+            }
+        } else if action == Action::Select
+            && app.tab == Tab::Radio
+            && app.screen == Screen::PortPicker
+            && !app.input.open
+            && !app.busy()
+        {
+            if let Some(p) = app.ports.get(app.selected) {
+                let path = p.path.clone();
+                app.port = Some(path.clone());
+                app.screen = Screen::Identifying;
+                identify = Some(path);
+            }
+        } else {
+            update(app, action, &mut |_| {
+                Err("the port picker's Enter is run by the caller".into())
+            });
+        }
+    }
+    if app.quit {
+        editor_ui::flush(app);
+    }
+    identify
 }
 
 fn sim_port() -> PortInfo {
@@ -460,11 +501,10 @@ impl App {
                 OpEvent::WantsInput => {
                     // the question takes the line: a field being typed on the Codeplug tab is dropped (the model
                     // never had it)
+                    // (said on both tabs: the question brings the Flasher tab up)
                     if self.codeplug.edit.take().is_some() {
-                        self.codeplug.message = Some(
-                            "an operation asked a question: the field being typed was dropped"
-                                .into(),
-                        );
+                        self.codeplug.message = Some(FIELD_DROPPED.into());
+                        self.message = Some(FIELD_DROPPED.into());
                     }
                     self.input = InputLine {
                         open: true,

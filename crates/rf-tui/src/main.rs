@@ -7,7 +7,7 @@ use std::time::Duration;
 use clap::error::ErrorKind;
 use clap::{CommandFactory, Parser};
 use dm32_proto::identify::Firmware;
-use rf_tui::app::{Action, App, Screen, Tab, action_for_app, connect_port, update};
+use rf_tui::app::{Action, App, Screen, connect_port, on_key, update};
 use rf_tui::cli::{self, Command};
 use rf_tui::releases::GitHub;
 use rf_tui::tui::editor_ui;
@@ -116,42 +116,15 @@ fn event_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Result<()> {
             }
             _ => continue,
         };
-        // the Codeplug tab reads its own keys (a, d, x, R, u, Ctrl-R, p ...); while identifying only quit counts
-        if app.tab == Tab::Codeplug && pending.is_none() {
-            editor_ui::key(&mut app, key);
-            continue;
+        if let Some(path) = on_key(&mut app, key, pending.is_some()) {
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(connect_port(&path));
+            });
+            pending = Some(rx);
         }
-        let Some(action) = action_for_app(&app, key) else {
-            continue;
-        };
-        if pending.is_some() {
-            // While identifying only quitting is honoured.
-            if action == Action::Quit {
-                app.quit = true;
-            }
-            continue;
-        }
-        if action == Action::Select
-            && app.tab == Tab::Radio
-            && app.screen == Screen::PortPicker
-            && !app.input.open
-            && !app.busy()
-        {
-            if let Some(p) = app.ports.get(app.selected) {
-                let path = p.path.clone();
-                let (tx, rx) = mpsc::channel();
-                std::thread::spawn(move || {
-                    let _ = tx.send(connect_port(&path));
-                });
-                app.port = Some(p.path.clone());
-                app.screen = Screen::Identifying;
-                pending = Some(rx);
-            }
-            continue;
-        }
-        update(&mut app, action, &mut |_| {
-            unreachable!("Select is handled above")
-        });
     }
+    // every way out: a draft change held back by the debounce is saved
+    editor_ui::flush(&mut app);
     Ok(())
 }

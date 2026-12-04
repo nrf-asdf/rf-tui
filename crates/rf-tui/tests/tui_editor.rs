@@ -12,7 +12,9 @@ use dm32_codeplug::keyring::{KEY_BASE, is_secret_key, without_secrets};
 use dm32_codeplug::kv::{KV_ADDR, KV_SIZE, dedupe, encode_area, parse_area};
 use dm32_codeplug::records::channel_offset;
 use dm32_codeplug::validate::{Level, ProblemTable};
-use rf_tui::app::{App, Tab};
+use rf_tui::app::{App, FIELD_DROPPED, Step, Tab, on_key};
+use rf_tui::flash_cmd::{FlashCmd, WriteArgs};
+use rf_tui::gates::EXIT_NOT_CONFIRMED;
 use rf_tui::releases::{Release, ReleaseSource};
 use rf_tui::tui::editor::{Editor, EditorSource};
 use rf_tui::tui::editor_ui::{self, DIRTY, Item, LATER_STAGE, Pane};
@@ -587,4 +589,182 @@ fn no_codeplug_open() {
     ch(&mut app, 'a');
     key(&mut app, KeyCode::Enter);
     assert!(app.editor.is_none());
+}
+
+// --- the real key path (`app::on_key`, which main.rs calls) ---
+
+fn real(app: &mut App, code: KeyCode, mods: KeyModifiers) {
+    assert_eq!(on_key(app, KeyEvent::new(code, mods), false), None);
+}
+
+fn real_ch(app: &mut App, c: char) {
+    real(app, KeyCode::Char(c), KeyModifiers::NONE);
+}
+
+#[test]
+fn on_key_routes_codeplug_keys() {
+    let (mut app, _) = app("on-key");
+    let t = CsvTable::Channels;
+    let n = rows(ed(&app).cp(), t);
+    real_ch(&mut app, 'a');
+    assert_eq!(
+        rows(ed(&app).cp(), t),
+        n + 1,
+        "a adds through the app's key path"
+    );
+    assert_eq!(app.codeplug.pane, Pane::Form);
+    real_ch(&mut app, 'u');
+    assert_eq!(
+        rows(ed(&app).cp(), t),
+        n,
+        "u undoes through the app's key path"
+    );
+    real(&mut app, KeyCode::Char('r'), KeyModifiers::CONTROL);
+    assert_eq!(rows(ed(&app).cp(), t), n + 1, "Ctrl-R redoes");
+    real(&mut app, KeyCode::Delete, KeyModifiers::NONE);
+    assert!(app.codeplug.question.is_some(), "Del asks");
+    real_ch(&mut app, 'n');
+
+    // an operation's question owns the input line: the keys are its answer's text
+    app.input.open = true;
+    real_ch(&mut app, 'u');
+    real_ch(&mut app, 'a');
+    assert_eq!(app.input.text, "ua");
+    assert_eq!(rows(ed(&app).cp(), t), n + 1, "no editing key acted");
+    assert!(!app.codeplug.editing());
+
+    // while a port is being identified only quit counts, on this tab too
+    app.input.open = false;
+    app.input.text.clear();
+    assert_eq!(
+        on_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+            true
+        ),
+        None
+    );
+    assert_eq!(rows(ed(&app).cp(), t), n + 1);
+    on_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE),
+        true,
+    );
+    assert!(app.quit);
+}
+
+fn drafted_name(bin: &Path) -> String {
+    let draft = Image::from_bytes(&std::fs::read(bin).unwrap());
+    let t = CsvTable::Channels;
+    csv::cell(&dm32_codeplug::model::decode(&draft), t, 0, col(t, "Name"))
+}
+
+/// Two edits within the debounce, then `quit` on `tab` through the app's key path: the draft holds the second.
+fn quit_keeps_the_last_edit(name: &str, tab: Tab, quit: KeyEvent) {
+    let (mut app, dir) = app(name);
+    let bin = dir.join("sim").join("drafts").join("current.bin");
+    let t = CsvTable::Channels;
+    open_record(&mut app, t, 0);
+    go_to_field(&mut app, t, "Name");
+    edit_field(&mut app, "First");
+    assert_eq!(
+        drafted_name(&bin),
+        "First",
+        "the first edit is saved at once"
+    );
+    edit_field(&mut app, "Second");
+    assert_eq!(
+        drafted_name(&bin),
+        "First",
+        "the second is held back by the debounce"
+    );
+    app.tab = tab;
+    assert_eq!(on_key(&mut app, quit, false), None);
+    assert!(app.quit);
+    assert_eq!(
+        drafted_name(&bin),
+        "Second",
+        "quitting saved the held-back edit"
+    );
+}
+
+#[test]
+fn quit_saves_the_held_back_draft() {
+    let q = KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE);
+    let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+    quit_keeps_the_last_edit("quit-q", Tab::Codeplug, q);
+    quit_keeps_the_last_edit("quit-ctrl-c", Tab::Codeplug, ctrl_c);
+    quit_keeps_the_last_edit("quit-other-tab", Tab::About, q);
+}
+
+#[test]
+fn an_operations_question_drops_a_field_being_typed() {
+    let (mut app, dir) = app("op-drops");
+    let t = CsvTable::Channels;
+    let before = cell(&app, t, 0, "Name");
+    let img = dir.join("fw.bin");
+    std::fs::write(&img, dm32_sim::synthetic_app("deadbee1", 0x8000, 7)).unwrap();
+    let w = WriteArgs {
+        port: "sim".into(),
+        any_cable: false,
+        image: img,
+        slow_cable: false,
+        manifest: None,
+        backup: true,
+        use_backup: None,
+        data_flash: false,
+        dry_run: false,
+        yes: false,
+        expect_plan: None,
+    };
+    app.start_op(Step::Install, FlashCmd::Write(w)).unwrap();
+    // an edit while the flash runs is allowed (it touches no port): type into a field
+    app.tab = Tab::Codeplug;
+    open_record(&mut app, t, 0);
+    go_to_field(&mut app, t, "Name");
+    real(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(app.codeplug.editing());
+    real_ch(&mut app, 'Z');
+    // the write's `write N` question arrives
+    let until = Instant::now() + Duration::from_secs(60);
+    while app.codeplug.editing() || !app.input.open {
+        app.drain_events();
+        assert!(Instant::now() < until, "no question: {:?}", app.log);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        app.tab,
+        Tab::Flasher,
+        "the question brings the Flasher tab up"
+    );
+    assert_eq!(app.input.text, "", "the question's line starts empty");
+    assert_eq!(app.codeplug.message.as_deref(), Some(FIELD_DROPPED));
+    let all = screen(&app, 140, 40).join("\n");
+    assert!(
+        all.contains(FIELD_DROPPED),
+        "said on the Flasher tab:\n{all}"
+    );
+    assert_eq!(
+        cell(&app, t, 0, "Name"),
+        before,
+        "the model never had the field"
+    );
+    // the keys now go to the question (a wrong word: not confirmed)
+    for c in "write 999".chars() {
+        real_ch(&mut app, c);
+    }
+    real(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    let until = Instant::now() + Duration::from_secs(60);
+    while app.op.is_some() {
+        app.drain_events();
+        assert!(Instant::now() < until, "no Done: {:?}", app.log);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        app.last_done.as_ref().map(|(_, f)| f.code),
+        Some(EXIT_NOT_CONFIRMED)
+    );
+    assert!(app.log.iter().any(|l| l.text == "write 999" && !l.err));
+    assert_eq!(cell(&app, t, 0, "Name"), before);
+    assert!(!ed(&app).dirty());
 }
