@@ -1,0 +1,1770 @@
+//! The Codeplug tab (stage 8a1 Tasks 5 and 6): the six tables and Problems, record forms, the editing keys, undo/redo
+//! and the draft, driven by `editor_ui::key` (and `app::on_key`, the real key path) on an `Editor` opened from a
+//! conformance corpus image, rendered on a `TestBackend`; open, save and write against the TUI's `dm32-sim` radio
+//! (Task 6). Nothing touches a real port or the network. The corpus keys are FAKE; nothing compares key bytes with
+//! `assert_eq!` (it would print them).
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use dm32_codeplug::csv::{self, CsvTable, columns, rows};
+use dm32_codeplug::image::Image;
+use dm32_codeplug::keyring::{KEY_BASE, is_secret_key, without_secrets};
+use dm32_codeplug::kv::{KV_ADDR, KV_SIZE, dedupe, encode_area, parse_area};
+use dm32_codeplug::records::channel_offset;
+use dm32_codeplug::validate::{Level, ProblemTable};
+use rf_tui::app::{Action, App, FIELD_DROPPED, OP_RUNNING, Step, Tab, on_key, update};
+use rf_tui::codeplug_cmd::DRAFT_MAGIC;
+use rf_tui::compat::Access;
+use rf_tui::flash_cmd::{FlashCmd, WriteArgs};
+use rf_tui::gates::EXIT_NOT_CONFIRMED;
+use rf_tui::releases::{Release, ReleaseSource};
+use rf_tui::sim;
+use rf_tui::tui::editor::{Draft, Editor, EditorSource};
+use rf_tui::tui::editor_ui::{self, DIRTY, Item, LATER_STAGE, Pane, Question, Typing};
+use rf_tui::ui;
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+/// The main corpus: zones, contacts referenced by channels and RX lists.
+const CORPUS: &[u8] = include_bytes!("../../../conformance/codeplug/corpus.bin");
+/// The modes corpus: carries (fake) secrets, for the draft check.
+const MODES_CORPUS: &[u8] = include_bytes!("../../../conformance/codeplug/modes-corpus.bin");
+
+struct NoNet;
+
+impl ReleaseSource for NoNet {
+    fn list(&self) -> Result<Vec<Release>, String> {
+        Err("no network in tests".into())
+    }
+    fn fetch(&self, url: &str) -> Result<Vec<u8>, String> {
+        Err(format!("no network in tests: {url}"))
+    }
+}
+
+fn scratch(name: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("dm32-editor-ui-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+/// A sim app on the Codeplug tab with an editor on `image` and a scratch data dir.
+fn app_on(name: &str, image: Image) -> (App, PathBuf) {
+    let dir = scratch(name);
+    let mut app = App::new(true, Box::new(NoNet));
+    app.data_dir = Some(dir.clone());
+    app.tab = Tab::Codeplug;
+    app.editor = Some(Editor::open(image, EditorSource::File("corpus.bin".into())));
+    (app, dir)
+}
+
+fn app(name: &str) -> (App, PathBuf) {
+    app_on(name, Image::from_bytes(CORPUS))
+}
+
+fn ed(app: &App) -> &Editor {
+    app.editor.as_ref().expect("an editor")
+}
+
+fn key(app: &mut App, code: KeyCode) {
+    editor_ui::key(app, KeyEvent::new(code, KeyModifiers::NONE));
+}
+
+fn ch(app: &mut App, c: char) {
+    key(app, KeyCode::Char(c));
+}
+
+fn ctrl(app: &mut App, c: char) {
+    editor_ui::key(app, KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL));
+}
+
+fn type_text(app: &mut App, s: &str) {
+    for c in s.chars() {
+        ch(app, c);
+    }
+}
+
+fn screen(app: &App, w: u16, h: u16) -> Vec<String> {
+    let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+    term.draw(|f| ui::render(app, f)).unwrap();
+    let buf = term.backend().buffer().clone();
+    (0..buf.area.height)
+        .map(|y| {
+            (0..buf.area.width)
+                .map(|x| buf[(x, y)].symbol().to_string())
+                .collect::<String>()
+        })
+        .collect()
+}
+
+fn col(t: CsvTable, header: &str) -> usize {
+    columns(t)
+        .iter()
+        .position(|h| *h == header)
+        .unwrap_or_else(|| panic!("no column {header}"))
+}
+
+fn cell(app: &App, t: CsvTable, row: usize, header: &str) -> String {
+    csv::cell(ed(app).cp(), t, row, col(t, header))
+}
+
+/// Select `item` in the left pane (from the top) and move into it.
+fn open_item(app: &mut App, item: Item) {
+    for _ in 0..editor_ui::ITEMS.len() {
+        key(app, KeyCode::Esc);
+    }
+    for _ in 0..editor_ui::ITEMS.len() {
+        key(app, KeyCode::Up);
+    }
+    while editor_ui::ITEMS[app.codeplug.item] != item {
+        key(app, KeyCode::Down);
+    }
+    key(app, KeyCode::Enter);
+    assert_eq!(app.codeplug.pane, Pane::List);
+}
+
+/// Open record `row` of `t`'s form.
+fn open_record(app: &mut App, t: CsvTable, row: usize) {
+    open_item(app, Item::Table(t));
+    for _ in 0..row {
+        key(app, KeyCode::Down);
+    }
+    key(app, KeyCode::Enter);
+    assert_eq!(app.codeplug.pane, Pane::Form);
+    assert_eq!(app.codeplug.row(), row);
+}
+
+/// Move the open form onto column `header`.
+fn go_to_field(app: &mut App, t: CsvTable, header: &str) {
+    let want = col(t, header);
+    while app.codeplug.field > want {
+        key(app, KeyCode::Up);
+    }
+    while app.codeplug.field < want {
+        key(app, KeyCode::Down);
+    }
+    assert_eq!(app.codeplug.field, want);
+}
+
+/// Enter on the focused field, clear the pre-filled text, type `text`, Enter.
+fn edit_field(app: &mut App, text: &str) {
+    key(app, KeyCode::Enter);
+    assert!(app.codeplug.editing(), "Enter opens the field for editing");
+    for _ in 0..app.input.text.chars().count() {
+        key(app, KeyCode::Backspace);
+    }
+    type_text(app, text);
+    key(app, KeyCode::Enter);
+}
+
+fn row_of_number(app: &App, t: CsvTable, number: &str) -> usize {
+    (0..rows(ed(app).cp(), t))
+        .find(|&r| cell(app, t, r, "Number") == number)
+        .unwrap_or_else(|| panic!("no {t:?} {number}"))
+}
+
+/// The corpus with channel 1's name blanked: an error-level problem in an editable table.
+fn corpus_no_name() -> Image {
+    let mut b = CORPUS.to_vec();
+    let off = channel_offset(1).2;
+    b[off..off + 16].fill(0);
+    Image::from_bytes(&b)
+}
+
+/// The corpus with two keyring keys of the same algorithm and ID: an error in the radio's own settings (General).
+fn corpus_duplicate_key() -> Image {
+    let mut b = CORPUS.to_vec();
+    let stored: [u8; KV_SIZE] = b[KV_ADDR..KV_ADDR + KV_SIZE].try_into().unwrap();
+    let mut area = parse_area(&stored);
+    // system byte 0xFF (the radio's own ring), P25 (0x84), id 7, flags 0, 32 fake key bytes
+    let mut rec = vec![0xFF, 0x84, 7, 0, 0];
+    rec.extend([0x11; 32]);
+    area.entries.push((KEY_BASE + 0x3F0, rec.clone()));
+    area.entries.push((KEY_BASE + 0x3F1, rec));
+    let sector = encode_area(&area, &stored).unwrap();
+    b[KV_ADDR..KV_ADDR + KV_SIZE].copy_from_slice(&sector);
+    Image::from_bytes(&b)
+}
+
+#[test]
+fn tab_order() {
+    assert_eq!(
+        Tab::ALL,
+        [Tab::Flasher, Tab::Codeplug, Tab::Radio, Tab::About]
+    );
+    let (mut app, _) = app("tab-order");
+    let bar = &screen(&app, 80, 24)[0];
+    let at = |s: &str| bar.find(s).unwrap_or_else(|| panic!("{s} not in {bar}"));
+    assert!(at("Flasher") < at("Codeplug"));
+    assert!(at("Codeplug") < at("Radio"));
+    assert!(at("Radio") < at("About"));
+    // Tab and Shift-Tab work from the Codeplug tab
+    key(&mut app, KeyCode::Tab);
+    assert_eq!(app.tab, Tab::Radio);
+    app.tab = Tab::Codeplug;
+    key(&mut app, KeyCode::BackTab);
+    assert_eq!(app.tab, Tab::Flasher);
+}
+
+#[test]
+fn tables_with_counts() {
+    let (app, _) = app("counts");
+    let cp = ed(&app).cp();
+    let want = [
+        ("Channels", rows(cp, CsvTable::Channels)),
+        ("Zones", rows(cp, CsvTable::Zones)),
+        ("Contacts", rows(cp, CsvTable::Contacts)),
+        ("RX Group Lists", rows(cp, CsvTable::RxLists)),
+        ("DTMF Contacts", rows(cp, CsvTable::DtmfContacts)),
+        ("APRS", rows(cp, CsvTable::Aprs)),
+        ("Problems", ed(&app).problems().len()),
+    ];
+    assert_eq!(want[0].1, 28, "the corpus's channels");
+    assert_eq!(want[1].1, 3, "the corpus's zones");
+    for (w, h) in [(80, 24), (120, 40)] {
+        let lines = screen(&app, w, h);
+        for (label, n) in want {
+            let row = lines
+                .iter()
+                .map(|l| {
+                    let left: String = l.chars().take(editor_ui::LEFT_WIDTH as usize).collect();
+                    left.trim_matches(|c| c == '│' || c == ' ')
+                        .trim_start_matches("> ")
+                        .to_string()
+                })
+                .find(|l| l.starts_with(label))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{label} not in the left pane at {w}x{h}:\n{}",
+                        lines.join("\n")
+                    )
+                });
+            assert!(
+                row.ends_with(&format!(" {n}")),
+                "{label} shows {n} at {w}x{h}: {row:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn edit_channel_frequency() {
+    let (mut app, _) = app("freq");
+    let t = CsvTable::Channels;
+    assert!(!screen(&app, 80, 24).join("\n").contains(DIRTY));
+    open_record(&mut app, t, 0);
+    go_to_field(&mut app, t, "RX Frequency (MHz)");
+    edit_field(&mut app, "145.5");
+    assert!(!app.codeplug.editing());
+    assert_eq!(app.codeplug.message, None);
+    assert_eq!(cell(&app, t, 0, "RX Frequency (MHz)"), "145.500");
+    assert!(ed(&app).dirty());
+    let all = screen(&app, 80, 24).join("\n");
+    assert!(all.contains(DIRTY), "the status line shows dirty:\n{all}");
+    assert!(
+        all.contains("145.500"),
+        "the form shows the new value:\n{all}"
+    );
+}
+
+#[test]
+fn refused_value_shows_message() {
+    let (mut app, _) = app("refused");
+    let t = CsvTable::Channels;
+    let before = cell(&app, t, 0, "RX Frequency (MHz)");
+    let want = {
+        let mut cp = ed(&app).cp().clone();
+        csv::set_cell(&mut cp, t, 0, col(t, "RX Frequency (MHz)"), "abc")
+            .unwrap_err()
+            .text
+    };
+    open_record(&mut app, t, 0);
+    go_to_field(&mut app, t, "RX Frequency (MHz)");
+    edit_field(&mut app, "abc");
+    assert_eq!(app.codeplug.message.as_deref(), Some(want.as_str()));
+    assert_eq!(cell(&app, t, 0, "RX Frequency (MHz)"), before);
+    assert!(!ed(&app).dirty());
+    // the line stays open with the text, to be fixed or dropped
+    assert!(app.codeplug.editing());
+    assert_eq!(app.input.text, "abc");
+    let all = screen(&app, 120, 40).join("\n");
+    let head: String = want.chars().take(30).collect();
+    assert!(all.contains(&head), "the message is shown:\n{all}");
+    key(&mut app, KeyCode::Esc);
+    assert!(!app.codeplug.editing());
+    assert!(!app.input.open);
+    assert_eq!(cell(&app, t, 0, "RX Frequency (MHz)"), before);
+}
+
+#[test]
+fn zone_member_added() {
+    let (mut app, _) = app("zone");
+    let t = CsvTable::Zones;
+    let members = |app: &App| cell(app, t, 0, "Channels").split('|').count();
+    let before = members(&app);
+    assert!(!cell(&app, t, 0, "Channels").contains("DMR TS1"));
+    open_record(&mut app, t, 0);
+    go_to_field(&mut app, t, "Channels");
+    key(&mut app, KeyCode::Enter);
+    assert!(app.codeplug.editing());
+    assert_eq!(app.input.text, cell(&app, t, 0, "Channels"), "pre-filled");
+    type_text(&mut app, "|DMR TS1");
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(app.codeplug.message, None);
+    assert_eq!(members(&app), before + 1);
+    assert!(cell(&app, t, 0, "Channels").ends_with("|DMR TS1"));
+    // the list shows the new member count
+    key(&mut app, KeyCode::Esc);
+    let all = screen(&app, 120, 40).join("\n");
+    let line = all
+        .lines()
+        .find(|l| l.contains("Local FM"))
+        .expect("the zone in the list");
+    assert!(line.contains(&format!(" {} ", before + 1)), "{line}");
+}
+
+#[test]
+fn delete_asks_with_references() {
+    let (mut app, _) = app("delete");
+    let t = CsvTable::Contacts;
+    let n = rows(ed(&app).cp(), t);
+    assert_eq!(cell(&app, t, 0, "Name"), "TG91 World");
+    let ch7 = row_of_number(&app, CsvTable::Channels, "7");
+    assert_eq!(
+        cell(&app, CsvTable::Channels, ch7, "TX Contact"),
+        "TG91 World"
+    );
+
+    open_item(&mut app, Item::Table(t));
+    ch(&mut app, 'x');
+    assert!(app.codeplug.question.is_some());
+    let all = screen(&app, 120, 40).join("\n");
+    assert!(all.contains("channel 7 TX Contact"), "{all}");
+    assert!(all.contains("RX list World member"), "{all}");
+    ch(&mut app, 'n');
+    assert!(app.codeplug.question.is_none());
+    assert_eq!(rows(ed(&app).cp(), t), n);
+    assert!(!ed(&app).dirty());
+
+    // Del asks the same; y removes it and clears the reference
+    key(&mut app, KeyCode::Delete);
+    assert!(app.codeplug.question.is_some());
+    ch(&mut app, 'y');
+    assert!(app.codeplug.question.is_none());
+    assert_eq!(rows(ed(&app).cp(), t), n - 1);
+    assert_ne!(cell(&app, t, 0, "Name"), "TG91 World");
+    assert_eq!(cell(&app, CsvTable::Channels, ch7, "TX Contact"), "");
+}
+
+#[test]
+fn add_duplicate_renumber() {
+    let (mut app, _) = app("add-dup");
+    let t = CsvTable::Contacts;
+    let n = rows(ed(&app).cp(), t);
+    open_item(&mut app, Item::Table(t));
+    ch(&mut app, 'a');
+    assert_eq!(rows(ed(&app).cp(), t), n + 1);
+    assert_eq!(app.codeplug.pane, Pane::Form, "the new record's form opens");
+    assert_eq!(app.codeplug.row(), n);
+    key(&mut app, KeyCode::Esc);
+    key(&mut app, KeyCode::Up);
+    ch(&mut app, 'd');
+    assert_eq!(rows(ed(&app).cp(), t), n + 2);
+    // R asks; y renumbers 1..n
+    ch(&mut app, 'R');
+    assert!(app.codeplug.question.is_some());
+    ch(&mut app, 'y');
+    let numbers: Vec<String> = (0..n + 2).map(|r| cell(&app, t, r, "Number")).collect();
+    let want: Vec<String> = (1..=n + 2).map(|i| i.to_string()).collect();
+    assert_eq!(numbers, want);
+}
+
+#[test]
+fn undo_redo_keys() {
+    let (mut app, _) = app("undo");
+    let t = CsvTable::Channels;
+    let before = cell(&app, t, 0, "Name");
+    open_record(&mut app, t, 0);
+    go_to_field(&mut app, t, "Name");
+    edit_field(&mut app, "Edited");
+    assert_eq!(cell(&app, t, 0, "Name"), "Edited");
+    ch(&mut app, 'u');
+    assert_eq!(cell(&app, t, 0, "Name"), before);
+    assert!(!ed(&app).dirty());
+    ctrl(&mut app, 'r');
+    assert_eq!(cell(&app, t, 0, "Name"), "Edited");
+    assert!(ed(&app).dirty());
+    // nothing more to redo: said, nothing changes
+    ctrl(&mut app, 'r');
+    assert!(app.codeplug.message.is_some());
+    assert_eq!(cell(&app, t, 0, "Name"), "Edited");
+}
+
+#[test]
+fn problems_jump() {
+    let (mut app, _) = app_on("jump", corpus_no_name());
+    let (i, p) = ed(&app)
+        .problems()
+        .iter()
+        .enumerate()
+        .find(|(_, p)| p.level == Level::Error && p.table == ProblemTable::Channels)
+        .map(|(i, p)| (i, p.clone()))
+        .expect("the blank name is an error");
+    assert_eq!(p.index, Some(0));
+    ch(&mut app, 'p');
+    assert_eq!(editor_ui::ITEMS[app.codeplug.item], Item::Problems);
+    assert_eq!(app.codeplug.pane, Pane::List);
+    let all = screen(&app, 120, 40).join("\n");
+    assert!(all.contains(&p.message()), "the problem is listed:\n{all}");
+    for _ in 0..i {
+        key(&mut app, KeyCode::Down);
+    }
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(
+        editor_ui::ITEMS[app.codeplug.item],
+        Item::Table(CsvTable::Channels)
+    );
+    assert_eq!(app.codeplug.pane, Pane::Form);
+    assert_eq!(app.codeplug.row(), 0);
+    assert_eq!(app.codeplug.field, col(CsvTable::Channels, "Name"));
+}
+
+#[test]
+fn other_table_problem_says_later() {
+    let (mut app, _) = app_on("later", corpus_duplicate_key());
+    let i = ed(&app)
+        .problems()
+        .iter()
+        .position(|p| p.level == Level::Error && p.table == ProblemTable::General)
+        .expect("the duplicate key is a General error");
+    let msg = ed(&app).problems()[i].message();
+    ch(&mut app, 'p');
+    for _ in 0..i {
+        key(&mut app, KeyCode::Down);
+    }
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(editor_ui::ITEMS[app.codeplug.item], Item::Problems);
+    assert_eq!(app.codeplug.pane, Pane::List, "no jump");
+    let m = app.codeplug.message.clone().expect("a message");
+    assert!(m.contains(&msg), "{m}");
+    assert!(m.contains(LATER_STAGE), "{m}");
+}
+
+#[test]
+fn form_fits_80x24() {
+    let (mut app, _) = app("fits");
+    let t = CsvTable::Channels;
+    open_record(&mut app, t, 0);
+    let last = columns(t).last().unwrap();
+    go_to_field(&mut app, t, last);
+    let lines = screen(&app, 80, 24);
+    let all = lines.join("\n");
+    assert!(
+        lines.iter().any(|l| l.contains(&format!("{last}:"))),
+        "the focused field is shown:\n{all}"
+    );
+    assert!(all.contains("Enter edit"), "the help line is shown:\n{all}");
+    assert!(
+        all.contains("Ctrl-R redo"),
+        "the help line is shown:\n{all}"
+    );
+    // a locked field says so, with its reason when focused (a trunked channel's frequencies are its system's)
+    let (mut app, _) = app_on("locked", Image::from_bytes(MODES_CORPUS));
+    let row = (0..rows(ed(&app).cp(), t))
+        .find(|&r| csv::is_locked(ed(&app).cp(), t, r, col(t, "RX Frequency (MHz)")).is_some())
+        .expect("a trunked channel in the modes corpus");
+    let why = csv::is_locked(ed(&app).cp(), t, row, col(t, "RX Frequency (MHz)")).unwrap();
+    open_record(&mut app, t, row);
+    go_to_field(&mut app, t, "RX Frequency (MHz)");
+    let all = screen(&app, 80, 24).join("\n");
+    assert!(all.contains("(locked)"), "{all}");
+    // wide enough that the reason is one line
+    let all = screen(&app, 120, 40).join("\n");
+    assert!(all.contains(&format!("locked: {why}")), "{all}");
+    key(&mut app, KeyCode::Enter);
+    assert!(!app.codeplug.editing(), "a locked field does not open");
+    assert_eq!(app.codeplug.message.as_deref(), Some(why.as_str()));
+}
+
+fn secret_entries(img: &Image) -> usize {
+    let area = parse_area(img.bytes()[KV_ADDR..KV_ADDR + KV_SIZE].try_into().unwrap());
+    dedupe(&area.entries)
+        .into_iter()
+        .filter(|(k, _)| is_secret_key(*k))
+        .count()
+}
+
+fn wait_for(p: &Path, app: &mut App) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        app.drain_events();
+        if p.exists() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    false
+}
+
+#[test]
+fn edit_saves_draft() {
+    let src = Image::from_bytes(MODES_CORPUS);
+    assert!(secret_entries(&src) > 0, "the modes corpus carries secrets");
+    let (mut app, dir) = app_on("draft", src);
+    let bin = dir.join("sim").join("drafts").join("current.bin");
+    let t = CsvTable::Channels;
+    open_record(&mut app, t, 0);
+    go_to_field(&mut app, t, "Name");
+    edit_field(&mut app, "Drafted");
+    assert!(
+        wait_for(&bin, &mut app),
+        "the draft is saved within the debounce"
+    );
+    let draft = draft_image(&bin);
+    assert_eq!(secret_entries(&draft), 0, "no key bytes in the draft");
+    assert!(
+        without_secrets(&draft).bytes() == draft.bytes(),
+        "the draft is already stripped"
+    );
+    assert_eq!(
+        csv::cell(&dm32_codeplug::model::decode(&draft), t, 0, col(t, "Name")),
+        "Drafted"
+    );
+    // a second edit within the second is saved by the tick after it
+    std::fs::remove_file(&bin).unwrap();
+    edit_field(&mut app, "Again");
+    assert!(wait_for(&bin, &mut app), "the debounced save happens");
+    let draft = draft_image(&bin);
+    assert_eq!(
+        csv::cell(&dm32_codeplug::model::decode(&draft), t, 0, col(t, "Name")),
+        "Again"
+    );
+    assert!(app.codeplug.draft_error.is_none());
+}
+
+#[test]
+fn draft_error_shown() {
+    let (mut app, dir) = app("draft-error");
+    // the data dir is a file: the drafts dir cannot be made
+    let file = dir.join("not-a-dir");
+    std::fs::write(&file, b"x").unwrap();
+    app.data_dir = Some(file);
+    let t = CsvTable::Channels;
+    open_record(&mut app, t, 0);
+    go_to_field(&mut app, t, "Name");
+    edit_field(&mut app, "Kept");
+    assert_eq!(cell(&app, t, 0, "Name"), "Kept", "the model keeps the edit");
+    let e = app.codeplug.draft_error.clone().expect("the save failed");
+    assert!(e.starts_with("draft not saved"), "{e}");
+    let all = screen(&app, 120, 40).join("\n");
+    assert!(all.contains("draft not saved"), "{all}");
+}
+
+#[test]
+fn no_edit_while_an_operation_asks() {
+    let (mut app, _) = app("op-asks");
+    let t = CsvTable::Channels;
+    open_record(&mut app, t, 0);
+    // an operation's question holds the input line
+    app.input.open = true;
+    ch(&mut app, 'u');
+    ch(&mut app, 'a');
+    assert_eq!(
+        app.input.text, "ua",
+        "editing keys are text for the question"
+    );
+    assert_eq!(rows(ed(&app).cp(), t), 28);
+    key(&mut app, KeyCode::Enter);
+    assert!(
+        !app.codeplug.editing(),
+        "Enter answers; the editor does not take the line"
+    );
+    assert!(!app.input.open);
+}
+
+#[test]
+fn no_codeplug_open() {
+    let (mut app, _) = app("none");
+    app.editor = None;
+    let all = screen(&app, 80, 24).join("\n");
+    assert!(all.contains("No codeplug is open"), "{all}");
+    ch(&mut app, 'a');
+    key(&mut app, KeyCode::Enter);
+    assert!(app.editor.is_none());
+}
+
+// --- the real key path (`app::on_key`, which main.rs calls) ---
+
+fn real(app: &mut App, code: KeyCode, mods: KeyModifiers) {
+    assert_eq!(on_key(app, KeyEvent::new(code, mods), false), None);
+}
+
+fn real_ch(app: &mut App, c: char) {
+    real(app, KeyCode::Char(c), KeyModifiers::NONE);
+}
+
+#[test]
+fn on_key_routes_codeplug_keys() {
+    let (mut app, _) = app("on-key");
+    let t = CsvTable::Channels;
+    let n = rows(ed(&app).cp(), t);
+    real_ch(&mut app, 'a');
+    assert_eq!(
+        rows(ed(&app).cp(), t),
+        n + 1,
+        "a adds through the app's key path"
+    );
+    assert_eq!(app.codeplug.pane, Pane::Form);
+    real_ch(&mut app, 'u');
+    assert_eq!(
+        rows(ed(&app).cp(), t),
+        n,
+        "u undoes through the app's key path"
+    );
+    real(&mut app, KeyCode::Char('r'), KeyModifiers::CONTROL);
+    assert_eq!(rows(ed(&app).cp(), t), n + 1, "Ctrl-R redoes");
+    real(&mut app, KeyCode::Delete, KeyModifiers::NONE);
+    assert!(app.codeplug.question.is_some(), "Del asks");
+    real_ch(&mut app, 'n');
+
+    // an operation's question owns the input line: the keys are its answer's text
+    app.input.open = true;
+    real_ch(&mut app, 'u');
+    real_ch(&mut app, 'a');
+    assert_eq!(app.input.text, "ua");
+    assert_eq!(rows(ed(&app).cp(), t), n + 1, "no editing key acted");
+    assert!(!app.codeplug.editing());
+
+    // while a port is being identified only quit counts, on this tab too
+    app.input.open = false;
+    app.input.text.clear();
+    assert_eq!(
+        on_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+            true
+        ),
+        None
+    );
+    assert_eq!(rows(ed(&app).cp(), t), n + 1);
+    on_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE),
+        true,
+    );
+    assert!(app.quit);
+}
+
+/// The draft file's image (after its marker).
+fn draft_image(bin: &Path) -> Image {
+    let b = std::fs::read(bin).unwrap();
+    Image::from_bytes(b.strip_prefix(DRAFT_MAGIC).expect("the draft's marker"))
+}
+
+fn drafted_name(bin: &Path) -> String {
+    let draft = draft_image(bin);
+    let t = CsvTable::Channels;
+    csv::cell(&dm32_codeplug::model::decode(&draft), t, 0, col(t, "Name"))
+}
+
+/// Two edits within the debounce, then `quit` on `tab` through the app's key path: the draft holds the second as soon
+/// as the quit question is asked (Task 6: unsaved edits ask first); the same quit key again quits.
+fn quit_keeps_the_last_edit(name: &str, tab: Tab, quit: KeyEvent) {
+    let (mut app, dir) = app(name);
+    let bin = dir.join("sim").join("drafts").join("current.bin");
+    let t = CsvTable::Channels;
+    open_record(&mut app, t, 0);
+    go_to_field(&mut app, t, "Name");
+    edit_field(&mut app, "First");
+    assert_eq!(
+        drafted_name(&bin),
+        "First",
+        "the first edit is saved at once"
+    );
+    edit_field(&mut app, "Second");
+    assert_eq!(
+        drafted_name(&bin),
+        "First",
+        "the second is held back by the debounce"
+    );
+    app.tab = tab;
+    assert_eq!(on_key(&mut app, quit, false), None);
+    assert!(!app.quit, "unsaved edits ask first");
+    assert_eq!(app.codeplug.question, Some(Question::Quit));
+    assert_eq!(app.tab, Tab::Codeplug, "the question is shown");
+    assert_eq!(
+        drafted_name(&bin),
+        "Second",
+        "asking to quit saved the held-back edit"
+    );
+    assert_eq!(
+        on_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+            false
+        ),
+        None
+    );
+    assert!(app.quit, "y quits");
+}
+
+#[test]
+fn quit_saves_the_held_back_draft() {
+    let q = KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE);
+    let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+    quit_keeps_the_last_edit("quit-q", Tab::Codeplug, q);
+    quit_keeps_the_last_edit("quit-ctrl-c", Tab::Codeplug, ctrl_c);
+    quit_keeps_the_last_edit("quit-other-tab", Tab::About, q);
+}
+
+#[test]
+fn an_operations_question_drops_a_field_being_typed() {
+    let (mut app, dir) = app("op-drops");
+    let t = CsvTable::Channels;
+    let before = cell(&app, t, 0, "Name");
+    let img = dir.join("fw.bin");
+    std::fs::write(&img, dm32_sim::synthetic_app("deadbee1", 0x8000, 7)).unwrap();
+    let w = WriteArgs {
+        port: "sim".into(),
+        any_cable: false,
+        image: img,
+        slow_cable: false,
+        manifest: None,
+        backup: true,
+        use_backup: None,
+        data_flash: false,
+        dry_run: false,
+        yes: false,
+        expect_plan: None,
+    };
+    app.start_op(Step::Install, FlashCmd::Write(w)).unwrap();
+    // an edit while the flash runs is allowed (it touches no port): type into a field
+    app.tab = Tab::Codeplug;
+    open_record(&mut app, t, 0);
+    go_to_field(&mut app, t, "Name");
+    real(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(app.codeplug.editing());
+    real_ch(&mut app, 'Z');
+    // the write's `write N` question arrives
+    let until = Instant::now() + Duration::from_secs(60);
+    while app.codeplug.editing() || !app.input.open {
+        app.drain_events();
+        assert!(Instant::now() < until, "no question: {:?}", app.log);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        app.tab,
+        Tab::Flasher,
+        "the question brings the Flasher tab up"
+    );
+    assert_eq!(app.input.text, "", "the question's line starts empty");
+    assert_eq!(app.codeplug.message.as_deref(), Some(FIELD_DROPPED));
+    let all = screen(&app, 140, 40).join("\n");
+    assert!(
+        all.contains(FIELD_DROPPED),
+        "said on the Flasher tab:\n{all}"
+    );
+    assert_eq!(
+        cell(&app, t, 0, "Name"),
+        before,
+        "the model never had the field"
+    );
+    // the keys now go to the question (a wrong word: not confirmed)
+    for c in "write 999".chars() {
+        real_ch(&mut app, c);
+    }
+    real(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    let until = Instant::now() + Duration::from_secs(60);
+    while app.op.is_some() {
+        app.drain_events();
+        assert!(Instant::now() < until, "no Done: {:?}", app.log);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        app.last_done.as_ref().map(|(_, f)| f.code),
+        Some(EXIT_NOT_CONFIRMED)
+    );
+    assert!(app.log.iter().any(|l| l.text == "write 999" && !l.err));
+    assert_eq!(cell(&app, t, 0, "Name"), before);
+    assert!(!ed(&app).dirty());
+}
+
+// --- Task 6: open, save, write, the draft at start, the dirty quit and open ---
+
+/// How long one operation on the simulated radio may take before the test fails instead of hanging.
+const OP_WAIT: Duration = Duration::from_secs(120);
+
+/// A sim app (the TUI's simulated radio holds the corpus) with a scratch data dir, the sim port picked and identified
+/// (read & write), on the Codeplug tab, no codeplug open.
+fn sim_app(name: &str) -> (App, PathBuf) {
+    let dir = scratch(name);
+    let mut app = App::new(true, Box::new(NoNet));
+    app.data_dir = Some(dir.clone());
+    update(&mut app, Action::Select, &mut sim::connect);
+    assert_eq!(app.port.as_deref(), Some(sim::SIM_PORT));
+    assert_eq!(app.access, Some(Access::ReadWrite));
+    app.tab = Tab::Codeplug;
+    (app, dir)
+}
+
+/// [`sim_app`] with the corpus opened from a file in the scratch dir (so a draft of it gets its keys back).
+fn sim_app_open(name: &str, image: &[u8]) -> (App, PathBuf) {
+    let (mut app, dir) = sim_app(name);
+    let f = dir.join("source.bin");
+    std::fs::write(&f, image).unwrap();
+    let (e, _) = Editor::open_path(EditorSource::File(f)).unwrap();
+    app.editor = Some(e);
+    (app, dir)
+}
+
+fn codeplugs(dir: &Path) -> PathBuf {
+    dir.join("sim").join("codeplugs")
+}
+
+fn drafts(dir: &Path) -> PathBuf {
+    dir.join("sim").join("drafts")
+}
+
+/// The files in `dir` whose names end with `suffix`.
+fn files_ending(dir: &Path, suffix: &str) -> Vec<PathBuf> {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    rd.filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.to_string_lossy().ends_with(suffix))
+        .collect()
+}
+
+/// Type `text` into the open input line through the real key path (clearing what is there first) and press Enter.
+fn real_line(app: &mut App, text: &str) {
+    assert!(app.input.open, "the input line is open");
+    real(app, KeyCode::Char('u'), KeyModifiers::CONTROL);
+    for c in text.chars() {
+        real_ch(app, c);
+    }
+    real(app, KeyCode::Enter, KeyModifiers::NONE);
+}
+
+/// Edit channel 1's name through the keys.
+fn rename_channel(app: &mut App, name: &str) {
+    let t = CsvTable::Channels;
+    open_record(app, t, 0);
+    go_to_field(app, t, "Name");
+    edit_field(app, name);
+    assert_eq!(cell(app, t, 0, "Name"), name);
+}
+
+/// Drain events until `done` holds, or fail after [`OP_WAIT`].
+fn wait_until(app: &mut App, what: &str, mut done: impl FnMut(&App) -> bool) {
+    let until = Instant::now() + OP_WAIT;
+    while !done(app) {
+        app.drain_events();
+        assert!(
+            Instant::now() < until,
+            "{what}: not within {OP_WAIT:?}; log:\n{}",
+            log_text(app)
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn log_text(app: &App) -> String {
+    app.log
+        .iter()
+        .map(|l| format!("{}{}\n", if l.err { "! " } else { "" }, l.text))
+        .collect()
+}
+
+/// No operation, and no identify after one.
+fn wait_idle(app: &mut App) {
+    wait_until(app, "idle", |a| a.op.is_none() && a.identifying.is_none());
+}
+
+/// The `write N` the gate asked for, from the log.
+fn asked_word(app: &App) -> String {
+    app.log
+        .iter()
+        .rev()
+        .find_map(|l| {
+            let rest = l.text.split("Type `write ").nth(1)?;
+            let n = rest.split('`').next()?;
+            n.parse::<usize>().ok().map(|n| format!("write {n}"))
+        })
+        .unwrap_or_else(|| panic!("no `write N` asked:\n{}", log_text(app)))
+}
+
+/// `w`, Run: the write starts and asks for its typed word (on the Flasher tab).
+fn start_write(app: &mut App) {
+    real_ch(app, 'w');
+    assert!(
+        app.codeplug.write.is_some(),
+        "w shows the write's options: {:?}",
+        app.codeplug.message
+    );
+    real(app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(
+        app.op.is_some(),
+        "Run starts the write: {:?}",
+        app.codeplug.message
+    );
+    wait_until(app, "the write's question", |a| a.input.open);
+    assert_eq!(
+        app.tab,
+        Tab::Flasher,
+        "the question brings the Flasher tab up"
+    );
+}
+
+/// The channel 1 name the simulated radio holds.
+fn radio_channel_name(app: &App) -> String {
+    let s = app.session.as_ref().expect("a sim session");
+    let held = dm32_codeplug::model::decode(&Image::from_bytes(&s.handle().image()));
+    let t = CsvTable::Channels;
+    csv::cell(&held, t, 0, col(t, "Name"))
+}
+
+#[cfg(unix)]
+fn mode(p: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(p).unwrap().permissions().mode() & 0o777
+}
+
+#[test]
+fn open_from_radio() {
+    let (mut app, dir) = sim_app("open-radio");
+    assert!(app.editor.is_none());
+    real_ch(&mut app, 'o');
+    assert_eq!(app.codeplug.edit, Some(Typing::Open));
+    let all = screen(&app, 80, 24).join("\n");
+    assert!(
+        all.contains("Open: radio"),
+        "the Open line is shown:\n{all}"
+    );
+    real_line(&mut app, editor_ui::OPEN_RADIO);
+    assert!(
+        app.op.is_some(),
+        "the read runs: {:?}",
+        app.codeplug.message
+    );
+    wait_idle(&mut app);
+    assert!(
+        log_text(&app).contains("$ rf-tui codeplug read --port sim:dm32-144fc773 --out "),
+        "{}",
+        log_text(&app)
+    );
+    let ed = app
+        .editor
+        .as_ref()
+        .unwrap_or_else(|| panic!("opened: {:?}\n{}", app.codeplug.message, log_text(&app)));
+    assert!(
+        ed.source().describe().starts_with("radio at "),
+        "{:?}",
+        ed.source()
+    );
+    assert!(!ed.dirty());
+    assert!(!ed.keys_missing());
+    let read = files_ending(&codeplugs(&dir), "-from-radio.bin");
+    assert_eq!(read.len(), 1, "{read:?}");
+    match ed.source() {
+        EditorSource::Radio { image, .. } => assert_eq!(image, &read[0]),
+        s => panic!("{s:?}"),
+    }
+    // the sim radio's codeplug, as read
+    let want = dm32_codeplug::model::decode(&Image::from_bytes(CORPUS));
+    for t in [CsvTable::Channels, CsvTable::Zones, CsvTable::Contacts] {
+        assert_eq!(rows(ed.cp(), t), rows(&want, t), "{t:?}");
+    }
+    let t = CsvTable::Channels;
+    assert_eq!(
+        csv::cell(ed.cp(), t, 0, col(t, "Name")),
+        csv::cell(&want, t, 0, col(t, "Name"))
+    );
+    assert!(app.flasher.result.as_ref().is_some_and(|r| r.ok));
+    let all = screen(&app, 80, 24).join("\n");
+    assert!(
+        all.contains("radio at "),
+        "the status line names the source:\n{all}"
+    );
+    // a field being typed when a read ends is dropped with its line: the keys after it are not an answer to nothing
+    let t = CsvTable::Channels;
+    real_ch(&mut app, 'o');
+    real_line(&mut app, editor_ui::OPEN_RADIO);
+    assert!(app.op.is_some());
+    open_record(&mut app, t, 0);
+    go_to_field(&mut app, t, "Name");
+    real(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(app.codeplug.editing());
+    wait_idle(&mut app);
+    assert!(!app.codeplug.editing());
+    assert!(!app.input.open, "{:?}", app.codeplug.message);
+    assert_eq!(files_ending(&codeplugs(&dir), "-from-radio.bin").len(), 2);
+}
+
+#[test]
+fn open_bad_file_keeps_current() {
+    let (mut app, dir) = app("open-bad");
+    let bad = dir.join("firmware.bin");
+    std::fs::write(&bad, dm32_sim::synthetic_app("deadbee1", 0x8000, 7)).unwrap();
+    rename_channel(&mut app, "Kept");
+    real_ch(&mut app, 'o');
+    assert_eq!(app.codeplug.question, Some(Question::OpenDirty));
+    real_ch(&mut app, 'y');
+    assert_eq!(app.codeplug.edit, Some(Typing::Open));
+    real_line(&mut app, bad.to_str().unwrap());
+    let m = app.codeplug.message.clone().expect("the loader's message");
+    assert!(m.contains("unrecognised codeplug file"), "{m}");
+    assert_eq!(cell(&app, CsvTable::Channels, 0, "Name"), "Kept");
+    assert!(ed(&app).dirty(), "still dirty");
+    assert!(!app.codeplug.editing());
+}
+
+#[test]
+fn open_while_dirty_asks() {
+    let (mut app, dir) = app("open-dirty");
+    let other = dir.join("other.bin");
+    std::fs::write(&other, MODES_CORPUS).unwrap();
+    rename_channel(&mut app, "Unsaved");
+    real_ch(&mut app, 'o');
+    assert_eq!(app.codeplug.question, Some(Question::OpenDirty));
+    assert!(!app.input.open, "nothing is typed before the answer");
+    let all = screen(&app, 120, 40).join("\n");
+    assert!(all.contains("unsaved edits"), "{all}");
+    real_ch(&mut app, 'n');
+    assert_eq!(app.codeplug.question, None);
+    assert!(!app.codeplug.editing());
+    assert_eq!(cell(&app, CsvTable::Channels, 0, "Name"), "Unsaved");
+    // y: the Open line; the file opens in place of the model
+    real_ch(&mut app, 'o');
+    real_ch(&mut app, 'y');
+    real_line(&mut app, other.to_str().unwrap());
+    assert_eq!(
+        rows(ed(&app).cp(), CsvTable::Channels),
+        rows(
+            &dm32_codeplug::model::decode(&Image::from_bytes(MODES_CORPUS)),
+            CsvTable::Channels
+        )
+    );
+    assert!(!ed(&app).dirty());
+    let canon = std::fs::canonicalize(&other).unwrap();
+    assert_eq!(ed(&app).source(), &EditorSource::File(canon));
+    // a clean model opens without a question
+    real_ch(&mut app, 'o');
+    assert_eq!(app.codeplug.question, None);
+    assert_eq!(app.codeplug.edit, Some(Typing::Open));
+}
+
+/// The draft is a model without its key bytes: it is not opened as a file (it would become a normal model).
+#[test]
+fn open_refuses_the_draft_file() {
+    let (mut app, dir) = app("open-draft");
+    rename_channel(&mut app, "Drafted");
+    editor_ui::flush(&mut app);
+    let bin = drafts(&dir).join("current.bin");
+    assert!(bin.exists());
+    real_ch(&mut app, 'o');
+    real_ch(&mut app, 'y');
+    real_line(&mut app, bin.to_str().unwrap());
+    let m = app.codeplug.message.clone().unwrap();
+    assert!(m.contains("draft"), "{m}");
+    assert_eq!(ed(&app).source(), &EditorSource::File("corpus.bin".into()));
+}
+
+#[test]
+fn save_refused_with_editable_errors() {
+    let (mut app, dir) = app_on("save-errors", corpus_no_name());
+    assert!(ed(&app).editable_errors() > 0);
+    real_ch(&mut app, 's');
+    let m = app.codeplug.message.clone().expect("refused");
+    assert!(m.starts_with("not saved:") && m.contains("error"), "{m}");
+    assert!(!app.codeplug.editing(), "no path asked");
+    assert!(!codeplugs(&dir).exists());
+}
+
+#[test]
+fn save_asks_with_other_errors() {
+    let (mut app, dir) = app_on("save-other", corpus_duplicate_key());
+    assert_eq!(ed(&app).editable_errors(), 0);
+    let n = ed(&app).other_errors();
+    assert!(n > 0);
+    real_ch(&mut app, 's');
+    assert_eq!(app.codeplug.question, Some(Question::SaveOtherErrors(n)));
+    let all = screen(&app, 120, 40).join("\n");
+    assert!(all.contains("Save anyway?"), "{all}");
+    real_ch(&mut app, 'n');
+    assert!(!app.codeplug.editing());
+    assert!(files_ending(&codeplugs(&dir), ".bin").is_empty());
+    real_ch(&mut app, 's');
+    real_ch(&mut app, 'y');
+    assert_eq!(app.codeplug.edit, Some(Typing::Save));
+    let default = app.input.text.clone();
+    assert!(
+        default.starts_with(codeplugs(&dir).to_str().unwrap()) && default.ends_with("Z.bin"),
+        "{default}"
+    );
+    real(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(Path::new(&default).is_file(), "{:?}", app.codeplug.message);
+}
+
+/// The corpus with its settings area padded to exactly full with a key this build does not know (kept as it is):
+/// any record that needs an entry of its own makes the encoder refuse (`AreaFull`).
+fn modes_area_full() -> Image {
+    let mut b = MODES_CORPUS.to_vec();
+    let stored: [u8; KV_SIZE] = b[KV_ADDR..KV_ADDR + KV_SIZE].try_into().unwrap();
+    let mut area = parse_area(&stored);
+    let used: usize =
+        area.header.len() + area.entries.iter().map(|(_, v)| 4 + v.len()).sum::<usize>();
+    area.entries.push((0x7F00, vec![0x5A; KV_SIZE - used - 4]));
+    let sector = encode_area(&area, &stored).unwrap();
+    b[KV_ADDR..KV_ADDR + KV_SIZE].copy_from_slice(&sector);
+    Image::from_bytes(&b)
+}
+
+#[test]
+fn save_encode_error_keeps_edits() {
+    let (mut app, dir) = app_on("save-encode", modes_area_full());
+    assert!(ed(&app).encode().is_ok(), "the full area encodes as it is");
+    let t = CsvTable::Channels;
+    let n = rows(ed(&app).cp(), t);
+    // channel row 2's mode needs a settings entry of its own: a copy of it does not fit
+    open_item(&mut app, Item::Table(t));
+    key(&mut app, KeyCode::Down);
+    key(&mut app, KeyCode::Down);
+    real_ch(&mut app, 'd');
+    assert_eq!(rows(ed(&app).cp(), t), n + 1);
+    assert!(ed(&app).encode().is_err());
+    real_ch(&mut app, 's');
+    // the modes corpus has an error outside the six tables: Save asks first
+    if let Some(Question::SaveOtherErrors(_)) = app.codeplug.question {
+        real_ch(&mut app, 'y');
+    }
+    assert_eq!(
+        app.codeplug.edit,
+        Some(Typing::Save),
+        "{:?}",
+        app.codeplug.message
+    );
+    let out = dir.join("out.bin");
+    real_line(&mut app, out.to_str().unwrap());
+    let m = app.codeplug.message.clone().expect("refused");
+    assert!(
+        m.starts_with("not saved:") && m.contains("settings area full"),
+        "{m}"
+    );
+    assert!(m.contains("edits are kept"), "{m}");
+    assert!(!out.exists());
+    assert!(!rf_tui::safe_write::partial_path(&out).exists());
+    assert_eq!(rows(ed(&app).cp(), t), n + 1, "the edit is kept");
+    assert!(ed(&app).dirty());
+}
+
+#[cfg(unix)]
+#[test]
+fn save_writes_0600_no_overwrite() {
+    let (mut app, dir) = app("save-0600");
+    rename_channel(&mut app, "Saved");
+    editor_ui::flush(&mut app);
+    assert!(drafts(&dir).join("current.bin").exists());
+    let out = dir.join("saved.bin");
+    real_ch(&mut app, 's');
+    real_line(&mut app, out.to_str().unwrap());
+    assert_eq!(
+        app.codeplug.message.as_deref(),
+        Some(format!("saved to {}", out.display()).as_str())
+    );
+    assert_eq!(mode(&out), 0o600);
+    assert!(
+        std::fs::read(&out).unwrap() == ed(&app).encode().unwrap().bytes(),
+        "the image of the model"
+    );
+    assert!(!ed(&app).dirty(), "saved");
+    assert!(
+        !drafts(&dir).join("current.bin").exists(),
+        "the draft is cleared"
+    );
+    assert!(!rf_tui::safe_write::partial_path(&out).exists());
+    let first = std::fs::read(&out).unwrap();
+
+    // the same path again asks; n keeps the file
+    rename_channel(&mut app, "Second");
+    real_ch(&mut app, 's');
+    real_line(&mut app, out.to_str().unwrap());
+    assert_eq!(
+        app.codeplug.question,
+        Some(Question::Overwrite(out.clone()))
+    );
+    real_ch(&mut app, 'n');
+    assert!(std::fs::read(&out).unwrap() == first, "not overwritten");
+    assert!(ed(&app).dirty());
+    // y overwrites, still 0600
+    real_ch(&mut app, 's');
+    real_line(&mut app, out.to_str().unwrap());
+    real_ch(&mut app, 'y');
+    let saved = dm32_codeplug::model::decode(&Image::from_bytes(&std::fs::read(&out).unwrap()));
+    let t = CsvTable::Channels;
+    assert_eq!(csv::cell(&saved, t, 0, col(t, "Name")), "Second");
+    assert_eq!(mode(&out), 0o600);
+    assert!(!ed(&app).dirty());
+}
+
+/// A keys-missing model (a draft restored whose source image is gone).
+fn keys_missing_app(name: &str) -> (App, PathBuf) {
+    let (mut app, dir) = sim_app(name);
+    // its source is a file that is not there: the draft's secrets cannot come back
+    app.editor = Some(Editor::open(
+        Image::from_bytes(MODES_CORPUS),
+        EditorSource::File(dir.join("gone.bin")),
+    ));
+    rename_channel(&mut app, "Restored");
+    editor_ui::flush(&mut app);
+    let ed = Draft { dir: drafts(&dir) }.restore().unwrap();
+    assert!(ed.keys_missing());
+    app.editor = Some(ed);
+    (app, dir)
+}
+
+#[test]
+fn save_refused_keys_missing() {
+    let (mut app, dir) = keys_missing_app("save-keys");
+    real_ch(&mut app, 's');
+    assert_eq!(
+        app.codeplug.message.as_deref(),
+        Some(editor_ui::NO_KEYS_SAVE)
+    );
+    assert!(!app.codeplug.editing(), "no path asked");
+    assert!(files_ending(&codeplugs(&dir), ".bin").is_empty());
+    assert!(
+        drafts(&dir).join("current.bin").exists(),
+        "the draft keeps the edits"
+    );
+}
+
+/// Write refused for a keys-missing model, by every key path: `w` says why and shows no options, so no key after it
+/// (Run included) starts an operation or writes an image (rulings R17, R18).
+#[test]
+fn write_refused_keys_missing() {
+    let (mut app, dir) = keys_missing_app("write-keys");
+    real_ch(&mut app, 'w');
+    let m = app.codeplug.message.clone().expect("refused");
+    assert!(m.contains("no key bytes"), "{m}");
+    assert!(app.codeplug.write.is_none());
+    assert!(app.op.is_none());
+    let mut keys: Vec<KeyCode> = ('a'..='z').chain('A'..='Z').map(KeyCode::Char).collect();
+    keys.extend([
+        KeyCode::Enter,
+        KeyCode::Esc,
+        KeyCode::Tab,
+        KeyCode::Delete,
+        KeyCode::Up,
+        KeyCode::Down,
+    ]);
+    for k in keys {
+        app.tab = Tab::Codeplug;
+        app.codeplug.question = None;
+        app.codeplug.edit = None;
+        app.input = Default::default();
+        real_ch(&mut app, 'w');
+        real(&mut app, k, KeyModifiers::NONE);
+        real(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.op.is_none(), "no operation after w, {k:?}, Enter");
+        assert!(
+            app.codeplug.write.is_none(),
+            "no write options after w, {k:?}"
+        );
+    }
+    assert!(files_ending(&codeplugs(&dir), "-to-radio.bin").is_empty());
+}
+
+#[test]
+fn write_refused_with_editable_errors() {
+    let (mut app, dir) = sim_app("write-errors");
+    app.editor = Some(Editor::open(
+        corpus_no_name(),
+        EditorSource::File("x.bin".into()),
+    ));
+    real_ch(&mut app, 'w');
+    let m = app.codeplug.message.clone().expect("refused");
+    assert!(m.starts_with("not written:") && m.contains("error"), "{m}");
+    assert!(app.codeplug.write.is_none());
+    assert!(app.op.is_none());
+    assert!(files_ending(&codeplugs(&dir), "-to-radio.bin").is_empty());
+}
+
+#[test]
+fn write_refused_read_only() {
+    use rf_tui::compat::{ReadOnlyReason, describe};
+    for why in [
+        ReadOnlyReason::UnknownFirmware {
+            radio_git: "0123abcd".into(),
+            known: vec!["144fc773".into()],
+        },
+        ReadOnlyReason::LockStateUnknown,
+    ] {
+        let (mut app, dir) = sim_app_open("write-ro", CORPUS);
+        let access = Access::ReadOnly(why);
+        app.access = Some(access.clone());
+        rename_channel(&mut app, "ReadOnly");
+        real_ch(&mut app, 'w');
+        let m = app.codeplug.message.clone().expect("refused");
+        assert_eq!(m, format!("not written: {}", describe(&access)));
+        assert!(app.codeplug.write.is_none());
+        assert!(app.op.is_none());
+        assert!(files_ending(&codeplugs(&dir), "-to-radio.bin").is_empty());
+        // Save still works
+        real_ch(&mut app, 's');
+        let out = dir.join("ro.bin");
+        real_line(&mut app, out.to_str().unwrap());
+        assert!(out.is_file(), "{:?}", app.codeplug.message);
+        assert!(!ed(&app).dirty());
+    }
+}
+
+#[test]
+fn write_refused_while_flashing() {
+    let (mut app, dir) = sim_app_open("write-flashing", CORPUS);
+    let img = dir.join("fw.bin");
+    std::fs::write(&img, dm32_sim::synthetic_app("deadbee1", 0x8000, 7)).unwrap();
+    let w = WriteArgs {
+        port: sim::SIM_PORT.into(),
+        any_cable: false,
+        image: img,
+        slow_cable: false,
+        manifest: None,
+        backup: true,
+        use_backup: None,
+        data_flash: false,
+        dry_run: false,
+        yes: false,
+        expect_plan: None,
+    };
+    app.start_op(Step::Install, FlashCmd::Write(w)).unwrap();
+    app.tab = Tab::Codeplug;
+    real_ch(&mut app, 'w');
+    assert_eq!(app.codeplug.message.as_deref(), Some(OP_RUNNING));
+    assert!(app.codeplug.write.is_none());
+    // edits are still allowed
+    rename_channel(&mut app, "WhileFlashing");
+    assert!(ed(&app).dirty());
+    // and opening from the radio is refused while the port is in use
+    real_ch(&mut app, 'o');
+    real_ch(&mut app, 'y');
+    real_line(&mut app, editor_ui::OPEN_RADIO);
+    assert_eq!(app.codeplug.message.as_deref(), Some(OP_RUNNING));
+    // end the flash: no answer, nothing written
+    wait_until(&mut app, "the flash's question", |a| a.input.open);
+    real(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    wait_idle(&mut app);
+    assert!(files_ending(&codeplugs(&dir), "-to-radio.bin").is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn write_with_typed_word() {
+    let (mut app, dir) = sim_app_open("write-typed", CORPUS);
+    assert_ne!(radio_channel_name(&app), "TUI WRITE");
+    rename_channel(&mut app, "TUI WRITE");
+    editor_ui::flush(&mut app);
+    assert!(drafts(&dir).join("current.bin").exists());
+    // the options: both off by default; k and r toggle them
+    real_ch(&mut app, 'w');
+    assert_eq!(app.codeplug.write, Some(editor_ui::WriteForm::default()));
+    for (w, h) in [(80, 24), (120, 40)] {
+        let all = screen(&app, w, h).join("\n");
+        assert!(
+            all.contains("[ ] k") && all.contains("[ ] r"),
+            "{w}x{h}:\n{all}"
+        );
+        assert!(all.contains("Enter runs codeplug write"), "{w}x{h}:\n{all}");
+    }
+    real_ch(&mut app, 'k');
+    real_ch(&mut app, 'k');
+    real(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    assert!(app.codeplug.write.is_none());
+    start_write(&mut app);
+    let log = log_text(&app);
+    assert!(
+        log.contains("$ rf-tui codeplug write --port sim:dm32-144fc773 --file "),
+        "{log}"
+    );
+    assert!(
+        !log.contains("--yes")
+            && !log.contains("--keep-identity")
+            && !log.contains("--replace-keys"),
+        "{log}"
+    );
+    let image = files_ending(&codeplugs(&dir), "-to-radio.bin");
+    assert_eq!(image.len(), 1, "{image:?}");
+    assert_eq!(mode(&image[0]), 0o600);
+    let word = asked_word(&app);
+    for c in word.chars() {
+        real_ch(&mut app, c);
+    }
+    real(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    wait_idle(&mut app);
+    let r = app.flasher.result.clone().expect("a result");
+    assert!(
+        r.ok && r.text.starts_with("written:"),
+        "{r:?}\n{}",
+        log_text(&app)
+    );
+    assert_eq!(
+        radio_channel_name(&app),
+        "TUI WRITE",
+        "the radio has the name"
+    );
+    assert!(!ed(&app).dirty(), "dirty cleared");
+    assert!(!drafts(&dir).join("current.bin").exists(), "draft cleared");
+    assert!(!drafts(&dir).join("current.json").exists(), "draft cleared");
+    match ed(&app).source() {
+        EditorSource::Radio { image: p, .. } => {
+            assert_eq!(p, &image[0], "the source is the image written")
+        }
+        s => panic!("{s:?}"),
+    }
+    // the draft of a later edit names the image written, which gives its keys back
+    rename_channel(&mut app, "After");
+    editor_ui::flush(&mut app);
+    let info = Draft { dir: drafts(&dir) }.offer().expect("a draft");
+    assert!(info.keys_ok, "{info:?}");
+}
+
+#[test]
+fn write_esc_is_dry_run_stays_dirty() {
+    let (mut app, dir) = sim_app_open("write-esc", CORPUS);
+    let before = radio_channel_name(&app);
+    rename_channel(&mut app, "NOT WRITTEN");
+    editor_ui::flush(&mut app);
+    start_write(&mut app);
+    real(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    wait_idle(&mut app);
+    let m = app.codeplug.message.clone().unwrap();
+    assert!(m.starts_with("dry run"), "{m}\n{}", log_text(&app));
+    assert_eq!(radio_channel_name(&app), before);
+    assert!(ed(&app).dirty());
+    assert!(drafts(&dir).join("current.bin").exists(), "the draft stays");
+    assert_eq!(
+        ed(&app).source(),
+        &EditorSource::File(dir.join("source.bin"))
+    );
+}
+
+#[test]
+fn draft_offered_at_start() {
+    let (mut app, dir) = sim_app_open("draft-start", MODES_CORPUS);
+    rename_channel(&mut app, "FromDraft");
+    editor_ui::flush(&mut app);
+    drop(app);
+
+    // the next start
+    let start = || {
+        let mut app = App::new(true, Box::new(NoNet));
+        app.data_dir = Some(dir.clone());
+        editor_ui::offer_draft(&mut app);
+        app
+    };
+    let mut app = start();
+    assert_eq!(app.tab, Tab::Codeplug, "the offer is shown");
+    let Some(Question::RestoreDraft(info)) = app.codeplug.question.clone() else {
+        panic!("no offer: {:?}", app.codeplug.question)
+    };
+    assert!(info.keys_ok);
+    let all = screen(&app, 80, 24).join("\n");
+    assert!(all.contains("Restore the draft from"), "{all}");
+    assert!(
+        all.contains("(y/n)"),
+        "the whole question fits at 80x24:\n{all}"
+    );
+    let all = screen(&app, 120, 40).join("\n");
+    assert!(all.contains("key bytes come back"), "{all}");
+    // n leaves it
+    real_ch(&mut app, 'n');
+    assert!(app.editor.is_none());
+    assert!(drafts(&dir).join("current.bin").exists());
+    assert!(drafts(&dir).join("current.json").exists());
+
+    // y restores it, keys and all
+    let mut app = start();
+    real_ch(&mut app, 'y');
+    assert_eq!(cell(&app, CsvTable::Channels, 0, "Name"), "FromDraft");
+    assert!(
+        drafts(&dir).join("current.bin").exists(),
+        "a restored draft keeps its files"
+    );
+    assert!(ed(&app).dirty());
+    assert!(!ed(&app).keys_missing());
+    assert!(ed(&app).source().describe().starts_with("draft of "));
+
+    // with its source gone, the offer says the keys will be missing
+    std::fs::remove_file(dir.join("source.bin")).unwrap();
+    let mut app = start();
+    let Some(Question::RestoreDraft(info)) = app.codeplug.question.clone() else {
+        panic!("no offer")
+    };
+    assert!(!info.keys_ok);
+    let all = screen(&app, 120, 40).join("\n");
+    assert!(all.contains("without key bytes"), "{all}");
+    real_ch(&mut app, 'y');
+    assert!(ed(&app).keys_missing());
+
+    // no draft: nothing asked
+    let empty = scratch("draft-none");
+    let mut app = App::new(true, Box::new(NoNet));
+    app.data_dir = Some(empty);
+    editor_ui::offer_draft(&mut app);
+    assert_eq!(app.codeplug.question, None);
+    assert_eq!(app.tab, Tab::Radio);
+}
+
+#[test]
+fn quit_dirty_asks() {
+    let (mut app, dir) = app("quit-dirty");
+    // clean: q quits
+    real_ch(&mut app, 'q');
+    assert!(app.quit);
+    let (mut app, _) = app_on("quit-dirty2", Image::from_bytes(CORPUS));
+    app.data_dir = Some(dir.clone());
+    rename_channel(&mut app, "Unsaved");
+    real_ch(&mut app, 'q');
+    assert!(!app.quit);
+    assert_eq!(app.codeplug.question, Some(Question::Quit));
+    assert_eq!(
+        drafted_name(&drafts(&dir).join("current.bin")),
+        "Unsaved",
+        "the draft is on disk"
+    );
+    let all = screen(&app, 120, 40).join("\n");
+    assert!(all.contains("Quit with unsaved edits?"), "{all}");
+    real_ch(&mut app, 'n');
+    assert!(!app.quit);
+    assert_eq!(app.codeplug.question, None);
+    real_ch(&mut app, 'q');
+    real_ch(&mut app, 'y');
+    assert!(app.quit);
+    assert_eq!(drafted_name(&drafts(&dir).join("current.bin")), "Unsaved");
+    // Ctrl-C asks too; a second Ctrl-C at the question quits
+    app.quit = false;
+    real(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
+    assert!(!app.quit);
+    assert_eq!(app.codeplug.question, Some(Question::Quit));
+    real(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
+    assert!(app.quit);
+}
+
+// --- Task 6 fix round 1 ---
+
+/// `o`, `y` to "open another in its place?", a file: the dropped edits' draft is cleared, so the next start offers
+/// nothing (R24).
+#[test]
+fn open_over_dirty_clears_the_draft() {
+    let (mut app, dir) = app("open-clears");
+    let other = dir.join("other.bin");
+    std::fs::write(&other, CORPUS).unwrap();
+    rename_channel(&mut app, "Dropped");
+    editor_ui::flush(&mut app);
+    assert!(drafts(&dir).join("current.bin").exists());
+    real_ch(&mut app, 'o');
+    real_ch(&mut app, 'y');
+    real_line(&mut app, other.to_str().unwrap());
+    assert!(!ed(&app).dirty(), "{:?}", app.codeplug.message);
+    assert!(!drafts(&dir).join("current.bin").exists());
+    assert!(!drafts(&dir).join("current.json").exists());
+    let mut next = App::new(true, Box::new(NoNet));
+    next.data_dir = Some(dir.clone());
+    editor_ui::offer_draft(&mut next);
+    assert_eq!(next.codeplug.question, None);
+    // a failed open drops nothing: the draft stays
+    rename_channel(&mut app, "Kept");
+    editor_ui::flush(&mut app);
+    real_ch(&mut app, 'o');
+    real_ch(&mut app, 'y');
+    real_line(&mut app, dir.join("missing.bin").to_str().unwrap());
+    assert!(ed(&app).dirty());
+    assert!(drafts(&dir).join("current.bin").exists());
+}
+
+/// Both drafts directories are refused from either kind of session (R23), and so is a copy of a draft elsewhere: a
+/// draft has no key bytes, and opened as a file it would become a model Save and Write accept.
+#[test]
+fn open_refuses_either_sessions_draft() {
+    let dir = scratch("open-drafts-both");
+    let real_draft = dir.join("drafts").join("current.bin");
+    let sim_draft = dir.join("sim").join("drafts").join("current.bin");
+    for p in [&real_draft, &sim_draft] {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, without_secrets(&Image::from_bytes(MODES_CORPUS)).bytes()).unwrap();
+    }
+    let copy = dir.join("copy.bin");
+    std::fs::copy(&real_draft, &copy).unwrap();
+    for sim in [true, false] {
+        for p in [&real_draft, &sim_draft, &copy] {
+            let mut app = App::new(sim, Box::new(NoNet));
+            app.data_dir = Some(dir.clone());
+            app.tab = Tab::Codeplug;
+            real_ch(&mut app, 'o');
+            real_line(&mut app, p.to_str().unwrap());
+            assert!(app.editor.is_none(), "sim {sim}: {} opened", p.display());
+            let m = app.codeplug.message.clone().unwrap();
+            assert!(m.contains("draft"), "sim {sim}: {m}");
+        }
+    }
+}
+
+/// An edit made while the write runs (before its question takes the input line) is not on the radio: after `Written`
+/// the model stays dirty and its draft is saved again, against the image written (R26).
+#[test]
+fn edit_during_write_stays_dirty() {
+    let (mut app, dir) = sim_app_open("write-edit-during", CORPUS);
+    rename_channel(&mut app, "ON RADIO");
+    real_ch(&mut app, 'w');
+    real(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(app.op.is_some(), "{:?}", app.codeplug.message);
+    // the edit a key would make while the write reads the radio (once the question holds the line, keys answer it)
+    let t = CsvTable::Channels;
+    ed_mut(&mut app)
+        .set_cell(t, 0, col(t, "Name"), "LATER EDIT")
+        .unwrap();
+    wait_until(&mut app, "the write's question", |a| a.input.open);
+    let word = asked_word(&app);
+    for c in word.chars() {
+        real_ch(&mut app, c);
+    }
+    real(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    wait_idle(&mut app);
+    assert!(
+        app.flasher
+            .result
+            .as_ref()
+            .is_some_and(|r| r.ok && r.text.starts_with("written:")),
+        "{:?}",
+        app.flasher.result
+    );
+    assert_eq!(radio_channel_name(&app), "ON RADIO");
+    assert!(ed(&app).dirty(), "the later edit is not on the radio");
+    // undo back to what was written: clean
+    assert!(ed_mut(&mut app).undo());
+    assert!(!ed(&app).dirty());
+    assert!(ed_mut(&mut app).redo());
+    // the write's end made a draft save due (the edit went in through the API, which saves none): the tick saves it
+    let bin = drafts(&dir).join("current.bin");
+    wait_until(&mut app, "the draft of the later edit", |_| {
+        std::fs::read(&bin).is_ok() && drafted_name(&bin) == "LATER EDIT"
+    });
+    let info = Draft { dir: drafts(&dir) }.offer().expect("a draft");
+    assert!(info.keys_ok, "the draft names the image written: {info:?}");
+}
+
+/// A wrong typed word: exit 5, nothing written, the model stays dirty and its draft is kept (R26).
+#[test]
+fn wrong_typed_word_stays_dirty() {
+    let (mut app, dir) = sim_app_open("write-wrong-word", CORPUS);
+    let before = radio_channel_name(&app);
+    rename_channel(&mut app, "WRONG WORD");
+    editor_ui::flush(&mut app);
+    start_write(&mut app);
+    for c in "write 999".chars() {
+        real_ch(&mut app, c);
+    }
+    real(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    wait_idle(&mut app);
+    let m = app.codeplug.message.clone().unwrap();
+    assert!(
+        m.starts_with(&format!("not written (exit {EXIT_NOT_CONFIRMED})")),
+        "{m}"
+    );
+    assert_eq!(radio_channel_name(&app), before);
+    assert!(ed(&app).dirty());
+    assert!(drafts(&dir).join("current.bin").exists());
+    assert_eq!(
+        ed(&app).source(),
+        &EditorSource::File(dir.join("source.bin"))
+    );
+}
+
+fn ed_mut(app: &mut App) -> &mut Editor {
+    app.editor.as_mut().expect("an editor")
+}
+
+// --- final review fix wave ---
+
+/// A renamed copy of a draft, outside both drafts dirs and unlike the current draft, is refused by the loader itself
+/// (its marker), not only by the drafts-dir check (R27). The draft itself still restores.
+#[test]
+fn open_refuses_a_renamed_copy_of_a_draft() {
+    let (mut app, dir) = app("open-draft-copy");
+    rename_channel(&mut app, "Copied");
+    editor_ui::flush(&mut app);
+    let copy = scratch("open-draft-copy-elsewhere").join("codeplug.bin");
+    std::fs::copy(drafts(&dir).join("current.bin"), &copy).unwrap();
+    // another data dir: no drafts there, so only the marker can tell
+    let mut other = App::new(true, Box::new(NoNet));
+    other.data_dir = Some(scratch("open-draft-copy-other"));
+    other.tab = Tab::Codeplug;
+    real_ch(&mut other, 'o');
+    real_line(&mut other, copy.to_str().unwrap());
+    assert!(other.editor.is_none(), "the copy was opened");
+    let m = other.codeplug.message.clone().unwrap();
+    assert!(
+        m.contains("autosaved draft") && m.contains("restore it in the TUI"),
+        "{m}"
+    );
+    // the draft restores as before
+    let r = Draft { dir: drafts(&dir) }.restore().unwrap();
+    assert_eq!(
+        csv::cell(
+            r.cp(),
+            CsvTable::Channels,
+            0,
+            col(CsvTable::Channels, "Name")
+        ),
+        "Copied"
+    );
+}
+
+/// When the draft could not be saved, the quit question says so, and that quitting loses the edits.
+#[test]
+fn quit_question_says_when_the_draft_is_not_saved() {
+    let (mut a, dir) = app("quit-no-draft");
+    // the data dir is a file: the drafts dir cannot be made
+    let file = dir.join("not-a-dir");
+    std::fs::write(&file, b"x").unwrap();
+    a.data_dir = Some(file);
+    rename_channel(&mut a, "Lost");
+    real_ch(&mut a, 'q');
+    assert!(!a.quit);
+    assert_eq!(a.codeplug.question, Some(Question::Quit));
+    let all = screen(&a, 120, 40).join("\n");
+    assert!(all.contains("Quit with unsaved edits?"), "{all}");
+    assert!(all.contains("could not be saved"), "{all}");
+    assert!(
+        all.contains("so quitting") && all.contains("loses them"),
+        "{all}"
+    );
+    assert!(!all.contains("The draft is saved"), "{all}");
+
+    // a saved draft: the question says it is
+    let (mut saved, _) = app("quit-draft-saved");
+    rename_channel(&mut saved, "Kept");
+    real_ch(&mut saved, 'q');
+    let all = screen(&saved, 120, 40).join("\n");
+    assert!(all.contains("The draft is saved"), "{all}");
+}
+
+/// An edit undone back to the saved state leaves the model clean: the draft is cleared, not saved (R29).
+#[test]
+fn clean_model_keeps_no_draft() {
+    let (mut app, dir) = app("clean-no-draft");
+    let bin = drafts(&dir).join("current.bin");
+    rename_channel(&mut app, "Undone");
+    editor_ui::flush(&mut app);
+    assert!(bin.exists());
+    real_ch(&mut app, 'u');
+    assert!(!ed(&app).dirty(), "{:?}", app.codeplug.message);
+    editor_ui::flush(&mut app);
+    assert!(!bin.exists(), "a clean model's draft is cleared");
+    assert!(Draft { dir: drafts(&dir) }.offer().is_none());
+    assert!(app.codeplug.draft_error.is_none());
+    // and a quit asks nothing
+    real_ch(&mut app, 'q');
+    assert!(app.quit);
+}

@@ -43,9 +43,9 @@ command that transmits, and only after you type `transmit` at a terminal: see [`
 ### The terminal UI
 
     rf-tui          # a real port
-    rf-tui --sim    # a simulated radio: its backups and firmware cache live under <data_dir>/sim
+    rf-tui --sim    # a simulated radio: its backups, firmware cache, codeplugs and draft live under <data_dir>/sim
 
-Three tabs, switched with Tab / Shift-Tab: **Flasher**, **Radio** and **About**. A status bar always shows the port,
+Four tabs, switched with Tab / Shift-Tab: **Flasher**, **Codeplug**, **Radio** and **About**. A status bar always shows the port,
 the link, the radio's firmware (git, preset), its access (read & write / read-only) and `sim`. Keys: `j`/`k` or the
 arrows move, Enter picks or runs, Esc goes back, `r` refreshes, PgUp/PgDn scroll the log. Needs a terminal of at least
 80x24.
@@ -70,6 +70,38 @@ arrows move, Enter picks or runs, Esc goes back, `r` refreshes, PgUp/PgDn scroll
   Esc there is no answer: nothing is written. The TUI never passes `--yes`. Restore and Recover ask their typed words
   (`write N`, `restore NAME` for an unproven bundle, `use NAME` for an existing backup) the same way.
 - While an operation or a download runs, `q` and Ctrl-C only say to wait for it, and the port can't be changed.
+- **Codeplug**: an editor for the six tables a ham changes day to day: channels, zones, contacts, RX group lists,
+  DTMF contacts and APRS, plus the Problems list (`validate`, live after every edit; Enter goes to the record). A
+  record's form shows every CSV column as `Header: value`; Enter edits one in the input line, and the value goes
+  through the same parser as `import-csv` (a refused value shows its message and changes nothing). Zones' members are
+  their `Channels` field (names or numbers joined by `|`). Keys (the help line shows them): `a` add, `d` duplicate,
+  `x`/Del delete (asks, naming what the removal clears), `R` renumber the table, `u` undo, Ctrl-R redo, `p`
+  Problems, and:
+  - `o` **open**: type `radio` (runs `codeplug read` on the picked port into
+    `<data_dir>/codeplugs/<YYYYMMDDTHHMMSSZ>-from-radio.bin`, then opens it) or a file's path (anything
+    `codeplug --file` takes). Unsaved edits ask y/n first.
+  - `s` **save** the image (default `<data_dir>/codeplugs/<YYYYMMDDTHHMMSSZ>.bin`; 0600; a file that is there asks
+    before it is overwritten). Refused while the tables have errors; errors elsewhere (general settings, systems,
+    which this editor cannot fix) ask y/n first.
+  - `w` **write** to the radio: refused while the tables have errors, an operation runs, or the radio is read-only
+    (with the reason). Otherwise `k` (`--keep-identity`) and `r` (`--replace-keys`) toggle the options (both off),
+    Enter runs `codeplug write --file <data_dir>/codeplugs/<…>-to-radio.bin` with every gate: a fresh backup, then
+    the plan and `write N` on the Flasher tab's log and input line, as an install's. Esc there is a dry run:
+    nothing is written and the edits stay unsaved. Only a write (or a radio that already held it) clears them.
+  - **The draft.** After each edit (at most once a second) the model, with every key byte taken out, is saved to
+    `<data_dir>/drafts/current.bin` and `current.json`; a crash or quit loses nothing. At the next start it asks
+    whether to restore it, and says whether its key bytes come back (from the image it was opened from, when that is
+    unchanged). A draft restored without them can be edited but not saved or written: open from the radio, then redo
+    the edits, and so is one whose edits moved a Basic Privacy channel's number (a renumber, a duplicate, a delete
+    then a new channel at that number), whose key could not be put back for certain. A draft declined at start stays
+    on disk until your next edit replaces it; an undo back to the state saved or written removes it. The draft file
+    starts with a `DM32-TUI DRAFT, NO KEY BYTES` line: every `codeplug --file` command (and `o`) refuses a copy of it
+    wherever it is. Quitting with unsaved edits asks y/n (the question says whether the draft was saved; when it
+    could not be, quitting loses the edits; a second Ctrl-C quits). Edits made in the last second before the TUI is
+    killed by a signal may not reach the draft.
+  - **Key bytes on disk.** The images under `<data_dir>/codeplugs/` (`-from-radio.bin` read by `o`, `-to-radio.bin`
+    written by `w`, and your saves) hold the radio's full key bytes. They are mode 0600 and are never removed: they
+    accumulate, so delete the ones you no longer need.
 
 ### Exit codes (`identify`, `info`, `dump`, `codeplug`)
 

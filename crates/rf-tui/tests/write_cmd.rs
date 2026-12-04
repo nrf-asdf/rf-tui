@@ -587,6 +587,53 @@ fn gate_1_a_file_that_is_not_a_codeplug_image_never_opens_the_port() {
     assert!(!backup.exists());
 }
 
+/// A copy of the TUI's draft (renamed, outside any drafts dir) is refused by `codeplug write` before the port is
+/// opened, and by `codeplug show`: it holds no key bytes, and a write of it would zero the radio's (R27).
+#[test]
+fn a_copy_of_the_tuis_draft_is_refused() {
+    use dm32_codeplug::csv::{CsvTable, columns};
+    use rf_tui::tui::editor::{Draft, Editor, EditorSource};
+    let d = scratch("draftcopy");
+    let src = file(&d, CORPUS);
+    let (img, _) = rf_tui::codeplug_cmd::classify_file(CORPUS).unwrap();
+    let mut ed = Editor::open(img, EditorSource::File(src));
+    let name = columns(CsvTable::Channels)
+        .iter()
+        .position(|h| *h == "Name")
+        .unwrap();
+    ed.set_cell(CsvTable::Channels, 0, name, "Laundered")
+        .unwrap();
+    let drafts = d.join("data").join("drafts");
+    Draft {
+        dir: drafts.clone(),
+    }
+    .save(&ed)
+    .unwrap();
+    let copy = d.join("my-codeplug.bin");
+    std::fs::copy(drafts.join("current.bin"), &copy).unwrap();
+    std::fs::remove_dir_all(d.join("data")).unwrap();
+
+    let backup = d.join("backup.bin");
+    for dry_run in [true, false] {
+        let mut r = req(WriteWhat::File(copy.clone()), &backup);
+        r.dry_run = dry_run;
+        let (done, h) = run(radio_cfg(), &r);
+        assert_eq!(done.code, EXIT_REFUSED, "{}", done.text());
+        assert!(
+            done.err.contains("autosaved draft") && done.err.contains("restore it in the TUI"),
+            "{}",
+            done.text()
+        );
+        assert!(h.written().is_empty(), "the port was not used");
+        assert!(!backup.exists());
+    }
+
+    let (code, out, err) = bin(&["codeplug", "show", "--file", copy.to_str().unwrap()]);
+    assert_ne!(code, 0, "{out}{err}");
+    assert!(err.contains("autosaved draft"), "{err}");
+    assert!(!out.contains("Laundered"), "{out}");
+}
+
 // --- gate 2: identify ---
 
 fn refused(cfg: SimConfig, words: &str) {

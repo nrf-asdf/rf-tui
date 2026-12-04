@@ -1,7 +1,7 @@
 //! `rf-tui codeplug read|show|export-csv|validate|import-csv`: read-only access to the radio's codeplug, or to a
 //! codeplug file, plus the offline CSV import. Nothing here writes to the radio.
 
-use std::io::Write;
+use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
 use clap::{Args, Subcommand, ValueEnum};
@@ -17,11 +17,13 @@ use dm32_codeplug::validate::{
     EncodeRefused, Level, Problem, ValidateOpts, encode_checked, table_label, validate,
 };
 use dm32_proto::cps::{CpsReader, CpsTiming};
+use dm32_proto::guard::ReadOnlyGuard;
 use dm32_proto::identify::{Firmware, Timing as IdentifyTiming, identify};
 use dm32_proto::serial::OpenError;
 use dm32_proto::transport::Transport;
 use sha2::{Digest, Sha256};
 
+use crate::flash_cmd::{SIM_DIR, SimSession};
 use crate::safe_write::{CommitOps, create_partial, exists_message, finalize, hex, partial_path};
 
 /// Exit code for every failure here (open, I/O, link, bad file, refusal to overwrite).
@@ -239,6 +241,16 @@ pub enum Source {
 /// The USB network `codeplug.bin` (editor/files.js `TFTP_SIZE`).
 const TFTP_SIZE: usize = 0xAEE60;
 
+/// The first bytes of the TUI's autosaved draft (`<data_dir>/drafts/current.bin`): its model with every key byte
+/// taken out. [`classify_file`] refuses a file that starts with them, wherever it is and whatever its name, so a copy
+/// of a draft is never loaded as a codeplug (a stripped image is otherwise indistinguishable from a keyless radio's,
+/// and a write of it would zero the radio's keys).
+pub const DRAFT_MAGIC: &[u8] = b"DM32-TUI DRAFT, NO KEY BYTES\n";
+
+/// [`classify_file`]'s refusal of a draft.
+pub const DRAFT_REFUSED: &str =
+    "this is rf-tui's autosaved draft, which holds no key bytes: restore it in the TUI instead";
+
 /// Classifies a file by length, as editor/files.js `openFile` does, and returns the codeplug image plus a
 /// warning (several are joined with `; `). Never refuses a file that has a recognised length: a file with no
 /// codeplug records in it only draws the warning.
@@ -250,7 +262,12 @@ const TFTP_SIZE: usize = 0xAEE60;
 /// - `TFTP_SIZE` (0xAEE60, the USB network `codeplug.bin`) or larger: the image, padded with 0xFF up to
 ///   `CODEPLUG_SPAN` if shorter, as is otherwise;
 /// - anything else: an error.
+///
+/// A file that starts with [`DRAFT_MAGIC`] is refused whatever its length.
 pub fn classify_file(bytes: &[u8]) -> Result<(Image, Option<String>), String> {
+    if bytes.starts_with(DRAFT_MAGIC) {
+        return Err(DRAFT_REFUSED.into());
+    }
     let base = DM32_PHYS_BASE as usize;
     let mut warns: Vec<String> = Vec::new();
     let img = match bytes.len() {
@@ -391,8 +408,8 @@ fn read_by_route(
 /// failure nothing was ever written (neither `out` nor `<out>.partial` is created). Over the fast protocol when the
 /// radio offers it, unless `cps` ([`crate::fast_path`]): the same bytes either way.
 #[allow(clippy::too_many_arguments)]
-pub fn run_read_with(
-    open: impl FnOnce(&str) -> Result<Box<dyn Transport>, OpenError>,
+pub fn run_read_with<'t>(
+    open: impl FnOnce(&str) -> Result<Box<dyn Transport + 't>, OpenError>,
     port: &str,
     out_path: &Path,
     timing: CpsTiming,
@@ -937,34 +954,7 @@ fn write_new(
 
 /// JS `editor.csv.err.<code>` (and `row_skipped`) with `{placeholders}` filled from the problem's params.
 pub fn import_problem_message(p: &ImportProblem) -> String {
-    let t = match p.code.as_str() {
-        "bad_bool" => "Use Yes or No.",
-        "range" => "Use a number from {min} to {max}.",
-        "no_name" => "The name is empty.",
-        "too_long" => "Longer than {max} characters.",
-        "bad_freq" => "Not a frequency. Use MHz, for example 446.00625.",
-        "bad_tone" => {
-            "Not a tone. Use a CTCSS frequency such as 88.5, a DCS code such as D023N, or leave it empty."
-        }
-        "id_range" => "Not a DMR ID (1 to 16777215).",
-        "bad_value" => "\"{value}\" is not one of: {allowed}.",
-        "bad_dtmf" => "Use 1 to 16 of 0-9, A-D, * and #.",
-        "bad_path" => "Not a path. Use a call sign with an optional SSID, such as WIDE1-1.",
-        "unknown_ref" => "No record named \"{name}\".",
-        "ambiguous_ref" => "More than one record is named \"{name}\". Use #number instead.",
-        "too_many" => "{count} entries; the most is {max}. The rest were dropped.",
-        other => return format!("editor.csv.err.{other}"),
-    };
-    let mut s = t.to_string();
-    if let Some(o) = p.params.as_object() {
-        for (k, v) in o {
-            let v = match v {
-                serde_json::Value::String(x) => x.clone(),
-                x => x.to_string(),
-            };
-            s = s.replace(&format!("{{{k}}}"), &v);
-        }
-    }
+    let mut s = dm32_codeplug::csv::problem_text(&p.code, &p.params);
     if p.skipped == Some(true) {
         s.push_str(" The row was skipped.");
     }
@@ -1468,9 +1458,13 @@ pub fn run(cmd: CodeplugCmd, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     }
 }
 
-/// `codeplug write` on a real serial port. The typed answer comes from the terminal only: piped input is no answer.
-fn run_write(a: WriteArgs, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
-    use std::io::IsTerminal;
+/// The [`crate::gates::WriteRequest`] of a `codeplug write`'s flags, with `--yes` and the scripted-write permission
+/// given by the caller, and its port.
+fn write_request(
+    a: WriteArgs,
+    yes: bool,
+    allow_scripted: bool,
+) -> (String, crate::gates::WriteRequest) {
     let req = crate::gates::WriteRequest {
         what: match (a.touch, a.file) {
             (Some(s), _) => crate::gates::WriteWhat::Touch(s),
@@ -1480,12 +1474,21 @@ fn run_write(a: WriteArgs, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         keep_identity: a.keep_identity,
         backup: a.backup,
         dry_run: a.dry_run,
-        yes: a.yes,
-        allow_scripted: std::env::var(crate::gates::ALLOW_SCRIPTED_WRITE).is_ok_and(|v| v == "1"),
+        yes,
+        allow_scripted,
         expect_plan: a.expect_plan,
         replace_keys: a.replace_keys,
         cps: a.cps,
     };
+    (a.port, req)
+}
+
+/// `codeplug write` on a real serial port. The typed answer comes from the terminal only: piped input is no answer.
+fn run_write(a: WriteArgs, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    use std::io::IsTerminal;
+    let yes = a.yes;
+    let allow_scripted = std::env::var(crate::gates::ALLOW_SCRIPTED_WRITE).is_ok_and(|v| v == "1");
+    let (port, req) = write_request(a, yes, allow_scripted);
     let interactive = std::io::stdin().is_terminal() && !req.yes && !req.dry_run;
     if interactive && !std::io::stdout().is_terminal() {
         let _ = writeln!(
@@ -1506,13 +1509,264 @@ fn run_write(a: WriteArgs, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     };
     crate::gates::run_write_with(
         dm32_proto::serial::open_readonly,
-        &a.port,
+        &port,
         &req,
         &mut crate::gates::WriteEnv::default(),
         confirm,
         out,
         err,
     )
+}
+
+pub use crate::gates::WriteOutcome;
+
+/// What a `codeplug` command run by [`run_with`] reads its typed answer from and writes to. The TUI fills it from its
+/// own input line and log pane.
+pub struct CodeplugIo<'a> {
+    /// The typed answer (`write N`). End of input is no answer: a dry run, nothing sent.
+    pub confirm: &'a mut dyn BufRead,
+    pub out: &'a mut dyn Write,
+    pub err: &'a mut dyn Write,
+}
+
+/// A `codeplug` command's exit code and, for `write`, what it came to (exit 0 alone does not tell a write from a dry
+/// run or from a radio that already held the codeplug).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CodeplugDone {
+    pub code: i32,
+    /// `Some` for `write` only.
+    pub outcome: Option<WriteOutcome>,
+}
+
+impl CodeplugDone {
+    fn code(code: i32) -> Self {
+        Self {
+            code,
+            outcome: None,
+        }
+    }
+}
+
+/// The command line of a `read` or `write` the TUI runs (for its log), as the CLI takes it; `None` for the other
+/// subcommands.
+pub fn command_line(cmd: &CodeplugCmd) -> Option<String> {
+    let path = |p: &Path| p.to_string_lossy().into_owned();
+    let mut w: Vec<String> = vec!["rf-tui".into(), "codeplug".into()];
+    match cmd {
+        CodeplugCmd::Read(a) => {
+            w.extend(["read".into(), "--port".into(), a.port.clone()]);
+            w.extend(["--out".into(), path(&a.out)]);
+            if a.cps {
+                w.push("--cps".into());
+            }
+        }
+        CodeplugCmd::Write(a) => {
+            w.extend(["write".into(), "--port".into(), a.port.clone()]);
+            if let Some(f) = &a.file {
+                w.extend(["--file".into(), path(f)]);
+            }
+            for (on, flag) in [
+                (a.keep_identity, "--keep-identity"),
+                (a.dry_run, "--dry-run"),
+                (a.yes, "--yes"),
+                (a.replace_keys, "--replace-keys"),
+                (a.cps, "--cps"),
+            ] {
+                if on {
+                    w.push(flag.into());
+                }
+            }
+            if let Some(b) = &a.backup {
+                w.extend(["--backup".into(), path(b)]);
+            }
+            if let Some(h) = &a.expect_plan {
+                w.extend(["--expect-plan".into(), h.clone()]);
+            }
+            if let Some(t) = a.touch {
+                w.extend(["--touch".into(), format!("0x{t:X}")]);
+            }
+        }
+        _ => return None,
+    }
+    Some(
+        w.iter()
+            .map(|s| crate::flash_cmd::shell_word(s))
+            .collect::<Vec<_>>()
+            .join(" "),
+    )
+}
+
+/// What [`run_with`] says of a subcommand it does not run.
+pub const NOT_AVAILABLE_HERE: &str =
+    "is not available here: only `codeplug read` and `codeplug write` run from the TUI";
+
+/// The subcommand's name, for [`NOT_AVAILABLE_HERE`].
+fn subcommand_name(cmd: &CodeplugCmd) -> &'static str {
+    match cmd {
+        CodeplugCmd::Read(_) => "read",
+        CodeplugCmd::Show(_) => "show",
+        CodeplugCmd::ExportCsv(_) => "export-csv",
+        CodeplugCmd::Validate(_) => "validate",
+        CodeplugCmd::ImportCsv(_) => "import-csv",
+        CodeplugCmd::Write(_) => "write",
+    }
+}
+
+/// `read` and `write` only: anything else is a usage error, exit 2, the reason written. For `write`, `--yes` is refused
+/// too: the TUI's typed answer comes from its input line, never skipped.
+fn tui_only(cmd: &CodeplugCmd, err: &mut dyn Write) -> Result<(), i32> {
+    match cmd {
+        CodeplugCmd::Read(_) => Ok(()),
+        CodeplugCmd::Write(a) if a.yes => {
+            let _ = writeln!(
+                err,
+                "codeplug write --yes {NOT_AVAILABLE_HERE}: the typed answer is read from the input line. Nothing \
+                 was sent"
+            );
+            Err(crate::gates::EXIT_USAGE)
+        }
+        CodeplugCmd::Write(_) => Ok(()),
+        other => {
+            let _ = writeln!(
+                err,
+                "codeplug {} {NOT_AVAILABLE_HERE}",
+                subcommand_name(other)
+            );
+            Err(crate::gates::EXIT_USAGE)
+        }
+    }
+}
+
+/// The backups' directory under the data dir `dir` (as [`crate::gates::default_backup_dir`] under the default one).
+fn backups_in(dir: &Path) -> PathBuf {
+    dir.join("backups")
+}
+
+/// `codeplug read` or `codeplug write` with the caller's reader and writers, and none of [`run`]'s terminal checks:
+/// what the TUI runs. The same steps otherwise, on the real port `--port` names; `write`'s typed answer is read from
+/// `io.confirm` (end of input: no answer, a dry run), never with `--yes` and never as a scripted write, and its
+/// [`WriteOutcome`] is returned beside the exit code. Any other subcommand (and `write --yes`) is a usage error, exit 2.
+pub fn run_with(cmd: CodeplugCmd, io: CodeplugIo<'_>) -> CodeplugDone {
+    run_with_in(cmd, io, None)
+}
+
+/// [`run_with`] with the data dir given (`None`: the default one, whose `backups/` the CLI's write uses): for the
+/// TUI's worker tests, which must not change `HOME` in a test binary other tests share.
+pub(crate) fn run_with_in(
+    cmd: CodeplugCmd,
+    io: CodeplugIo<'_>,
+    dir: Option<PathBuf>,
+) -> CodeplugDone {
+    if let Err(code) = tui_only(&cmd, io.err) {
+        return CodeplugDone::code(code);
+    }
+    match cmd {
+        CodeplugCmd::Read(a) => CodeplugDone::code(run_read_with(
+            |p| Ok(Box::new(dm32_proto::serial::open_readonly(p)?) as Box<dyn Transport>),
+            &a.port,
+            &a.out,
+            CpsTiming::default(),
+            a.cps,
+            &CommitOps::real(),
+            io.out,
+            io.err,
+        )),
+        CodeplugCmd::Write(a) => {
+            let (port, req) = write_request(a, false, false);
+            let mut env = crate::gates::WriteEnv::default();
+            if let Some(d) = dir {
+                env.backup_dir = Some(backups_in(&d));
+            }
+            let (code, outcome) = crate::gates::run_write_outcome(
+                dm32_proto::serial::open_readonly,
+                &port,
+                &req,
+                &mut env,
+                io.confirm,
+                io.out,
+                io.err,
+            );
+            CodeplugDone {
+                code,
+                outcome: Some(outcome),
+            }
+        }
+        _ => unreachable!("tui_only passes read and write only"),
+    }
+}
+
+/// [`run_with`] on a [`SimSession`]'s radio (the TUI's `--sim`): the radio a flash command on the same session drives,
+/// so a write here is what a later backup or identify sees. `--port` must be the session's simulator port (as for
+/// [`crate::flash_cmd::run_with_session`]); a real port, or other options, is a usage error, exit 2, nothing sent.
+/// The write's default backup goes under `<data_dir>/sim/backups`, never the real data dir.
+pub fn run_with_session(cmd: CodeplugCmd, io: CodeplugIo<'_>, s: &SimSession) -> CodeplugDone {
+    run_with_session_in(cmd, io, s, None)
+}
+
+/// [`run_with_session`] with the data dir given (`None`: the default one; the session's is `sim` under it).
+pub(crate) fn run_with_session_in(
+    cmd: CodeplugCmd,
+    io: CodeplugIo<'_>,
+    s: &SimSession,
+    dir: Option<PathBuf>,
+) -> CodeplugDone {
+    if let Err(code) = tui_only(&cmd, io.err) {
+        return CodeplugDone::code(code);
+    }
+    let port = match &cmd {
+        CodeplugCmd::Read(a) => &a.port,
+        CodeplugCmd::Write(a) => &a.port,
+        _ => unreachable!("tui_only passes read and write only"),
+    };
+    if let Err(code) = s.check_port_str(port, io.err) {
+        return CodeplugDone::code(code);
+    }
+    match cmd {
+        CodeplugCmd::Read(a) => CodeplugDone::code(s.with_port(false, |p| {
+            run_read_with(
+                move |_| Ok(Box::new(ReadOnlyGuard::new(p)) as Box<dyn Transport + '_>),
+                &a.port,
+                &a.out,
+                CpsTiming::default(),
+                a.cps,
+                &CommitOps::real(),
+                io.out,
+                io.err,
+            )
+        })),
+        CodeplugCmd::Write(a) => {
+            let Some(base) = dir.or_else(crate::gates::flash::default_data_dir) else {
+                let _ = writeln!(
+                    io.err,
+                    "no data directory (no home directory): the backup has nowhere to live. Nothing was sent"
+                );
+                return CodeplugDone::code(crate::gates::EXIT_USAGE);
+            };
+            let (port, req) = write_request(a, false, false);
+            let mut env = crate::gates::WriteEnv {
+                backup_dir: Some(backups_in(&base.join(SIM_DIR))),
+                // a simulated radio: nothing to keep awake for
+                keep_awake: Box::new(|_| Box::new(())),
+                ..crate::gates::WriteEnv::default()
+            };
+            let (code, outcome) = s.with_port(false, |p| {
+                crate::gates::run_write_outcome(
+                    move |_| Ok(ReadOnlyGuard::new(p)),
+                    &port,
+                    &req,
+                    &mut env,
+                    io.confirm,
+                    io.out,
+                    io.err,
+                )
+            });
+            CodeplugDone {
+                code,
+                outcome: Some(outcome),
+            }
+        }
+        _ => unreachable!("tui_only passes read and write only"),
+    }
 }
 
 #[cfg(test)]

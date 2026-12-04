@@ -306,7 +306,7 @@ fn stamped_path(dir: &Path, stem: &str, now: std::time::SystemTime) -> PathBuf {
 }
 
 /// Days since 1970-01-01 to (year, month, day), proleptic Gregorian (H. Hinnant's `civil_from_days`).
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
+pub(crate) fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097);
@@ -465,7 +465,9 @@ fn plural(n: usize, one: &str, many: &str) -> String {
 }
 
 /// `runs` with *have*'s VFO window carried whenever sector 0x7000 is written: a run over the window is added, and runs
-/// that overlap or touch it are merged with it, their bytes taken from `want` (which holds *have*'s window).
+/// of sector 0x7000 that overlap or touch it are merged with it, their bytes taken from `want` (which holds *have*'s
+/// window). Only that sector's runs: a run reaching its end would otherwise touch the next sector's first run, and the
+/// merged run would cross a sector (Task 3b). Every run `plan` makes lies in one sector, so the merged one does too.
 fn with_vfo_window(runs: Vec<Run>, want: &Image) -> Vec<Run> {
     let (va, vb) = (VFOS.0 as u32, VFOS.1 as u32);
     let vsector = va - va % SECTOR;
@@ -476,7 +478,7 @@ fn with_vfo_window(runs: Vec<Run>, want: &Image) -> Vec<Run> {
     let mut out: Vec<Run> = Vec::with_capacity(runs.len() + 1);
     let mut rest = Vec::new();
     for r in runs {
-        if r.addr <= hi && r.end() >= lo {
+        if r.addr - r.addr % SECTOR == vsector && r.addr <= hi && r.end() >= lo {
             lo = lo.min(r.addr);
             hi = hi.max(r.end());
         } else {
@@ -577,6 +579,22 @@ fn backup_target(
     Ok(backup)
 }
 
+/// What a `codeplug write` came to, beside its exit code: exit 0 alone does not tell a write from a dry run or from a
+/// radio that already held the codeplug.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteOutcome {
+    /// Written and verified (exit 0): this many sectors.
+    Written { sectors: usize },
+    /// Nothing sent (exit 0): `--dry-run`, no answer at the typed word, or an empty answer.
+    DryRun,
+    /// Nothing sent (exit 0): [`NOTHING_TO_WRITE`].
+    AlreadyHeld,
+    /// Any other non-zero exit but [`EXIT_CLOSE_FAILED`]: a gate refused, the answer was wrong, or the write or its
+    /// verify failed. The exit code says which. (Exit 7, written and verified but the session's close failed, is
+    /// `Written`: the radio holds the verified codeplug and loads it when its session ends.)
+    Refused,
+}
+
 /// `codeplug write`: the gates in order over the port `open` gives, then the write. Returns the exit code (see the
 /// module docs). `confirm` is where the typed answer is read from (the terminal; an empty reader is no answer).
 #[allow(clippy::too_many_arguments)]
@@ -588,6 +606,41 @@ pub fn run_write_with<T: Transport + Simulated>(
     confirm: &mut dyn BufRead,
     out: &mut dyn Write,
     err: &mut dyn Write,
+) -> i32 {
+    run_write_outcome(open, port, req, env, confirm, out, err).0
+}
+
+/// [`run_write_with`], and what it came to ([`WriteOutcome`]): the same gates, the same output, the same exit code.
+/// Any non-zero exit is [`WriteOutcome::Refused`], but [`EXIT_CLOSE_FAILED`], which keeps the `Written` it reached.
+#[allow(clippy::too_many_arguments)]
+pub fn run_write_outcome<T: Transport + Simulated>(
+    open: impl FnOnce(&str) -> Result<ReadOnlyGuard<T>, OpenError>,
+    port: &str,
+    req: &WriteRequest,
+    env: &mut WriteEnv<'_>,
+    confirm: &mut dyn BufRead,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> (i32, WriteOutcome) {
+    let mut outcome = WriteOutcome::Refused;
+    let code = run_write_gates(open, port, req, env, confirm, out, err, &mut outcome);
+    if code != 0 && code != EXIT_CLOSE_FAILED {
+        outcome = WriteOutcome::Refused;
+    }
+    (code, outcome)
+}
+
+/// The gates and the write; `outcome` is set where an exit 0 is decided (read only when the exit is 0).
+#[allow(clippy::too_many_arguments)]
+fn run_write_gates<T: Transport + Simulated>(
+    open: impl FnOnce(&str) -> Result<ReadOnlyGuard<T>, OpenError>,
+    port: &str,
+    req: &WriteRequest,
+    env: &mut WriteEnv<'_>,
+    confirm: &mut dyn BufRead,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    outcome: &mut WriteOutcome,
 ) -> i32 {
     // --- before the port is opened ---
     if let Err(c) = check_scripted::<T>(
@@ -706,6 +759,7 @@ pub fn run_write_with<T: Transport + Simulated>(
                 Ok(Some(p)) => p,
                 Ok(None) => {
                     let _ = writeln!(out, "{NOTHING_TO_WRITE}: nothing was sent");
+                    *outcome = WriteOutcome::AlreadyHeld;
                     return 0;
                 }
                 Err(c) => return c,
@@ -752,6 +806,7 @@ pub fn run_write_with<T: Transport + Simulated>(
     }
     if req.dry_run {
         let _ = writeln!(out, "dry run: nothing was sent");
+        *outcome = WriteOutcome::DryRun;
         return 0;
     }
     if !req.yes {
@@ -770,10 +825,12 @@ pub fn run_write_with<T: Transport + Simulated>(
                     out,
                     "no confirmation (not a terminal, or no answer): a dry run, nothing was sent"
                 );
+                *outcome = WriteOutcome::DryRun;
                 return 0;
             }
             Ok(_) if answer.is_empty() => {
                 let _ = writeln!(out, "no confirmation: a dry run, nothing was sent");
+                *outcome = WriteOutcome::DryRun;
                 return 0;
             }
             Ok(_) if answer != format!("write {n_sectors}") => {
@@ -808,6 +865,9 @@ pub fn run_write_with<T: Transport + Simulated>(
         return c;
     }
     let confirmed = Confirmed;
+    // from here an exit 0 (or EXIT_CLOSE_FAILED, every one of which comes after the verify) is the write done and
+    // verified
+    *outcome = WriteOutcome::Written { sectors: n_sectors };
 
     // --- every gate passed ---
     let ranges: Vec<(u32, u32)> = match planned.touch {
@@ -1265,7 +1325,10 @@ fn gate_plan(
     let runs = with_vfo_window(runs, &want);
     let runs = cps::make_framable(&runs, &f.have);
     // on the fast path the X path frames only the blocks the fast protocol can't
-    let fast = f.blocks.as_ref().map(|b| fast::plan(b, &runs));
+    let fast = match f.blocks.as_ref().map(|b| fast::plan(b, &runs)).transpose() {
+        Ok(fast) => fast,
+        Err(e) => return Err(refuse(err, &e.to_string())),
+    };
     let x_runs: Vec<&Run> = match &fast {
         Some(fp) => runs.iter().filter(|r| fp.is_x(r.addr)).collect(),
         None => runs.iter().collect(),
@@ -1712,6 +1775,36 @@ mod tests {
         let got = with_vfo_window(vec![r(0x7580, 0x20), r(0x8000, 1)], &want);
         assert_eq!(got.len(), 2);
         assert_eq!((got[0].addr, got[0].end()), (0x7580, 0x7600));
+    }
+
+    /// Task 3b: a run that carries the window to the end of sector 0x7000 must not pull the next sectors' runs in
+    /// after it (they touch at 0x8000), which made one run crossing four sectors.
+    #[test]
+    fn the_vfo_window_never_carries_a_run_past_its_sector() {
+        let want = Image::from_bytes(&vec![0u8; CODEPLUG_SPAN]);
+        let r = |addr: u32, n: usize| Run {
+            addr,
+            bytes: vec![0; n],
+        };
+        let runs = vec![
+            r(0x6F00, 0x100),
+            r(0x7500, 0xB00),
+            r(0x8000, 0x1000),
+            r(0x9000, 0x1000),
+            r(0xA000, 0x10),
+        ];
+        let got = with_vfo_window(runs, &want);
+        let spans: Vec<(u32, u32)> = got.iter().map(|r| (r.addr, r.end())).collect();
+        assert_eq!(
+            spans,
+            vec![
+                (0x6F00, 0x7000),
+                (0x7500, 0x8000),
+                (0x8000, 0x9000),
+                (0x9000, 0xA000),
+                (0xA000, 0xA010),
+            ]
+        );
     }
 
     #[test]

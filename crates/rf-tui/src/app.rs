@@ -9,13 +9,16 @@ use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Duration;
 
+use crate::codeplug_cmd::CodeplugCmd;
 use crate::compat::{Access, access_for};
-use crate::flash_cmd::{FlashCmd, SimSession, sim_session};
+use crate::flash_cmd::{FlashCmd, SimSession, sim_session_with_codeplug};
 use crate::gates::flash::Flashed;
 use crate::releases::ReleaseSource;
 use crate::sim;
+use crate::tui::editor::Editor;
+use crate::tui::editor_ui::{self, CodeplugJob, CodeplugView};
 use crate::tui::flasher::{self, Flasher, LOG_CAP, LOG_PAGE, RESULT_ERRORS};
-use crate::tui::op::{Op, OpEvent};
+use crate::tui::op::{Op, OpCmd, OpDone, OpEvent};
 use crate::tui::picker::{self, DOWNLOADING, NetJob, SharedSource};
 use dm32_flash::handoff::{SWITCH_OFF, SWITCH_ON};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -32,16 +35,18 @@ pub enum Screen {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
     Flasher,
+    Codeplug,
     Radio,
     About,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 3] = [Tab::Flasher, Tab::Radio, Tab::About];
+    pub const ALL: [Tab; 4] = [Tab::Flasher, Tab::Codeplug, Tab::Radio, Tab::About];
 
     pub fn title(self) -> &'static str {
         match self {
             Tab::Flasher => "Flasher",
+            Tab::Codeplug => "Codeplug",
             Tab::Radio => "Radio",
             Tab::About => "About",
         }
@@ -63,15 +68,31 @@ pub struct LogLine {
     pub err: bool,
 }
 
-/// The operation in flight: its [`Op`] (kept until its `Done` arrives), the step it belongs to, its command, the
-/// command that runs after it succeeds (an install's write after its `flash check`), and its last error lines.
+/// The operation in flight: its [`Op`] (kept until its `Done` arrives), what it is for, and its last error lines.
 pub struct RunningOp {
     pub op: Op,
-    pub step: Step,
-    pub cmd: FlashCmd,
-    pub then: Option<FlashCmd>,
+    pub job: Job,
     pub errors: Vec<String>,
 }
+
+/// What an operation is for.
+// one at a time, held by the app: the size difference does not matter
+#[allow(clippy::large_enum_variant)]
+pub enum Job {
+    /// A Flasher step: the step, its command, and the command that runs after it succeeds (an install's write after
+    /// its `flash check`).
+    Flash {
+        step: Step,
+        cmd: FlashCmd,
+        then: Option<FlashCmd>,
+    },
+    /// The Codeplug tab's `codeplug read` or `codeplug write`.
+    Codeplug(CodeplugJob),
+}
+
+/// The codeplug the TUI's simulated radio starts with (`--sim`): the conformance corpus (its keys are fake), so the
+/// Codeplug tab's open from the radio reads a real one.
+pub const SIM_CODEPLUG: &[u8] = include_bytes!("../../../conformance/codeplug/corpus.bin");
 
 /// The one-line input for an operation's question. Text is accepted only while `open`, which an
 /// [`OpEvent::WantsInput`] sets and an answer or cancel clears. It never holds a newline.
@@ -81,6 +102,9 @@ pub struct InputLine {
     pub text: String,
 }
 
+/// Said when an operation's question takes the input line from a Codeplug field being typed.
+pub const FIELD_DROPPED: &str =
+    "an operation asked a question: the codeplug field being typed was dropped";
 pub const OP_RUNNING: &str = "an operation is running: wait for it to finish";
 /// Said when an operation is asked for while the radio is identified after the last one.
 pub const IDENTIFYING: &str = "the radio is being identified after the operation: wait a moment";
@@ -96,6 +120,10 @@ pub struct App {
     pub log_dropped: usize,
     /// The Flasher tab: steps, forms, backups, result.
     pub flasher: Flasher,
+    /// The codeplug being edited (the Codeplug tab); `None` until one is opened.
+    pub editor: Option<Editor>,
+    /// The Codeplug tab's selection, question, input ownership and draft timing.
+    pub codeplug: CodeplugView,
     /// Where releases come from (`GitHub` in the binary; tests give a fake).
     pub releases: SharedSource,
     /// Network work on its worker (the release list, a release's firmwares, a download), while it runs.
@@ -179,6 +207,44 @@ pub fn action_for_app(app: &App, key: KeyEvent) -> Option<Action> {
     action_for(key)
 }
 
+/// One key press from the terminal, routed as the running app routes it: the Codeplug tab reads its own keys
+/// ([`editor_ui::key`]); elsewhere the key's [`Action`] goes to [`update`]. While a port is being `identifying` on
+/// the caller's worker only quitting counts. Enter on the port picker is not run here: it returns the port to
+/// identify, which the caller starts on a worker (the picker then shows "Identifying"). When the key ends the app,
+/// a draft held back by the editor's debounce is saved first ([`editor_ui::flush`]).
+pub fn on_key(app: &mut App, key: KeyEvent, identifying: bool) -> Option<String> {
+    let mut identify = None;
+    if app.tab == Tab::Codeplug && !identifying {
+        editor_ui::key(app, key);
+    } else if let Some(action) = action_for_app(app, key) {
+        if identifying {
+            if action == Action::Quit {
+                app.quit = true;
+            }
+        } else if action == Action::Select
+            && app.tab == Tab::Radio
+            && app.screen == Screen::PortPicker
+            && !app.input.open
+            && !app.busy()
+        {
+            if let Some(p) = app.ports.get(app.selected) {
+                let path = p.path.clone();
+                app.port = Some(path.clone());
+                app.screen = Screen::Identifying;
+                identify = Some(path);
+            }
+        } else {
+            update(app, action, &mut |_| {
+                Err("the port picker's Enter is run by the caller".into())
+            });
+        }
+    }
+    if app.quit {
+        editor_ui::flush(app);
+    }
+    identify
+}
+
 fn sim_port() -> PortInfo {
     PortInfo {
         path: sim::SIM_PORT.to_string(),
@@ -200,10 +266,14 @@ impl App {
             log: Vec::new(),
             log_dropped: 0,
             flasher: Flasher::default(),
+            editor: None,
+            codeplug: CodeplugView::default(),
             identifying: None,
             input: InputLine::default(),
             last_done: None,
-            session: sim.then(|| sim_session("sim").expect("`sim` is a simulator port")),
+            session: sim.then(|| {
+                sim_session_with_codeplug("sim", SIM_CODEPLUG).expect("`sim` is a simulator port")
+            }),
             data_dir: None,
             message: None,
             screen: Screen::PortPicker,
@@ -238,19 +308,7 @@ impl App {
         cmd: FlashCmd,
         then: Option<FlashCmd>,
     ) -> Result<(), String> {
-        let refused = if self.op.is_some() {
-            OP_RUNNING
-        } else if self.identifying.is_some() {
-            IDENTIFYING
-        } else if self.fetching.is_some() {
-            DOWNLOADING
-        } else {
-            ""
-        };
-        if !refused.is_empty() {
-            self.message = Some(refused.into());
-            return Err(refused.into());
-        }
+        self.not_busy()?;
         self.flasher.result = None;
         self.flasher.scroll = 0;
         // the form is hidden while it runs: a path half typed is dropped, so no key goes to it unseen
@@ -259,22 +317,67 @@ impl App {
         Ok(())
     }
 
+    /// `Err` (and the status message) while an operation runs, the radio is identified after one, or a download
+    /// runs: [`App::busy`], with the reason.
+    pub fn not_busy(&mut self) -> Result<(), String> {
+        let refused = if self.op.is_some() {
+            OP_RUNNING
+        } else if self.identifying.is_some() {
+            IDENTIFYING
+        } else if self.fetching.is_some() {
+            DOWNLOADING
+        } else {
+            return Ok(());
+        };
+        self.message = Some(refused.into());
+        Err(refused.into())
+    }
+
+    /// Start the Codeplug tab's `codeplug read` or `write` on a worker, as [`App::start_op`] starts a flash command
+    /// (refused the same way while busy). The Flasher tab's result line is cleared: its log is where the write's
+    /// plan and question arrive.
+    pub fn start_codeplug(&mut self, cmd: CodeplugCmd, job: CodeplugJob) -> Result<(), String> {
+        self.not_busy()?;
+        self.flasher.result = None;
+        self.flasher.scroll = 0;
+        self.flasher.edit = None;
+        let line = crate::codeplug_cmd::command_line(&cmd).unwrap_or_default();
+        self.start_job(line, OpCmd::Codeplug(cmd), Job::Codeplug(job));
+        Ok(())
+    }
+
     fn launch(&mut self, step: Step, cmd: FlashCmd, then: Option<FlashCmd>) {
+        let line = cmd.command_line();
+        let job = Job::Flash {
+            step,
+            cmd: cmd.clone(),
+            then,
+        };
+        self.start_job(line, OpCmd::Flash(cmd), job);
+    }
+
+    fn start_job(&mut self, line: String, cmd: OpCmd, job: Job) {
         self.push_log(LogLine {
-            text: format!("$ {}", cmd.command_line()),
+            text: format!("$ {line}"),
             err: false,
         });
-        self.input = InputLine::default();
+        self.close_op_input();
         self.flasher.progress = None;
         self.flasher.rom_box.clear();
-        let op = Op::start_in(cmd.clone(), self.session.clone(), self.data_dir.clone());
+        let op = Op::start_in(cmd, self.session.clone(), self.data_dir.clone());
         self.op = Some(RunningOp {
             op,
-            step,
-            cmd,
-            then,
+            job,
             errors: Vec::new(),
         });
+    }
+
+    /// Close the input line an operation asked on. A line the Codeplug tab is typing a field into is not the
+    /// operation's and is left alone.
+    fn close_op_input(&mut self) {
+        if !self.codeplug.editing() {
+            self.input = InputLine::default();
+        }
     }
 
     /// Append a line to the log, dropping the oldest past [`LOG_CAP`].
@@ -316,17 +419,14 @@ impl App {
 
     /// The operation ended: the next command of its chain, or its result line, the backups list read again, and the
     /// radio identified again (the status bar and Radio tab).
-    fn finish(&mut self, run: RunningOp, f: Flashed) {
-        self.input = InputLine::default();
-        self.flasher.progress = None;
-        self.flasher.rom_box.clear();
-        let RunningOp {
-            step,
-            cmd,
-            then,
-            errors,
-            ..
-        } = run;
+    fn finish(
+        &mut self,
+        step: Step,
+        cmd: FlashCmd,
+        then: Option<FlashCmd>,
+        errors: Vec<String>,
+        f: Flashed,
+    ) {
         if let Some(next) = then {
             if f.code == 0 {
                 self.launch(step, next, None);
@@ -409,8 +509,10 @@ impl App {
 
     /// Move everything the operation has sent so far into the log (never blocks; main calls it every tick, also
     /// while the terminal is too small to draw the log). `WantsInput` opens the input line and brings the Flasher
-    /// tab up so the question is seen; `Done` ends the operation.
+    /// tab up so the question is seen; `Done` ends the operation. Also saves the editor's draft when one is due
+    /// ([`editor_ui::tick`]).
     pub fn drain_events(&mut self) {
+        editor_ui::tick(self);
         self.poll_identity();
         picker::poll(self);
         loop {
@@ -424,7 +526,7 @@ impl App {
                         err: true,
                     });
                     self.op = None;
-                    self.input = InputLine::default();
+                    self.close_op_input();
                     self.flasher.progress = None;
                     self.flasher.rom_box.clear();
                     return;
@@ -434,15 +536,43 @@ impl App {
                 OpEvent::Out(text) => self.push_op_line(text, false),
                 OpEvent::Err(text) => self.push_op_line(text, true),
                 OpEvent::WantsInput => {
+                    // the question takes the line: a field being typed on the Codeplug tab is dropped (the model
+                    // never had it)
+                    // (said on both tabs: the question brings the Flasher tab up)
+                    if self.codeplug.edit.take().is_some() {
+                        self.codeplug.message = Some(FIELD_DROPPED.into());
+                        self.message = Some(FIELD_DROPPED.into());
+                    }
                     self.input = InputLine {
                         open: true,
                         text: String::new(),
                     };
                     self.tab = Tab::Flasher;
                 }
-                OpEvent::Done(f) => {
-                    let run = self.op.take().expect("an operation was running");
-                    self.finish(run, f);
+                OpEvent::Done(done) => {
+                    let RunningOp { job, errors, .. } =
+                        self.op.take().expect("an operation was running");
+                    self.close_op_input();
+                    self.flasher.progress = None;
+                    self.flasher.rom_box.clear();
+                    match (job, done) {
+                        (Job::Flash { step, cmd, then }, OpDone::Flash(f)) => {
+                            self.finish(step, cmd, then, errors, f)
+                        }
+                        (Job::Codeplug(job), OpDone::Codeplug(c)) => {
+                            let wrote = matches!(job, CodeplugJob::Write { .. });
+                            editor_ui::op_done(self, job, c, errors);
+                            if wrote {
+                                // the radio restarts after a write's session closes: the status bar follows it
+                                self.refresh_identity();
+                            }
+                        }
+                        // a job's `Op` runs the command the job was started with: never here
+                        (Job::Flash { step, .. }, OpDone::Codeplug(c)) => {
+                            self.last_done = Some((step, Flashed::code(c.code)))
+                        }
+                        (Job::Codeplug(_), OpDone::Flash(_)) => {}
+                    }
                     if self.op.is_none() {
                         return;
                     }
@@ -500,7 +630,7 @@ pub fn update(
                 app.message = Some(OP_RUNNING.into());
             } else if app.fetching.is_some() {
                 app.message = Some(DOWNLOADING.into());
-            } else {
+            } else if !editor_ui::ask_quit(app) {
                 app.quit = true;
             }
         }

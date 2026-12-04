@@ -7,9 +7,10 @@ use std::time::Duration;
 use clap::error::ErrorKind;
 use clap::{CommandFactory, Parser};
 use dm32_proto::identify::Firmware;
-use rf_tui::app::{Action, App, Screen, Tab, action_for_app, connect_port, update};
+use rf_tui::app::{Action, App, Screen, connect_port, on_key, update};
 use rf_tui::cli::{self, Command};
 use rf_tui::releases::GitHub;
+use rf_tui::tui::editor_ui;
 use rf_tui::tui::op::quiet_worker_panics;
 use rf_tui::ui;
 use ratatui::DefaultTerminal;
@@ -68,7 +69,12 @@ fn run_tui(sim: bool) -> io::Result<()> {
     quiet_worker_panics();
     // a paste arrives as one `Event::Paste` (the input line keeps its first line) instead of key presses
     let _ = execute!(io::stdout(), EnableBracketedPaste);
-    let result = event_loop(&mut terminal, App::new(sim, Box::new(GitHub)));
+    let mut app = App::new(sim, Box::new(GitHub));
+    // a draft left by a crash or a quit asks whether to restore it
+    editor_ui::offer_draft(&mut app);
+    let result = event_loop(&mut terminal, &mut app);
+    // every way out, a terminal error included: a draft change held back by the debounce is saved
+    editor_ui::flush(&mut app);
     let _ = execute!(io::stdout(), DisableBracketedPaste);
     ratatui::restore();
     result
@@ -83,18 +89,18 @@ fn disable_paste_on_panic() {
     }));
 }
 
-fn event_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Result<()> {
+fn event_loop(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
     let mut pending: Option<Pending> = None;
     while !app.quit {
         app.drain_events();
-        terminal.draw(|f| ui::render(&app, f))?;
+        terminal.draw(|f| ui::render(app, f))?;
 
         if let Some(rx) = &pending {
             match rx.try_recv() {
                 Ok(result) => {
                     pending = None;
                     app.screen = Screen::PortPicker;
-                    update(&mut app, Action::Select, &mut |_| result.clone());
+                    update(app, Action::Select, &mut |_| result.clone());
                 }
                 Err(TryRecvError::Empty) => {}
                 Err(TryRecvError::Disconnected) => {
@@ -115,37 +121,13 @@ fn event_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Result<()> {
             }
             _ => continue,
         };
-        let Some(action) = action_for_app(&app, key) else {
-            continue;
-        };
-        if pending.is_some() {
-            // While identifying only quitting is honoured.
-            if action == Action::Quit {
-                app.quit = true;
-            }
-            continue;
+        if let Some(path) = on_key(app, key, pending.is_some()) {
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(connect_port(&path));
+            });
+            pending = Some(rx);
         }
-        if action == Action::Select
-            && app.tab == Tab::Radio
-            && app.screen == Screen::PortPicker
-            && !app.input.open
-            && !app.busy()
-        {
-            if let Some(p) = app.ports.get(app.selected) {
-                let path = p.path.clone();
-                let (tx, rx) = mpsc::channel();
-                std::thread::spawn(move || {
-                    let _ = tx.send(connect_port(&path));
-                });
-                app.port = Some(p.path.clone());
-                app.screen = Screen::Identifying;
-                pending = Some(rx);
-            }
-            continue;
-        }
-        update(&mut app, action, &mut |_| {
-            unreachable!("Select is handled above")
-        });
     }
     Ok(())
 }

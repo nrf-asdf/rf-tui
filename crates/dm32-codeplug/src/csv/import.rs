@@ -104,7 +104,7 @@ impl CsvTable {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Col {
+pub(super) enum Col {
     Number,
     Name,
     // contacts
@@ -181,11 +181,16 @@ enum Col {
 }
 
 /// A csv.js column: its header, the other names a file may use, and its JS `key`.
-struct Spec {
-    header: &'static str,
+pub(super) struct Spec {
+    pub(super) header: &'static str,
     aliases: &'static [&'static str],
     key: &'static str,
-    col: Col,
+    pub(super) col: Col,
+}
+
+/// The column of table `t` whose header is `header` (the exporter's name for it).
+pub(super) fn spec(t: CsvTable, header: &str) -> Option<&'static Spec> {
+    t.columns().iter().find(|c| c.header == header)
 }
 
 const fn sp(
@@ -467,9 +472,9 @@ impl std::error::Error for ImportError {}
 
 /// csv.js `Bad`: a code and its params.
 #[derive(Debug)]
-struct Bad {
-    code: &'static str,
-    params: Value,
+pub(super) struct Bad {
+    pub(super) code: &'static str,
+    pub(super) params: Value,
 }
 
 fn bad(code: &'static str) -> Bad {
@@ -704,7 +709,7 @@ fn utf16_len(s: &str) -> usize {
 }
 
 /// csv.js `asName(max, required)`.
-fn as_name(s: &str, max: usize, required: bool) -> Result<String, Bad> {
+pub(super) fn as_name(s: &str, max: usize, required: bool) -> Result<String, Bad> {
     let s = trim(s);
     if required && s.is_empty() {
         return Err(bad("no_name"));
@@ -888,7 +893,7 @@ fn as_char(s: &str, dflt: &str) -> Result<String, Bad> {
 const SEP: char = '|';
 
 /// A table's records as references see them: (the number a reference holds, its JS number, its name).
-struct Pool {
+pub(super) struct Pool {
     recs: Vec<(u16, Option<u16>, String)>,
 }
 
@@ -979,19 +984,38 @@ impl Pool {
         }
         out
     }
+
+    /// [`Pool::find_refs`] for an edit, which refuses rather than drops: the parts in order, or the first part that
+    /// does not resolve (`unknown_ref`, `ambiguous_ref`), or `too_many` past `max`.
+    pub(super) fn find_all(&self, text: &str, max: usize) -> Result<Vec<u16>, Bad> {
+        let mut out = Vec::new();
+        for part in text.split(SEP) {
+            if trim(part).is_empty() {
+                continue;
+            }
+            out.push(self.find(part)?.unwrap_or(0));
+        }
+        if out.len() > max {
+            return Err(bad_with(
+                "too_many",
+                json!({"max": max, "count": out.len()}),
+            ));
+        }
+        Ok(out)
+    }
 }
 
 /// What a row's setters read besides the cell: the other tables, by name.
-struct Cx<'a> {
-    contacts: Pool,
+pub(super) struct Cx<'a> {
+    pub(super) contacts: Pool,
     rx_lists: Pool,
     aprs: Pool,
-    channels: Pool,
+    pub(super) channels: Pool,
     systems: &'a [System],
 }
 
 impl<'a> Cx<'a> {
-    fn of(cp: &'a Codeplug) -> Cx<'a> {
+    pub(super) fn of(cp: &'a Codeplug) -> Cx<'a> {
         Cx {
             contacts: Pool::new(
                 cp.contacts.iter().map(|c| (c.number, c.name.clone())),
@@ -1028,7 +1052,7 @@ fn set_number(num: &mut Option<u16>, s: &str, max: u16) -> Result<(), Bad> {
     Ok(())
 }
 
-fn set_contact(c: &mut Contact, col: Col, s: &str) -> Result<(), Bad> {
+pub(super) fn set_contact(c: &mut Contact, col: Col, s: &str) -> Result<(), Bad> {
     match col {
         Col::Name => c.name = as_name(s, 16, true)?,
         Col::ContactId => c.id = as_int(s, 1, 0xFF_FFFF, None)? as u32,
@@ -1042,7 +1066,7 @@ fn set_contact(c: &mut Contact, col: Col, s: &str) -> Result<(), Bad> {
     Ok(())
 }
 
-fn set_dtmf(d: &mut DtmfContact, col: Col, s: &str) -> Result<(), Bad> {
+pub(super) fn set_dtmf(d: &mut DtmfContact, col: Col, s: &str) -> Result<(), Bad> {
     match col {
         Col::Name => d.name = as_name(s, 16, true)?,
         Col::Code => {
@@ -1058,7 +1082,7 @@ fn set_dtmf(d: &mut DtmfContact, col: Col, s: &str) -> Result<(), Bad> {
 }
 
 /// csv.js `coordText`'s inverse for APRS and channels: `asNum(-90, 90)` / `asNum(-180, 180)`.
-fn set_aprs(a: &mut AprsConfig, col: Col, s: &str) -> Result<(), Bad> {
+pub(super) fn set_aprs(a: &mut AprsConfig, col: Col, s: &str) -> Result<(), Bad> {
     match col {
         Col::Name => a.name = as_name(s, 8, true)?,
         Col::Ssid => a.ssid = as_int(s, 0, 15, Some(0))? as u8,
@@ -1326,7 +1350,7 @@ fn set_m17(e: &mut ChannelEntry, col: Col, s: &str) -> Result<(), Bad> {
     Ok(())
 }
 
-fn set_channel(e: &mut ChannelEntry, spec: &Spec, s: &str, cx: &Cx) -> Result<(), Bad> {
+pub(super) fn set_channel(e: &mut ChannelEntry, spec: &Spec, s: &str, cx: &Cx) -> Result<(), Bad> {
     let col = spec.col;
     let c = &mut e.channel;
     match col {
@@ -1472,7 +1496,7 @@ fn slot_word(v: &str) -> Option<i64> {
 
 /// model.js `applyLowFm`: a plain channel receiving in the low FM band (66-88 MHz) is FM, receive only, its
 /// TX frequency its RX.
-fn apply_low_fm(e: &mut ChannelEntry) {
+pub(super) fn apply_low_fm(e: &mut ChannelEntry) {
     let hz = e.channel.rx_hz;
     if !(66_000_000..=88_000_000).contains(&hz) {
         return;
@@ -1953,7 +1977,7 @@ pub fn import_table(
 }
 
 /// model.js `newContact()`.
-fn new_contact() -> Contact {
+pub(super) fn new_contact() -> Contact {
     Contact {
         number: 0,
         name: String::new(),
@@ -1962,6 +1986,40 @@ fn new_contact() -> Contact {
         ts: None,
         raw_ring: [0, 0],
     }
+}
+
+/// The English text of an import problem (the web app's `editor.csv.err.<code>`) with its `{placeholders}` filled
+/// from `params`; a code with no text is its key, `editor.csv.err.<code>`.
+pub fn problem_text(code: &str, params: &Value) -> String {
+    let t = match code {
+        "bad_bool" => "Use Yes or No.",
+        "range" => "Use a number from {min} to {max}.",
+        "no_name" => "The name is empty.",
+        "too_long" => "Longer than {max} characters.",
+        "bad_freq" => "Not a frequency. Use MHz, for example 446.00625.",
+        "bad_tone" => {
+            "Not a tone. Use a CTCSS frequency such as 88.5, a DCS code such as D023N, or leave it empty."
+        }
+        "id_range" => "Not a DMR ID (1 to 16777215).",
+        "bad_value" => "\"{value}\" is not one of: {allowed}.",
+        "bad_dtmf" => "Use 1 to 16 of 0-9, A-D, * and #.",
+        "bad_path" => "Not a path. Use a call sign with an optional SSID, such as WIDE1-1.",
+        "unknown_ref" => "No record named \"{name}\".",
+        "ambiguous_ref" => "More than one record is named \"{name}\". Use #number instead.",
+        "too_many" => "{count} entries; the most is {max}. The rest were dropped.",
+        other => return format!("editor.csv.err.{other}"),
+    };
+    let mut s = t.to_string();
+    if let Some(o) = params.as_object() {
+        for (k, v) in o {
+            let v = match v {
+                Value::String(x) => x.clone(),
+                x => x.to_string(),
+            };
+            s = s.replace(&format!("{{{k}}}"), &v);
+        }
+    }
+    s
 }
 
 /// csv.js `importAll(m, files)`: each file's table detected, the files imported table by table in `ORDER` (a

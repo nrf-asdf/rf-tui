@@ -26,7 +26,7 @@ use serde::Serialize;
 
 use crate::image::Image;
 use crate::kv::{AreaState, KV_ADDR, KV_SIZE, KvArea, dedupe, encode_area, parse_area};
-use crate::model::{Codeplug, EditError};
+use crate::model::{Codeplug, EditError, decode};
 use crate::records::{CH_SIZE, MAX_CHANNELS, PrivacyKind, channel_offset, privacy_kind};
 use crate::systems::{Entries, SECRET_KEY};
 
@@ -386,6 +386,16 @@ pub(crate) fn apply_keyring(out: &mut Entries, ring: &Keyring) -> Vec<Option<u16
     slots
 }
 
+/// Where a DMR channel record keeps its Basic Privacy key: the byte `redact_dmr_basic_keys` zeroes and
+/// `restore_secrets` puts back.
+const BASIC_KEY_OFFSET: usize = 0x36;
+
+/// Whether a channel record is a digital one whose privacy marker says Basic, i.e. whose byte at
+/// [`BASIC_KEY_OFFSET`] is a secret. The one test strip and restore share.
+fn is_dmr_basic(r: &[u8]) -> bool {
+    r[0x18] == 1 && privacy_kind(r) == Some(PrivacyKind::Basic)
+}
+
 /// records.js `redactDmrBasicKeys`: the key byte of every digital channel record whose privacy marker says Basic is
 /// zeroed, deleted channels' records included (a record keeps its key after the channel is deleted).
 fn redact_dmr_basic_keys(b: &mut [u8]) {
@@ -394,8 +404,8 @@ fn redact_dmr_basic_keys(b: &mut [u8]) {
         let Some(r) = b.get_mut(at..at + CH_SIZE) else {
             continue;
         };
-        if r[0x18] == 1 && privacy_kind(r) == Some(PrivacyKind::Basic) {
-            r[0x36] = 0;
+        if is_dmr_basic(r) {
+            r[BASIC_KEY_OFFSET] = 0;
         }
     }
 }
@@ -432,6 +442,206 @@ pub fn without_secrets(img: &Image) -> Image {
         }
     }
     out
+}
+
+/// Whether two images carry the same secrets: every channel record's DMR Basic Privacy key (which records are Basic,
+/// and their key bytes), and the settings area's system secrets and traffic keys (deduped, the first of each key, in
+/// any order). A settings area that is not valid in either is compared whole. Nothing is printed or returned of them.
+pub fn same_secrets(a: &Image, b: &Image) -> bool {
+    fn basic(img: &Image) -> Vec<Option<u8>> {
+        (1..=MAX_CHANNELS)
+            .map(|n| {
+                let at = channel_offset(n).2;
+                img.bytes()
+                    .get(at..at + CH_SIZE)
+                    .filter(|r| is_dmr_basic(r))
+                    .map(|r| r[BASIC_KEY_OFFSET])
+            })
+            .collect()
+    }
+    fn kv(img: &Image) -> Option<Vec<(u16, Vec<u8>)>> {
+        let sector: [u8; KV_SIZE] = img
+            .bytes()
+            .get(KV_ADDR..KV_ADDR + KV_SIZE)?
+            .try_into()
+            .ok()?;
+        let area = parse_area(&sector);
+        if area.state != AreaState::Valid {
+            return None;
+        }
+        let mut s: Vec<_> = dedupe(&area.entries)
+            .into_iter()
+            .filter(|(k, _)| is_secret_key(*k))
+            .collect();
+        s.sort();
+        Some(s)
+    }
+    let areas = match (kv(a), kv(b)) {
+        (Some(x), Some(y)) => x == y,
+        _ => a.bytes().get(KV_ADDR..KV_ADDR + KV_SIZE) == b.bytes().get(KV_ADDR..KV_ADDR + KV_SIZE),
+    };
+    areas && basic(a) == basic(b)
+}
+
+/// What [`restore_secrets`] put back, by kind.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Restored {
+    pub traffic_keys: usize,
+    pub system_secrets: usize,
+    pub privacy_keys: usize,
+}
+
+/// Why a model's secrets could not be put back. The text names the record (algorithm and ID, system number), never
+/// its bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NotRestored {
+    Mismatch(String),
+}
+
+impl std::fmt::Display for NotRestored {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NotRestored::Mismatch(what) => write!(f, "no matching secret in the source: {what}"),
+        }
+    }
+}
+
+impl std::error::Error for NotRestored {}
+
+/// The inverse of [`without_secrets`] on a model: puts back, from the decoded `from`, every secret `without_secrets`
+/// takes out, so a draft saved without them can be written again.
+///
+/// - Traffic keys, matched by algorithm and ID: a key of the model with no bytes takes the bytes of `from`'s key; a
+///   key of `from` the model lacks is added (a draft file cannot carry a key, so the stripped model has none). A key
+///   of the model with no bytes and no match in `from` is a mismatch.
+/// - System secrets, by system number and type: a system of the model with no secret takes `from`'s, when `from`'s
+///   system of that number has the same type; a system of that number with a secret and another type is a mismatch,
+///   and a system `from` does not have is left alone.
+/// - Channel Basic Privacy keys, by channel number: a Basic-privacy channel takes the key of `from`'s channel of
+///   that number when that one is Basic too; the records of deleted channels in the base image the same way.
+/// - Records of the secret families come back into the settings area as they were, so the ones the model does not
+///   decode (an algorithm it does not know, a secret of no system) and the bytes a record carries past its key
+///   survive.
+///
+/// All or nothing: on `Err` the model is as it was.
+pub fn restore_secrets(cp: &mut Codeplug, from: &Image) -> Result<Restored, NotRestored> {
+    let src = decode(from);
+    let mut w = cp.clone();
+    let mut done = Restored::default();
+
+    // traffic keys
+    for k in &mut w.keyring.keys {
+        if k.is_valid() {
+            continue;
+        }
+        let Some(m) = src
+            .keyring
+            .keys
+            .iter()
+            .find(|m| m.alg == k.alg && m.id == k.id)
+        else {
+            return Err(NotRestored::Mismatch(format!(
+                "traffic key {} id {}",
+                k.alg.token(),
+                k.id
+            )));
+        };
+        k.bytes = m.bytes.clone();
+        done.traffic_keys += 1;
+    }
+    for m in &src.keyring.keys {
+        if w.keyring
+            .keys
+            .iter()
+            .any(|k| k.alg == m.alg && k.id == m.id)
+        {
+            continue;
+        }
+        let mut add = m.clone();
+        if add.slot.is_some_and(|s| {
+            w.keyring.keys.iter().any(|k| k.slot == Some(s))
+                || w.keyring.keys.len() >= usize::from(KEY_MAX)
+        }) {
+            add.slot = None;
+        }
+        w.keyring.keys.push(add);
+        done.traffic_keys += 1;
+    }
+
+    // system secrets
+    for s in &mut w.systems {
+        let Some(m) = src.systems.iter().find(|m| m.number == s.number) else {
+            continue;
+        };
+        if !m.has_secret() || s.has_secret() {
+            continue;
+        }
+        if m.type_id != s.type_id {
+            return Err(NotRestored::Mismatch(format!(
+                "system {} secret (the source's system of that number is another type)",
+                s.number
+            )));
+        }
+        s.set_secret(m.secret().clone());
+        done.system_secrets += 1;
+    }
+
+    // channel Basic Privacy keys: the model's channels, then every record of the base image
+    for e in &mut w.channels {
+        let n = e.channel.number;
+        let Some(p) = e.channel.privacy.as_mut() else {
+            continue;
+        };
+        if p.kind != PrivacyKind::Basic {
+            continue;
+        }
+        let from_key = src
+            .channels
+            .iter()
+            .find(|c| c.channel.number == n)
+            .and_then(|c| c.channel.privacy)
+            .filter(|q| q.kind == PrivacyKind::Basic);
+        if let Some(q) = from_key {
+            p.key = q.key;
+            done.privacy_keys += 1;
+        }
+    }
+    for n in 1..=MAX_CHANNELS {
+        let at = channel_offset(n).2;
+        let (Some(have), Some(was)) = (
+            w.base.bytes().get(at..at + CH_SIZE),
+            from.bytes().get(at..at + CH_SIZE),
+        ) else {
+            continue;
+        };
+        if is_dmr_basic(have) && is_dmr_basic(was) {
+            let key = was[BASIC_KEY_OFFSET];
+            w.base.bytes_mut()[at + BASIC_KEY_OFFSET] = key;
+        }
+    }
+
+    // the records themselves, back in the settings area: the ones the model does not decode, and the tail a decoded
+    // record may carry past its key (`apply_keyring` and `apply_systems` write over a record they hold and keep what
+    // follows the key). One a restored key or secret does not claim is dropped on encode as it is without the
+    // restore (a deleted system's secret, a key the model no longer has).
+    if w.kv.state == AreaState::Valid && src.kv.state == AreaState::Valid {
+        // in the source's order, so the area stores what it stored: the model's records stay where they are, a
+        // secret it lacks goes where the source had it
+        let mut rest = std::mem::take(&mut w.kv.entries);
+        let mut merged = Vec::with_capacity(rest.len());
+        for (k, v) in dedupe(&src.kv.entries) {
+            if let Some(i) = rest.iter().position(|(x, _)| *x == k) {
+                merged.push(rest.remove(i));
+            } else if is_secret_key(k) {
+                merged.push((k, v));
+            }
+        }
+        merged.extend(rest);
+        w.kv.entries = merged;
+    }
+
+    *cp = w;
+    Ok(done)
 }
 
 /// A model with no secret in it: the keyring's keys emptied (slot, algorithm, id and flags stay), every system's

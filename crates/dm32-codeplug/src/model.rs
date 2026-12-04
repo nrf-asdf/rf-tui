@@ -1448,6 +1448,15 @@ fn retain_members(members: &mut Vec<u16>, marks: &mut Vec<bool>, keep: impl Fn(u
     *marks = d;
 }
 
+/// `v` in the order `order` gives (a permutation of its indices).
+fn permute<T>(v: &mut Vec<T>, order: &[usize]) {
+    let mut old: Vec<Option<T>> = std::mem::take(v).into_iter().map(Some).collect();
+    *v = order
+        .iter()
+        .map(|&i| old[i].take().expect("a permutation"))
+        .collect();
+}
+
 /// The tables model.js `numberAll` numbers, in its order.
 const NUMBERED: [Table; 6] = [
     Table::Channels,
@@ -2106,6 +2115,52 @@ impl Codeplug {
         for t in NUMBERED {
             self.assign_numbers_of(t);
         }
+    }
+
+    /// editor/app.js `renumber(tab)` for table `t`: the records put in number order (those without a number first,
+    /// as JS sorts null as 0; the model's order kept among equals) and numbered 1..n, every reference following its
+    /// record (a number two records share means the first, as everywhere). Refused, the model unchanged, when the
+    /// table holds more records than it has numbers, or when a record would take a number that a reference to no
+    /// record holds (it would silently take that reference, as [`Codeplug::renumber`] refuses).
+    pub(crate) fn compact_numbers(&mut self, t: Table) -> Result<(), EditError> {
+        let nums = self.numbers(t);
+        if nums.len() > t.max() as usize {
+            return Err(EditError::NoFreeNumber { table: t });
+        }
+        let key = |n: u16| if self.is_numbered(t, n) { n } else { 0 };
+        let mut order: Vec<usize> = (0..nums.len()).collect();
+        order.sort_by_key(|&i| key(nums[i]));
+        let mut new = vec![0u16; nums.len()];
+        for (k, &i) in order.iter().enumerate() {
+            new[i] = k as u16 + 1;
+        }
+        let dangling = self.dangling(t);
+        let mut map = HashMap::new();
+        let mut seen = HashSet::new();
+        for (&o, &n) in nums.iter().zip(&new) {
+            if o != n && dangling.contains(&n) {
+                return Err(EditError::Dangling {
+                    table: t,
+                    number: n,
+                });
+            }
+            if o != 0 && seen.insert(o) && o != n {
+                map.insert(o, n);
+            }
+        }
+        match t {
+            Table::Channels => permute(&mut self.channels, &order),
+            Table::Contacts => permute(&mut self.contacts, &order),
+            Table::RxLists => permute(&mut self.rx_lists, &order),
+            Table::Dtmf => permute(&mut self.dtmf_contacts, &order),
+            Table::Aprs => permute(&mut self.aprs, &order),
+            Table::Systems => permute(&mut self.systems, &order),
+        }
+        for k in 0..nums.len() {
+            self.set_number(t, k, k as u16 + 1);
+        }
+        self.remap(t, &map);
+        Ok(())
     }
 
     /// model.js `assignNumbers(m[table], LIMITS[table])` for one table, every reference following.
