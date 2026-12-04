@@ -26,7 +26,7 @@ use serde::Serialize;
 
 use crate::image::Image;
 use crate::kv::{AreaState, KV_ADDR, KV_SIZE, KvArea, dedupe, encode_area, parse_area};
-use crate::model::{Codeplug, EditError};
+use crate::model::{Codeplug, EditError, decode};
 use crate::records::{CH_SIZE, MAX_CHANNELS, PrivacyKind, channel_offset, privacy_kind};
 use crate::systems::{Entries, SECRET_KEY};
 
@@ -432,6 +432,160 @@ pub fn without_secrets(img: &Image) -> Image {
         }
     }
     out
+}
+
+/// What [`restore_secrets`] put back, by kind.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Restored {
+    pub traffic_keys: usize,
+    pub system_secrets: usize,
+    pub privacy_keys: usize,
+}
+
+/// Why a model's secrets could not be put back. The text names the record (algorithm and ID, system number), never
+/// its bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NotRestored {
+    Mismatch(String),
+}
+
+impl std::fmt::Display for NotRestored {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NotRestored::Mismatch(what) => write!(f, "no matching secret in the source: {what}"),
+        }
+    }
+}
+
+impl std::error::Error for NotRestored {}
+
+/// The inverse of [`without_secrets`] on a model: puts back, from the decoded `from`, every secret `without_secrets`
+/// takes out, so a draft saved without them can be written again.
+///
+/// - Traffic keys, matched by algorithm and ID: a key of the model with no bytes takes the bytes of `from`'s key; a
+///   key of `from` the model lacks is added (a draft file cannot carry a key, so the stripped model has none). A key
+///   of the model with no bytes and no match in `from` is a mismatch.
+/// - System secrets, by system number and type: a system of the model with no secret takes `from`'s, when `from`'s
+///   system of that number has the same type; a system of that number with a secret and another type is a mismatch,
+///   and a system `from` does not have is left alone.
+/// - Channel Basic Privacy keys, by channel number: a Basic-privacy channel takes the key of `from`'s channel of
+///   that number when that one is Basic too; the records of deleted channels in the base image the same way.
+/// - Records of the secret families come back into the settings area as they were, so the ones the model does not
+///   decode (an algorithm it does not know, a secret of no system) and the bytes a record carries past its key
+///   survive.
+///
+/// All or nothing: on `Err` the model is as it was.
+pub fn restore_secrets(cp: &mut Codeplug, from: &Image) -> Result<Restored, NotRestored> {
+    let src = decode(from);
+    let mut w = cp.clone();
+    let mut done = Restored::default();
+
+    // traffic keys
+    for k in &mut w.keyring.keys {
+        if k.is_valid() {
+            continue;
+        }
+        let Some(m) = src
+            .keyring
+            .keys
+            .iter()
+            .find(|m| m.alg == k.alg && m.id == k.id)
+        else {
+            return Err(NotRestored::Mismatch(format!(
+                "traffic key {} id {}",
+                k.alg.token(),
+                k.id
+            )));
+        };
+        k.bytes = m.bytes.clone();
+        done.traffic_keys += 1;
+    }
+    for m in &src.keyring.keys {
+        if w.keyring
+            .keys
+            .iter()
+            .any(|k| k.alg == m.alg && k.id == m.id)
+        {
+            continue;
+        }
+        let mut add = m.clone();
+        if add.slot.is_some_and(|s| {
+            w.keyring.keys.iter().any(|k| k.slot == Some(s))
+                || w.keyring.keys.len() >= usize::from(KEY_MAX)
+        }) {
+            add.slot = None;
+        }
+        w.keyring.keys.push(add);
+        done.traffic_keys += 1;
+    }
+
+    // system secrets
+    for s in &mut w.systems {
+        let Some(m) = src.systems.iter().find(|m| m.number == s.number) else {
+            continue;
+        };
+        if !m.has_secret() || s.has_secret() {
+            continue;
+        }
+        if m.type_id != s.type_id {
+            return Err(NotRestored::Mismatch(format!(
+                "system {} secret (the source's system of that number is another type)",
+                s.number
+            )));
+        }
+        s.set_secret(m.secret().clone());
+        done.system_secrets += 1;
+    }
+
+    // channel Basic Privacy keys: the model's channels, then every record of the base image
+    for e in &mut w.channels {
+        let n = e.channel.number;
+        let Some(p) = e.channel.privacy.as_mut() else {
+            continue;
+        };
+        if p.kind != PrivacyKind::Basic {
+            continue;
+        }
+        let from_key = src
+            .channels
+            .iter()
+            .find(|c| c.channel.number == n)
+            .and_then(|c| c.channel.privacy)
+            .filter(|q| q.kind == PrivacyKind::Basic);
+        if let Some(q) = from_key {
+            p.key = q.key;
+            done.privacy_keys += 1;
+        }
+    }
+    for n in 1..=MAX_CHANNELS {
+        let at = channel_offset(n).2;
+        let (Some(have), Some(was)) = (
+            w.base.bytes().get(at..at + CH_SIZE),
+            from.bytes().get(at..at + CH_SIZE),
+        ) else {
+            continue;
+        };
+        let basic = |r: &[u8]| r[0x18] == 1 && privacy_kind(r) == Some(PrivacyKind::Basic);
+        if basic(have) && basic(was) {
+            let key = was[0x36];
+            w.base.bytes_mut()[at + 0x36] = key;
+        }
+    }
+
+    // the records themselves, back in the settings area: the ones the model does not decode, and the tail a decoded
+    // record may carry past its key (`apply_keyring` and `apply_systems` write over a record they hold and keep what
+    // follows the key). One a restored key or secret does not claim is dropped on encode as it is without the
+    // restore (a deleted system's secret, a key the model no longer has).
+    if w.kv.state == AreaState::Valid && src.kv.state == AreaState::Valid {
+        for (k, v) in &src.kv.entries {
+            if is_secret_key(*k) && !w.kv.entries.iter().any(|(x, _)| x == k) {
+                w.kv.entries.push((*k, v.clone()));
+            }
+        }
+    }
+
+    *cp = w;
+    Ok(done)
 }
 
 /// A model with no secret in it: the keyring's keys emptied (slot, algorithm, id and flags stay), every system's
