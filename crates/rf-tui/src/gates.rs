@@ -465,7 +465,9 @@ fn plural(n: usize, one: &str, many: &str) -> String {
 }
 
 /// `runs` with *have*'s VFO window carried whenever sector 0x7000 is written: a run over the window is added, and runs
-/// that overlap or touch it are merged with it, their bytes taken from `want` (which holds *have*'s window).
+/// of sector 0x7000 that overlap or touch it are merged with it, their bytes taken from `want` (which holds *have*'s
+/// window). Only that sector's runs: a run reaching its end would otherwise touch the next sector's first run, and the
+/// merged run would cross a sector (Task 3b). Every run `plan` makes lies in one sector, so the merged one does too.
 fn with_vfo_window(runs: Vec<Run>, want: &Image) -> Vec<Run> {
     let (va, vb) = (VFOS.0 as u32, VFOS.1 as u32);
     let vsector = va - va % SECTOR;
@@ -476,7 +478,7 @@ fn with_vfo_window(runs: Vec<Run>, want: &Image) -> Vec<Run> {
     let mut out: Vec<Run> = Vec::with_capacity(runs.len() + 1);
     let mut rest = Vec::new();
     for r in runs {
-        if r.addr <= hi && r.end() >= lo {
+        if r.addr - r.addr % SECTOR == vsector && r.addr <= hi && r.end() >= lo {
             lo = lo.min(r.addr);
             hi = hi.max(r.end());
         } else {
@@ -1323,7 +1325,10 @@ fn gate_plan(
     let runs = with_vfo_window(runs, &want);
     let runs = cps::make_framable(&runs, &f.have);
     // on the fast path the X path frames only the blocks the fast protocol can't
-    let fast = f.blocks.as_ref().map(|b| fast::plan(b, &runs));
+    let fast = match f.blocks.as_ref().map(|b| fast::plan(b, &runs)).transpose() {
+        Ok(fast) => fast,
+        Err(e) => return Err(refuse(err, &e.to_string())),
+    };
     let x_runs: Vec<&Run> = match &fast {
         Some(fp) => runs.iter().filter(|r| fp.is_x(r.addr)).collect(),
         None => runs.iter().collect(),
@@ -1770,6 +1775,36 @@ mod tests {
         let got = with_vfo_window(vec![r(0x7580, 0x20), r(0x8000, 1)], &want);
         assert_eq!(got.len(), 2);
         assert_eq!((got[0].addr, got[0].end()), (0x7580, 0x7600));
+    }
+
+    /// Task 3b: a run that carries the window to the end of sector 0x7000 must not pull the next sectors' runs in
+    /// after it (they touch at 0x8000), which made one run crossing four sectors.
+    #[test]
+    fn the_vfo_window_never_carries_a_run_past_its_sector() {
+        let want = Image::from_bytes(&vec![0u8; CODEPLUG_SPAN]);
+        let r = |addr: u32, n: usize| Run {
+            addr,
+            bytes: vec![0; n],
+        };
+        let runs = vec![
+            r(0x6F00, 0x100),
+            r(0x7500, 0xB00),
+            r(0x8000, 0x1000),
+            r(0x9000, 0x1000),
+            r(0xA000, 0x10),
+        ];
+        let got = with_vfo_window(runs, &want);
+        let spans: Vec<(u32, u32)> = got.iter().map(|r| (r.addr, r.end())).collect();
+        assert_eq!(
+            spans,
+            vec![
+                (0x6F00, 0x7000),
+                (0x7500, 0x8000),
+                (0x8000, 0x9000),
+                (0x9000, 0xA000),
+                (0xA000, 0xA010),
+            ]
+        );
     }
 
     #[test]

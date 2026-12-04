@@ -21,6 +21,7 @@ use rf_tui::flash_cmd::{SimSession, sim_session, sim_session_with_codeplug};
 use rf_tui::gates::{EXIT_CLOSE_FAILED, EXIT_NOT_CONFIRMED, EXIT_USAGE, NOTHING_TO_WRITE};
 
 const CORPUS: &[u8] = include_bytes!("../../../conformance/codeplug/corpus.bin");
+const MODES_CORPUS: &[u8] = include_bytes!("../../../conformance/codeplug/modes-corpus.bin");
 /// The fast protocol's COMMIT request.
 const COMMIT: u8 = 7;
 
@@ -246,6 +247,51 @@ fn close_failed_is_still_written() {
         Some(WriteOutcome::Written { sectors: n }),
         "{r:?}"
     );
+}
+
+/// A codeplug very different from the radio's (the modes corpus over the plain sim's synthetic codeplug) writes on
+/// the path given (Task 3b): its changed sector 0x7000 runs to the sector's end and the next sectors are changed too,
+/// so a run that carries the VFO window must stop at 0x8000. Afterwards the radio holds it: the same file plans
+/// nothing.
+fn very_different_writes(cps: bool) {
+    let (_g, h) = home(if cps {
+        "different-cps"
+    } else {
+        "different-fast"
+    });
+    let s = sim_session("sim").unwrap();
+    let f = file(&h, "modes.bin", MODES_CORPUS);
+    // the plain sim's settings area is unreadable: replacing it takes --replace-keys
+    let a = WriteArgs {
+        cps,
+        replace_keys: true,
+        ..write_args(&f)
+    };
+    let (r, n) = write_typed(a, &h, &s);
+    assert_eq!(r.done.code, 0, "{r:?}");
+    assert_eq!(
+        r.done.outcome,
+        Some(WriteOutcome::Written { sectors: n }),
+        "{r:?}"
+    );
+    let a = WriteArgs {
+        cps,
+        replace_keys: true,
+        backup: Some(backup(&h)),
+        ..write_args(&f)
+    };
+    let r = go(CodeplugCmd::Write(a), "", &s);
+    assert_eq!(r.done.outcome, Some(WriteOutcome::AlreadyHeld), "{r:?}");
+}
+
+#[test]
+fn very_different_codeplug_writes_fast() {
+    very_different_writes(false);
+}
+
+#[test]
+fn very_different_codeplug_writes_cps() {
+    very_different_writes(true);
 }
 
 #[test]

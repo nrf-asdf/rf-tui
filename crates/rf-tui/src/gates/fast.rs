@@ -45,6 +45,7 @@ use std::path::Path;
 
 use dm32_codeplug::image::Image;
 use dm32_codeplug::plan::{Run, SECTOR, sectors};
+use dm32_proto::cps::PreflightError;
 use dm32_proto::fast::{
     FastError, FastLink, FastWriteGuard, PlannedBlock, Purpose, REPLY_TIMEOUT, preflight,
 };
@@ -114,8 +115,21 @@ impl FastPlan {
 }
 
 /// Each sector the runs touch as a whole block (the fresh block, the runs applied), split by whether the fast protocol
-/// can frame it.
-pub(super) fn plan(blocks: &BTreeMap<u32, [u8; BLOCK]>, runs: &[Run]) -> FastPlan {
+/// can frame it. A run that crosses a 4 KB sector is refused as the X path's preflight refuses it: a planner bug, and
+/// nothing has been sent.
+pub(super) fn plan(
+    blocks: &BTreeMap<u32, [u8; BLOCK]>,
+    runs: &[Run],
+) -> Result<FastPlan, PreflightError> {
+    if let Some(r) = runs
+        .iter()
+        .find(|r| r.addr / SECTOR != (r.end().max(r.addr + 1) - 1) / SECTOR)
+    {
+        return Err(PreflightError::CrossesSector {
+            addr: r.addr,
+            len: r.bytes.len(),
+        });
+    }
     let mut fp = FastPlan {
         blocks: Vec::new(),
         x: BTreeSet::new(),
@@ -134,7 +148,7 @@ pub(super) fn plan(blocks: &BTreeMap<u32, [u8; BLOCK]>, runs: &[Run]) -> FastPla
         }
     }
     fp.x_runs = runs.iter().filter(|r| fp.is_x(r.addr)).cloned().collect();
-    fp
+    Ok(fp)
 }
 
 /// Gate 4's read on the fast path.
@@ -332,4 +346,34 @@ pub(super) fn write_codeplug<T: Transport>(
     );
     let _ = writeln!(err, "{}", clock.timing());
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Task 3b: a run crossing a sector is refused with the X path's words, never a panic, even when every block it
+    /// touches was read.
+    #[test]
+    fn a_run_crossing_a_sector_is_refused_not_panicked() {
+        let blocks: BTreeMap<u32, [u8; BLOCK]> =
+            [0x7000, 0x8000].map(|s| (s, [0xFF; BLOCK])).into();
+        let crossing = Run {
+            addr: 0x7500,
+            bytes: vec![0; 0x1000],
+        };
+        let e = plan(&blocks, &[crossing]).err().expect("refused");
+        assert_eq!(
+            e.to_string(),
+            "the run at 0x07500 (4096 bytes) crosses a 4 KB sector; a planner bug, nothing was sent"
+        );
+        // a run up to the sector's end is not one
+        let inside = Run {
+            addr: 0x7500,
+            bytes: vec![0; 0xB00],
+        };
+        let fp = plan(&blocks, &[inside]).expect("planned");
+        assert_eq!(fp.blocks.len(), 1);
+        assert_eq!(fp.blocks[0].0, 0x7000);
+    }
 }
