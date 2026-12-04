@@ -1480,6 +1480,10 @@ fn draft_offered_at_start() {
     let mut app = start();
     real_ch(&mut app, 'y');
     assert_eq!(cell(&app, CsvTable::Channels, 0, "Name"), "FromDraft");
+    assert!(
+        drafts(&dir).join("current.bin").exists(),
+        "a restored draft keeps its files"
+    );
     assert!(ed(&app).dirty());
     assert!(!ed(&app).keys_missing());
     assert!(ed(&app).source().describe().starts_with("draft of "));
@@ -1538,4 +1542,138 @@ fn quit_dirty_asks() {
     assert_eq!(app.codeplug.question, Some(Question::Quit));
     real(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
     assert!(app.quit);
+}
+
+// --- Task 6 fix round 1 ---
+
+/// `o`, `y` to "open another in its place?", a file: the dropped edits' draft is cleared, so the next start offers
+/// nothing (R24).
+#[test]
+fn open_over_dirty_clears_the_draft() {
+    let (mut app, dir) = app("open-clears");
+    let other = dir.join("other.bin");
+    std::fs::write(&other, CORPUS).unwrap();
+    rename_channel(&mut app, "Dropped");
+    editor_ui::flush(&mut app);
+    assert!(drafts(&dir).join("current.bin").exists());
+    real_ch(&mut app, 'o');
+    real_ch(&mut app, 'y');
+    real_line(&mut app, other.to_str().unwrap());
+    assert!(!ed(&app).dirty(), "{:?}", app.codeplug.message);
+    assert!(!drafts(&dir).join("current.bin").exists());
+    assert!(!drafts(&dir).join("current.json").exists());
+    let mut next = App::new(true, Box::new(NoNet));
+    next.data_dir = Some(dir.clone());
+    editor_ui::offer_draft(&mut next);
+    assert_eq!(next.codeplug.question, None);
+    // a failed open drops nothing: the draft stays
+    rename_channel(&mut app, "Kept");
+    editor_ui::flush(&mut app);
+    real_ch(&mut app, 'o');
+    real_ch(&mut app, 'y');
+    real_line(&mut app, dir.join("missing.bin").to_str().unwrap());
+    assert!(ed(&app).dirty());
+    assert!(drafts(&dir).join("current.bin").exists());
+}
+
+/// Both drafts directories are refused from either kind of session (R23), and so is a copy of a draft elsewhere: a
+/// draft has no key bytes, and opened as a file it would become a model Save and Write accept.
+#[test]
+fn open_refuses_either_sessions_draft() {
+    let dir = scratch("open-drafts-both");
+    let real_draft = dir.join("drafts").join("current.bin");
+    let sim_draft = dir.join("sim").join("drafts").join("current.bin");
+    for p in [&real_draft, &sim_draft] {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, without_secrets(&Image::from_bytes(MODES_CORPUS)).bytes()).unwrap();
+    }
+    let copy = dir.join("copy.bin");
+    std::fs::copy(&real_draft, &copy).unwrap();
+    for sim in [true, false] {
+        for p in [&real_draft, &sim_draft, &copy] {
+            let mut app = App::new(sim, Box::new(NoNet));
+            app.data_dir = Some(dir.clone());
+            app.tab = Tab::Codeplug;
+            real_ch(&mut app, 'o');
+            real_line(&mut app, p.to_str().unwrap());
+            assert!(app.editor.is_none(), "sim {sim}: {} opened", p.display());
+            let m = app.codeplug.message.clone().unwrap();
+            assert!(m.contains("draft"), "sim {sim}: {m}");
+        }
+    }
+}
+
+/// An edit made while the write runs (before its question takes the input line) is not on the radio: after `Written`
+/// the model stays dirty and its draft is saved again, against the image written (R26).
+#[test]
+fn edit_during_write_stays_dirty() {
+    let (mut app, dir) = sim_app_open("write-edit-during", CORPUS);
+    rename_channel(&mut app, "ON RADIO");
+    real_ch(&mut app, 'w');
+    real(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(app.op.is_some(), "{:?}", app.codeplug.message);
+    // the edit a key would make while the write reads the radio (once the question holds the line, keys answer it)
+    let t = CsvTable::Channels;
+    ed_mut(&mut app)
+        .set_cell(t, 0, col(t, "Name"), "LATER EDIT")
+        .unwrap();
+    wait_until(&mut app, "the write's question", |a| a.input.open);
+    let word = asked_word(&app);
+    for c in word.chars() {
+        real_ch(&mut app, c);
+    }
+    real(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    wait_idle(&mut app);
+    assert!(
+        app.flasher
+            .result
+            .as_ref()
+            .is_some_and(|r| r.ok && r.text.starts_with("written:")),
+        "{:?}",
+        app.flasher.result
+    );
+    assert_eq!(radio_channel_name(&app), "ON RADIO");
+    assert!(ed(&app).dirty(), "the later edit is not on the radio");
+    // undo back to what was written: clean
+    assert!(ed_mut(&mut app).undo());
+    assert!(!ed(&app).dirty());
+    assert!(ed_mut(&mut app).redo());
+    // the write's end made a draft save due (the edit went in through the API, which saves none): the tick saves it
+    let bin = drafts(&dir).join("current.bin");
+    wait_until(&mut app, "the draft of the later edit", |_| {
+        std::fs::read(&bin).is_ok() && drafted_name(&bin) == "LATER EDIT"
+    });
+    let info = Draft { dir: drafts(&dir) }.offer().expect("a draft");
+    assert!(info.keys_ok, "the draft names the image written: {info:?}");
+}
+
+/// A wrong typed word: exit 5, nothing written, the model stays dirty and its draft is kept (R26).
+#[test]
+fn wrong_typed_word_stays_dirty() {
+    let (mut app, dir) = sim_app_open("write-wrong-word", CORPUS);
+    let before = radio_channel_name(&app);
+    rename_channel(&mut app, "WRONG WORD");
+    editor_ui::flush(&mut app);
+    start_write(&mut app);
+    for c in "write 999".chars() {
+        real_ch(&mut app, c);
+    }
+    real(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    wait_idle(&mut app);
+    let m = app.codeplug.message.clone().unwrap();
+    assert!(
+        m.starts_with(&format!("not written (exit {EXIT_NOT_CONFIRMED})")),
+        "{m}"
+    );
+    assert_eq!(radio_channel_name(&app), before);
+    assert!(ed(&app).dirty());
+    assert!(drafts(&dir).join("current.bin").exists());
+    assert_eq!(
+        ed(&app).source(),
+        &EditorSource::File(dir.join("source.bin"))
+    );
+}
+
+fn ed_mut(app: &mut App) -> &mut Editor {
+    app.editor.as_mut().expect("an editor")
 }

@@ -82,16 +82,31 @@ fn stamped(dir: &Path, now: SystemTime, tail: &str) -> PathBuf {
         .expect("an unused name")
 }
 
+/// How [`replace_editor`] got its editor.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Replace {
+    /// Opened from the radio or a file.
+    Opened,
+    /// The draft, restored.
+    Restored,
+}
+
 fn open_line(app: &mut App, typing: Typing, text: String) {
     app.input = InputLine { open: true, text };
     app.codeplug.edit = Some(typing);
 }
 
 /// A new editor in place of the old one: the view starts over (a field being typed into the old one is dropped with
-/// its input line), no draft is due for it.
-fn replace_editor(app: &mut App, ed: Editor, message: String) {
+/// its input line), no draft is due for it. An opened codeplug (`Opened`) in place of a dirty model clears the draft:
+/// the user said yes to dropping those edits (`Question::OpenDirty`), and a draft left behind would be offered at the
+/// next start as if they were wanted. A restored draft keeps its files (they are the model until the next edit).
+fn replace_editor(app: &mut App, ed: Editor, message: String, how: Replace) {
     if app.codeplug.editing() {
         app.input = InputLine::default();
+    }
+    let discarded = app.editor.as_ref().is_some_and(Editor::dirty);
+    if how == Replace::Opened && discarded {
+        clear_draft(app);
     }
     app.editor = Some(ed);
     let draft_error = app.codeplug.draft_error.take();
@@ -142,9 +157,7 @@ fn open_file(app: &mut App, path: &Path) {
     // a full path, so a draft of it finds it again whatever the directory the next start runs in
     let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     // the draft is a model without its key bytes: opened as a file it would be a normal codeplug (ruling R17)
-    if let Some(drafts) = drafts_dir(app).and_then(|d| std::fs::canonicalize(d).ok())
-        && path.starts_with(&drafts)
-    {
+    if is_a_draft(app, &path) {
         say(
             app,
             "that is the draft, which has no key bytes: it is offered at start, not opened as a file",
@@ -157,10 +170,33 @@ fn open_file(app: &mut App, path: &Path) {
             if let Some(w) = warning {
                 m.push_str(&format!(" (warning: {w})"));
             }
-            replace_editor(app, ed, m);
+            replace_editor(app, ed, m, Replace::Opened);
         }
         Err(e) => say(app, format!("not opened: {e}; the codeplug is unchanged")),
     }
+}
+
+/// `path` (canonical) is in a drafts directory, the real session's or the simulated one's (either can be reached from
+/// the other), or holds the same bytes as one of their `current.bin` (a copy).
+fn is_a_draft(app: &App, path: &Path) -> bool {
+    let Some(base) = app
+        .data_dir
+        .clone()
+        .or_else(crate::gates::flash::default_data_dir)
+    else {
+        return false;
+    };
+    let bytes = std::fs::read(path).ok();
+    [
+        base.join("drafts"),
+        base.join(crate::flash_cmd::SIM_DIR).join("drafts"),
+    ]
+    .iter()
+    .any(|d| {
+        let canon = std::fs::canonicalize(d).unwrap_or_else(|_| d.clone());
+        let draft = std::fs::read(canon.join("current.bin")).ok();
+        path.starts_with(&canon) || path.starts_with(d) || (bytes.is_some() && bytes == draft)
+    })
 }
 
 fn open_radio(app: &mut App) {
@@ -419,7 +455,7 @@ fn read_done(
             if let Some(w) = warning {
                 m.push_str(&format!(" (warning: {w})"));
             }
-            replace_editor(app, ed, m.clone());
+            replace_editor(app, ed, m.clone(), Replace::Opened);
             (m, true)
         }
         Err(e) => (format!("read, but not opened: {e}"), false),
@@ -496,7 +532,7 @@ pub(super) fn restore_draft(app: &mut App) {
             } else {
                 "draft restored with its key bytes"
             };
-            replace_editor(app, ed, m.into());
+            replace_editor(app, ed, m.into(), Replace::Restored);
         }
         Err(e) => say(app, format!("the draft could not be restored: {e}")),
     }
