@@ -14,6 +14,8 @@ use crate::flash_cmd::{FlashCmd, SimSession, sim_session};
 use crate::gates::flash::Flashed;
 use crate::releases::ReleaseSource;
 use crate::sim;
+use crate::tui::editor::Editor;
+use crate::tui::editor_ui::{self, CodeplugView};
 use crate::tui::flasher::{self, Flasher, LOG_CAP, LOG_PAGE, RESULT_ERRORS};
 use crate::tui::op::{Op, OpCmd, OpDone, OpEvent};
 use crate::tui::picker::{self, DOWNLOADING, NetJob, SharedSource};
@@ -32,16 +34,18 @@ pub enum Screen {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
     Flasher,
+    Codeplug,
     Radio,
     About,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 3] = [Tab::Flasher, Tab::Radio, Tab::About];
+    pub const ALL: [Tab; 4] = [Tab::Flasher, Tab::Codeplug, Tab::Radio, Tab::About];
 
     pub fn title(self) -> &'static str {
         match self {
             Tab::Flasher => "Flasher",
+            Tab::Codeplug => "Codeplug",
             Tab::Radio => "Radio",
             Tab::About => "About",
         }
@@ -96,6 +100,10 @@ pub struct App {
     pub log_dropped: usize,
     /// The Flasher tab: steps, forms, backups, result.
     pub flasher: Flasher,
+    /// The codeplug being edited (the Codeplug tab); `None` until one is opened.
+    pub editor: Option<Editor>,
+    /// The Codeplug tab's selection, question, input ownership and draft timing.
+    pub codeplug: CodeplugView,
     /// Where releases come from (`GitHub` in the binary; tests give a fake).
     pub releases: SharedSource,
     /// Network work on its worker (the release list, a release's firmwares, a download), while it runs.
@@ -200,6 +208,8 @@ impl App {
             log: Vec::new(),
             log_dropped: 0,
             flasher: Flasher::default(),
+            editor: None,
+            codeplug: CodeplugView::default(),
             identifying: None,
             input: InputLine::default(),
             last_done: None,
@@ -264,7 +274,7 @@ impl App {
             text: format!("$ {}", cmd.command_line()),
             err: false,
         });
-        self.input = InputLine::default();
+        self.close_op_input();
         self.flasher.progress = None;
         self.flasher.rom_box.clear();
         let op = Op::start_in(
@@ -279,6 +289,14 @@ impl App {
             then,
             errors: Vec::new(),
         });
+    }
+
+    /// Close the input line an operation asked on. A line the Codeplug tab is typing a field into is not the
+    /// operation's and is left alone.
+    fn close_op_input(&mut self) {
+        if !self.codeplug.editing() {
+            self.input = InputLine::default();
+        }
     }
 
     /// Append a line to the log, dropping the oldest past [`LOG_CAP`].
@@ -321,7 +339,7 @@ impl App {
     /// The operation ended: the next command of its chain, or its result line, the backups list read again, and the
     /// radio identified again (the status bar and Radio tab).
     fn finish(&mut self, run: RunningOp, f: Flashed) {
-        self.input = InputLine::default();
+        self.close_op_input();
         self.flasher.progress = None;
         self.flasher.rom_box.clear();
         let RunningOp {
@@ -413,8 +431,10 @@ impl App {
 
     /// Move everything the operation has sent so far into the log (never blocks; main calls it every tick, also
     /// while the terminal is too small to draw the log). `WantsInput` opens the input line and brings the Flasher
-    /// tab up so the question is seen; `Done` ends the operation.
+    /// tab up so the question is seen; `Done` ends the operation. Also saves the editor's draft when one is due
+    /// ([`editor_ui::tick`]).
     pub fn drain_events(&mut self) {
+        editor_ui::tick(self);
         self.poll_identity();
         picker::poll(self);
         loop {
@@ -428,7 +448,7 @@ impl App {
                         err: true,
                     });
                     self.op = None;
-                    self.input = InputLine::default();
+                    self.close_op_input();
                     self.flasher.progress = None;
                     self.flasher.rom_box.clear();
                     return;
@@ -438,6 +458,14 @@ impl App {
                 OpEvent::Out(text) => self.push_op_line(text, false),
                 OpEvent::Err(text) => self.push_op_line(text, true),
                 OpEvent::WantsInput => {
+                    // the question takes the line: a field being typed on the Codeplug tab is dropped (the model
+                    // never had it)
+                    if self.codeplug.edit.take().is_some() {
+                        self.codeplug.message = Some(
+                            "an operation asked a question: the field being typed was dropped"
+                                .into(),
+                        );
+                    }
                     self.input = InputLine {
                         open: true,
                         text: String::new(),

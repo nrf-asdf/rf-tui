@@ -284,9 +284,21 @@ fn tabs_switch_with_tab_key() {
     assert_eq!(app.tab, Tab::Flasher);
     update(&mut app, back, &mut c);
     assert_eq!(app.tab, Tab::About);
+    // Flasher | Codeplug | Radio | About
+    update(&mut app, tab, &mut c);
+    update(&mut app, tab, &mut c);
+    assert_eq!(app.tab, Tab::Codeplug);
+    update(&mut app, tab, &mut c);
+    assert_eq!(app.tab, Tab::Radio);
+    update(&mut app, back, &mut c);
+    update(&mut app, back, &mut c);
+    assert_eq!(app.tab, Tab::Flasher);
+    update(&mut app, back, &mut c);
+    assert_eq!(app.tab, Tab::About);
     let all = text(&app).join("\n");
     for s in [
         "Flasher",
+        "Codeplug",
         "Radio",
         "About",
         "144fc773",

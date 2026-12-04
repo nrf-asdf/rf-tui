@@ -10,6 +10,7 @@ use dm32_proto::identify::Firmware;
 use rf_tui::app::{Action, App, Screen, Tab, action_for_app, connect_port, update};
 use rf_tui::cli::{self, Command};
 use rf_tui::releases::GitHub;
+use rf_tui::tui::editor_ui;
 use rf_tui::tui::op::quiet_worker_panics;
 use rf_tui::ui;
 use ratatui::DefaultTerminal;
@@ -115,6 +116,11 @@ fn event_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Result<()> {
             }
             _ => continue,
         };
+        // the Codeplug tab reads its own keys (a, d, x, R, u, Ctrl-R, p ...); while identifying only quit counts
+        if app.tab == Tab::Codeplug && pending.is_none() {
+            editor_ui::key(&mut app, key);
+            continue;
+        }
         let Some(action) = action_for_app(&app, key) else {
             continue;
         };
