@@ -1,11 +1,13 @@
-//! The Codeplug tab's keys: moving, opening and editing records, the y/n questions, undo/redo and Problems.
+//! The Codeplug tab's keys: moving, opening and editing records, the y/n questions, undo/redo and Problems; open,
+//! save and write ([`files`]).
 
 use dm32_codeplug::csv::{self, Changed, CsvTable};
 use dm32_codeplug::validate::table_label;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use super::{
-    ITEMS, Item, LATER_STAGE, Pane, Question, changed, column_for, csv_table, record_word,
+    ITEMS, Item, LATER_STAGE, Pane, Question, Typing, changed, column_for, csv_table, files,
+    record_word,
 };
 use crate::app::{Action, App, InputLine, action_for, action_for_app, update};
 
@@ -48,10 +50,18 @@ pub fn key(app: &mut App, k: KeyEvent) {
         question_key(app, k);
         return;
     }
+    if app.codeplug.write.is_some() {
+        write_form_key(app, k, ctrl);
+        return;
+    }
     if matches!(k.code, KeyCode::Tab | KeyCode::BackTab | KeyCode::Char('q')) && !ctrl {
         if let Some(a) = action_for(k) {
             delegate(app, a);
         }
+        return;
+    }
+    if k.code == KeyCode::Char('o') && !ctrl {
+        files::open(app);
         return;
     }
     if app.editor.is_none() {
@@ -86,7 +96,27 @@ pub fn key(app: &mut App, k: KeyEvent) {
             v.item = ITEMS.len() - 1;
             v.pane = Pane::List;
         }
+        KeyCode::Char('s') => files::save(app),
+        KeyCode::Char('w') => files::write(app),
         _ => {}
+    }
+}
+
+/// The write's options: `k` and `r` toggle them, Enter runs, Esc drops the write.
+fn write_form_key(app: &mut App, k: KeyEvent, ctrl: bool) {
+    let Some(form) = app.codeplug.write.as_mut() else {
+        return;
+    };
+    match k.code {
+        _ if ctrl => {}
+        KeyCode::Char('k') => form.keep_identity = !form.keep_identity,
+        KeyCode::Char('r') => form.replace_keys = !form.replace_keys,
+        KeyCode::Enter => files::run_write(app),
+        KeyCode::Esc => {
+            app.codeplug.write = None;
+            app.codeplug.message = Some("not written".into());
+        }
+        _ => app.codeplug.message = Some("k, r, Enter or Esc".into()),
     }
 }
 
@@ -144,7 +174,7 @@ fn enter(app: &mut App) {
                     open: true,
                     text: csv::cell(ed.cp(), t, row, col),
                 };
-                v.edit = Some((t, row, col));
+                v.edit = Some(Typing::Cell(t, row, col));
             }
         }
         (Pane::Form, Item::Problems) => {}
@@ -200,7 +230,12 @@ fn edit_key(app: &mut App, k: KeyEvent, ctrl: bool) {
             app.codeplug.edit = None;
             app.input = InputLine::default();
         }
-        KeyCode::Enter => accept(app),
+        KeyCode::Enter => match app.codeplug.edit {
+            Some(Typing::Cell(..)) => accept(app),
+            Some(Typing::Open) => files::open_entered(app),
+            Some(Typing::Save) => files::save_entered(app),
+            None => {}
+        },
         KeyCode::Tab | KeyCode::BackTab => {
             app.codeplug.message = Some("Enter accepts the value, Esc drops it".into());
         }
@@ -210,7 +245,9 @@ fn edit_key(app: &mut App, k: KeyEvent, ctrl: bool) {
 
 /// Enter in the input line: the importer's setter on the cell; a refused value keeps the line open with its message.
 fn accept(app: &mut App) {
-    let (Some((t, row, col)), Some(ed)) = (app.codeplug.edit, app.editor.as_mut()) else {
+    let (Some(Typing::Cell(t, row, col)), Some(ed)) =
+        (app.codeplug.edit.clone(), app.editor.as_mut())
+    else {
         return;
     };
     match ed.set_cell(t, row, col, &app.input.text) {
@@ -236,16 +273,35 @@ fn question_key(app: &mut App, k: KeyEvent) {
     };
     let q = app.codeplug.question.take().expect("a question");
     if !yes {
-        app.codeplug.message = Some("nothing changed".into());
+        app.codeplug.message = Some(
+            match q {
+                Question::RestoreDraft(_) => "the draft is left on disk",
+                Question::Quit => "not quitting",
+                _ => "nothing changed",
+            }
+            .into(),
+        );
         return;
     }
+    let edit = match q {
+        Question::OpenDirty => return files::open_prompt(app),
+        Question::SaveOtherErrors(_) => return files::save_prompt(app),
+        Question::Overwrite(p) => return files::save_to(app, &p, true),
+        Question::Quit => {
+            app.quit = true;
+            return;
+        }
+        Question::RestoreDraft(_) => return files::restore_draft(app),
+        q @ (Question::Delete { .. } | Question::Renumber(_)) => q,
+    };
     let Some(ed) = app.editor.as_mut() else {
         return;
     };
-    let removing = matches!(q, Question::Delete { .. });
-    let r = match q {
+    let removing = matches!(edit, Question::Delete { .. });
+    let r = match edit {
         Question::Delete { table, row, .. } => ed.remove_row(table, row),
         Question::Renumber(t) => ed.renumber_table(t),
+        _ => unreachable!("the other questions returned above"),
     };
     match r {
         Ok(()) => {

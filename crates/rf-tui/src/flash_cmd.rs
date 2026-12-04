@@ -545,7 +545,7 @@ impl CmdLine {
 }
 
 /// `w` as one POSIX shell word: as it is when it needs no quoting, else in single quotes.
-fn shell_word(w: &str) -> String {
+pub(crate) fn shell_word(w: &str) -> String {
     let plain = |c: char| c.is_ascii_alphanumeric() || "_-./:=,@%+".contains(c);
     if !w.is_empty() && w.chars().all(plain) {
         w.to_string()

@@ -1532,6 +1532,55 @@ impl CodeplugDone {
     }
 }
 
+/// The command line of a `read` or `write` the TUI runs (for its log), as the CLI takes it; `None` for the other
+/// subcommands.
+pub fn command_line(cmd: &CodeplugCmd) -> Option<String> {
+    let path = |p: &Path| p.to_string_lossy().into_owned();
+    let mut w: Vec<String> = vec!["rf-tui".into(), "codeplug".into()];
+    match cmd {
+        CodeplugCmd::Read(a) => {
+            w.extend(["read".into(), "--port".into(), a.port.clone()]);
+            w.extend(["--out".into(), path(&a.out)]);
+            if a.cps {
+                w.push("--cps".into());
+            }
+        }
+        CodeplugCmd::Write(a) => {
+            w.extend(["write".into(), "--port".into(), a.port.clone()]);
+            if let Some(f) = &a.file {
+                w.extend(["--file".into(), path(f)]);
+            }
+            for (on, flag) in [
+                (a.keep_identity, "--keep-identity"),
+                (a.dry_run, "--dry-run"),
+                (a.yes, "--yes"),
+                (a.replace_keys, "--replace-keys"),
+                (a.cps, "--cps"),
+            ] {
+                if on {
+                    w.push(flag.into());
+                }
+            }
+            if let Some(b) = &a.backup {
+                w.extend(["--backup".into(), path(b)]);
+            }
+            if let Some(h) = &a.expect_plan {
+                w.extend(["--expect-plan".into(), h.clone()]);
+            }
+            if let Some(t) = a.touch {
+                w.extend(["--touch".into(), format!("0x{t:X}")]);
+            }
+        }
+        _ => return None,
+    }
+    Some(
+        w.iter()
+            .map(|s| crate::flash_cmd::shell_word(s))
+            .collect::<Vec<_>>()
+            .join(" "),
+    )
+}
+
 /// What [`run_with`] says of a subcommand it does not run.
 pub const NOT_AVAILABLE_HERE: &str =
     "is not available here: only `codeplug read` and `codeplug write` run from the TUI";

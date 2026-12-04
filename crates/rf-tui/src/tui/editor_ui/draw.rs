@@ -8,7 +8,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::Line;
 use ratatui::widgets::{Block, List, ListItem, ListState, Paragraph, Row, Table, TableState, Wrap};
 
-use super::{DIRTY, ITEMS, Item, LEFT_WIDTH, Pane, record_word, title};
+use super::{DIRTY, ITEMS, Item, LEFT_WIDTH, Pane, Typing, WriteForm, record_word, title};
 use crate::app::App;
 
 fn bold() -> Style {
@@ -59,27 +59,42 @@ fn status_text(app: &App) -> String {
 
 fn help_text(app: &App) -> &'static str {
     let v = &app.codeplug;
-    if app.editor.is_none() {
-        "Tab next tab   q quit"
-    } else if v.editing() {
+    if v.editing() {
         "Enter accept   Esc cancel   Ctrl-U clear"
     } else if v.question.is_some() {
         "y yes   n no"
+    } else if v.write.is_some() {
+        "k keep identity   r replace keys   Enter run   Esc cancel"
+    } else if app.editor.is_none() {
+        "o open (radio or file)   Tab next tab   q quit"
     } else {
         match (v.pane, ITEMS[v.item]) {
             (_, Item::Problems) => {
-                "↑/↓ move   Enter go to the record   Esc back   u undo   Ctrl-R redo   Tab next tab   q quit"
+                "↑/↓ move   Enter go to the record   Esc back   u undo   Ctrl-R redo   o open   s save   w write   \
+                 Tab next tab   q quit"
             }
             (Pane::Form, _) => {
                 "↑/↓ move   Enter edit   Esc list   a add   d duplicate   x/Del delete   R renumber   u undo   \
-                 Ctrl-R redo   p problems"
+                 Ctrl-R redo   p problems   o open   s save   w write"
             }
             _ => {
                 "↑/↓ PgUp/PgDn move   Enter open   Esc back   a add   d duplicate   x/Del delete   R renumber   \
-                 u undo   Ctrl-R redo   p problems   Tab next tab   q quit"
+                 u undo   Ctrl-R redo   p problems   o open   s save   w write   Tab next tab   q quit"
             }
         }
     }
+}
+
+/// The write's options before Run.
+fn write_form_text(f: &WriteForm) -> String {
+    let mark = |on: bool| if on { "[x]" } else { "[ ]" };
+    format!(
+        "{} k  keep the radio's own name, DMR ID and boot text (--keep-identity)\n\
+         {} r  allow deleting or replacing traffic keys the radio holds (--replace-keys)\n\
+         Enter runs codeplug write: a fresh backup, the plan, then you type `write N`. Esc cancels.",
+        mark(f.keep_identity),
+        mark(f.replace_keys)
+    )
 }
 
 pub fn draw(f: &mut Frame, area: Rect, app: &App) {
@@ -87,17 +102,26 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App) {
     let w = area.width;
     let message = v.message.clone().map(|m| wrapped(m).style(bold()));
     let message_h = message.as_ref().map_or(0, |p| height(p, w));
-    let prompt = if v.editing() {
-        let header = v.edit.map_or("", |(t, _, c)| csv::columns(t)[c]);
+    let prompt = if let Some(typing) = &v.edit {
+        let title = match typing {
+            Typing::Cell(t, _, c) => {
+                format!("{}  (Enter accept, Esc cancel)", csv::columns(*t)[*c])
+            }
+            Typing::Open => {
+                "Open: radio, or a codeplug file's path  (Enter open, Esc cancel)".into()
+            }
+            Typing::Save => "Save the image to  (Enter save, Esc cancel)".into(),
+        };
+        Some(wrapped(format!("> {}_", app.input.text)).block(Block::bordered().title(title)))
+    } else if let Some(q) = &v.question {
         Some(
-            wrapped(format!("> {}_", app.input.text))
-                .block(Block::bordered().title(format!("{header}  (Enter accept, Esc cancel)"))),
-        )
-    } else {
-        v.question.as_ref().map(|q| {
             wrapped(format!("{} (y/n)", q.text()))
                 .style(bold())
-                .block(Block::bordered().title("Question"))
+                .block(Block::bordered().title("Question")),
+        )
+    } else {
+        v.write.as_ref().map(|f| {
+            wrapped(write_form_text(f)).block(Block::bordered().title("Write to the radio"))
         })
     };
     // a paragraph's line count includes its block's borders
@@ -125,7 +149,8 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App) {
 
     let Some(ed) = &app.editor else {
         f.render_widget(
-            wrapped("No codeplug is open.".into()).block(Block::bordered().title("Codeplug")),
+            wrapped("No codeplug is open. o opens one from the radio or a file.".into())
+                .block(Block::bordered().title("Codeplug")),
             main,
         );
         return;

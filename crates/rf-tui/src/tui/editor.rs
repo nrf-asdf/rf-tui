@@ -7,7 +7,11 @@
 //! `current.json` names, and only when that image still has the SHA-256 it had when the editor opened it:
 //! `restore_secrets` cannot tell a draft of another source from its own, so the hash is the guard. Otherwise the
 //! restored editor is [`Editor::keys_missing`], and [`Editor::encode_for_write`] refuses it, so a model without its
-//! keys can be saved to a file ([`Editor::encode`]) but never handed to a write.
+//! keys is never handed to a write. The Codeplug tab refuses to save it to a file too (ruling R17): a saved file has no
+//! mark that it lacks keys, so opening it again would make a normal editor of a stripped model.
+//!
+//! **Every source is opened from its file** ([`Editor::open_path`]): the SHA-256 the draft records is of exactly the
+//! image `classify_file` makes of that file's bytes, which is what the restore checks it against.
 
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
@@ -22,7 +26,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::codeplug_cmd::classify_file;
-use crate::safe_write::{create_partial, hex, partial_path};
+use crate::safe_write::{commit_no_replace, create_partial, exists_message, hex, partial_path};
 
 /// How many undo steps are kept; the oldest is dropped past it.
 pub const UNDO_CAP: usize = 100;
@@ -44,6 +48,15 @@ impl EditorSource {
         match self {
             EditorSource::Draft { from } => from.origin(),
             s => s,
+        }
+    }
+
+    /// The image file the model came from (a radio read's `-from-radio.bin`, or the file); a restored draft's origin's.
+    pub fn image_path(&self) -> &Path {
+        match self.origin() {
+            EditorSource::Radio { image, .. } => image,
+            EditorSource::File(p) => p,
+            EditorSource::Draft { .. } => unreachable!("origin is never a draft"),
         }
     }
 
@@ -101,9 +114,24 @@ pub struct Editor {
     problems: Vec<Problem>,
 }
 
-/// The six tables 8a1 edits, as `validate` names them.
+/// The six tables 8a1 edits, as `validate` names them (an allow-list: a table `validate` adds later is not editable
+/// until it is listed here).
 fn editable(t: ProblemTable) -> bool {
-    !matches!(t, ProblemTable::General | ProblemTable::Systems)
+    matches!(
+        t,
+        ProblemTable::Channels
+            | ProblemTable::Zones
+            | ProblemTable::Contacts
+            | ProblemTable::RxLists
+            | ProblemTable::DtmfContacts
+            | ProblemTable::Aprs
+    )
+}
+
+/// The image `path` holds, loaded as `codeplug --file` loads it, and the loader's warning.
+fn load_image(path: &Path) -> Result<(Image, Option<String>), String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    classify_file(&bytes).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 impl Editor {
@@ -111,6 +139,18 @@ impl Editor {
     pub fn open(image: Image, source: EditorSource) -> Editor {
         let sha = sha256_hex(image.bytes());
         Editor::with(decode(&image), source, sha, Some(0), false)
+    }
+
+    /// An editor on the image file `source` names ([`EditorSource::image_path`]), loaded as `codeplug --file` loads
+    /// it: the one way the Codeplug tab opens a codeplug (ruling R19), so the source's SHA-256 is of exactly the image
+    /// a draft restore checks. With the loader's warning, if any. `Err`: the loader's message (a draft is not a
+    /// source to open).
+    pub fn open_path(source: EditorSource) -> Result<(Editor, Option<String>), String> {
+        if matches!(source, EditorSource::Draft { .. }) {
+            return Err("a draft is restored, not opened".into());
+        }
+        let (image, warning) = load_image(source.image_path())?;
+        Ok((Editor::open(image, source), warning))
     }
 
     fn with(
@@ -229,6 +269,30 @@ impl Editor {
         self.saved = Some(self.now.rev);
     }
 
+    /// Names the model as it is now: [`Editor::mark_saved_at`] takes it back after an operation during which the
+    /// model may have been edited further.
+    pub fn revision(&self) -> u64 {
+        self.now.rev
+    }
+
+    /// The model as it was at `rev` ([`Editor::revision`]) was written: dirty unless the model is that one now.
+    pub fn mark_saved_at(&mut self, rev: u64) {
+        self.saved = Some(rev);
+    }
+
+    /// The model's source is now `source` (after a write: the image written to the radio), its SHA-256 taken from that
+    /// file as [`Editor::open_path`] takes it: the source and its hash change together (ruling R20), so a draft
+    /// names the file its secrets come back from. `Err` (nothing changed): the file cannot be loaded.
+    pub fn set_source(&mut self, source: EditorSource) -> Result<(), String> {
+        if matches!(source, EditorSource::Draft { .. }) {
+            return Err("a draft is not a source".into());
+        }
+        let (image, _) = load_image(source.image_path())?;
+        self.source_sha256 = sha256_hex(image.bytes());
+        self.source = source;
+        Ok(())
+    }
+
     /// A restored draft whose secrets could not be put back: it may be saved, never written.
     pub fn keys_missing(&self) -> bool {
         self.keys_missing
@@ -260,8 +324,8 @@ impl Editor {
         self.problems = validate(&self.now.cp, &ValidateOpts::dm32_default());
     }
 
-    /// The image to save to a file: the save path's encoder (`encode_in_place`) on a copy of the model. A
-    /// keys-missing model encodes too, without its keys (the caller asks before saving it).
+    /// The image of the model: the save path's encoder (`encode_in_place`) on a copy of the model. A keys-missing
+    /// model encodes too, without its keys: the draft is made from it, and the Codeplug tab never saves it (R17).
     pub fn encode(&self) -> Result<Image, EncodeError> {
         self.now.cp.clone().encode_in_place()
     }
@@ -279,19 +343,26 @@ fn sha256_hex(b: &[u8]) -> String {
     hex(&Sha256::digest(b))
 }
 
-/// `YYYY-MM-DD HH:MM:SS UTC`.
-fn utc_stamp(now: SystemTime) -> String {
+/// `(y, m, d, H, M, S)` in UTC.
+fn utc_parts(now: SystemTime) -> (i64, u32, u32, u64, u64, u64) {
     let secs = now
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let (days, rem) = (secs / 86_400, secs % 86_400);
     let (y, m, d) = crate::gates::civil_from_days(days as i64);
-    format!(
-        "{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02} UTC",
-        rem / 3600,
-        rem / 60 % 60,
-        rem % 60
-    )
+    (y, m, d, rem / 3600, rem / 60 % 60, rem % 60)
+}
+
+/// `YYYY-MM-DD HH:MM:SS UTC`.
+pub fn utc_stamp(now: SystemTime) -> String {
+    let (y, m, d, hh, mm, ss) = utc_parts(now);
+    format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}:{ss:02} UTC")
+}
+
+/// `YYYYMMDDTHHMMSSZ`, for file names.
+pub fn file_stamp(now: SystemTime) -> String {
+    let (y, m, d, hh, mm, ss) = utc_parts(now);
+    format!("{y:04}{m:02}{d:02}T{hh:02}{mm:02}{ss:02}Z")
 }
 
 /// What a draft offers on start: "Restore the draft from <at>?" of <source>.
@@ -299,6 +370,9 @@ fn utc_stamp(now: SystemTime) -> String {
 pub struct DraftInfo {
     pub at: String,
     pub source: String,
+    /// A restore gets its key bytes back (the source image is there, with its SHA-256); otherwise it is
+    /// [`Editor::keys_missing`].
+    pub keys_ok: bool,
 }
 
 /// `current.json`.
@@ -386,11 +460,13 @@ impl Draft {
 
     /// The draft on disk, if it reads as one; a broken one is ignored (and left where it is).
     pub fn offer(&self) -> Option<DraftInfo> {
-        let (meta, _) = self.load().ok()?;
+        let (meta, image) = self.load().ok()?;
         let source = meta.source().ok()?;
+        let keys_ok = secrets_back(&meta, &image).is_some();
         Some(DraftInfo {
             at: meta.at,
             source: source.describe(),
+            keys_ok,
         })
     }
 
@@ -412,10 +488,9 @@ impl Draft {
     pub fn restore(&self) -> Result<Editor, String> {
         let (meta, image) = self.load()?;
         let from = meta.source()?;
-        let mut cp = decode(&image);
-        let keys_missing = match source_image(&meta) {
-            Some(src) => restore_secrets(&mut cp, &src).is_err(),
-            None => true,
+        let (cp, keys_missing) = match secrets_back(&meta, &image) {
+            Some(cp) => (cp, false),
+            None => (decode(&image), true),
         };
         Ok(Editor::with(
             cp,
@@ -435,6 +510,14 @@ impl Draft {
             let _ = std::fs::remove_file(&p);
         }
     }
+}
+
+/// The draft's model with its secrets put back from its source image, when they can be.
+fn secrets_back(meta: &Meta, draft: &Image) -> Option<Codeplug> {
+    let src = source_image(meta)?;
+    let mut cp = decode(draft);
+    restore_secrets(&mut cp, &src).ok()?;
+    Some(cp)
 }
 
 /// The source image `meta` names, loaded as the editor loads a file, when its SHA-256 is the one recorded.
@@ -465,7 +548,42 @@ fn write_partial(out: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
     Ok(p)
 }
 
-fn create_private_dir(dir: &Path) -> io::Result<()> {
+/// Writes `image` to `out` as `codeplug read` writes its file: `<out>.partial` (created new, 0600), synced, then moved
+/// to `out`, never over an existing `out` unless `replace` (the user said yes to overwriting it). A `.partial` already
+/// there is refused, not removed (it may be someone's). `Err`: the reason, and nothing left behind.
+pub fn save_image(out: &Path, image: &Image, replace: bool) -> Result<(), String> {
+    let partial = partial_path(out);
+    if !replace && std::fs::symlink_metadata(out).is_ok() {
+        return Err(exists_message(out, false));
+    }
+    let mut f = match create_partial(&partial) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            return Err(exists_message(&partial, false));
+        }
+        Err(e) => return Err(format!("{}: {e}", partial.display())),
+    };
+    let wrote = f.write_all(image.bytes()).and_then(|()| f.sync_all());
+    drop(f);
+    let done = wrote.and_then(|()| {
+        if replace {
+            std::fs::rename(&partial, out)
+        } else {
+            commit_no_replace(&partial, out)
+        }
+    });
+    done.map_err(|e| {
+        let _ = std::fs::remove_file(&partial);
+        if e.kind() == io::ErrorKind::AlreadyExists {
+            exists_message(out, false)
+        } else {
+            format!("{}: {e}", out.display())
+        }
+    })
+}
+
+/// Makes `dir` (and its parents) if missing, the last one mode 0700.
+pub fn create_private_dir(dir: &Path) -> io::Result<()> {
     let mut b = std::fs::DirBuilder::new();
     b.recursive(true);
     #[cfg(unix)]

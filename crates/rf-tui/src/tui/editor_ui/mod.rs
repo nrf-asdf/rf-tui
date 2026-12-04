@@ -6,14 +6,18 @@
 //! Every change goes through [`Editor`] (the cell API); after each one the draft is saved, at most once per
 //! [`DRAFT_EVERY`] ([`tick`] saves one held back). A failed draft save is shown in the status line; the model keeps
 //! the edit.
-
 //!
-//! [`keys`] reads the keys, [`draw`] draws the tab; this module holds the view state and the draft timing.
+//! [`keys`] reads the keys, [`draw`] draws the tab, [`files`] opens, saves and writes the codeplug (spec §5.5) and
+//! offers the draft at start; this module holds the view state and the draft timing.
 
 mod draw;
+mod files;
 mod keys;
 
 pub use draw::draw;
+pub use files::{
+    CODEPLUG_BUSY, NO_KEYS_SAVE, OPEN_RADIO, ask_quit, codeplugs_dir, offer_draft, op_done,
+};
 pub use keys::key;
 
 use std::path::PathBuf;
@@ -25,7 +29,7 @@ use dm32_codeplug::validate::ProblemTable;
 use crate::app::App;
 use crate::flash_cmd::SIM_DIR;
 use crate::gates::flash::default_data_dir;
-use crate::tui::editor::Draft;
+use crate::tui::editor::{Draft, DraftInfo};
 
 /// The status line's dirty marker.
 pub const DIRTY: &str = "modified";
@@ -76,6 +80,16 @@ pub enum Question {
         text: String,
     },
     Renumber(CsvTable),
+    /// Open another codeplug over unsaved edits.
+    OpenDirty,
+    /// Save although there are `n` errors outside the six tables (which 8a1 cannot fix).
+    SaveOtherErrors(usize),
+    /// Save over the file that is there.
+    Overwrite(PathBuf),
+    /// Quit with unsaved edits (the draft is on disk).
+    Quit,
+    /// The draft found at start.
+    RestoreDraft(DraftInfo),
 }
 
 impl Question {
@@ -85,8 +99,67 @@ impl Question {
             Question::Renumber(t) => {
                 format!("Renumber {} to 1..n? References move with them.", title(*t))
             }
+            Question::OpenDirty => {
+                "The codeplug has unsaved edits (the draft holds them until the next edit). \
+                                    Open another codeplug in its place?"
+                    .into()
+            }
+            Question::SaveOtherErrors(n) => format!(
+                "{n} error(s) outside the six tables (general settings, systems), which this editor cannot fix. \
+                 Save anyway?"
+            ),
+            Question::Overwrite(p) => format!("{} exists. Overwrite it?", p.display()),
+            Question::Quit => {
+                "Quit with unsaved edits? The draft is saved and offered at the next start.".into()
+            }
+            Question::RestoreDraft(d) => {
+                let keys = if d.keys_ok {
+                    "its key bytes come back from the source image"
+                } else {
+                    "its source image is gone or changed, so it comes back without key bytes: it can be edited, \
+                     not saved or written"
+                };
+                format!(
+                    "Restore the draft from {} (of {})? {keys}. n leaves it on disk.",
+                    d.at, d.source
+                )
+            }
         }
     }
+}
+
+/// What the input line is typing on the Codeplug tab.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Typing {
+    /// A cell: table, row, column.
+    Cell(CsvTable, usize, usize),
+    /// What to open: `radio`, or a file's path.
+    Open,
+    /// Where to save the image.
+    Save,
+}
+
+/// The write's options, shown before Run (both off by default; `--cps` is not offered).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WriteForm {
+    /// `--keep-identity`: keep the radio's own name, DMR ID and boot text.
+    pub keep_identity: bool,
+    /// `--replace-keys`: allow the write to delete or replace traffic keys the radio holds.
+    pub replace_keys: bool,
+}
+
+/// What the Codeplug tab's running operation will do when it ends.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CodeplugJob {
+    /// `codeplug read` into `out` at `at`: opened when it ends, unless the model was edited meanwhile (it was
+    /// [`crate::tui::editor::Editor::revision`] `rev` when the read started; `None`: no codeplug was open).
+    Read {
+        out: PathBuf,
+        at: String,
+        rev: Option<u64>,
+    },
+    /// `codeplug write` of `image`, encoded from the model at revision `rev`.
+    Write { image: PathBuf, rev: u64 },
 }
 
 /// The Codeplug tab's view state (the model is `App.editor`).
@@ -99,9 +172,11 @@ pub struct CodeplugView {
     pub sel: [usize; ITEMS.len()],
     /// The form's focused column.
     pub field: usize,
-    /// The cell being typed into `App.input`: while `Some`, the input line is the editor's.
-    pub edit: Option<(CsvTable, usize, usize)>,
+    /// What is being typed into `App.input`: while `Some`, the input line is the editor's.
+    pub edit: Option<Typing>,
     pub question: Option<Question>,
+    /// The write's options, while they are shown before Run.
+    pub write: Option<WriteForm>,
     /// A one-line notice until the next key.
     pub message: Option<String>,
     /// The last draft save's error, until one succeeds.
@@ -194,15 +269,19 @@ fn column_for(t: CsvTable, field: Option<&str>) -> usize {
         .unwrap_or(0)
 }
 
-/// `<data_dir>/drafts`, or `<data_dir>/sim/drafts` on a simulated session.
-pub fn drafts_dir(app: &App) -> Option<PathBuf> {
+/// The data dir the editor's files go under: `<data_dir>`, or `<data_dir>/sim` on a simulated session.
+fn data_base(app: &App) -> Option<PathBuf> {
     let base = app.data_dir.clone().or_else(default_data_dir)?;
-    let base = if app.session.is_some() {
+    Some(if app.session.is_some() {
         base.join(SIM_DIR)
     } else {
         base
-    };
-    Some(base.join("drafts"))
+    })
+}
+
+/// `<data_dir>/drafts`, or `<data_dir>/sim/drafts` on a simulated session.
+pub fn drafts_dir(app: &App) -> Option<PathBuf> {
+    Some(data_base(app)?.join("drafts"))
 }
 
 /// Saves the draft when one is due and the last was at least [`DRAFT_EVERY`] ago (the app calls it every tick).
@@ -213,8 +292,8 @@ pub fn tick(app: &mut App) {
     }
 }
 
-/// Saves a due draft now, whenever the last was: the app is ending, and a change held back by [`DRAFT_EVERY`] must
-/// not be lost with it.
+/// Saves a due draft now, whenever the last was: the app is ending (or asks whether to), and a change held back by
+/// [`DRAFT_EVERY`] must not be lost with it.
 pub fn flush(app: &mut App) {
     if app.codeplug.draft_due {
         save_draft(app);

@@ -1,0 +1,522 @@
+//! Open, save and write the codeplug (spec §5.5), the draft offered at start, and the question before quitting with
+//! unsaved edits.
+//!
+//! - **Open**: `radio` runs `codeplug read` on the worker into `<codeplugs>/<stamp>-from-radio.bin` and opens that
+//!   file; a path opens that file. Either way through [`Editor::open_path`] (ruling R19).
+//! - **Save**: refused while the model is keys missing (ruling R17) or has errors in the six tables; errors elsewhere
+//!   ask first; never over a file without a y/n.
+//! - **Write**: refused while the model is keys missing or has errors in the six tables, an operation runs, no port is
+//!   picked, or the radio is read-only. The image comes from [`Editor::encode_for_write`] and nothing else (ruling
+//!   R18), is saved to `<codeplugs>/<stamp>-to-radio.bin`, and `codeplug write --port P --file <that>` runs on the
+//!   worker with every gate: its plan and `write N` question arrive in the log and the input line. Never `--yes`.
+//!
+//! `<codeplugs>` is `<data_dir>/codeplugs`, or `<data_dir>/sim/codeplugs` on a simulated session.
+
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+use crate::app::{App, InputLine, Tab};
+use crate::codeplug_cmd::{CodeplugCmd, CodeplugDone, ReadArgs, WriteArgs, WriteOutcome};
+use crate::compat::{Access, describe};
+use crate::tui::editor::{
+    Draft, Editor, EditorSource, WriteImageError, create_private_dir, file_stamp, save_image,
+    utc_stamp,
+};
+use crate::tui::flasher::{NO_PORT, StepResult};
+
+use super::{CodeplugJob, CodeplugView, Question, Typing, WriteForm, data_base, drafts_dir, flush};
+
+/// What the Open line takes for a read from the radio.
+pub const OPEN_RADIO: &str = "radio";
+/// Save refused for a keys-missing model (ruling R17).
+pub const NO_KEYS_SAVE: &str = "not saved: the draft has no key bytes; open from the radio, then redo your edits (the \
+                                draft keeps them meanwhile)";
+/// Open refused while the Codeplug tab's read or write runs.
+pub const CODEPLUG_BUSY: &str = "the codeplug is being read or written: wait for it to finish";
+
+/// `<data_dir>/codeplugs`, or `<data_dir>/sim/codeplugs` on a simulated session.
+pub fn codeplugs_dir(app: &App) -> Option<PathBuf> {
+    Some(data_base(app)?.join("codeplugs"))
+}
+
+fn say(app: &mut App, m: impl Into<String>) {
+    app.codeplug.message = Some(m.into());
+}
+
+/// The Codeplug tab's own read or write is running.
+fn codeplug_op_running(app: &App) -> bool {
+    app.op
+        .as_ref()
+        .is_some_and(|r| matches!(r.job, crate::app::Job::Codeplug(_)))
+}
+
+/// `~/` at the start is the home directory.
+fn typed_path(text: &str) -> PathBuf {
+    let t = text.trim();
+    match (t.strip_prefix("~/"), std::env::var_os("HOME")) {
+        (Some(rest), Some(home)) => PathBuf::from(home).join(rest),
+        _ => PathBuf::from(t),
+    }
+}
+
+/// `dir`, made if missing (0700): the codeplugs directory before a file is put in it.
+fn ensure_dir(dir: Option<PathBuf>) -> Result<PathBuf, String> {
+    let dir = dir.ok_or("no data dir (no home directory)")?;
+    create_private_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    Ok(dir)
+}
+
+/// `<dir>/<stamp><tail>`, or `<dir>/<stamp>-2<tail>` (and on) when that is taken (or its `.partial` is): two reads
+/// or writes in one second each get a file.
+fn stamped(dir: &Path, now: SystemTime, tail: &str) -> PathBuf {
+    let stamp = file_stamp(now);
+    (1..)
+        .map(|n| match n {
+            1 => dir.join(format!("{stamp}{tail}")),
+            n => dir.join(format!("{stamp}-{n}{tail}")),
+        })
+        .find(|p| {
+            std::fs::symlink_metadata(p).is_err()
+                && std::fs::symlink_metadata(crate::safe_write::partial_path(p)).is_err()
+        })
+        .expect("an unused name")
+}
+
+fn open_line(app: &mut App, typing: Typing, text: String) {
+    app.input = InputLine { open: true, text };
+    app.codeplug.edit = Some(typing);
+}
+
+/// A new editor in place of the old one: the view starts over (a field being typed into the old one is dropped with
+/// its input line), no draft is due for it.
+fn replace_editor(app: &mut App, ed: Editor, message: String) {
+    if app.codeplug.editing() {
+        app.input = InputLine::default();
+    }
+    app.editor = Some(ed);
+    let draft_error = app.codeplug.draft_error.take();
+    app.codeplug = CodeplugView {
+        message: Some(message),
+        draft_error,
+        ..CodeplugView::default()
+    };
+}
+
+// --- open ---
+
+/// `o`: what to open (a question first when the model has unsaved edits).
+pub(super) fn open(app: &mut App) {
+    if codeplug_op_running(app) {
+        say(app, CODEPLUG_BUSY);
+    } else if app.editor.as_ref().is_some_and(|e| e.dirty()) {
+        app.codeplug.question = Some(Question::OpenDirty);
+    } else {
+        open_prompt(app);
+    }
+}
+
+pub(super) fn open_prompt(app: &mut App) {
+    open_line(app, Typing::Open, String::new());
+}
+
+/// Enter on the Open line.
+pub(super) fn open_entered(app: &mut App) {
+    let text = std::mem::take(&mut app.input.text);
+    if text.trim().is_empty() {
+        app.input.text = text;
+        say(app, format!("type {OPEN_RADIO}, or a codeplug file's path"));
+        return;
+    }
+    app.input = InputLine::default();
+    app.codeplug.edit = None;
+    if codeplug_op_running(app) {
+        say(app, CODEPLUG_BUSY);
+    } else if text.trim() == OPEN_RADIO {
+        open_radio(app);
+    } else {
+        open_file(app, &typed_path(&text));
+    }
+}
+
+fn open_file(app: &mut App, path: &Path) {
+    // a full path, so a draft of it finds it again whatever the directory the next start runs in
+    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    // the draft is a model without its key bytes: opened as a file it would be a normal codeplug (ruling R17)
+    if let Some(drafts) = drafts_dir(app).and_then(|d| std::fs::canonicalize(d).ok())
+        && path.starts_with(&drafts)
+    {
+        say(
+            app,
+            "that is the draft, which has no key bytes: it is offered at start, not opened as a file",
+        );
+        return;
+    }
+    match Editor::open_path(EditorSource::File(path.clone())) {
+        Ok((ed, warning)) => {
+            let mut m = format!("opened {}", path.display());
+            if let Some(w) = warning {
+                m.push_str(&format!(" (warning: {w})"));
+            }
+            replace_editor(app, ed, m);
+        }
+        Err(e) => say(app, format!("not opened: {e}; the codeplug is unchanged")),
+    }
+}
+
+fn open_radio(app: &mut App) {
+    let Some(port) = app.port.clone() else {
+        say(app, NO_PORT);
+        return;
+    };
+    if let Err(e) = app.not_busy() {
+        say(app, e);
+        return;
+    }
+    let dir = match ensure_dir(codeplugs_dir(app)) {
+        Ok(d) => d,
+        Err(e) => return say(app, format!("not read: {e}")),
+    };
+    let now = SystemTime::now();
+    let out = stamped(&dir, now, "-from-radio.bin");
+    let job = CodeplugJob::Read {
+        out: out.clone(),
+        at: utc_stamp(now),
+        rev: app.editor.as_ref().map(Editor::revision),
+    };
+    let cmd = CodeplugCmd::Read(ReadArgs {
+        port,
+        out,
+        cps: false,
+    });
+    match app.start_codeplug(cmd, job) {
+        Ok(()) => say(
+            app,
+            "reading the codeplug from the radio (the Flasher tab's log shows it)",
+        ),
+        Err(e) => say(app, e),
+    }
+}
+
+// --- save ---
+
+/// Why the model cannot be saved, if it cannot.
+fn save_refusal(ed: &Editor) -> Option<String> {
+    if ed.keys_missing() {
+        return Some(NO_KEYS_SAVE.into());
+    }
+    let n = ed.editable_errors();
+    (n > 0).then(|| format!("not saved: {n} error(s) in the tables; p lists them"))
+}
+
+/// `s`: where to save (a question first when there are errors 8a1 cannot fix).
+pub(super) fn save(app: &mut App) {
+    let Some(ed) = &app.editor else { return };
+    if let Some(why) = save_refusal(ed) {
+        return say(app, why);
+    }
+    match ed.other_errors() {
+        0 => save_prompt(app),
+        n => app.codeplug.question = Some(Question::SaveOtherErrors(n)),
+    }
+}
+
+pub(super) fn save_prompt(app: &mut App) {
+    let default = codeplugs_dir(app)
+        .map(|d| {
+            d.join(format!("{}.bin", file_stamp(SystemTime::now())))
+                .display()
+                .to_string()
+        })
+        .unwrap_or_default();
+    open_line(app, Typing::Save, default);
+}
+
+/// Enter on the Save line: a file that is there asks first.
+pub(super) fn save_entered(app: &mut App) {
+    let text = std::mem::take(&mut app.input.text);
+    if text.trim().is_empty() {
+        say(app, "type the path to save the image to");
+        return;
+    }
+    app.input = InputLine::default();
+    app.codeplug.edit = None;
+    let path = typed_path(&text);
+    if std::fs::symlink_metadata(&path).is_ok() {
+        app.codeplug.question = Some(Question::Overwrite(path));
+    } else {
+        save_to(app, &path, false);
+    }
+}
+
+/// Encode and save to `path` (over a file there only when `replace`): the model is then saved, the draft cleared.
+pub(super) fn save_to(app: &mut App, path: &Path, replace: bool) {
+    let in_codeplugs = codeplugs_dir(app).is_some_and(|d| path.parent() == Some(d.as_path()));
+    let Some(ed) = &app.editor else { return };
+    if let Some(why) = save_refusal(ed) {
+        return say(app, why);
+    }
+    let image = match ed.encode() {
+        Ok(i) => i,
+        Err(e) => return say(app, format!("not saved: {e}; the edits are kept")),
+    };
+    if in_codeplugs && let Err(e) = ensure_dir(codeplugs_dir(app)) {
+        return say(app, format!("not saved: {e}"));
+    }
+    if let Err(e) = save_image(path, &image, replace) {
+        return say(app, format!("not saved: {e}"));
+    }
+    if let Some(ed) = &mut app.editor {
+        ed.mark_saved();
+    }
+    clear_draft(app);
+    say(app, format!("saved to {}", path.display()));
+}
+
+/// The model is saved or written: no draft is kept or due.
+fn clear_draft(app: &mut App) {
+    if let Some(dir) = drafts_dir(app) {
+        Draft { dir }.clear();
+    }
+    app.codeplug.draft_due = false;
+}
+
+// --- write ---
+
+/// Why the model cannot be written to the radio now, if it cannot. Keys missing first: nothing makes such a model
+/// writable but reading the radio again.
+fn write_refusal(app: &App) -> Option<String> {
+    let ed = app.editor.as_ref()?;
+    if ed.keys_missing() {
+        return Some(format!("not written: {}", WriteImageError::KeysMissing));
+    }
+    let n = ed.editable_errors();
+    if n > 0 {
+        return Some(format!(
+            "not written: {n} error(s) in the tables; p lists them"
+        ));
+    }
+    if app.op.is_some() {
+        return Some(crate::app::OP_RUNNING.into());
+    }
+    if app.identifying.is_some() {
+        return Some(crate::app::IDENTIFYING.into());
+    }
+    if app.fetching.is_some() {
+        return Some(crate::tui::picker::DOWNLOADING.into());
+    }
+    if app.port.is_none() {
+        return Some(NO_PORT.into());
+    }
+    match &app.access {
+        None => {
+            Some("not written: the radio is not identified; pick the port on the Radio tab".into())
+        }
+        Some(Access::ReadWrite) => None,
+        Some(a) => Some(format!("not written: {}", describe(a))),
+    }
+}
+
+/// `w`: the write's options, then Run.
+pub(super) fn write(app: &mut App) {
+    match write_refusal(app) {
+        Some(why) => say(app, why),
+        None => app.codeplug.write = Some(WriteForm::default()),
+    }
+}
+
+/// Run on the write's options: the image from [`Editor::encode_for_write`], saved, then `codeplug write` on the
+/// worker. Everything is checked again: the state may have changed while the options were shown.
+pub(super) fn run_write(app: &mut App) {
+    let Some(form) = app.codeplug.write.take() else {
+        return;
+    };
+    if let Some(why) = write_refusal(app) {
+        return say(app, why);
+    }
+    let (Some(ed), Some(port)) = (&app.editor, app.port.clone()) else {
+        return;
+    };
+    let rev = ed.revision();
+    // the one encode that reaches a write (ruling R18)
+    let image = match ed.encode_for_write() {
+        Ok(i) => i,
+        Err(e) => return say(app, format!("not written: {e}; the edits are kept")),
+    };
+    let dir = match ensure_dir(codeplugs_dir(app)) {
+        Ok(d) => d,
+        Err(e) => return say(app, format!("not written: {e}")),
+    };
+    let file = stamped(&dir, SystemTime::now(), "-to-radio.bin");
+    if let Err(e) = save_image(&file, &image, false) {
+        return say(app, format!("not written: {e}"));
+    }
+    let cmd = CodeplugCmd::Write(WriteArgs {
+        port,
+        file: Some(file.clone()),
+        keep_identity: form.keep_identity,
+        backup: None,
+        dry_run: false,
+        yes: false,
+        expect_plan: None,
+        replace_keys: form.replace_keys,
+        touch: None,
+        cps: false,
+    });
+    match app.start_codeplug(cmd, CodeplugJob::Write { image: file, rev }) {
+        Ok(()) => say(
+            app,
+            "writing: a fresh backup, then the plan and its `write N` question on the Flasher tab",
+        ),
+        Err(e) => say(app, e),
+    }
+}
+
+// --- the operation's end ---
+
+/// The Codeplug tab's read or write ended (called by [`App::drain_events`]): open what was read; after a write the
+/// radio holds (`Written`, `AlreadyHeld`) the model saved, its source is that image, the draft is cleared. The
+/// result is said on this tab and above the Flasher tab's log (where the write's question was answered).
+pub fn op_done(app: &mut App, job: CodeplugJob, done: CodeplugDone, errors: Vec<String>) {
+    let (text, ok) = match job {
+        CodeplugJob::Read { out, at, rev } => read_done(app, out, at, rev, done.code),
+        CodeplugJob::Write { image, rev } => write_done(app, image, rev, done),
+    };
+    app.flasher.result = Some(StepResult {
+        text: text.clone(),
+        errors: if ok { Vec::new() } else { errors },
+        ok,
+    });
+    say(app, text);
+}
+
+fn read_done(
+    app: &mut App,
+    out: PathBuf,
+    at: String,
+    rev: Option<u64>,
+    code: i32,
+) -> (String, bool) {
+    if code != 0 {
+        return (
+            format!(
+                "the read failed (exit {code}): the Flasher tab's log says why; the codeplug is unchanged"
+            ),
+            false,
+        );
+    }
+    if app.editor.as_ref().map(Editor::revision) != rev {
+        return (
+            format!(
+                "read into {}, not opened: the codeplug was edited while it was read (o and that path opens it)",
+                out.display()
+            ),
+            true,
+        );
+    }
+    match Editor::open_path(EditorSource::Radio { at, image: out }) {
+        Ok((ed, warning)) => {
+            let mut m = "opened the codeplug read from the radio".to_string();
+            if let Some(w) = warning {
+                m.push_str(&format!(" (warning: {w})"));
+            }
+            replace_editor(app, ed, m.clone());
+            (m, true)
+        }
+        Err(e) => (format!("read, but not opened: {e}"), false),
+    }
+}
+
+fn write_done(app: &mut App, image: PathBuf, rev: u64, done: CodeplugDone) -> (String, bool) {
+    let what = match done.outcome {
+        Some(WriteOutcome::Written { sectors }) => {
+            format!("written: {sectors} sector(s), verified; the radio holds the codeplug")
+        }
+        Some(WriteOutcome::AlreadyHeld) => {
+            "the radio already holds this codeplug: nothing written".into()
+        }
+        Some(WriteOutcome::DryRun) => {
+            return (
+                "dry run: nothing was written; the edits are kept".into(),
+                true,
+            );
+        }
+        Some(WriteOutcome::Refused) | None => {
+            return (
+                format!(
+                    "not written (exit {}): the Flasher tab's log says why; the edits are kept",
+                    done.code
+                ),
+                false,
+            );
+        }
+    };
+    let Some(ed) = &mut app.editor else {
+        return (what, true);
+    };
+    let source = EditorSource::Radio {
+        at: utc_stamp(SystemTime::now()),
+        image,
+    };
+    let mut text = what;
+    if let Err(e) = ed.set_source(source) {
+        text.push_str(&format!(
+            " (its image could not be read back as the source: {e})"
+        ));
+    }
+    ed.mark_saved_at(rev);
+    if ed.dirty() {
+        // edited while it was written: the draft keeps those edits, now against the image written
+        app.codeplug.draft_due = true;
+        text.push_str("; the edits made meanwhile are not on the radio");
+    } else {
+        clear_draft(app);
+    }
+    (text, true)
+}
+
+// --- start and quit ---
+
+/// At start: a draft on disk asks whether to restore it (on the Codeplug tab).
+pub fn offer_draft(app: &mut App) {
+    let Some(info) = drafts_dir(app).and_then(|dir| Draft { dir }.offer()) else {
+        return;
+    };
+    app.tab = Tab::Codeplug;
+    app.codeplug.question = Some(Question::RestoreDraft(info));
+}
+
+/// `y` to the draft: the editor it holds (secrets back from the source image when it can).
+pub(super) fn restore_draft(app: &mut App) {
+    let Some(dir) = drafts_dir(app) else { return };
+    match (Draft { dir }).restore() {
+        Ok(ed) => {
+            let m = if ed.keys_missing() {
+                "draft restored without key bytes: it can be edited, not saved or written; open from the radio, then \
+                 redo the edits"
+            } else {
+                "draft restored with its key bytes"
+            };
+            replace_editor(app, ed, m.into());
+        }
+        Err(e) => say(app, format!("the draft could not be restored: {e}")),
+    }
+}
+
+/// Quitting with unsaved edits asks first (on the Codeplug tab), after saving the draft: it is on disk whatever the
+/// answer. A second quit at that question quits. `true`: asked (the app does not quit yet).
+pub fn ask_quit(app: &mut App) -> bool {
+    if !app.editor.as_ref().is_some_and(|e| e.dirty())
+        || app.codeplug.question == Some(Question::Quit)
+    {
+        return false;
+    }
+    flush(app);
+    if app.codeplug.editing() {
+        app.codeplug.edit = None;
+        app.input = InputLine::default();
+    }
+    app.codeplug.write = None;
+    app.tab = Tab::Codeplug;
+    app.codeplug.question = Some(Question::Quit);
+    true
+}
