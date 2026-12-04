@@ -577,6 +577,21 @@ fn backup_target(
     Ok(backup)
 }
 
+/// What a `codeplug write` came to, beside its exit code: exit 0 alone does not tell a write from a dry run or from a
+/// radio that already held the codeplug.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteOutcome {
+    /// Written and verified (exit 0): this many sectors.
+    Written { sectors: usize },
+    /// Nothing sent (exit 0): `--dry-run`, no answer at the typed word, or an empty answer.
+    DryRun,
+    /// Nothing sent (exit 0): [`NOTHING_TO_WRITE`].
+    AlreadyHeld,
+    /// Any other exit (non-zero): a gate refused, the answer was wrong, or the write, its verify or its close failed.
+    /// The exit code says which.
+    Refused,
+}
+
 /// `codeplug write`: the gates in order over the port `open` gives, then the write. Returns the exit code (see the
 /// module docs). `confirm` is where the typed answer is read from (the terminal; an empty reader is no answer).
 #[allow(clippy::too_many_arguments)]
@@ -588,6 +603,41 @@ pub fn run_write_with<T: Transport + Simulated>(
     confirm: &mut dyn BufRead,
     out: &mut dyn Write,
     err: &mut dyn Write,
+) -> i32 {
+    run_write_outcome(open, port, req, env, confirm, out, err).0
+}
+
+/// [`run_write_with`], and what it came to ([`WriteOutcome`]): the same gates, the same output, the same exit code.
+/// Any non-zero exit is [`WriteOutcome::Refused`].
+#[allow(clippy::too_many_arguments)]
+pub fn run_write_outcome<T: Transport + Simulated>(
+    open: impl FnOnce(&str) -> Result<ReadOnlyGuard<T>, OpenError>,
+    port: &str,
+    req: &WriteRequest,
+    env: &mut WriteEnv<'_>,
+    confirm: &mut dyn BufRead,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> (i32, WriteOutcome) {
+    let mut outcome = WriteOutcome::Refused;
+    let code = run_write_gates(open, port, req, env, confirm, out, err, &mut outcome);
+    if code != 0 {
+        outcome = WriteOutcome::Refused;
+    }
+    (code, outcome)
+}
+
+/// The gates and the write; `outcome` is set where an exit 0 is decided (read only when the exit is 0).
+#[allow(clippy::too_many_arguments)]
+fn run_write_gates<T: Transport + Simulated>(
+    open: impl FnOnce(&str) -> Result<ReadOnlyGuard<T>, OpenError>,
+    port: &str,
+    req: &WriteRequest,
+    env: &mut WriteEnv<'_>,
+    confirm: &mut dyn BufRead,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    outcome: &mut WriteOutcome,
 ) -> i32 {
     // --- before the port is opened ---
     if let Err(c) = check_scripted::<T>(
@@ -706,6 +756,7 @@ pub fn run_write_with<T: Transport + Simulated>(
                 Ok(Some(p)) => p,
                 Ok(None) => {
                     let _ = writeln!(out, "{NOTHING_TO_WRITE}: nothing was sent");
+                    *outcome = WriteOutcome::AlreadyHeld;
                     return 0;
                 }
                 Err(c) => return c,
@@ -752,6 +803,7 @@ pub fn run_write_with<T: Transport + Simulated>(
     }
     if req.dry_run {
         let _ = writeln!(out, "dry run: nothing was sent");
+        *outcome = WriteOutcome::DryRun;
         return 0;
     }
     if !req.yes {
@@ -770,10 +822,12 @@ pub fn run_write_with<T: Transport + Simulated>(
                     out,
                     "no confirmation (not a terminal, or no answer): a dry run, nothing was sent"
                 );
+                *outcome = WriteOutcome::DryRun;
                 return 0;
             }
             Ok(_) if answer.is_empty() => {
                 let _ = writeln!(out, "no confirmation: a dry run, nothing was sent");
+                *outcome = WriteOutcome::DryRun;
                 return 0;
             }
             Ok(_) if answer != format!("write {n_sectors}") => {
@@ -808,6 +862,8 @@ pub fn run_write_with<T: Transport + Simulated>(
         return c;
     }
     let confirmed = Confirmed;
+    // from here an exit 0 is the write done and verified
+    *outcome = WriteOutcome::Written { sectors: n_sectors };
 
     // --- every gate passed ---
     let ranges: Vec<(u32, u32)> = match planned.touch {

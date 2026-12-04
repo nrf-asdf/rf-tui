@@ -826,6 +826,20 @@ pub const SIM_DIR: &str = "sim";
 /// A [`SimSession`] for `port`, which must be `sim` or `sim:OPTIONS` (the options as for `--port`; a `cut=N` is armed
 /// once, for the session's first writes). `Err`: what is wrong with `port`.
 pub fn sim_session(port: &str) -> Result<SimSession, String> {
+    sim_session_cfg(port, |c| c)
+}
+
+/// [`sim_session`] with the radio's codeplug (physical 0x700000) set to `image` instead of the simulator's synthetic
+/// bytes (which no codeplug command can read as a codeplug): a radio already programmed, for the codeplug commands'
+/// tests.
+pub fn sim_session_with_codeplug(port: &str, image: &[u8]) -> Result<SimSession, String> {
+    sim_session_cfg(port, |c| c.with_codeplug(image))
+}
+
+fn sim_session_cfg(
+    port: &str,
+    cfg: impl FnOnce(SimConfig) -> SimConfig,
+) -> Result<SimSession, String> {
     let opts = match parse_sim(port) {
         Ok(o) => o,
         Err(msg) if msg.is_empty() => {
@@ -835,7 +849,7 @@ pub fn sim_session(port: &str) -> Result<SimSession, String> {
         }
         Err(msg) => return Err(msg),
     };
-    let radio = SimRadio::new(sim_radio_config(opts));
+    let radio = SimRadio::new(cfg(sim_radio_config(opts)));
     let handle = radio.handle();
     if let Some(k) = opts.cut {
         handle.arm_power_cut_after_writes(k);
@@ -858,18 +872,11 @@ impl SimSession {
     /// operation. The operator's step between commands comes first (a radio silent after the loader's reset is
     /// switched off and on, as before the next command), so the answer is the firmware the radio now runs.
     pub fn identify(&self) -> Result<dm32_proto::identify::Firmware, String> {
-        let mut radio = self
-            .radio
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        session_operator(&mut radio, &self.handle);
-        let mut t = dm32_proto::guard::ReadOnlyGuard::new(SessionPort::new(
-            &mut radio,
-            &self.handle,
-            false,
-        ));
-        dm32_proto::identify::identify(&mut t, &dm32_proto::identify::Timing::default())
-            .map_err(|e| e.to_string())
+        self.with_port(false, |p| {
+            let mut t = dm32_proto::guard::ReadOnlyGuard::new(p);
+            dm32_proto::identify::identify(&mut t, &dm32_proto::identify::Timing::default())
+                .map_err(|e| e.to_string())
+        })
     }
 }
 
@@ -897,51 +904,81 @@ pub(crate) fn run_with_session_in(
         Err(code) => return Flashed::code(code),
     };
     let (port, _, _) = cmd.port().expect("every other subcommand has a port");
-    match p.sim {
-        None => {
-            let _ = writeln!(
-                io.err,
-                "--port {port} is not the simulator: a simulated session runs only `--port sim` commands. Nothing \
-                 was sent"
-            );
-            return Flashed::code(EXIT_USAGE);
-        }
-        Some(o) if o != session.opts => {
-            let _ = writeln!(
-                io.err,
-                "--port {port} asks for other simulator options than this session's ({}): the session's radio is \
-                 the one it was opened with. Nothing was sent",
-                session.port
-            );
-            return Flashed::code(EXIT_USAGE);
-        }
-        Some(_) => {}
+    if let Err(code) = session.check_port(port, p.sim, io.err) {
+        return Flashed::code(code);
     }
     // the session's own backups and journal, never the real ones
     p.dir = p.dir.join(SIM_DIR);
-    let mut radio = session
-        .radio
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let boot_rom = cmd.boot_rom();
-    if !boot_rom {
-        session_operator(&mut radio, &session.handle);
-    }
-    let mut t = SessionPort::new(&mut radio, &session.handle, boot_rom);
     let FlashIo {
         confirm,
         out,
         err,
         rom_countdown,
     } = io;
-    run_on_flashed(
-        &cmd,
-        &mut t,
-        &env_for(p.dir, false, rom_countdown),
-        confirm,
-        out,
-        err,
-    )
+    session.with_port(cmd.boot_rom(), |mut t| {
+        run_on_flashed(
+            &cmd,
+            &mut t,
+            &env_for(p.dir, false, rom_countdown),
+            confirm,
+            out,
+            err,
+        )
+    })
+}
+
+impl SimSession {
+    /// A command's `--port` on this session: the simulator (`sim`), with the session's own options. `Err`: the exit
+    /// code (a usage error), the reason written. Its options' own errors are [`prepare`]'s, already checked when
+    /// `sim` is given.
+    fn check_port(&self, port: &str, sim: Option<SimOpts>, err: &mut dyn Write) -> Result<(), i32> {
+        match sim {
+            None => {
+                let _ = writeln!(
+                    err,
+                    "--port {port} is not the simulator: a simulated session runs only `--port sim` commands. \
+                     Nothing was sent"
+                );
+                Err(EXIT_USAGE)
+            }
+            Some(o) if o != self.opts => {
+                let _ = writeln!(
+                    err,
+                    "--port {port} asks for other simulator options than this session's ({}): the session's radio \
+                     is the one it was opened with. Nothing was sent",
+                    self.port
+                );
+                Err(EXIT_USAGE)
+            }
+            Some(_) => Ok(()),
+        }
+    }
+
+    /// [`check_port`](Self::check_port) for a port not yet parsed: its simulator options' errors too.
+    pub(crate) fn check_port_str(&self, port: &str, err: &mut dyn Write) -> Result<(), i32> {
+        let sim = match parse_sim(port) {
+            Ok(o) => Some(o),
+            Err(msg) if msg.is_empty() => None,
+            Err(msg) => {
+                let _ = writeln!(err, "{msg}");
+                return Err(EXIT_USAGE);
+            }
+        };
+        self.check_port(port, sim, err)
+    }
+
+    /// Run `f` on one command's port over the session's radio, holding it for the command: the operator's step
+    /// between commands first (not on the boot ROM path, whose radio is switched on at the first read).
+    pub(crate) fn with_port<R>(&self, boot_rom: bool, f: impl FnOnce(SessionPort<'_>) -> R) -> R {
+        let mut radio = self
+            .radio
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !boot_rom {
+            session_operator(&mut radio, &self.handle);
+        }
+        f(SessionPort::new(&mut radio, &self.handle, boot_rom))
+    }
 }
 
 /// What the operator does between commands on a session's radio: waits for a radio still restarting (in real time,

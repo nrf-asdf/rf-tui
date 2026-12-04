@@ -1,7 +1,8 @@
-//! A flash operation on a worker thread (stage 7b, spec §3.1): the CLI's own `flash` command
-//! ([`flash_cmd::run_with`](crate::flash_cmd::run_with), or [`run_with_session`](crate::flash_cmd::run_with_session)
-//! on the TUI's `--sim` radio) with its output streamed to the UI line by line and its questions (a typed word, the
-//! boot ROM's Enter) answered from the UI's input line. Nothing here decides anything a gate decides: the answer is
+//! A flash or codeplug operation on a worker thread (stage 7b, spec §3.1; stage 8a1 §5.2): the CLI's own `flash`
+//! command ([`flash_cmd::run_with`](crate::flash_cmd::run_with), or [`run_with_session`](crate::flash_cmd::run_with_session)
+//! on the TUI's `--sim` radio) or `codeplug read` / `codeplug write` ([`codeplug_cmd::run_with`], or
+//! [`codeplug_cmd::run_with_session`] on the same radio), with its output streamed to the UI line by line and its
+//! questions (a typed word, the boot ROM's Enter) answered from the UI's input line. Nothing here decides anything a gate decides: the answer is
 //! handed to the gate exactly as typed plus `\n`, and end of input (Esc) is what the gates already take as no answer.
 //!
 //! The worker's writers split on `\n`: each line is one [`OpEvent::Out`] (stdout) or [`OpEvent::Err`] (stderr). A
@@ -16,7 +17,8 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, Sender};
 
-use crate::flash_cmd::{FlashCmd, FlashIo, SimSession, run_with_in, run_with_session_in};
+use crate::codeplug_cmd::{self, CodeplugCmd, CodeplugDone, CodeplugIo};
+use crate::flash_cmd::{self, FlashCmd, FlashIo, SimSession};
 use crate::gates::flash::Flashed;
 
 /// The name of the worker thread (see [`quiet_worker_panics`]).
@@ -59,11 +61,26 @@ pub enum OpEvent {
     Err(String),
     /// The operation waits for an answer: [`Op::answer`] or [`Op::cancel_input`].
     WantsInput,
-    /// The gate's outcome: exit code, bundle, plan, report.
-    Done(Flashed),
+    /// The gate's outcome.
+    Done(OpDone),
 }
 
-/// One flash command running on its own thread. Dropping it ends the input (a pending question reads end of input);
+/// What an operation runs: a `flash` command, or `codeplug read` / `codeplug write`.
+pub enum OpCmd {
+    Flash(FlashCmd),
+    Codeplug(CodeplugCmd),
+}
+
+/// How an operation ended, by its kind.
+#[derive(Debug)]
+pub enum OpDone {
+    /// A flash command's: exit code, bundle, plan, report.
+    Flash(Flashed),
+    /// A codeplug command's: exit code and, for a write, its outcome.
+    Codeplug(CodeplugDone),
+}
+
+/// One command running on its own thread. Dropping it ends the input (a pending question reads end of input);
 /// the operation still runs to its end.
 pub struct Op {
     pub events: Receiver<OpEvent>,
@@ -74,13 +91,13 @@ impl Op {
     /// Start `cmd` on a worker: on the session's radio when `session` is `Some` (the TUI's `--sim`), else as the CLI
     /// would (a real port through gate 0, or a fresh simulated radio for `--port sim`). The boot ROM's wait prints
     /// the time left (`rom_countdown`). The data dir is the default one under `HOME`.
-    pub fn start(cmd: FlashCmd, session: Option<SimSession>) -> Op {
+    pub fn start(cmd: OpCmd, session: Option<SimSession>) -> Op {
         Self::start_in(cmd, session, None)
     }
 
     /// [`Op::start`] with the data dir given (`None`: the default): for tests (and the TUI's own, which keep the real
     /// data dir out of them).
-    pub fn start_in(cmd: FlashCmd, session: Option<SimSession>, dir: Option<PathBuf>) -> Op {
+    pub fn start_in(cmd: OpCmd, session: Option<SimSession>, dir: Option<PathBuf>) -> Op {
         let (events, events_rx) = mpsc::channel();
         let (answers, answers_rx) = mpsc::channel();
         std::thread::Builder::new()
@@ -106,23 +123,43 @@ impl Op {
 }
 
 fn work(
-    cmd: FlashCmd,
+    cmd: OpCmd,
     session: Option<SimSession>,
     dir: Option<PathBuf>,
     events: Sender<OpEvent>,
     answers: Receiver<Option<String>>,
 ) {
     let (mut out, mut err, mut reader) = pipes(events.clone(), answers);
-    let ran = catch_unwind(AssertUnwindSafe(|| {
-        let io = FlashIo {
-            confirm: &mut reader,
-            out: &mut out,
-            err: &mut err,
-            rom_countdown: true,
-        };
-        match &session {
-            Some(s) => run_with_session_in(cmd, io, s, dir),
-            None => run_with_in(cmd, io, dir),
+    let panicked = match &cmd {
+        OpCmd::Flash(_) => OpDone::Flash(Flashed::code(EXIT_PANICKED)),
+        OpCmd::Codeplug(_) => OpDone::Codeplug(CodeplugDone {
+            code: EXIT_PANICKED,
+            outcome: None,
+        }),
+    };
+    let ran = catch_unwind(AssertUnwindSafe(|| match cmd {
+        OpCmd::Flash(cmd) => {
+            let io = FlashIo {
+                confirm: &mut reader,
+                out: &mut out,
+                err: &mut err,
+                rom_countdown: true,
+            };
+            OpDone::Flash(match &session {
+                Some(s) => flash_cmd::run_with_session_in(cmd, io, s, dir),
+                None => flash_cmd::run_with_in(cmd, io, dir),
+            })
+        }
+        OpCmd::Codeplug(cmd) => {
+            let io = CodeplugIo {
+                confirm: &mut reader,
+                out: &mut out,
+                err: &mut err,
+            };
+            OpDone::Codeplug(match &session {
+                Some(s) => codeplug_cmd::run_with_session_in(cmd, io, s, dir),
+                None => codeplug_cmd::run_with_in(cmd, io, dir),
+            })
         }
     }));
     // a last line with no newline is still a line
@@ -137,7 +174,7 @@ fn work(
         let _ = events.send(OpEvent::Err(format!(
             "the operation stopped on an internal error: {why}"
         )));
-        Flashed::code(EXIT_PANICKED)
+        panicked
     });
     let _ = events.send(OpEvent::Done(f));
 }
@@ -354,11 +391,19 @@ mod tests {
     /// What an operation streamed (every event but `Done`, in order), its outcome, and how often it asked.
     struct Ran {
         events: Vec<OpEvent>,
-        f: Flashed,
+        done: OpDone,
         asked: usize,
     }
 
     impl Ran {
+        /// A flash command's outcome.
+        fn f(&self) -> &Flashed {
+            match &self.done {
+                OpDone::Flash(f) => f,
+                OpDone::Codeplug(c) => panic!("a codeplug outcome: {c:?}"),
+            }
+        }
+
         /// The streamed lines, stderr's marked `! `.
         fn log(&self) -> String {
             let mut s = String::new();
@@ -376,7 +421,11 @@ mod tests {
 
     impl std::fmt::Debug for Ran {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            write!(f, "code {}\n{}", self.f.code, self.log())
+            let code = match &self.done {
+                OpDone::Flash(f) => f.code,
+                OpDone::Codeplug(c) => c.code,
+            };
+            write!(f, "code {code}\n{}", self.log())
         }
     }
 
@@ -389,7 +438,13 @@ mod tests {
         loop {
             let left = until.saturating_duration_since(Instant::now());
             match op.events.recv_timeout(left) {
-                Ok(OpEvent::Done(f)) => return Ran { events, f, asked },
+                Ok(OpEvent::Done(done)) => {
+                    return Ran {
+                        events,
+                        done,
+                        asked,
+                    };
+                }
                 Ok(OpEvent::WantsInput) => {
                     asked += 1;
                     events.push(OpEvent::WantsInput);
@@ -419,7 +474,7 @@ mod tests {
     }
 
     fn start(cmd: FlashCmd, session: Option<SimSession>, dir: &Path) -> Op {
-        Op::start_in(cmd, session, Some(dir.to_path_buf()))
+        Op::start_in(OpCmd::Flash(cmd), session, Some(dir.to_path_buf()))
     }
 
     #[test]
@@ -429,14 +484,14 @@ mod tests {
             start(FlashCmd::Backup(backup_args()), None, &d.0),
             |_, _| panic!("a backup asks nothing"),
         );
-        assert_eq!(r.f.code, 0, "{r:?}");
+        assert_eq!(r.f().code, 0, "{r:?}");
         assert!(
             r.events
                 .iter()
                 .any(|e| matches!(e, OpEvent::Out(l) if l.contains("backup saved:"))),
             "{r:?}"
         );
-        assert!(r.f.bundle.is_some(), "{r:?}");
+        assert!(r.f().bundle.is_some(), "{r:?}");
     }
 
     /// The typed word goes to the gate as typed: a wrong one is exit 5 and nothing written; the word the plan asked
@@ -448,8 +503,8 @@ mod tests {
         let r = drive(start(cmd.clone(), session.clone(), &d.0), |op, _| {
             op.answer("write 999".into())
         });
-        assert_eq!(r.f.code, EXIT_NOT_CONFIRMED, "{r:?}");
-        assert!(r.f.report.is_none(), "{r:?}");
+        assert_eq!(r.f().code, EXIT_NOT_CONFIRMED, "{r:?}");
+        assert!(r.f().report.is_none(), "{r:?}");
         assert_eq!(r.asked, 1, "{r:?}");
         let mut word = None;
         let r = drive(start(cmd, session, &d.0), |op, ev| {
@@ -458,7 +513,7 @@ mod tests {
             op.answer(w)
         });
         assert!(word.is_some(), "{r:?}");
-        assert!(r.f.report.is_some(), "written with {word:?}: {r:?}");
+        assert!(r.f().report.is_some(), "written with {word:?}: {r:?}");
     }
 
     #[test]
@@ -479,15 +534,73 @@ mod tests {
         let before = s.handle().program_flash();
         let cmd = FlashCmd::Write(write_args(&image(&d.0, 8)));
         let r = drive(start(cmd, Some(s.clone()), &d.0), |op, _| op.cancel_input());
-        assert_eq!(r.f.code, 0, "{r:?}");
-        assert!(r.f.report.is_none(), "{r:?}");
-        assert!(r.f.plan.is_some(), "{r:?}");
+        assert_eq!(r.f().code, 0, "{r:?}");
+        assert!(r.f().report.is_none(), "{r:?}");
+        assert!(r.f().plan.is_some(), "{r:?}");
         assert_eq!(r.asked, 1, "{r:?}");
         assert!(r.log().contains("nothing was written"), "{r:?}");
         assert!(
             s.handle().program_flash() == before,
             "the radio's flash changed: {r:?}"
         );
+    }
+
+    /// `codeplug write` on the worker: the plan and its `write N` question stream like a flash command's, the typed
+    /// word is handed to the gate, and the outcome comes back as [`OpDone::Codeplug`]; the session's radio holds the
+    /// new codeplug.
+    #[test]
+    fn op_codeplug_write_typed_word() {
+        use dm32_codeplug::csv::{CsvTable, cell, columns, set_cell};
+        use dm32_codeplug::image::Image;
+        use dm32_codeplug::model::{decode, encode};
+
+        use crate::codeplug_cmd::{CodeplugCmd, WriteArgs, WriteOutcome};
+        use crate::flash_cmd::sim_session_with_codeplug;
+
+        const CORPUS: &[u8] = include_bytes!("../../../../conformance/codeplug/corpus.bin");
+        let d = scratch("codeplug");
+        let name = columns(CsvTable::Channels)
+            .iter()
+            .position(|c| *c == "Name")
+            .unwrap();
+        let mut cp = decode(&Image::from_bytes(CORPUS));
+        set_cell(&mut cp, CsvTable::Channels, 0, name, "OP RENAMED").unwrap();
+        let f = d.0.join("renamed.bin");
+        std::fs::write(&f, encode(&cp).unwrap().bytes()).unwrap();
+        let s = sim_session_with_codeplug("sim", CORPUS).unwrap();
+        let cmd = CodeplugCmd::Write(WriteArgs {
+            port: "sim".into(),
+            file: Some(f),
+            keep_identity: false,
+            backup: None,
+            dry_run: false,
+            yes: false,
+            expect_plan: None,
+            replace_keys: false,
+            touch: None,
+            cps: false,
+        });
+        let mut word = None;
+        let op = Op::start_in(OpCmd::Codeplug(cmd), Some(s.clone()), Some(d.0.clone()));
+        let r = drive(op, |op, ev| {
+            let w = typed_word(ev).unwrap_or_else(|| panic!("no `write N` asked:\n{ev:?}"));
+            word = Some(w.clone());
+            op.answer(w)
+        });
+        assert_eq!(r.asked, 1, "{r:?}");
+        let OpDone::Codeplug(c) = &r.done else {
+            panic!("not a codeplug outcome: {r:?}")
+        };
+        let Some(WriteOutcome::Written { sectors }) = c.outcome else {
+            panic!("not written: {r:?}")
+        };
+        assert_eq!(c.code, 0, "{r:?}");
+        assert_eq!(word, Some(format!("write {sectors}")), "{r:?}");
+        let held = decode(&Image::from_bytes(&s.handle().image()));
+        assert_eq!(cell(&held, CsvTable::Channels, 0, name), "OP RENAMED");
+        // the session's backup, never the real data dir's
+        assert!(d.0.join("sim/backups").is_dir(), "{r:?}");
+        assert!(!d.0.join("backups").exists(), "{r:?}");
     }
 
     /// The boot ROM path streams its prompts. The simulator's gate asks for no Enter (it goes on once the line is
@@ -500,7 +613,7 @@ mod tests {
         let r = drive(start(FlashCmd::Backup(a), None, &d.0), |op, _| {
             op.answer(String::new())
         });
-        assert_eq!(r.f.code, 0, "{r:?}");
+        assert_eq!(r.f().code, 0, "{r:?}");
         let log = r.log();
         let off = log
             .find("Switch the radio off now. Keep the cable in.")

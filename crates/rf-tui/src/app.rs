@@ -15,7 +15,7 @@ use crate::gates::flash::Flashed;
 use crate::releases::ReleaseSource;
 use crate::sim;
 use crate::tui::flasher::{self, Flasher, LOG_CAP, LOG_PAGE, RESULT_ERRORS};
-use crate::tui::op::{Op, OpEvent};
+use crate::tui::op::{Op, OpCmd, OpDone, OpEvent};
 use crate::tui::picker::{self, DOWNLOADING, NetJob, SharedSource};
 use dm32_flash::handoff::{SWITCH_OFF, SWITCH_ON};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -267,7 +267,11 @@ impl App {
         self.input = InputLine::default();
         self.flasher.progress = None;
         self.flasher.rom_box.clear();
-        let op = Op::start_in(cmd.clone(), self.session.clone(), self.data_dir.clone());
+        let op = Op::start_in(
+            OpCmd::Flash(cmd.clone()),
+            self.session.clone(),
+            self.data_dir.clone(),
+        );
         self.op = Some(RunningOp {
             op,
             step,
@@ -440,8 +444,13 @@ impl App {
                     };
                     self.tab = Tab::Flasher;
                 }
-                OpEvent::Done(f) => {
+                OpEvent::Done(done) => {
                     let run = self.op.take().expect("an operation was running");
+                    let f = match done {
+                        OpDone::Flash(f) => f,
+                        // the app starts flash commands only (a `RunningOp` holds a `FlashCmd`): never here
+                        OpDone::Codeplug(c) => Flashed::code(c.code),
+                    };
                     self.finish(run, f);
                     if self.op.is_none() {
                         return;
