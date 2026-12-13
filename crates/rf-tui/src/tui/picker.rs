@@ -106,6 +106,11 @@ pub fn label_text(k: Known) -> &'static str {
 /// What the Install form says before Run about a release this rf-tui does not know: the newer label of the global
 /// constraints (the fork list, `known_gits(RadioFamily::Fork)`, in brackets), or the same sentence with "older" or "not known to".
 pub fn warning(labels: &[Known]) -> Option<String> {
+    warning_for(RadioFamily::Fork, labels)
+}
+
+/// [`warning`] against `family`'s known list (the release source's family).
+pub fn warning_for(family: RadioFamily, labels: &[Known]) -> Option<String> {
     let what = labels.iter().find_map(|k| match k {
         Known::Newer => Some("newer than this rf-tui knows"),
         Known::Older => Some("older than this rf-tui knows"),
@@ -114,7 +119,7 @@ pub fn warning(labels: &[Known]) -> Option<String> {
     })?;
     Some(format!(
         "{what} ({}): codeplug editing becomes read-only until rf-tui is updated",
-        known_gits(RadioFamily::Fork).join(", ")
+        known_gits(family).join(", ")
     ))
 }
 
@@ -338,7 +343,7 @@ fn download(app: &mut App) {
         labels: label(
             &v.release,
             radio_git(app).as_deref(),
-            &known_gits(RadioFamily::Fork),
+            &known_gits(app.releases.family()),
             &app.flasher.picker.releases,
         ),
     };

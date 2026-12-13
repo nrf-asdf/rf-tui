@@ -218,13 +218,18 @@ pub fn list_paged_for(
     family: RadioFamily,
     get: &dyn Fn(u32) -> Result<Vec<u8>, String>,
 ) -> Result<Vec<Release>, String> {
+    debug_assert!(
+        family != RadioFamily::Unknown,
+        "RadioFamily::Unknown has no release source (GitHub::for_family gives None)"
+    );
     match family {
+        RadioFamily::Unknown => Err("no release source for an unknown firmware family".into()),
         RadioFamily::Upstream => list_paged_by(
             get,
             &|r| upstream_tag(&r.tag).is_some_and(|t| !t.pre),
             &|r| crate::compat::known_release(RadioFamily::Upstream, &r.tag),
         ),
-        _ => {
+        RadioFamily::Fork => {
             let known = crate::compat::known_gits(RadioFamily::Fork);
             list_paged(get, &known)
         }
@@ -1812,6 +1817,12 @@ mod tests {
             assert!(e.contains(why), "{e}");
             assert!(c.usable(&src, fw).unwrap_err().contains(why));
             assert!(c.get(&src, fw).unwrap_err().contains(why));
+            // refused on the manifest alone: the image is never fetched
+            assert!(
+                src.0.log.borrow().iter().all(|u| !u.ends_with(".bin")),
+                "{:?}",
+                src.0.log.borrow()
+            );
         }
     }
 
@@ -1921,5 +1932,131 @@ mod tests {
         let get = |n: u32| Ok(page_json(n, 1, &["v2026.11.29-144fc773"]));
         assert_eq!(list_paged_for(RadioFamily::Fork, &get).unwrap().len(), 2);
         assert_eq!(list_paged(&get, &known).unwrap().len(), 2);
+    }
+
+    /// An upstream DM-32 release `v26.11` serving `img`, its manifest (git `dd35ee19`) and the given sums line hash.
+    fn up_full(img: &[u8], sums_hash: &str) -> (Up, ReleaseFirmware) {
+        let name = "rfoundry-dm32-v26.11";
+        let mut m: serde_json::Value =
+            serde_json::from_slice(&up_manifest("dm32", "dd35ee19")).unwrap();
+        m["image"] = serde_json::json!({"file": format!("{name}.bin"), "size": img.len(), "sha256": hex(img)});
+        m["ranges"] = serde_json::json!([{"addr": "0x0300C000", "size": img.len()}]);
+        let r = up_release(&[
+            &format!("{name}.bin"),
+            &format!("{name}.json"),
+            "SHA256SUMS",
+        ]);
+        let src = up_source(
+            &r,
+            &[
+                (&format!("{name}.bin"), img.to_vec()),
+                (&format!("{name}.json"), serde_json::to_vec(&m).unwrap()),
+                (
+                    "SHA256SUMS",
+                    format!("{sums_hash}  {name}.bin\n").into_bytes(),
+                ),
+            ],
+        );
+        let fw = firmwares(&r, RadioFamily::Upstream).remove(0);
+        (src, fw)
+    }
+
+    #[test]
+    fn upstream_get_downloads_checks_and_caches() {
+        let img = image();
+        let d = tempfile::tempdir().unwrap();
+        let c = Cache::new(d.path().to_path_buf());
+        let (src, fw) = up_full(&img, &hex(&img));
+        let (bin, json) = c.get(&src, &fw).unwrap();
+        let home = d.path().join(repo_key(UPSTREAM_REPO)).join(UTAG);
+        assert!(bin.starts_with(&home) && json.starts_with(&home));
+        assert_eq!(std::fs::read(&bin).unwrap(), img);
+        assert!(home.join("SHA256SUMS").is_file());
+        // cached: a second get fetches nothing
+        let n = src.0.fetches.get();
+        c.get(&src, &fw).unwrap();
+        assert_eq!(src.0.fetches.get(), n);
+
+        // a tampered .bin (the sums and manifest are for the good one): refused, nothing kept
+        let d = tempfile::tempdir().unwrap();
+        let c = Cache::new(d.path().to_path_buf());
+        let (src, fw) = up_full(&img, &hex(&img));
+        let mut bad = img.clone();
+        bad[3] ^= 0xff;
+        src.0.files.borrow_mut().insert(
+            format!("https://example.invalid/{UTAG}/rfoundry-dm32-v26.11.bin"),
+            bad,
+        );
+        let e = c.get(&src, &fw).unwrap_err();
+        assert!(e.contains("SHA256SUMS"), "{e}");
+        let home = d.path().join(repo_key(UPSTREAM_REPO)).join(UTAG);
+        assert!(!home.join("rfoundry-dm32-v26.11.bin").exists());
+        assert!(!home.join("rfoundry-dm32-v26.11.bin.partial").exists());
+
+        // a wrong SHA256SUMS line: the fetched .bin is refused and not kept
+        let d = tempfile::tempdir().unwrap();
+        let c = Cache::new(d.path().to_path_buf());
+        let (src, fw) = up_full(&img, &hex(b"something else"));
+        let e = c.get(&src, &fw).unwrap_err();
+        assert!(e.contains("SHA256SUMS"), "{e}");
+        let home = d.path().join(repo_key(UPSTREAM_REPO)).join(UTAG);
+        assert!(!home.join("rfoundry-dm32-v26.11.bin").exists());
+    }
+
+    #[test]
+    fn one_cache_keeps_the_two_sources_apart() {
+        let d = tempfile::tempdir().unwrap();
+        let c = Cache::new(d.path().to_path_buf());
+        let name = "rfoundry-dm32-v26.11";
+        let img_up = image();
+        let mut img_fork = image();
+        img_fork[5] ^= 0x55;
+        let (up, fw_up) = up_full(&img_up, &hex(&img_up));
+        // the fork's fake: the same tag and asset names, other bytes, manifest git 144fc773
+        let mut m: serde_json::Value =
+            serde_json::from_slice(&up_manifest("dm32", "144fc773")).unwrap();
+        m["image"] = serde_json::json!({"file": format!("{name}.bin"), "size": img_fork.len(), "sha256": hex(&img_fork)});
+        m["ranges"] = serde_json::json!([{"addr": "0x0300C000", "size": img_fork.len()}]);
+        let r = up_release(&[
+            &format!("{name}.bin"),
+            &format!("{name}.json"),
+            "SHA256SUMS",
+        ]);
+        let fork = up_source(
+            &r,
+            &[
+                (&format!("{name}.bin"), img_fork.clone()),
+                (&format!("{name}.json"), serde_json::to_vec(&m).unwrap()),
+                (
+                    "SHA256SUMS",
+                    format!("{}  {name}.bin\n", hex(&img_fork)).into_bytes(),
+                ),
+            ],
+        )
+        .0;
+        let fw_fork = firmwares(&r, RadioFamily::Fork).remove(0);
+        let (b_fork, _) = c.get(&fork, &fw_fork).unwrap();
+        let (b_up, _) = c.get(&up, &fw_up).unwrap();
+        assert_ne!(b_fork, b_up);
+        assert_eq!(std::fs::read(&b_fork).unwrap(), img_fork);
+        assert_eq!(std::fs::read(&b_up).unwrap(), img_up);
+        // again, from the cache: still each its own
+        assert_eq!(
+            std::fs::read(c.get(&fork, &fw_fork).unwrap().0).unwrap(),
+            img_fork
+        );
+        assert_eq!(
+            std::fs::read(c.get(&up, &fw_up).unwrap().0).unwrap(),
+            img_up
+        );
+        // the lists are kept apart too
+        c.list(&fork).unwrap();
+        c.list(&up).unwrap();
+        let (lf, lu) = (
+            d.path().join("list.json"),
+            d.path().join(repo_key(UPSTREAM_REPO)).join("list.json"),
+        );
+        assert!(lf.is_file() && lu.is_file());
+        assert_ne!(std::fs::read(lf).unwrap(), std::fs::read(lu).unwrap());
     }
 }

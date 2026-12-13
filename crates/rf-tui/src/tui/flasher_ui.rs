@@ -351,7 +351,7 @@ fn form_lines(app: &App) -> Vec<Line<'static>> {
             && let Some(p) = forms.install.release.as_ref()
         {
             // before the Run that would install it
-            for w in picker::warning(&p.labels)
+            for w in picker::warning_for(app.releases.family(), &p.labels)
                 .into_iter()
                 .chain(picker::family_warning(app))
             {
