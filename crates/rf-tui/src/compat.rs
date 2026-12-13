@@ -1,6 +1,8 @@
-//! The firmware this build may write to. Unknown firmware means read-only.
+//! The firmware this build may write to, per family. Unknown firmware, or a family this build cannot tell, means
+//! read-only.
 
 use dm32_proto::identify::{Firmware, Link};
+use dm32_proto::version::{RadioFamily, family};
 
 const COMPAT_TOML: &str = include_str!("../compat.toml");
 
@@ -16,22 +18,47 @@ pub enum ReadOnlyReason {
         radio_git: String,
         known: Vec<String>,
     },
+    /// The VERSION reply does not say which family the radio runs (spec §8.2): codeplug writes, iddb writes and live
+    /// control are blocked; identify, flash commands and codeplug reads are not.
+    UnknownFamily {
+        radio_git: String,
+    },
     StockFirmware,
     ProgrammingLocked,
     LockStateUnknown,
 }
 
-/// Git hashes this build was ported and tested against.
-pub fn known_gits() -> Vec<String> {
+/// Git hashes this build was ported and tested against for `f` (none for [`RadioFamily::Unknown`]).
+pub fn known_gits(f: RadioFamily) -> Vec<String> {
     let doc: toml::Table = COMPAT_TOML.parse().expect("compat.toml is valid TOML");
     doc.get("known")
         .and_then(|k| k.as_array())
         .map(|a| {
             a.iter()
+                .filter(|e| e.get("family").and_then(|g| g.as_str()) == Some(f.name()))
                 .filter_map(|e| e.get("git").and_then(|g| g.as_str()).map(String::from))
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// The family the radio runs: from the VERSION reply over the debug link; on the CPS-shim path (no VERSION) from the
+/// `R 9` git matched against the per-family known lists, else unknown (spec §8.2). `None` for stock firmware.
+pub fn radio_family(fw: &Firmware) -> Option<RadioFamily> {
+    match fw {
+        Firmware::Stock { .. } => None,
+        Firmware::OpenFw {
+            version,
+            via: Link::CpsShim,
+            ..
+        } => Some(
+            [RadioFamily::Fork, RadioFamily::Upstream]
+                .into_iter()
+                .find(|&f| known_gits(f).contains(&version.git))
+                .unwrap_or(RadioFamily::Unknown),
+        ),
+        Firmware::OpenFw { version, .. } => Some(family(version)),
+    }
 }
 
 pub fn access_for(fw: &Firmware) -> Access {
@@ -46,7 +73,13 @@ pub fn access_for(fw: &Firmware) -> Access {
             if version.programming_locked {
                 return Access::ReadOnly(ReadOnlyReason::ProgrammingLocked);
             }
-            let known = known_gits();
+            let fam = family(version);
+            if fam == RadioFamily::Unknown {
+                return Access::ReadOnly(ReadOnlyReason::UnknownFamily {
+                    radio_git: version.git.clone(),
+                });
+            }
+            let known = known_gits(fam);
             if known.contains(&version.git) {
                 Access::ReadWrite
             } else {
@@ -65,6 +98,9 @@ pub fn describe(a: &Access) -> String {
         Access::ReadOnly(ReadOnlyReason::UnknownFirmware { radio_git, known }) => format!(
             "read-only: the radio runs firmware {radio_git}, which this build does not know (it knows {}); get a newer rf-tui to write to it",
             known.join(", ")
+        ),
+        Access::ReadOnly(ReadOnlyReason::UnknownFamily { radio_git }) => format!(
+            "read-only: this build cannot tell whether the radio's firmware {radio_git} is the DM32-nxdn-p25 fork or upstream RadioFoundry; codeplug writes, database writes and live control stay off"
         ),
         Access::ReadOnly(ReadOnlyReason::StockFirmware) => {
             "read-only: stock Baofeng firmware; install the open firmware with the Flasher to edit the codeplug".to_string()

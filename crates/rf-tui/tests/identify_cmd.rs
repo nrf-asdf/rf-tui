@@ -127,3 +127,18 @@ fn shim_json_is_read_only_lock_unknown() {
         "read-only: the radio answered only through the CPS shim, so this build cannot tell whether programming is locked"
     );
 }
+
+#[test]
+fn identify_shows_family() {
+    let mut t = ScriptedTransport::new();
+    t.on(&encode(CMD_VERSION, 1, &[]).unwrap(), &version_reply())
+        .on(&R9_REQUEST, &hex(R9_HEX));
+    let (_, out, _) = run(t, false);
+    assert!(out.contains("family:   DM32-nxdn-p25 fork\n"), "{out}");
+    let mut t = ScriptedTransport::new();
+    t.on(&encode(CMD_VERSION, 1, &[]).unwrap(), &version_reply())
+        .on(&R9_REQUEST, &hex(R9_HEX));
+    let (_, out, _) = run(t, true);
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["family"], "fork");
+}

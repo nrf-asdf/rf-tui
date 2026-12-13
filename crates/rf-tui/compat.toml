@@ -1,4 +1,11 @@
-# Firmware this build was ported and tested against (spec 6.8). Add entries only with regenerated goldens.
+# Firmware this build was ported and tested against (spec 6.8), per family (R2 spec 8.4): `family` is "fork" (the
+# DM32-nxdn-p25 fork) or "upstream" (RadioFoundry/RadioFoundry), `git` the 8 hex VERSION `git=` reports. Add entries
+# only with regenerated goldens. The fork release picker uses the fork entries only.
 [[known]]
+family = "fork"
 git = "144fc773"
 release = "v2026.11.29-144fc773"
+
+[[known]]
+family = "upstream"
+git = "dd35ee19"

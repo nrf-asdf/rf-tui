@@ -57,6 +57,8 @@ fn fw(git: &str) -> Firmware {
             git: git.into(),
             board: "DM-32UV".into(),
             codec: Some("dm32-048".into()),
+            // a fork-only token, as every fork build sends
+            features: vec!["FM".into(), "YSF".into()],
             ..VersionInfo::default()
         },
         info: Some(RadioInfo {
@@ -550,4 +552,35 @@ fn identify_after_an_operation_gives_the_last_answer_when_it_never_settles() {
         std::time::Duration::ZERO,
     );
     assert_eq!(never.unwrap_err(), "no answer");
+}
+
+#[test]
+fn status_bar_shows_family() {
+    let mut upstream = |_: &str| {
+        let mut t = dm32_proto::guard::ReadOnlyGuard::new(dm32_sim::SimRadio::new(
+            dm32_sim::SimConfig::upstream(),
+        ));
+        dm32_proto::identify::identify(&mut t, &dm32_proto::identify::Timing::default())
+            .map_err(|e| e.to_string())
+    };
+    let mut app = App::new(true, no_net());
+    update(&mut app, Action::Select, &mut upstream);
+    assert!(matches!(app.screen, Screen::Identity), "{:?}", app.screen);
+    let lines = text(&app);
+    let status = &lines[29];
+    for s in ["fw dd35ee19", "upstream", "read & write"] {
+        assert!(status.contains(s), "missing {s}: {status}");
+    }
+    let all = lines.join("\n");
+    assert!(all.contains("family:   upstream RadioFoundry"), "{all}");
+
+    let mut app = App::new(true, no_net());
+    update(&mut app, Action::Select, &mut sim::connect);
+    let lines = text(&app);
+    assert!(lines[29].contains("fork"), "{}", lines[29]);
+    assert!(
+        lines.join("\n").contains("family:   DM32-nxdn-p25 fork"),
+        "{}",
+        lines.join("\n")
+    );
 }

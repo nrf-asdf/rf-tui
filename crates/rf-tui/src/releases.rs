@@ -145,7 +145,7 @@ pub fn list_paged(
 
 impl ReleaseSource for GitHub {
     fn list(&self) -> Result<Vec<Release>, String> {
-        let known = crate::compat::known_gits();
+        let known = crate::compat::known_gits(dm32_proto::version::RadioFamily::Fork);
         list_paged(
             &|n| http_get(&page_url(n)?, Some("application/vnd.github+json")),
             &known,
@@ -318,7 +318,7 @@ fn unusable_reason(r: &Release, f: &ReleaseFirmware) -> Option<String> {
 pub enum Known {
     /// Its git is the one the radio reports.
     OnRadio,
-    /// Its git is in `compat::known_gits()`.
+    /// Its git is in the fork list, `compat::known_gits(RadioFamily::Fork)`.
     Known,
     /// Not known, and published after the newest known release.
     Newer,

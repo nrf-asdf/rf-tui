@@ -228,7 +228,7 @@ fn picker_lines(app: &App) -> Vec<Line<'static>> {
         Some(dm32_proto::identify::Firmware::OpenFw { version, .. }) => Some(version.git.as_str()),
         _ => None,
     };
-    let known = crate::compat::known_gits();
+    let known = crate::compat::known_gits(dm32_proto::version::RadioFamily::Fork);
     for (i, r) in p.releases.iter().enumerate() {
         let date: String = r.published.chars().take(10).collect();
         let text = match &r.unusable {

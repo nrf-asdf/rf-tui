@@ -17,6 +17,7 @@ use crate::releases::{
     Cache, Known, ListResult, Release, ReleaseFirmware, ReleaseSource, firmwares, label, preferred,
 };
 use crate::tui::flasher::Field;
+use dm32_proto::version::RadioFamily;
 
 /// Said while network work runs, for whatever it refuses (an operation, quitting, leaving the port).
 pub const DOWNLOADING: &str = "a download is running: wait for it to finish";
@@ -103,7 +104,7 @@ pub fn label_text(k: Known) -> &'static str {
 }
 
 /// What the Install form says before Run about a release this rf-tui does not know: the newer label of the global
-/// constraints (`known_gits()` in brackets), or the same sentence with "older" or "not known to".
+/// constraints (the fork list, `known_gits(RadioFamily::Fork)`, in brackets), or the same sentence with "older" or "not known to".
 pub fn warning(labels: &[Known]) -> Option<String> {
     let what = labels.iter().find_map(|k| match k {
         Known::Newer => Some("newer than this rf-tui knows"),
@@ -113,7 +114,7 @@ pub fn warning(labels: &[Known]) -> Option<String> {
     })?;
     Some(format!(
         "{what} ({}): codeplug editing becomes read-only until rf-tui is updated",
-        known_gits().join(", ")
+        known_gits(RadioFamily::Fork).join(", ")
     ))
 }
 
@@ -309,7 +310,7 @@ fn download(app: &mut App) {
         labels: label(
             &v.release,
             radio_git(app).as_deref(),
-            &known_gits(),
+            &known_gits(RadioFamily::Fork),
             &app.flasher.picker.releases,
         ),
     };

@@ -15,10 +15,11 @@ use dm32_proto::transport::Transport;
 use serde::Serialize;
 
 use crate::codeplug_cmd::{self, CodeplugCmd};
-use crate::compat::{Access, access_for, describe};
+use crate::compat::{Access, access_for, describe, radio_family};
 use crate::dump::{DumpRange, run_dump_with};
 use crate::live_cmd::LiveCmd;
 use crate::test_cmd::TestCmd;
+use dm32_proto::version::RadioFamily;
 
 #[derive(Subcommand)]
 pub enum Command {
@@ -190,6 +191,9 @@ struct IdentifyJson {
     preset: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     model: Option<String>,
+    /// `fork`, `upstream` or `unknown`; absent on stock firmware.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    family: Option<&'static str>,
     access: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<String>,
@@ -229,6 +233,7 @@ pub fn run_identify_with(
     };
     let access = access_for(&fw);
     let desc = describe(&access);
+    let fam = radio_family(&fw);
 
     if json {
         let mut j = match &fw {
@@ -239,6 +244,7 @@ pub fn run_identify_with(
                 build: info.as_ref().and_then(|i| nonempty(&i.build)),
                 codec: version.codec.clone(),
                 preset: version.preset.clone(),
+                family: fam.map(RadioFamily::name),
                 ..Default::default()
             },
             Firmware::Stock { model } => IdentifyJson {
@@ -265,6 +271,9 @@ pub fn run_identify_with(
                 let _ = writeln!(out, "firmware: open");
                 let _ = writeln!(out, "board:    {}", version.board);
                 let _ = writeln!(out, "git:      {}", version.git);
+                if let Some(f) = fam {
+                    let _ = writeln!(out, "family:   {}", f.title());
+                }
                 if let Some(i) = info {
                     let _ = writeln!(out, "build:    {}", i.build);
                 }

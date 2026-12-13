@@ -305,6 +305,29 @@ impl SimConfig {
         c
     }
 
+    /// An upstream RadioFoundry radio: [`firmware_dm32`](Self::firmware_dm32) with an upstream dd35ee19 build's
+    /// VERSION (`source=local repo=RadioFoundry/RadioFoundry view=7`, as a local build of the GitHub-origin clone
+    /// says it: `U:core/debuglink/debuglink.c` cmd_version). Synthetic: no upstream radio's reply was captured. Its
+    /// `features=` is the fork capture's list without the fork-only switches (P25_DES, YSF, M17, DSTAR) and with
+    /// upstream's DMR_AES and SUPPORT_INFO; `off=` names two upstream-only switches a DM-32 build leaves off. The
+    /// program flash runs the upstream git. `R 9` still answers the captured fork reply, as after any flash here.
+    pub fn upstream() -> Self {
+        let mut c = Self::firmware_dm32();
+        c.version_text = "proto=1\nview=7\ngit=dd35ee19\ngit_time=1797000000\nsource=local\n\
+            repo=RadioFoundry/RadioFoundry\nboard=DM-32UV\n\
+            features=P25,P25_TRUNK,NXDN,NXDN_SCRAMBLER,FM,SUBTONE,DMR,DMR_PRIVACY,DMR_AES,DMR_TALKER_ALIAS,DMR_GPS,\
+            GPS,APRS,APRS_AFSK,APRS_DMR,APRS_RX,APRS_IGATE,DMR_DATA_CORE,DMR_SMS,DMR_ARS,DMR_LRRP,DMR_SIGNALING,\
+            DMR_ROAMING,DMR_TRUNK,DMR_TRUNK_TX,HOTSPOT,HOTSPOT_SPLIT,DMR_IP_GATEWAY,DMR_UDP_COMPRESS,NET_TCP,NET_PPP,\
+            NET_KISS,MDNS,TFTP,TFTP_IDDB,IDDB_COMPACT,VFO,VFO_FM,VFO_DMR,AM_RX,BCAST_FM,DIAG,UI_SETTINGS,\
+            CHANNEL_LIST,CRASH_LOG,SCAN,BEEP,FM_TX_TONES,DTMF,BATTERY_SAVE,KEY_ASSIGN,SUPPORT_INFO,CPS_FAST,\
+            DEBUGLINK,HOSTLINK\n\
+            codec=dm32-048\ndisplay=240x320x4\ninset=5,5,10,10\nuptime_ms=6603870\nreq_max=64\nreply_max=1024\n\
+            inject_max_ms=10000\ntone_burst_max_ms=10000\nstart=en\npreset=full\noff=BT_PTT,DEBUG_MEM\n"
+            .into();
+        c.program_flash = crate::stubsim::synthetic_program_flash("dd35ee19");
+        c
+    }
+
     /// The VFO set in the settings.
     pub fn with_vfo(mut self, v: VfoSettings) -> Self {
         self.vfo_settings = v;
