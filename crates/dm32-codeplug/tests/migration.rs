@@ -668,14 +668,14 @@ fn hit_u4_t3_options() {
 fn hit_u5_squelch() {
     let mut b = plain();
     b.patch(1, 0x37, &[5]);
-    up_hit(&b, "U5", HitClass::B, SIMPLEX);
+    up_hit(&b, "U5", HitClass::B, "channel 1");
 }
 
 #[test]
 fn hit_u6_power() {
     let mut b = plain();
     b.patch(1, 0x19, &[2]);
-    up_hit(&b, "U6", HitClass::B, SIMPLEX);
+    up_hit(&b, "U6", HitClass::B, "channel 1");
 }
 
 #[test]
@@ -790,4 +790,19 @@ fn markers_once_per_record() {
     b.zone("x");
     b.img.bytes_mut()[ZONE_DATA..ZONE_DATA + 6].copy_from_slice(&[0xE4, 0xB8, 0xAD, 0, 0, 0]);
     upstream_only(&b, 1);
+}
+
+/// Ruling R14 extended: U5 and U6 are one hit each, the channels by number, as B7/B8.
+#[test]
+fn u5_u6_one_hit_for_all_channels() {
+    let mut b = plain();
+    b.patch(1, 0x19, &[5])
+        .patch(1, 0x37, &[3])
+        .chan(4, "Four", false, 446 * MHZ)
+        .chan(9, "Nine", false, 446 * MHZ)
+        .patch(4, 0x19, &[2])
+        .patch(9, 0x19, &[1])
+        .patch(9, 0x37, &[7]);
+    up_hit(&b, "U5", HitClass::B, "channels 1, 9");
+    up_hit(&b, "U6", HitClass::B, "channels 1, 4, 9");
 }

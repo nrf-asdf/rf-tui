@@ -289,7 +289,7 @@ impl HitClass {
 /// One thing that changes meaning when a codeplug written for one family goes to a radio of the other. `id` is the
 /// row of reference §8.3 (`A1`..`A4`, `B1`..`B14`, `C1`..`C3`, fork → upstream) or of spec §8.7 (`U1`..`U8`,
 /// upstream → fork); `item` names the record (`channel 12 "Name"`, `system 3 "Name"`, ...), or the channels by
-/// number for a row that holds many (`channels 1, 3, 7`: B7, B8).
+/// number for a row that holds many (`channels 1, 3, 7`: B7, B8, U5, U6).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Hit {
     pub class: HitClass,
@@ -633,6 +633,7 @@ fn fork_to_upstream(img: &Image, m: &Codeplug, a4: &Codeplug, base: &Image) -> V
 fn upstream_to_fork(img: &Image, m: &Codeplug) -> Vec<Hit> {
     use HitClass::{A, B, C};
     let mut h = Hits(Vec::new());
+    let (mut power, mut squelch) = (Vec::new(), Vec::new());
     for e in m.channels() {
         let c = &e.channel;
         let n = c.number();
@@ -666,21 +667,28 @@ fn upstream_to_fork(img: &Image, m: &Codeplug) -> Vec<Hit> {
             }
         }
         if r[0x37] != 0 {
-            h.add(
-                B,
-                "U5",
-                &item,
-                "per-channel squelch: upstream's firmware ignores it, the fork applies it",
-            );
+            squelch.push(n);
         }
         if r[0x19] != 0 {
-            h.add(
-                B,
-                "U6",
-                &item,
-                "power level: same level index, different power on the fork (watts become L- .. H)",
-            );
+            power.push(n);
         }
+    }
+    // one hit each for squelch and power, as B7/B8
+    if !squelch.is_empty() {
+        h.add(
+            B,
+            "U5",
+            &channels_item(&squelch),
+            "per-channel squelch: upstream's firmware ignores it, the fork applies it",
+        );
+    }
+    if !power.is_empty() {
+        h.add(
+            B,
+            "U6",
+            &channels_item(&power),
+            "power level: same level index, different power on the fork (watts become L- .. H)",
+        );
     }
     for s in m.systems() {
         let item = format!("system {} \"{}\"", s.number(), s.name);
