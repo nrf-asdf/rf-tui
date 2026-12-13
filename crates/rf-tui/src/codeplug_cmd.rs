@@ -103,8 +103,9 @@ each planned sector is sent as one whole 4 KB block (the radio's own bytes outsi
 CRC-32 before the COMMIT that ends the session. A block whose frame would hold hazard bytes goes over the X path
 after it, in the same run. A radio without it falls back to the X path with a note.
 
-A file made for the other firmware family than the radio's (--family, or the family its contents show; a file that
-shows neither is checked as if made for the other family) runs the migration check first, as migrate-check, and its
+A file made for the other firmware family than the radio's (the family its contents show, whatever --family says; a
+file that shows neither is checked as if made for the other family, its class (a) hits only) runs the migration
+check first, as migrate-check, and its
 report is printed. A class (a) hit (a channel that may transmit in the clear on this radio) refuses the write, exit
 3, unless --accept-clear-transmit is given; the accepted hits then go into the plan hash. The radio's family's
 validation and settings-area merge apply. A file with signs of both families needs --family (exit 2).
@@ -161,8 +162,9 @@ pub struct WriteArgs {
     /// Write over the stage 4 X path (X 1 / X 2 / X 3) even when the radio offers the fast protocol.
     #[arg(long)]
     pub cps: bool,
-    /// The firmware family the file was made for (default: the family its contents show; a file that shows neither
-    /// is checked as if made for the other family than the radio's; required when they show both).
+    /// The firmware family a file whose contents show both families was made for (required then). A file showing one
+    /// family's signs is checked as that family's whatever this says; one showing neither as the other family's than
+    /// the radio's.
     #[arg(long, value_enum, conflicts_with = "touch")]
     pub family: Option<FamilyArg>,
     /// Write although the migration check (a file made for the other firmware family) found class (a) hits:
@@ -1658,13 +1660,14 @@ fn class_heading(c: HitClass) -> &'static str {
 }
 
 /// The migration check's report: the heading (`made for` `source`, `to` the radio's family), `note` if any, each class
-/// that has hits under its heading (`  ID item: message`), then the counts. `codeplug migrate-check` prints it, and so
+/// that has hits under its heading (`  ID item: message`; class (a) only with `only_a`), then the counts. `codeplug migrate-check` prints it, and so
 /// does `codeplug write` before a write across the families.
 pub(crate) fn print_migration(
     source: Family,
     to: Family,
     note: Option<&str>,
     hits: &[Hit],
+    only_a: bool,
     out: &mut dyn Write,
 ) {
     let _ = writeln!(
@@ -1678,13 +1681,21 @@ pub(crate) fn print_migration(
     }
     let n = |c: HitClass| hits.iter().filter(|h| h.class == c).count();
     for c in [HitClass::A, HitClass::B, HitClass::C] {
-        if n(c) == 0 {
+        if n(c) == 0 || (only_a && c != HitClass::A) {
             continue;
         }
         let _ = writeln!(out, "{}: {}", class_heading(c), n(c));
         for h in hits.iter().filter(|h| h.class == c) {
             let _ = writeln!(out, "  {} {}: {}", h.id, h.item, h.message);
         }
+    }
+    if only_a {
+        let _ = writeln!(
+            out,
+            "{} class (a); class (b) and (c) not listed",
+            n(HitClass::A)
+        );
+        return;
     }
     let _ = writeln!(
         out,
@@ -1733,7 +1744,7 @@ pub fn run_migrate_check_with(
             family_title(source)
         )
     });
-    print_migration(source, to, note.as_deref(), &hits, out);
+    print_migration(source, to, note.as_deref(), &hits, false, out);
     let n = |c: HitClass| hits.iter().filter(|h| h.class == c).count();
     if n(HitClass::A) > 0 {
         let _ = writeln!(

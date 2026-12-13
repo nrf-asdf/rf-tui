@@ -133,6 +133,15 @@ impl Question {
                  (upstream RadioFoundry); n or Esc opens nothing.",
                 source.describe()
             ),
+            Question::RestoreDraft(DraftInfo {
+                at,
+                source,
+                problem: Some(p),
+                ..
+            }) => format!(
+                "A draft from {at} (of {source}) cannot be restored: {p}. Its files are left on disk; your next edit \
+                 replaces them. Try anyway?"
+            ),
             Question::RestoreDraft(d) => {
                 let keys = if d.keys_ok {
                     "its key bytes come back from the source image"

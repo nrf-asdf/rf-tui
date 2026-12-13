@@ -837,7 +837,9 @@ pub fn sim_session_with_codeplug(port: &str, image: &[u8]) -> Result<SimSession,
     sim_session_cfg(port, |c| c.with_codeplug(image))
 }
 
-fn sim_session_cfg(
+/// [`sim_session`] with the simulated radio's configuration changed by `cfg` (another VERSION reply, say: a radio
+/// whose firmware family cannot be told), for the TUI's tests.
+pub fn sim_session_cfg(
     port: &str,
     cfg: impl FnOnce(SimConfig) -> SimConfig,
 ) -> Result<SimSession, String> {

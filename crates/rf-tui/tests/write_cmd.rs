@@ -1569,6 +1569,24 @@ fn fork_b_only() -> Vec<u8> {
     without(CORPUS, Family::Fork, &[22])
 }
 
+/// Upstream's corpus without its two fork-marked records (channel 52, keyring key 3) and its NXDN scrambler channel
+/// 46 (U2): upstream's signs only, and on a fork radio only class (b) and (c) hits (U1 channels 48-50, ...).
+fn upstream_b_only() -> Vec<u8> {
+    let mut cp = decode(&Image::from_bytes(UPSTREAM), Family::Fork);
+    for n in [46, 52] {
+        cp.remove_channel(n).unwrap();
+    }
+    while !cp.keyring().keys().is_empty() {
+        cp.remove_key(0).unwrap();
+    }
+    let img = dm32_codeplug::model::encode(&cp).unwrap();
+    assert!(matches!(
+        dm32_codeplug::family::image_family(&img),
+        dm32_codeplug::family::ImageFamily::Upstream { .. }
+    ));
+    img.bytes().to_vec()
+}
+
 /// The fork's corpus without its AM and parked-kind channels: no marker of either family (Neutral), plain FM/DMR.
 fn neutral() -> Vec<u8> {
     let img = without(CORPUS, Family::Fork, &[22, 23, 24, 25, 26]);
@@ -1749,19 +1767,21 @@ fn cross_family_b_only_listed_writes() {
             "  B4 channel 23 ",
             "the DM32-nxdn-p25 fork",
         ),
-        // a file said to be upstream's on a fork radio: the mirror rows
+        // upstream's signs only, on a fork radio: the mirror rows
         (
             fork_radio(),
-            Some(Family::Upstream),
-            "  U6 channel 2",
+            None,
+            "  U1 channel 48 ",
             "upstream RadioFoundry",
         ),
     ] {
         let d = scratch("class-b");
-        let mut r = req(
-            WriteWhat::File(file(&d, &fork_b_only())),
-            &d.join("backup.bin"),
-        );
+        let bytes = if made_for.starts_with("upstream") {
+            upstream_b_only()
+        } else {
+            fork_b_only()
+        };
+        let mut r = req(WriteWhat::File(file(&d, &bytes)), &d.join("backup.bin"));
         r.family = family;
         r.replace_keys = true;
         let radio = SimRadio::new(cfg);
@@ -1783,10 +1803,11 @@ fn cross_family_b_only_listed_writes() {
 
 #[test]
 fn neutral_image_same_family_unchanged() {
-    for (cfg, listed) in [
-        // R18: no sign of either family, so checked as if made for the other one; plain FM/DMR has no class (a)
-        (fork_radio(), "  U6 channel 2"),
-        (upstream_radio(), "  B7 channel 2"),
+    for (cfg, hidden) in [
+        // R18: no sign of either family, so checked as if made for the other one; plain FM/DMR has no class (a). R19:
+        // only class (a) is listed for such a file (the fork corpus' power and squelch would be U6/U5, B7/B8)
+        (fork_radio(), ["U5 ", "U6 "]),
+        (upstream_radio(), ["B7 ", "B8 "]),
     ] {
         let d = scratch("neutral");
         let f = file(&d, &neutral());
@@ -1796,21 +1817,79 @@ fn neutral_image_same_family_unchanged() {
         let done = run_on(SimRadio::new(cfg.clone()), &r, "");
         assert_eq!(done.code, 0, "{}", done.text());
         assert_eq!(hash_in(&done), NEUTRAL_HASH, "{}", done.text());
-        assert!(done.out.contains(listed), "{}", done.text());
-        assert!(done.out.contains("0 class (a), "), "{}", done.text());
-        assert!(
-            done.out.contains("shows no sign of either firmware family"),
-            "{}",
-            done.text()
-        );
-        // and the write itself: no question but `write N`, the same hash
+        let sectors = done
+            .out
+            .lines()
+            .find_map(|l| {
+                l.strip_prefix("plan: ")?
+                    .split(' ')
+                    .next()?
+                    .parse::<usize>()
+                    .ok()
+            })
+            .expect("a plan line");
+        for id in hidden {
+            assert!(
+                !done.out.contains(&format!("  {id}")),
+                "{id}:\n{}",
+                done.text()
+            );
+        }
+        assert!(!done.out.contains("class (b),"), "{}", done.text());
+        for want in [
+            "shows no sign of either firmware family",
+            "only class (a) hits are listed here, `codeplug migrate-check",
+            "0 class (a); class (b) and (c) not listed",
+        ] {
+            assert!(done.out.contains(want), "{want:?}:\n{}", done.text());
+        }
+        // and the write itself: no question but `write N`, the same hash, written
         r.dry_run = false;
         r.backup = Some(d.join("backup2.bin"));
         let radio = SimRadio::new(cfg);
-        let done = run_on(radio, &r, "write 1\n");
+        let done = run_on(radio, &r, &format!("write {sectors}\n"));
         assert!(!done.err.contains("Type `clear"), "{}", done.text());
         assert_eq!(hash_in(&done), NEUTRAL_HASH, "{}", done.text());
+        assert_eq!(done.code, 0, "{}", done.text());
+        assert!(done.out.contains("written and verified"), "{}", done.text());
     }
+}
+
+/// Ruling R21: a file's family signs decide what the check reads, whatever `--family` says. The fork's class (a) image
+/// said to be upstream's, on an upstream radio, is still checked and refused.
+#[test]
+fn family_flag_cannot_hide_class_a() {
+    let d = scratch("flag-hides");
+    let backup = d.join("backup.bin");
+    let mut r = req(WriteWhat::File(file(&d, &fork_class_a())), &backup);
+    r.family = Some(Family::Upstream);
+    r.replace_keys = true;
+    let radio = SimRadio::new(upstream_radio());
+    let h = radio.handle();
+    let done = run_on(radio, &r, "");
+    assert_eq!(done.code, EXIT_REFUSED, "{}", done.text());
+    assert_nothing_sent(&done, &h);
+    assert!(!backup.exists());
+    for id in ["A1", "A2"] {
+        assert!(
+            done.out.contains(&format!("  {id} channel ")),
+            "{}",
+            done.text()
+        );
+    }
+    assert!(
+        done.err.contains(
+            "note: the file shows the DM32-nxdn-p25 fork's signs: the migration check reads it as made for that \
+             family, not --family upstream"
+        ),
+        "{}",
+        done.text()
+    );
+    assert!(
+        done.err.contains("--accept-clear-transmit"),
+        "{}",
+        done.text()
+    );
 }
 
 /// The runs a plan printed (`    0xADDR +LEN: ...`), their bytes from `img` (the radio's codeplug after the write).

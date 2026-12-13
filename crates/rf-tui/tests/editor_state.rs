@@ -618,3 +618,37 @@ fn draft_without_the_restorable_mark_is_keys_missing() {
     assert!(!draft.offer().unwrap().keys_ok);
     assert!(draft.restore().unwrap().keys_missing());
 }
+
+/// A draft whose `current.json` names a family this build does not know is still offered, saying it cannot be
+/// restored; restoring fails with that reason; the files stay.
+#[test]
+fn draft_with_unknown_family_is_offered_with_its_problem() {
+    let dir = tempfile::tempdir().unwrap();
+    let (src, img) = source_file(dir.path());
+    let draft = Draft {
+        dir: dir.path().join("drafts"),
+    };
+    let mut ed = Editor::open(img, EditorSource::File(src), Family::Fork);
+    ed.set_cell(CsvTable::Channels, 0, name_col(), "Odd")
+        .unwrap();
+    draft.save(&ed).unwrap();
+    let json = draft.dir.join("current.json");
+    let text = std::fs::read_to_string(&json).unwrap();
+    assert!(text.contains("\"family\": \"fork\""), "{text}");
+    std::fs::write(
+        &json,
+        text.replace("\"family\": \"fork\"", "\"family\": \"martian\""),
+    )
+    .unwrap();
+    let info = draft.offer().expect("still offered");
+    assert!(
+        info.problem
+            .as_deref()
+            .is_some_and(|p| p.contains("unknown family")),
+        "{info:?}"
+    );
+    assert!(!info.keys_ok);
+    let e = draft.restore().err().expect("not restored");
+    assert!(e.contains("unknown family"), "{e}");
+    assert!(json.exists() && draft.dir.join("current.bin").exists());
+}

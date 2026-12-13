@@ -403,6 +403,9 @@ pub struct DraftInfo {
     /// A restore gets its key bytes back (the source image is there, with its SHA-256); otherwise it is
     /// [`Editor::keys_missing`].
     pub keys_ok: bool,
+    /// Why it cannot be restored, when `current.json` says something this build cannot read (a family it does not
+    /// know): the offer says so and the files are left on disk.
+    pub problem: Option<String>,
 }
 
 /// `current.json`.
@@ -526,16 +529,20 @@ impl Draft {
         })
     }
 
-    /// The draft on disk, if it reads as one; a broken one is ignored (and left where it is).
+    /// The draft on disk, if it reads as one; a broken one is ignored (and left where it is). One whose family this
+    /// build does not know is offered with that [`DraftInfo::problem`], so the user hears of it.
     pub fn offer(&self) -> Option<DraftInfo> {
         let (meta, image) = self.load().ok()?;
         let source = meta.source().ok()?;
-        let family = meta.family().ok()?;
-        let keys_ok = secrets_back(&meta, &image, family).is_some();
+        let (keys_ok, problem) = match meta.family() {
+            Ok(family) => (secrets_back(&meta, &image, family).is_some(), None),
+            Err(e) => (false, Some(e)),
+        };
         Some(DraftInfo {
             at: meta.at,
             source: source.describe(),
             keys_ok,
+            problem,
         })
     }
 

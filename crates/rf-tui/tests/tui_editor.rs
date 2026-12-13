@@ -2140,3 +2140,117 @@ fn draft_family_kept() {
     let app = start();
     assert_eq!(ed(&app).cp().family(), Family::Fork);
 }
+
+/// Upstream's corpus without its two fork-marked records (channel 52, keyring key 3): upstream's signs only, its NXDN
+/// scrambler channel 46 a class (a) hit (U2) on a fork radio.
+fn upstream_only() -> Vec<u8> {
+    let mut cp = dm32_codeplug::model::decode(&Image::from_bytes(UP_CORPUS), Family::Fork);
+    cp.remove_channel(52).unwrap();
+    while !cp.keyring().keys().is_empty() {
+        cp.remove_key(0).unwrap();
+    }
+    let img = dm32_codeplug::model::encode(&cp).unwrap();
+    assert!(matches!(
+        dm32_codeplug::family::image_family(&img),
+        dm32_codeplug::family::ImageFamily::Upstream { .. }
+    ));
+    img.bytes().to_vec()
+}
+
+/// Ruling R21 in the TUI: a model read as the fork's (as from a fork radio) whose image carries upstream's signs goes
+/// with `--family fork`, and the write still runs the migration check: U2, `clear 1` asked.
+#[test]
+fn tui_write_checks_the_markers_not_the_model_family() {
+    let (mut app, dir) = sim_app("write-markers");
+    let f = dir.join("up-only.bin");
+    std::fs::write(&f, upstream_only()).unwrap();
+    let (e, _) = Editor::open_path(EditorSource::File(f), Family::Fork).unwrap();
+    app.editor = Some(e);
+    start_write_replacing(&mut app);
+    let log = log_text(&app);
+    assert!(log.contains("--family fork"), "{log}");
+    assert!(log.contains("U2 channel 46 \"NXDN Keyed\""), "{log}");
+    assert_eq!(asked_clear(&app).as_deref(), Some("clear 1"), "{log}");
+    real(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    wait_idle(&mut app);
+    assert_ne!(radio_channel(&app, 46).as_deref(), Some("NXDN Keyed"));
+}
+
+/// A sim app whose radio's family cannot be told (both families' feature tokens), identified, its radio holding the
+/// corpus.
+fn unknown_sim_app(name: &str) -> (App, PathBuf) {
+    let dir = scratch(name);
+    let mut app = App::new(true, Box::new(NoNet));
+    app.data_dir = Some(dir.clone());
+    let s = rf_tui::flash_cmd::sim_session_cfg("sim", |c| {
+        let mut c = c.with_codeplug(CORPUS);
+        c.version_text = c.version_text.replace("features=", "features=BT_PTT,");
+        c
+    })
+    .unwrap();
+    let fw = s.identify().unwrap();
+    app.access = Some(rf_tui::compat::access_for(&fw));
+    app.firmware = Some(fw);
+    app.port = Some(sim::SIM_PORT.into());
+    app.session = Some(s);
+    app.tab = Tab::Codeplug;
+    (app, dir)
+}
+
+/// Ruling R20: `o radio` on a radio whose family cannot be told reads the codeplug, then asks which family to read it
+/// with; n and Esc open nothing; f opens it.
+#[test]
+fn tui_open_radio_unknown_family_asks() {
+    let (mut app, _dir) = unknown_sim_app("open-unknown");
+    assert!(matches!(app.access, Some(Access::ReadOnly(_))));
+    for no in [KeyCode::Char('n'), KeyCode::Esc, KeyCode::Char('f')] {
+        real_ch(&mut app, 'o');
+        real_line(&mut app, "radio");
+        wait_idle(&mut app);
+        app.tab = Tab::Codeplug;
+        let Some(Question::OpenFamily { source, why }) = app.codeplug.question.clone() else {
+            panic!(
+                "no family question: {:?}\n{}",
+                app.codeplug.question,
+                log_text(&app)
+            )
+        };
+        assert!(matches!(source, EditorSource::Radio { .. }), "{source:?}");
+        assert!(why.contains("cannot tell which firmware family"), "{why}");
+        real(&mut app, no, KeyModifiers::NONE);
+        assert_eq!(app.codeplug.question, None);
+        if no == KeyCode::Char('f') {
+            assert_eq!(ed(&app).cp().family(), Family::Fork);
+            assert!(matches!(ed(&app).source(), EditorSource::Radio { .. }));
+        } else {
+            assert!(app.editor.is_none(), "{no:?} opens nothing");
+        }
+    }
+}
+
+/// A radio read that ends while a question waits keeps the question: the read is saved, not opened.
+#[test]
+fn radio_read_keeps_a_pending_question() {
+    let (mut app, _dir) = sim_app_open("read-question", CORPUS);
+    real_ch(&mut app, 'o');
+    real_line(&mut app, "radio");
+    assert!(app.op.is_some(), "{:?}", app.codeplug.message);
+    app.codeplug.question = Some(Question::Renumber(CsvTable::Zones));
+    wait_idle(&mut app);
+    assert_eq!(
+        app.codeplug.question,
+        Some(Question::Renumber(CsvTable::Zones))
+    );
+    assert!(
+        matches!(ed(&app).source(), EditorSource::File(_)),
+        "the open codeplug kept"
+    );
+    assert!(
+        app.codeplug
+            .message
+            .as_deref()
+            .is_some_and(|m| m.contains("not opened: answer the question")),
+        "{:?}",
+        app.codeplug.message
+    );
+}

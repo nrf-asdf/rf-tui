@@ -16,9 +16,9 @@
 //!    family whatever it was made for: the radio's family's validation and (gate 5) merge policy apply (spec 8.3).
 //!
 //!    Then gate 1b, **the migration check** (spec 8.3, ruling R18), for a file: made for the other family than the
-//!    radio's (`--family`, else the family its signs show), of unknown provenance (no sign of either: checked as if
-//!    made for the other family), or with signs of both (checked whatever it is read as; refused before the port
-//!    opens without `--family`). Its report is printed; a class (a) hit (a channel that may transmit in the clear on
+//!    radio's (the family its signs show, whatever `--family` says, ruling R21), of unknown provenance (no sign of either: checked as if
+//!    made for the other family; only class (a) hits listed, ruling R19), or with signs of both (read as `--family`,
+//!    refused before the port opens without it, and checked whatever it is read as). Its report is printed; a class (a) hit (a channel that may transmit in the clear on
 //!    this radio) refuses unless `--accept-clear-transmit` (or, in the TUI, the typed `clear N`) accepts it. A file
 //!    made for the radio's family runs no check, and its plan and hash are as before R2. The accepted hits go into
 //!    the plan hash ([`plan_hash_accepted`]).
@@ -123,8 +123,8 @@ use dm32_proto::version::family;
 use sha2::{Digest, Sha256};
 
 use crate::codeplug_cmd::{
-    EXIT_ENCODE_REFUSED, EXIT_NEEDS_FAMILY, classify_file, family_title, print_migration,
-    read_regions, refusal_exit,
+    EXIT_ENCODE_REFUSED, EXIT_NEEDS_FAMILY, classify_file, family_title, family_word,
+    print_migration, read_regions, refusal_exit,
 };
 use crate::compat::{Access, ReadOnlyReason, access_for, codeplug_family, describe};
 use crate::safe_write::{CommitOps, create_partial, exists_message, finalize, hex, partial_path};
@@ -252,9 +252,9 @@ pub struct WriteRequest {
     pub replace_keys: bool,
     /// `--cps`: the stage 4 X path even when the radio offers the fast protocol ([`crate::fast_path`]).
     pub cps: bool,
-    /// `--family`: the firmware family the file was made for. `None`: the family its contents show; a file that shows
-    /// none (Neutral) has no known provenance and is checked as if made for the other family (ruling R18); one that
-    /// shows both (Mixed) is refused.
+    /// `--family`: the firmware family a file with signs of both families (Mixed) was made for; without it such a file
+    /// is refused. A file with one family's signs is checked as made for that family whatever this says (ruling R21,
+    /// with a notice when it contradicts them); a file with neither (Neutral) as if made for the other family (R18).
     pub family: Option<Family>,
     /// `--accept-clear-transmit`: the migration check's class (a) hits (channels that would transmit in the clear) are
     /// accepted; without it, or `clear_by_typing`, a write with any refuses.
@@ -760,6 +760,12 @@ fn run_write_gates<T: Transport + Simulated>(
     };
     // --- gate 1: encode_checked, with the radio's features (the radio's family's validation, whatever the file was
     // made for) ---
+    if let Some(n) = file_image
+        .as_ref()
+        .and_then(|img| family_notice(img, req.family))
+    {
+        let _ = writeln!(err, "{n}");
+    }
     let cross = file_image
         .as_ref()
         .and_then(|img| cross_check(img, req.family, identified.family));
@@ -1175,6 +1181,9 @@ struct CrossCheck {
     to: Family,
     /// The line under the heading: why the file is checked as made for `source`.
     note: Option<String>,
+    /// A file of unknown provenance (no sign of either family, ruling R18): only its class (a) hits are listed
+    /// (ruling R19); the rest would be guesses about a family it may never have been made for.
+    neutral: bool,
     hits: Vec<Hit>,
 }
 
@@ -1193,41 +1202,69 @@ fn other(f: Family) -> Family {
     }
 }
 
-/// The migration check of writing `img` to a radio of family `to` (spec 8.3, ruling R18). The file was made for
-/// `flag` (`--family`), else for the family its signs show; one that shows neither (Neutral) has no known provenance
-/// and is checked as if made for the other family (a plain FM/DMR image has no class (a) hit then, so it writes as it
-/// did before R2). A file with both families' signs (Mixed) is checked whatever it is read as (`migration_source`).
-/// `None`: made for `to` and not mixed, so nothing reads differently and nothing is checked (the plan and its hash are
-/// as before R2).
+/// The migration check of writing `img` to a radio of family `to` (spec 8.3, rulings R18, R21). The family the hits
+/// are read from:
+///
+/// - a file with one family's signs (Fork or Upstream): that family, whatever `--family` says (ruling R21: the
+///   markers are evidence, the flag an assertion; a fork-marked image said to be upstream's must still be checked on
+///   an upstream radio);
+/// - a file with neither family's signs (Neutral): no known provenance, so checked as if made for the other family
+///   (ruling R18; a plain FM/DMR image has no class (a) hit then, and writes as before R2);
+/// - a file with both (Mixed): read as `--family` (required before the port opens), and checked whatever that is
+///   (`migration_source`).
+///
+/// `None`: made for `to` and not mixed, so nothing reads differently and nothing is checked (the plan and its hash
+/// are as before R2).
 fn cross_check(img: &Image, flag: Option<Family>, to: Family) -> Option<CrossCheck> {
-    let shown = match image_family(img) {
-        ImageFamily::Fork { .. } => Some(Family::Fork),
-        ImageFamily::Upstream { .. } => Some(Family::Upstream),
-        ImageFamily::Neutral | ImageFamily::Mixed { .. } => None,
+    let (from, neutral) = match image_family(img) {
+        ImageFamily::Fork { .. } => (Family::Fork, false),
+        ImageFamily::Upstream { .. } => (Family::Upstream, false),
+        ImageFamily::Neutral => (other(to), true),
+        ImageFamily::Mixed { .. } => (flag.unwrap_or_else(|| other(to)), false),
     };
-    let made_for = flag.or(shown);
-    let from = made_for.unwrap_or_else(|| other(to));
     let cp = decode(img, from);
     let source = migration_source(&cp, to)?;
-    let note = match made_for {
-        None => Some(format!(
+    let note = if neutral {
+        Some(format!(
             "the file shows no sign of either firmware family (a plain FM/DMR codeplug, or one that does not say): \
-             it is checked as if made for {}",
-            family_title(from)
-        )),
-        Some(f) if f != source => Some(format!(
+             it is checked as if made for {}; only class (a) hits are listed here, `codeplug migrate-check --file \
+             FILE --family {} --to {}` lists the rest",
+            family_title(from),
+            family_word(from),
+            family_word(to)
+        ))
+    } else if from != source {
+        Some(format!(
             "the file holds signs of both firmware families: read as {}'s, its records made for {} are checked",
-            family_title(f),
+            family_title(from),
             family_title(source)
-        )),
-        Some(_) => None,
+        ))
+    } else {
+        None
     };
     Some(CrossCheck {
         source,
         to,
         note,
+        neutral,
         hits: migration_check(&cp, to),
     })
+}
+
+/// A `--family` that contradicts the file's signs (ruling R21): the signs decide what the migration check reads, and
+/// the user is told so in one line.
+fn family_notice(img: &Image, flag: Option<Family>) -> Option<String> {
+    let shown = match image_family(img) {
+        ImageFamily::Fork { .. } => Family::Fork,
+        ImageFamily::Upstream { .. } => Family::Upstream,
+        _ => return None,
+    };
+    let f = flag.filter(|&f| f != shown)?;
+    Some(format!(
+        "note: the file shows {}'s signs: the migration check reads it as made for that family, not --family {}",
+        family_title(shown),
+        family_word(f)
+    ))
 }
 
 /// Gate 1b: the migration check's report (stdout), then its class (a) hits (channels that may transmit in the clear
@@ -1240,7 +1277,7 @@ fn gate_cross(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<Accepted, i32> {
-    print_migration(c.source, c.to, c.note.as_deref(), &c.hits, out);
+    print_migration(c.source, c.to, c.note.as_deref(), &c.hits, c.neutral, out);
     let class_a: Vec<Hit> = c
         .hits
         .iter()
@@ -1966,12 +2003,15 @@ fn print_plan(p: &Planned, m: &Merged, sh: &Shown<'_>, out: &mut dyn Write) {
                 a.how
             )
         };
+        let rest = if c.neutral {
+            "class (b) and (c) not listed".to_string()
+        } else {
+            format!("{} class (b), {} class (c)", n(HitClass::B), n(HitClass::C))
+        };
         let _ = writeln!(
             out,
-            "migration check (above), the file read as made for {}: {class_a}, {} class (b), {} class (c)",
+            "migration check (above), the file read as made for {}: {class_a}, {rest}",
             family_title(c.source),
-            n(HitClass::B),
-            n(HitClass::C)
         );
     }
     if m.keys.is_empty() {

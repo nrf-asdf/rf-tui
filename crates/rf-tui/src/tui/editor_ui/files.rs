@@ -544,6 +544,16 @@ fn read_done(
             false,
         );
     }
+    // a question the user has not answered yet (a delete, the draft, quit) is never replaced by the read's
+    if app.codeplug.question.is_some() {
+        return (
+            format!(
+                "read into {}, not opened: answer the question on the Codeplug tab first (o and that path opens it)",
+                out.display()
+            ),
+            true,
+        );
+    }
     if app.editor.as_ref().map(Editor::revision) != rev {
         return (
             format!(

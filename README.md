@@ -331,14 +331,15 @@ and, when `--backup PATH` is given, that path checked free, before the port is o
 2. **validate and encode** the file, with the radio's features, as the web app does before a write (error-level
    problems refuse; warnings do not); the file is read with the radio's firmware family's meanings, and that
    family's validation (and, at step 5, settings-area merge) applies, whatever family it was made for;
-   - **the migration check**, for a file made for the other family than the radio's: `--family`, else the family
-     its contents show. A file that shows neither family (a plain FM/DMR codeplug) has no known provenance and is
-     checked as if made for the other family; one that shows both needs `--family` (exit 2, before the port is
-     opened) and is checked whatever it is read as. Its report is printed as `migrate-check` prints it. A class (a)
-     hit (a channel that may transmit in the clear on this radio) refuses the write, exit 3, nothing sent, unless
-     `--accept-clear-transmit` is given; class (b) and (c) hits are listed and do not stop it. A file made for the
-     radio's own family runs no check, and its plan and hash are exactly as before. A plain FM/DMR codeplug has no
-     class (a) hit, so it writes as it always did, its (b) lines (power, squelch) listed;
+   - **the migration check**, for a file made for the other family than the radio's: the family its contents show
+     decides, whatever `--family` says (a `--family` that contradicts them is noted on stderr and does not skip the
+     check). A file that shows neither family (a plain FM/DMR codeplug) has no known provenance and is checked as if
+     made for the other family, listing its class (a) hits only (`migrate-check` lists the rest); one that shows both
+     needs `--family` (exit 2, before the port is opened) and is checked whatever it is read as. Its report is
+     printed as `migrate-check` prints it. A class (a) hit (a channel that may transmit in the clear on this radio)
+     refuses the write, exit 3, nothing sent, unless `--accept-clear-transmit` is given; class (b) and (c) hits are
+     listed and do not stop it. A file made for the radio's own family runs no check, and its plan and hash are
+     exactly as before. A plain FM/DMR codeplug has no class (a) hit, so it writes as it always did;
 3. **storage**: the radio's settings region is RadioFoundry's and it has a flash map (a region still holding the
    original firmware's data is refused: prepare it with the web app's Codeplug Editor), and it keeps its codeplug at
    `0x700000`;
