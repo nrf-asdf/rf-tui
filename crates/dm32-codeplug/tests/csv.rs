@@ -1,5 +1,6 @@
 //! CSV export against the goldens the web app's `exportAll` produced for the corpus, and `js_number` against
 //! Node's `Number()`.
+use dm32_codeplug::Family;
 use dm32_codeplug::csv::{PARAM_COLUMNS, export_all, js_number};
 use dm32_codeplug::image::Image;
 use dm32_codeplug::model::{Codeplug, decode};
@@ -18,7 +19,7 @@ const CHANNELS: &[u8] = include_bytes!("../../../conformance/codeplug/csv/channe
 const VALUES: &str = include_str!("../../../conformance/codeplug/csv-values.json");
 
 fn corpus() -> Codeplug {
-    decode(&Image::from_bytes(CORPUS))
+    decode(&Image::from_bytes(CORPUS), Family::Fork)
 }
 
 fn get(cp: &Codeplug, name: &str) -> Vec<u8> {

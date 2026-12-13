@@ -8,6 +8,7 @@
 //!
 //! The sim only; no real port is opened here.
 
+use dm32_codeplug::Family;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -644,7 +645,7 @@ fn s03_a_newer_radio_settings_area_is_kept_and_the_other_sectors_converge() {
     use dm32_codeplug::model::decode;
     let fx = no_modes_fx();
     // the file carries a key the radio's (newer) area does not have
-    let mut model = decode(&Image::from_bytes(&fx.file));
+    let mut model = decode(&Image::from_bytes(&fx.file), Family::Fork);
     model
         .add_key(Key::new(KeyAlg::Dmr, 33, 0, &"5ee5".repeat(16)))
         .unwrap();
@@ -658,7 +659,7 @@ fn s03_a_newer_radio_settings_area_is_kept_and_the_other_sectors_converge() {
     let mut cp = fx.cp.clone();
     cp[0xE000 + 4] = 2;
     assert_eq!(
-        decode(&Image::from_bytes(&cp)).kv_state(),
+        decode(&Image::from_bytes(&cp), Family::Fork).kv_state(),
         dm32_codeplug::kv::AreaState::Newer
     );
     // what is wanted: the file, with the radio's area as it is
@@ -1046,7 +1047,7 @@ fn s09_an_unframable_plan_is_refused_before_the_backup_and_a_clean_file_then_con
     let mut bad = fx.file.clone();
     bad[0x5800] = 0x58;
     bad[0x5801] = 0x01;
-    let bad = decode(&Image::from_bytes(&bad))
+    let bad = decode(&Image::from_bytes(&bad), Family::Fork)
         .encode_in_place()
         .unwrap()
         .bytes()

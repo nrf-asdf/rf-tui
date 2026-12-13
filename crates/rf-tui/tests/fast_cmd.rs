@@ -2,6 +2,7 @@
 //! (CODEPLUG 0x1C) against the firmware-faithful sim (cps_fast.c's engine), through the library entries the binary
 //! runs, and the stage 4 X path they fall back to. Synthetic users only: never RadioID data.
 
+use dm32_codeplug::Family;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -273,7 +274,7 @@ fn three_block_file(d: &Path) -> PathBuf {
     use dm32_codeplug::image::Image;
     use dm32_codeplug::keyring::{Key, KeyAlg};
     use dm32_codeplug::model::decode;
-    let mut m = decode(&Image::from_bytes(&corpus_at(F432775)));
+    let mut m = decode(&Image::from_bytes(&corpus_at(F432775)), Family::Fork);
     m.general.boot_line1 = "FAST PATH".into();
     m.add_key(Key::new(KeyAlg::Dmr, 33, 0, &"5ee5".repeat(16)))
         .unwrap();
@@ -466,7 +467,7 @@ fn crc_hazard_block_goes_over_the_x_path_after_the_commit() {
     use dm32_codeplug::image::Image;
     use dm32_codeplug::model::decode;
     let d = scratch("hazard");
-    let mut m = decode(&Image::from_bytes(&corpus_at(F432775)));
+    let mut m = decode(&Image::from_bytes(&corpus_at(F432775)), Family::Fork);
     m.general.boot_line2 = HAZARD_BOOT_TEXT.into();
     let file = d.join("want.bin");
     std::fs::write(&file, m.encode_in_place().unwrap().bytes()).unwrap();
@@ -883,7 +884,7 @@ fn world_iddb_timing_fast_vs_x() {
 fn hazard_file(d: &Path) -> PathBuf {
     use dm32_codeplug::image::Image;
     use dm32_codeplug::model::decode;
-    let mut m = decode(&Image::from_bytes(&corpus_at(F432775)));
+    let mut m = decode(&Image::from_bytes(&corpus_at(F432775)), Family::Fork);
     m.general.boot_line2 = HAZARD_BOOT_TEXT.into();
     let file = d.join("hazard.bin");
     std::fs::write(&file, m.encode_in_place().unwrap().bytes()).unwrap();

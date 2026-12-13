@@ -5,6 +5,7 @@
 //!
 //! Every key is FAKE. No test compares an area or a key with `assert_eq!` (it would print the bytes): `assert!` with
 //! offsets and names only.
+use dm32_codeplug::Family;
 use dm32_codeplug::image::Image;
 use dm32_codeplug::kv::{AreaState, KV_ADDR, KV_SIZE, KvArea, crc32, encode_area, parse_area};
 use dm32_codeplug::kvmerge::{
@@ -82,9 +83,15 @@ fn load(c: &Value) -> Case {
 
 fn run(c: &Case) -> Result<AreaChoice, AreaConflict> {
     if c.stock {
-        stock_aes_area_for_write(&c.file, &c.radio, c.edit_base.as_ref())
+        stock_aes_area_for_write(&c.file, &c.radio, c.edit_base.as_ref(), Family::Fork)
     } else {
-        area_for_write(&c.file, &c.radio, c.edit_base.as_ref(), &c.force)
+        area_for_write(
+            &c.file,
+            &c.radio,
+            c.edit_base.as_ref(),
+            &c.force,
+            Family::Fork,
+        )
     }
 }
 
@@ -263,7 +270,7 @@ fn choose_area_forces_the_tags_of_a_file_and_not_of_a_radio_read() {
         .find(|c| c["name"] == "forced_as_the_editor_picks")
         .unwrap();
     let c = load(&g);
-    let model = decode(c.edit_base.as_ref().unwrap());
+    let model = decode(c.edit_base.as_ref().unwrap(), Family::Fork);
     // the keys the web app forced for this model
     assert_eq!(forced_tags(&model), c.force);
     let from_file = choose_area(&model, &c.file, &c.radio, AreaOrigin::default()).unwrap();
@@ -292,7 +299,7 @@ fn choose_area_takes_the_stock_aes_path_when_asked() {
         .find(|c| c["name"] == "stock_aes_clash")
         .unwrap();
     let c = load(&g);
-    let model = decode(c.edit_base.as_ref().unwrap());
+    let model = decode(c.edit_base.as_ref().unwrap(), Family::Fork);
     let stock = AreaOrigin {
         from_radio: false,
         stock_aes: true,
@@ -576,7 +583,11 @@ fn key_changes_names_what_the_merge_deletes_replaces_and_adds() {
         (0x1901, rec(0x84, 9, 0xC3)),  // another key at the slot
         (0x1903, rec(0x25, 12, 0xC3)), // new; 0x1902 gone
     ]);
-    let got = key_changes(&radio, &merged.bytes()[KV_ADDR..KV_ADDR + KV_SIZE]);
+    let got = key_changes(
+        &radio,
+        &merged.bytes()[KV_ADDR..KV_ADDR + KV_SIZE],
+        Family::Fork,
+    );
     use dm32_codeplug::kvmerge::{KeyChange as K, KeyChangeKind as T};
     assert_eq!(
         got,
@@ -599,7 +610,14 @@ fn key_changes_names_what_the_merge_deletes_replaces_and_adds() {
         ]
     );
     // nothing changes: nothing listed; a changed flags byte is a replace; a non-ring key is not listed
-    assert!(key_changes(&radio, &radio.bytes()[KV_ADDR..KV_ADDR + KV_SIZE]).is_empty());
+    assert!(
+        key_changes(
+            &radio,
+            &radio.bytes()[KV_ADDR..KV_ADDR + KV_SIZE],
+            Family::Fork
+        )
+        .is_empty()
+    );
     let mut flagged = rec(0x25, 7, 0x3C);
     flagged[4] = 1;
     let m = ring(&[
@@ -608,15 +626,20 @@ fn key_changes_names_what_the_merge_deletes_replaces_and_adds() {
         (0x1902, rec(0x25, 8, 0x3C)),
     ]);
     assert_eq!(
-        key_changes(&radio, &m.bytes()[KV_ADDR..KV_ADDR + KV_SIZE]).len(),
+        key_changes(&radio, &m.bytes()[KV_ADDR..KV_ADDR + KV_SIZE], Family::Fork).len(),
         1
     );
     // a merged sector that is not valid (or not a sector) deletes every radio key
-    assert_eq!(key_changes(&radio, &[0xFF; 100]).len(), 3);
-    assert_eq!(key_changes(&radio, &[0u8; KV_SIZE]).len(), 3);
+    assert_eq!(key_changes(&radio, &[0xFF; 100], Family::Fork).len(), 3);
+    assert_eq!(key_changes(&radio, &[0u8; KV_SIZE], Family::Fork).len(), 3);
     // a radio without a valid area has none to change; the merged keys are added
     assert_eq!(
-        key_changes(&Image::blank(), &merged.bytes()[KV_ADDR..KV_ADDR + KV_SIZE]).len(),
+        key_changes(
+            &Image::blank(),
+            &merged.bytes()[KV_ADDR..KV_ADDR + KV_SIZE],
+            Family::Fork
+        )
+        .len(),
         3
     );
     // no key bytes in what it prints
@@ -635,7 +658,7 @@ fn the_goldens_key_changes_are_the_aes_the_file_brought() {
     let AreaChoice::Merged(m) = run(&c).unwrap() else {
         panic!()
     };
-    let ch = key_changes(&c.radio, &m);
+    let ch = key_changes(&c.radio, &m, Family::Fork);
     assert!(ch.len() == 1 && ch[0].kind == Added && ch[0].id == 9 && ch[0].alg == 0x25);
     // the same key as the radio's: nothing changes
     let g = cases()
@@ -646,7 +669,7 @@ fn the_goldens_key_changes_are_the_aes_the_file_brought() {
     let AreaChoice::Merged(m) = run(&c).unwrap() else {
         panic!()
     };
-    assert!(key_changes(&c.radio, &m).is_empty());
+    assert!(key_changes(&c.radio, &m, Family::Fork).is_empty());
 }
 
 #[test]

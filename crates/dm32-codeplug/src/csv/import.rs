@@ -283,6 +283,7 @@ const APRS_COLS: &[Spec] = &[
     ),
 ];
 
+// R2d: the CSV column set is per family.
 const CHANNEL_COLS: &[Spec] = &[
     NUMBER,
     sp("Name", "name", Col::Name, &["Channel Name", "Channel"]),
@@ -1144,6 +1145,7 @@ fn set_rate(e: &mut ChannelEntry, rate: bool) {
 }
 
 /// csv.js `modeCol.set`.
+// R2d: the CSV Mode words are per family (upstream: FM and DMR only; fork: every kind).
 fn set_mode(e: &mut ChannelEntry, s: &str, systems: &[System]) -> Result<(), Bad> {
     let v = trim(s).to_lowercase();
     if v.is_empty() {

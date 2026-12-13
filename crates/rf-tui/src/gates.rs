@@ -85,6 +85,7 @@ use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use dm32_codeplug::Family;
 use dm32_codeplug::image::{EDITOR_REGIONS, Image};
 use dm32_codeplug::keyring::KeyAlg;
 use dm32_codeplug::kv::{AreaState, KV_ADDR, KV_SIZE};
@@ -105,10 +106,11 @@ use dm32_proto::serial::{OpenError, SerialTransport};
 use dm32_proto::session::{DebugLink, LinkError};
 use dm32_proto::storage::Region;
 use dm32_proto::transport::Transport;
+use dm32_proto::version::family;
 use sha2::{Digest, Sha256};
 
 use crate::codeplug_cmd::{EXIT_ENCODE_REFUSED, classify_file, read_regions, refusal_exit};
-use crate::compat::{Access, access_for, describe};
+use crate::compat::{Access, access_for, codeplug_family, describe};
 use crate::safe_write::{CommitOps, create_partial, exists_message, finalize, hex, partial_path};
 use crate::write::{
     Pacing, WriteFailure, close, verify_with, write_verify_close_noted, x_write_secs,
@@ -320,6 +322,8 @@ struct Checked {
 struct Identified {
     features: String,
     board: String,
+    /// The radio's codeplug family (an Unknown radio never gets here: its writes are blocked by `access_for`).
+    family: Family,
 }
 /// Gate 3.
 struct StorageOk;
@@ -692,9 +696,11 @@ fn run_write_gates<T: Transport + Simulated>(
         Ok(at) => at,
         Err(c) => return c,
     };
-    let file_model = match &req.what {
+    // the file is read and classified now (a bad file refuses before the port is opened) and decoded once the
+    // radio's family is known
+    let file_image = match &req.what {
         WriteWhat::File(p) => match load_file(p, err) {
-            Ok(m) => Some(m),
+            Ok(img) => Some(img),
             Err(c) => return c,
         },
         WriteWhat::Touch(_) => None,
@@ -715,7 +721,7 @@ fn run_write_gates<T: Transport + Simulated>(
         Err(c) => return c,
     };
     // --- gate 1: encode_checked, with the radio's features ---
-    let mut checked = match file_model {
+    let mut checked = match file_image.map(|img| decode(&img, identified.family)) {
         Some(mut m) => match gate_encode(&mut m, &identified, out, err) {
             Ok(want) => Some(Checked {
                 want,
@@ -744,7 +750,7 @@ fn run_write_gates<T: Transport + Simulated>(
     let checked = match checked.take() {
         Some(c) => c,
         None => {
-            let mut m = decode(&fresh.have);
+            let mut m = decode(&fresh.have, identified.family);
             match gate_encode(&mut m, &identified, out, err) {
                 Ok(_) => Checked {
                     want: fresh.have.clone(),
@@ -1085,8 +1091,8 @@ fn run_touch<T: Transport>(
     0
 }
 
-/// The file: a full codeplug image (as `import-csv`'s base), decoded.
-fn load_file(p: &Path, err: &mut dyn Write) -> Result<Codeplug, i32> {
+/// The file: a full codeplug image (as `import-csv`'s base).
+fn load_file(p: &Path, err: &mut dyn Write) -> Result<Image, i32> {
     let bytes = std::fs::read(p).map_err(|e| {
         let _ = writeln!(err, "cannot read {}: {e}", p.display());
         EXIT_REFUSED
@@ -1106,7 +1112,7 @@ fn load_file(p: &Path, err: &mut dyn Write) -> Result<Codeplug, i32> {
     if let Some(w) = warn {
         let _ = writeln!(err, "warning: {w}");
     }
-    Ok(decode(&img))
+    Ok(img)
 }
 
 fn gate_identify(
@@ -1158,6 +1164,7 @@ fn gate_identify(
     Ok(Identified {
         features: version.features.join(","),
         board: version.board.clone(),
+        family: codeplug_family(Some(family(&version))),
     })
 }
 
@@ -1283,7 +1290,7 @@ fn gate_merge(
     let model = c.model.as_ref().expect("a file's gate 1 keeps its model");
     let mut want = c.want.clone();
     // a file sent as it is: no base (Task 4), and its channel-mode tags travel with it (app.js :1155)
-    let choice = match area_for_write(&want, &f.have, None, &forced_tags(model)) {
+    let choice = match area_for_write(&want, &f.have, None, &forced_tags(model), model.family()) {
         Ok(ch) => ch,
         Err(e) => {
             let what = match e {
@@ -1304,11 +1311,11 @@ fn gate_merge(
     }
     let sector = &want.bytes()[KV_ADDR..KV_ADDR + KV_SIZE];
     let replaced = sector != &f.have.bytes()[KV_ADDR..KV_ADDR + KV_SIZE];
-    let bad_area = replaced && decode(&f.have).kv_state() == AreaState::Bad;
+    let bad_area = replaced && decode(&f.have, model.family()).kv_state() == AreaState::Bad;
     let keys = if matches!(choice, AreaChoice::Radio) {
         Vec::new()
     } else {
-        key_changes(&f.have, sector)
+        key_changes(&f.have, sector, model.family())
     };
     let lost: Vec<String> = keys
         .iter()

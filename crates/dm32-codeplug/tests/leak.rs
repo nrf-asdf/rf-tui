@@ -5,6 +5,7 @@
 //! not looking for something that was never present.
 //!
 //! The same scan runs over the CLI in crates/rf-tui/tests/leak.rs.
+use dm32_codeplug::Family;
 use dm32_codeplug::csv::export_all;
 use dm32_codeplug::image::Image;
 use dm32_codeplug::keyring::{Key, KeyAlg, redacted, without_secrets};
@@ -102,7 +103,7 @@ fn leaks(hay: &[u8]) -> Vec<&'static str> {
 }
 
 fn model() -> Codeplug {
-    let mut cp = decode(&Image::from_bytes(CORPUS));
+    let mut cp = decode(&Image::from_bytes(CORPUS), Family::Fork);
     // a key with no slot (it has not met the radio): its bytes are in the model too
     cp.add_key(Key::new(KeyAlg::Dmr, 20, 0, &"3CC3".repeat(16)))
         .unwrap();
@@ -322,14 +323,14 @@ fn the_basic_privacy_key_is_never_shown() {
             .any(|c| c["privacy"]["kind"] == "aes" && c["privacy"]["key"] == 7)
     );
     // only the redacted model's image has lost it
-    assert!(redacted(&cp).base().bytes() == without_secrets(cp.base()).bytes());
+    assert!(redacted(&cp).base().bytes() == without_secrets(cp.base(), Family::Fork).bytes());
 }
 
 #[test]
 fn the_redacted_image_the_model_encodes_carries_no_secret() {
     // a redacted model is never encoded; an export is the live encode through without_secrets
     assert!(encode(&redacted(&model())).is_err());
-    let img = without_secrets(&encode(&model()).unwrap());
+    let img = without_secrets(&encode(&model()).unwrap(), Family::Fork);
     assert!(leaks(img.bytes()).is_empty(), "{:?}", leaks(img.bytes()));
     // while the plain model's image, of course, does (this is why the exports are redacted)
     let plain = encode(&model()).unwrap();

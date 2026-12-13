@@ -84,6 +84,7 @@ fn validate_nxdn(ch: &Channel, ctx: &KindCtx, out: &mut Vec<Problem>) {
     }
 }
 
+// R2d: the NXDN block codec is per family (fork: AES bit, keyring KID, Type-C; upstream: cipher byte, system key ID).
 pub struct Nxdn;
 
 impl KindCodec for Nxdn {
@@ -148,6 +149,7 @@ impl KindCodec for Nxdn {
     }
 }
 
+// R2d: the NXDN scrambler kind is fork-only.
 pub struct NxdnScrambler;
 
 impl KindCodec for NxdnScrambler {

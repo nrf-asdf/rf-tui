@@ -7,6 +7,7 @@
 //! dry run and a refusal, and names the keys it changes by algorithm and ID only.
 #[path = "common/bin.rs"]
 mod isolated;
+use dm32_codeplug::Family;
 use std::path::PathBuf;
 
 const CORPUS: &[u8] = include_bytes!("../../../conformance/codeplug/modes-corpus.bin");
@@ -252,7 +253,7 @@ fn validate_carries_no_key() {
 /// The corpus with a second key of the first key's algorithm and ID (an error-level `key_duplicate`).
 fn bad_image() -> PathBuf {
     use dm32_codeplug::image::Image;
-    let mut cp = dm32_codeplug::model::decode(&Image::from_bytes(CORPUS));
+    let mut cp = dm32_codeplug::model::decode(&Image::from_bytes(CORPUS), Family::Fork);
     // the same algorithm, ID, flags and (fake) key, with no slot yet
     let k = &cp.keyring().keys()[0];
     let k = dm32_codeplug::keyring::Key::new(k.alg(), k.id(), k.flags, k.expose_hex());
@@ -367,7 +368,7 @@ fn write_leaks(hay: &[u8]) -> Vec<&'static str> {
 /// The modes corpus with `key` added.
 fn corpus_with(alg: dm32_codeplug::keyring::KeyAlg, id: u16, hex: &str) -> Vec<u8> {
     use dm32_codeplug::image::Image;
-    let mut cp = dm32_codeplug::model::decode(&Image::from_bytes(CORPUS));
+    let mut cp = dm32_codeplug::model::decode(&Image::from_bytes(CORPUS), Family::Fork);
     cp.add_key(dm32_codeplug::keyring::Key::new(alg, id, 0, hex))
         .unwrap();
     cp.encode_in_place().unwrap().bytes().to_vec()

@@ -3,6 +3,7 @@
 //!
 //! That a direct write no longer compiles is proved by the `compile_fail` doc tests on `Codeplug`; these test what the
 //! API does instead.
+use dm32_codeplug::Family;
 use dm32_codeplug::image::Image;
 use dm32_codeplug::keyring::{KEY_MAX, Key, KeyAlg};
 use dm32_codeplug::model::{Codeplug, EditError, Table, decode};
@@ -14,7 +15,7 @@ const MODES: &[u8] = include_bytes!("../../../conformance/codeplug/modes-corpus.
 const KEYID: &str = include_str!("../../../conformance/codeplug/keyid-cases.json");
 
 fn corpus() -> Codeplug {
-    decode(&Image::from_bytes(CORPUS))
+    decode(&Image::from_bytes(CORPUS), Family::Fork)
 }
 
 fn fake_key(id: u16) -> Key {
@@ -118,7 +119,7 @@ fn add_contact_and_the_encode_finds_it() {
     c.name = "Added".into();
     c.id = 3100;
     let n = cp.add_contact(c).unwrap();
-    let back = decode(&cp.encode_in_place().unwrap());
+    let back = decode(&cp.encode_in_place().unwrap(), Family::Fork);
     assert!(
         back.contacts()
             .iter()
@@ -161,7 +162,7 @@ fn a_key_refuses_an_out_of_range_slot_at_the_setter() {
 
 #[test]
 fn the_keyring_refuses_a_slot_another_key_holds() {
-    let mut cp = decode(&Image::from_bytes(MODES));
+    let mut cp = decode(&Image::from_bytes(MODES), Family::Fork);
     let held = cp.keyring().keys()[0].slot().unwrap();
     let n = cp.keyring().keys().len();
     let err = cp
@@ -185,7 +186,7 @@ fn the_keyring_refuses_a_slot_another_key_holds() {
 
 #[test]
 fn a_key_edit_cannot_move_its_slot_or_id() {
-    let mut cp = decode(&Image::from_bytes(MODES));
+    let mut cp = decode(&Image::from_bytes(MODES), Family::Fork);
     let (slot, id) = (cp.keyring().keys()[0].slot(), cp.keyring().keys()[0].id());
     let other = fake_key(99).with_slot(KEY_MAX - 2).unwrap();
     cp.edit_key(0, |k| {
@@ -216,7 +217,7 @@ fn set_key_id_matches_the_editor() {
     assert!(cases.len() >= 10);
     for case in cases {
         let name = case["name"].as_str().unwrap();
-        let mut cp = decode(&Image::from_bytes(MODES));
+        let mut cp = decode(&Image::from_bytes(MODES), Family::Fork);
         for op in case["ops"].as_array().unwrap() {
             match op[0].as_str().unwrap() {
                 "privacy" => {
@@ -311,7 +312,7 @@ fn set_key_id_matches_the_editor() {
 
 #[test]
 fn set_key_id_of_a_key_that_is_not_there() {
-    let mut cp = decode(&Image::from_bytes(MODES));
+    let mut cp = decode(&Image::from_bytes(MODES), Family::Fork);
     assert_eq!(
         cp.set_key_id(KeyAlg::Dmr, 200, 201).unwrap_err(),
         EditError::NoKey {
@@ -340,7 +341,7 @@ fn unnumber_then_add_then_remove_numbers_as_the_editors_add_does() {
     // a removal frees 1 before the encode: nothing moves (JS's encode numberAll finds every number valid)
     cp.remove_channel(1).unwrap();
     let img = cp.encode_in_place().unwrap();
-    let back = decode(&img);
+    let back = decode(&img, Family::Fork);
     assert!(back.channel(1).is_none());
     assert_eq!(back.channel(17).unwrap().channel.name, "NEW");
     // the same image as the editor's own sequence (Add, Delete), which never had a record without a number
@@ -352,7 +353,7 @@ fn unnumber_then_add_then_remove_numbers_as_the_editors_add_does() {
 
 #[test]
 fn the_link_setters_take_only_what_the_model_holds() {
-    let mut cp = decode(&Image::from_bytes(MODES));
+    let mut cp = decode(&Image::from_bytes(MODES), Family::Fork);
     let tagged = cp
         .channels()
         .iter()
@@ -387,7 +388,7 @@ fn the_link_setters_take_only_what_the_model_holds() {
 
 #[test]
 fn a_key_edit_cannot_change_its_algorithm_nor_a_system_edit_its_raw_records() {
-    let mut cp = decode(&Image::from_bytes(MODES));
+    let mut cp = decode(&Image::from_bytes(MODES), Family::Fork);
     let alg = cp.keyring().keys()[0].alg();
     cp.edit_key(0, |k| *k = Key::new(KeyAlg::Arc4, 1, 0, "0102030405"))
         .unwrap();

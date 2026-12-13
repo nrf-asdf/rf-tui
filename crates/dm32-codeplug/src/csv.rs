@@ -37,6 +37,7 @@ pub struct CsvFile {
 /// - D-STAR URCALL, RPT1, RPT2: D-STAR params.
 /// - NXDN Scrambler Key ID: scrambler params. (NXDN Scrambler TX is the tag's TX flag, not a
 ///   parameter, so it is emitted.)
+// R2d: the CSV column set is per family.
 pub const PARAM_COLUMNS: &[&str] = &[
     "RX RAN",
     "TX RAN",
@@ -427,6 +428,7 @@ fn aprs_row(a: &AprsConfig) -> Vec<String> {
     ]
 }
 
+// R2d: the CSV column set is per family.
 const CHANNEL_HEADERS: [&str; 49] = [
     "Number",
     "Name",
@@ -515,6 +517,7 @@ fn coord_text(x: f64) -> String {
     trimmed.to_string()
 }
 
+// R2d: the CSV Mode words are per family (upstream: FM and DMR only; fork: every kind).
 fn mode_text(e: &ChannelEntry) -> String {
     match e.kind() {
         Some(k) => k.display_name(e.params()),

@@ -214,6 +214,7 @@ pub struct KindCtx<'a> {
 
 /// The codec for a kind id, for the kinds ported so far (1 T3, 2 P25, 3 P25T, 4 NXDN, 5 AM, 6 YSF, 7 M17, 8 NXDN scrambler,
 /// 9 D-STAR).
+// R2d: the kind registry is per family (fork 1-9 with 5 = AM; upstream 1-5 with 5 = DMR AES).
 pub fn kind_codec(id: u8) -> Option<&'static dyn KindCodec> {
     match id {
         1 => Some(&t3::T3),
@@ -431,6 +432,7 @@ pub trait SystemType: Sync {
 }
 
 /// The system type for an id (1 T3, 3 P25 trunked).
+// R2d: the system-type registry is per family (fork 1, 3; upstream 1, 3, 4, 5).
 pub fn system_type(id: u8) -> Option<&'static dyn SystemType> {
     match id {
         1 => Some(&t3::T3System),

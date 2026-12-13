@@ -15,9 +15,11 @@
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use dm32_codeplug::Family;
+
 use crate::app::{App, InputLine, Tab};
 use crate::codeplug_cmd::{CodeplugCmd, CodeplugDone, ReadArgs, WriteArgs, WriteOutcome};
-use crate::compat::{Access, describe};
+use crate::compat::{Access, codeplug_family, describe, radio_family};
 use crate::tui::editor::{
     Draft, Editor, EditorSource, WriteImageError, create_private_dir, file_stamp, save_image,
     utc_stamp,
@@ -153,6 +155,12 @@ pub(super) fn open_entered(app: &mut App) {
     }
 }
 
+/// The family a codeplug is opened as: the connected radio's (from identify).
+// R2e: with no radio, or an Unknown one, `--family` / the image heuristic decide; until then the fork's reading.
+fn open_family(app: &App) -> Family {
+    codeplug_family(app.firmware.as_ref().and_then(radio_family))
+}
+
 fn open_file(app: &mut App, path: &Path) {
     // a full path, so a draft of it finds it again whatever the directory the next start runs in
     let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
@@ -164,7 +172,7 @@ fn open_file(app: &mut App, path: &Path) {
         );
         return;
     }
-    match Editor::open_path(EditorSource::File(path.clone())) {
+    match Editor::open_path(EditorSource::File(path.clone()), open_family(app)) {
         Ok((ed, warning)) => {
             let mut m = format!("opened {}", path.display());
             if let Some(w) = warning {
@@ -449,7 +457,7 @@ fn read_done(
             true,
         );
     }
-    match Editor::open_path(EditorSource::Radio { at, image: out }) {
+    match Editor::open_path(EditorSource::Radio { at, image: out }, open_family(app)) {
         Ok((ed, warning)) => {
             let mut m = "opened the codeplug read from the radio".to_string();
             if let Some(w) = warning {

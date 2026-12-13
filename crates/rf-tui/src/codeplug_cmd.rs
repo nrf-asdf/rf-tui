@@ -5,6 +5,7 @@ use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
 use clap::{Args, Subcommand, ValueEnum};
+use dm32_codeplug::Family;
 use dm32_codeplug::csv::export_all;
 use dm32_codeplug::csv::{ImportProblem, import_all};
 use dm32_codeplug::fields::mhz;
@@ -23,6 +24,7 @@ use dm32_proto::serial::OpenError;
 use dm32_proto::transport::Transport;
 use sha2::{Digest, Sha256};
 
+use crate::compat::{codeplug_family, radio_family};
 use crate::flash_cmd::{SIM_DIR, SimSession};
 use crate::safe_write::{CommitOps, create_partial, exists_message, finalize, hex, partial_path};
 
@@ -319,7 +321,8 @@ const NO_RECORDS_READ: &str = "the image read from the radio holds no codeplug r
 /// Whether the window holds any open-firmware records (a light version of detect.js
 /// `openfwEvidence`: any decoded channel, zone, contact or list, or a callsign with a DMR ID).
 pub fn has_codeplug_evidence(img: &Image) -> bool {
-    let cp = decode(img);
+    // R2e: --family; this light check reads the same records whichever family wrote them
+    let cp = decode(img, Family::Fork);
     !(cp.channels().is_empty()
         && cp.zones().is_empty()
         && cp.contacts().is_empty()
@@ -514,7 +517,8 @@ fn load(src: Source, err: &mut dyn Write) -> Result<Codeplug, i32> {
 /// [`load`] plus, per system (in order), whether the **raw** model holds a secret: `redacted` clears every secret,
 /// so the flag cannot be read off the shown model. Only the boolean leaves the raw model.
 fn load_shown(src: Source, err: &mut dyn Write) -> Result<(Codeplug, Vec<bool>), i32> {
-    let raw = decode(&load_raw(src, err)?);
+    // R2e: --family (and the image heuristic); a port is not identified here, so the fork's reading as before
+    let raw = decode(&load_raw(src, err)?, Family::Fork);
     let flags = raw.systems().iter().map(|s| s.has_secret()).collect();
     Ok((redacted(&raw), flags))
 }
@@ -528,21 +532,32 @@ fn load_raw(src: Source, err: &mut dyn Write) -> Result<Image, i32> {
 /// The radio's firmware features, as the web app's `features()` (app.js:127-129) gives them to `validate`: the
 /// VERSION probe's `features` (a comma list), `""` when the radio answered without one (the CPS shim, or no
 /// `features` key). Read-only: identify sends only VERSION, `R 9` and, on no answer, stock `PSEARCH`.
-fn probe_features(t: &mut dyn Transport, err: &mut dyn Write) -> Result<String, i32> {
+fn probe_features(t: &mut dyn Transport, err: &mut dyn Write) -> Result<Probe, i32> {
     match identify(t, &IdentifyTiming::default()) {
-        Ok(Firmware::OpenFw { version, .. }) => Ok(version.features.join(",")),
-        Ok(Firmware::Stock { .. }) => {
-            let _ = writeln!(
-                err,
-                "the radio runs the stock firmware: the codeplug cannot be read here"
-            );
-            Err(EXIT_FAIL)
-        }
+        Ok(fw) => match &fw {
+            Firmware::OpenFw { version, .. } => Ok(Probe {
+                features: version.features.join(","),
+                family: codeplug_family(radio_family(&fw)),
+            }),
+            Firmware::Stock { .. } => {
+                let _ = writeln!(
+                    err,
+                    "the radio runs the stock firmware: the codeplug cannot be read here"
+                );
+                Err(EXIT_FAIL)
+            }
+        },
         Err(e) => {
             let _ = writeln!(err, "{e}");
             Err(EXIT_FAIL)
         }
     }
+}
+
+/// What identify tells a read: the features `validate` needs, and the radio's codeplug family.
+struct Probe {
+    features: String,
+    family: Family,
 }
 
 /// [`load_raw`], and with `probe` set and a port, the radio's features ([`probe_features`], before the read);
@@ -551,8 +566,8 @@ fn load_raw_probed(
     src: Source,
     probe: bool,
     err: &mut dyn Write,
-) -> Result<(Image, Option<String>), i32> {
-    let mut features = None;
+) -> Result<(Image, Option<Probe>), i32> {
+    let mut probed = None;
     let image = match src {
         Source::File(p) => {
             let bytes = std::fs::read(&p).map_err(|e| {
@@ -574,7 +589,7 @@ fn load_raw_probed(
                 EXIT_FAIL
             })?;
             if probe {
-                features = Some(probe_features(&mut *t, err)?);
+                probed = Some(probe_features(&mut *t, err)?);
             }
             match read_regions(&mut *t, timing, err) {
                 Ok(b) => {
@@ -595,7 +610,7 @@ fn load_raw_probed(
             }
         }
     };
-    Ok((image, features))
+    Ok((image, probed))
 }
 
 fn kv_condition(s: AreaState) -> &'static str {
@@ -998,13 +1013,15 @@ fn count(ps: &[Problem], l: Level) -> usize {
 /// a connected radio, so its VERSION features come first and say which channel modes it runs
 /// ([`ValidateOpts::connected`], `mode_not_in_radio`).
 pub fn run_validate_with(src: Source, json: bool, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
-    let (image, features) = match load_raw_probed(src, true, err) {
+    let (image, probe) = match load_raw_probed(src, true, err) {
         Ok(i) => i,
         Err(c) => return c,
     };
-    let cp = decode(&image);
-    let opts = match &features {
-        Some(f) => ValidateOpts::connected(f),
+    // a port: the radio's family from identify; a file: the fork's reading as before (R2e: --family)
+    let family = probe.as_ref().map_or(Family::Fork, |p| p.family);
+    let cp = decode(&image, family);
+    let opts = match &probe {
+        Some(p) => ValidateOpts::connected(&p.features),
         None => ValidateOpts::dm32_default(),
     };
     let ps = validate(&cp, &opts);
@@ -1215,7 +1232,8 @@ pub fn run_import_csv_with(
         Ok(i) => i,
         Err(c) => return c,
     };
-    let mut cp = decode(&image);
+    // R2e: --family (and the image heuristic)
+    let mut cp = decode(&image, Family::Fork);
     let all = import_all(&mut cp, &files);
     if all.results.is_empty() {
         let names = all.skipped.join(", ");
@@ -1789,7 +1807,13 @@ mod tests {
                 .filter(|p| p.kind == dm32_codeplug::records::PrivacyKind::Basic)
                 .all(|p| p.key == 0)
         );
-        assert!(cp.base() == &dm32_codeplug::keyring::without_secrets(&Image::from_bytes(MODES)));
+        assert!(
+            cp.base()
+                == &dm32_codeplug::keyring::without_secrets(
+                    &Image::from_bytes(MODES),
+                    Family::Fork
+                )
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

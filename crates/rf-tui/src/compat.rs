@@ -1,6 +1,7 @@
 //! The firmware this build may write to, per family. Unknown firmware, or a family this build cannot tell, means
 //! read-only.
 
+use dm32_codeplug::Family;
 use dm32_proto::identify::{Firmware, Link};
 use dm32_proto::version::{RadioFamily, family};
 
@@ -58,6 +59,18 @@ pub fn radio_family(fw: &Firmware) -> Option<RadioFamily> {
                 .unwrap_or(RadioFamily::Unknown),
         ),
         Firmware::OpenFw { version, .. } => Some(family(version)),
+    }
+}
+
+/// The codeplug family to interpret an image with, from the radio's: fork and upstream map to themselves.
+///
+/// Unknown never reaches a decode for a write (`access_for` blocks it), and stock firmware has no family. A read of
+/// either keeps today's behaviour (the fork's reading).
+// R2e: `--family` and the image heuristic decide for an Unknown or stock radio.
+pub fn codeplug_family(f: Option<RadioFamily>) -> Family {
+    match f {
+        Some(RadioFamily::Upstream) => Family::Upstream,
+        Some(RadioFamily::Fork) | Some(RadioFamily::Unknown) | None => Family::Fork,
     }
 }
 

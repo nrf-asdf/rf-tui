@@ -4,6 +4,7 @@
 //! (Task 6). Nothing touches a real port or the network. The corpus keys are FAKE; nothing compares key bytes with
 //! `assert_eq!` (it would print them).
 
+use dm32_codeplug::Family;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -56,7 +57,11 @@ fn app_on(name: &str, image: Image) -> (App, PathBuf) {
     let mut app = App::new(true, Box::new(NoNet));
     app.data_dir = Some(dir.clone());
     app.tab = Tab::Codeplug;
-    app.editor = Some(Editor::open(image, EditorSource::File("corpus.bin".into())));
+    app.editor = Some(Editor::open(
+        image,
+        EditorSource::File("corpus.bin".into()),
+        Family::Fork,
+    ));
     (app, dir)
 }
 
@@ -544,11 +549,16 @@ fn edit_saves_draft() {
     let draft = draft_image(&bin);
     assert_eq!(secret_entries(&draft), 0, "no key bytes in the draft");
     assert!(
-        without_secrets(&draft).bytes() == draft.bytes(),
+        without_secrets(&draft, Family::Fork).bytes() == draft.bytes(),
         "the draft is already stripped"
     );
     assert_eq!(
-        csv::cell(&dm32_codeplug::model::decode(&draft), t, 0, col(t, "Name")),
+        csv::cell(
+            &dm32_codeplug::model::decode(&draft, Family::Fork),
+            t,
+            0,
+            col(t, "Name")
+        ),
         "Drafted"
     );
     // a second edit within the second is saved by the tick after it
@@ -557,7 +567,12 @@ fn edit_saves_draft() {
     assert!(wait_for(&bin, &mut app), "the debounced save happens");
     let draft = draft_image(&bin);
     assert_eq!(
-        csv::cell(&dm32_codeplug::model::decode(&draft), t, 0, col(t, "Name")),
+        csv::cell(
+            &dm32_codeplug::model::decode(&draft, Family::Fork),
+            t,
+            0,
+            col(t, "Name")
+        ),
         "Again"
     );
     assert!(app.codeplug.draft_error.is_none());
@@ -685,7 +700,12 @@ fn draft_image(bin: &Path) -> Image {
 fn drafted_name(bin: &Path) -> String {
     let draft = draft_image(bin);
     let t = CsvTable::Channels;
-    csv::cell(&dm32_codeplug::model::decode(&draft), t, 0, col(t, "Name"))
+    csv::cell(
+        &dm32_codeplug::model::decode(&draft, Family::Fork),
+        t,
+        0,
+        col(t, "Name"),
+    )
 }
 
 /// Two edits within the debounce, then `quit` on `tab` through the app's key path: the draft holds the second as soon
@@ -833,7 +853,7 @@ fn sim_app_open(name: &str, image: &[u8]) -> (App, PathBuf) {
     let (mut app, dir) = sim_app(name);
     let f = dir.join("source.bin");
     std::fs::write(&f, image).unwrap();
-    let (e, _) = Editor::open_path(EditorSource::File(f)).unwrap();
+    let (e, _) = Editor::open_path(EditorSource::File(f), Family::Fork).unwrap();
     app.editor = Some(e);
     (app, dir)
 }
@@ -939,7 +959,7 @@ fn start_write(app: &mut App) {
 /// The channel 1 name the simulated radio holds.
 fn radio_channel_name(app: &App) -> String {
     let s = app.session.as_ref().expect("a sim session");
-    let held = dm32_codeplug::model::decode(&Image::from_bytes(&s.handle().image()));
+    let held = dm32_codeplug::model::decode(&Image::from_bytes(&s.handle().image()), Family::Fork);
     let t = CsvTable::Channels;
     csv::cell(&held, t, 0, col(t, "Name"))
 }
@@ -991,7 +1011,7 @@ fn open_from_radio() {
         s => panic!("{s:?}"),
     }
     // the sim radio's codeplug, as read
-    let want = dm32_codeplug::model::decode(&Image::from_bytes(CORPUS));
+    let want = dm32_codeplug::model::decode(&Image::from_bytes(CORPUS), Family::Fork);
     for t in [CsvTable::Channels, CsvTable::Zones, CsvTable::Contacts] {
         assert_eq!(rows(ed.cp(), t), rows(&want, t), "{t:?}");
     }
@@ -1061,7 +1081,7 @@ fn open_while_dirty_asks() {
     assert_eq!(
         rows(ed(&app).cp(), CsvTable::Channels),
         rows(
-            &dm32_codeplug::model::decode(&Image::from_bytes(MODES_CORPUS)),
+            &dm32_codeplug::model::decode(&Image::from_bytes(MODES_CORPUS), Family::Fork),
             CsvTable::Channels
         )
     );
@@ -1220,7 +1240,10 @@ fn save_writes_0600_no_overwrite() {
     real_ch(&mut app, 's');
     real_line(&mut app, out.to_str().unwrap());
     real_ch(&mut app, 'y');
-    let saved = dm32_codeplug::model::decode(&Image::from_bytes(&std::fs::read(&out).unwrap()));
+    let saved = dm32_codeplug::model::decode(
+        &Image::from_bytes(&std::fs::read(&out).unwrap()),
+        Family::Fork,
+    );
     let t = CsvTable::Channels;
     assert_eq!(csv::cell(&saved, t, 0, col(t, "Name")), "Second");
     assert_eq!(mode(&out), 0o600);
@@ -1234,6 +1257,7 @@ fn keys_missing_app(name: &str) -> (App, PathBuf) {
     app.editor = Some(Editor::open(
         Image::from_bytes(MODES_CORPUS),
         EditorSource::File(dir.join("gone.bin")),
+        Family::Fork,
     ));
     rename_channel(&mut app, "Restored");
     editor_ui::flush(&mut app);
@@ -1301,6 +1325,7 @@ fn write_refused_with_editable_errors() {
     app.editor = Some(Editor::open(
         corpus_no_name(),
         EditorSource::File("x.bin".into()),
+        Family::Fork,
     ));
     real_ch(&mut app, 'w');
     let m = app.codeplug.message.clone().expect("refused");
@@ -1611,7 +1636,11 @@ fn open_refuses_either_sessions_draft() {
     let sim_draft = dir.join("sim").join("drafts").join("current.bin");
     for p in [&real_draft, &sim_draft] {
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-        std::fs::write(p, without_secrets(&Image::from_bytes(MODES_CORPUS)).bytes()).unwrap();
+        std::fs::write(
+            p,
+            without_secrets(&Image::from_bytes(MODES_CORPUS), Family::Fork).bytes(),
+        )
+        .unwrap();
     }
     let copy = dir.join("copy.bin");
     std::fs::copy(&real_draft, &copy).unwrap();

@@ -6,6 +6,7 @@
 //!
 //! The session's radio holds the conformance corpus (`sim_session_with_codeplug`).
 
+use dm32_codeplug::Family;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
@@ -178,7 +179,7 @@ fn name_col() -> usize {
 /// The radio's channel 1 name, from what it stores.
 fn radio_name(s: &SimSession) -> String {
     cell(
-        &decode(&Image::from_bytes(&s.handle().image())),
+        &decode(&Image::from_bytes(&s.handle().image()), Family::Fork),
         CsvTable::Channels,
         0,
         name_col(),
@@ -187,7 +188,7 @@ fn radio_name(s: &SimSession) -> String {
 
 /// The corpus with channel 1 renamed to `name`, encoded.
 fn renamed(name: &str) -> Vec<u8> {
-    let mut cp = decode(&Image::from_bytes(CORPUS));
+    let mut cp = decode(&Image::from_bytes(CORPUS), Family::Fork);
     set_cell(&mut cp, CsvTable::Channels, 0, name_col(), name).unwrap();
     encode(&cp).unwrap().bytes().to_vec()
 }

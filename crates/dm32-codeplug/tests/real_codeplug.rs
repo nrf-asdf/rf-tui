@@ -9,6 +9,7 @@
 //! `harness_self_test` runs the same check on the corpus when Node and the pinned web app are available.
 //! The image is a person's data and test output can land in logs: every failure here names a JSON pointer, a CSV
 //! row and column, or a byte offset, never a value.
+use dm32_codeplug::Family;
 use dm32_codeplug::csv::export_all;
 use dm32_codeplug::image::Image;
 use dm32_codeplug::keyring::{redacted, without_secrets};
@@ -182,7 +183,7 @@ fn check(bytes: &[u8], js_dir: &Path) {
         "decoded.json was made from a different image than DM32_CODEPLUG_FILE"
     );
     let img = Image::from_bytes(bytes);
-    let cp = decode(&img);
+    let cp = decode(&img, Family::Fork);
 
     // 0. the settings area's condition (valid / empty / bad / newer), as the web app's decodeArea says
     assert_eq!(
@@ -267,16 +268,19 @@ fn check(bytes: &[u8], js_dir: &Path) {
     };
     report(
         "without_secrets(image) vs the JS redacted.bin",
-        offsets(without_secrets(&img).bytes(), "redacted.bin"),
+        offsets(without_secrets(&img, Family::Fork).bytes(), "redacted.bin"),
     );
     report(
         "without_secrets(encode(decode(image))) vs the JS redacted-encoded.bin",
-        offsets(without_secrets(&out).bytes(), "redacted-encoded.bin"),
+        offsets(
+            without_secrets(&out, Family::Fork).bytes(),
+            "redacted-encoded.bin",
+        ),
     );
     report(
         "without_secrets(encode(live model)) vs the JS redacted-encoded.bin",
         offsets(
-            without_secrets(&encode(&cp).expect("encode(live)")).bytes(),
+            without_secrets(&encode(&cp).expect("encode(live)"), Family::Fork).bytes(),
             "redacted-encoded.bin",
         ),
     );
@@ -325,7 +329,7 @@ fn real_codeplug_matches_the_web_apps_decoder() {
 fn check_csv_round_trip(bytes: &[u8], js_dir: &Path) {
     use dm32_codeplug::csv::import_all;
     let img = Image::from_bytes(bytes);
-    let mut cp = decode(&img);
+    let mut cp = decode(&img, Family::Fork);
     let files: Vec<(String, String)> = export_all(&cp)
         .into_iter()
         .map(|f| {

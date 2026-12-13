@@ -26,6 +26,7 @@ use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use dm32_codeplug::Family;
 use dm32_codeplug::csv::{self, CellError, Changed, CsvTable};
 use dm32_codeplug::image::{CODEPLUG_SPAN, Image};
 use dm32_codeplug::keyring::{restore_secrets, same_secrets, without_secrets};
@@ -147,22 +148,32 @@ fn load_image(path: &Path) -> Result<(Image, Option<String>), String> {
 }
 
 impl Editor {
-    /// An editor on `image` (the source's image as loaded), clean.
-    pub fn open(image: Image, source: EditorSource) -> Editor {
+    /// An editor on `image` (the source's image as loaded), clean, reading it as firmware family `family`.
+    pub fn open(image: Image, source: EditorSource, family: Family) -> Editor {
         let sha = sha256_hex(image.bytes());
-        Editor::with(decode(&image), source, sha, Some(image), Some(0), false)
+        Editor::with(
+            decode(&image, family),
+            source,
+            sha,
+            Some(image),
+            Some(0),
+            false,
+        )
     }
 
     /// An editor on the image file `source` names ([`EditorSource::image_path`]), loaded as `codeplug --file` loads
     /// it: the one way the Codeplug tab opens a codeplug (ruling R19), so the source's SHA-256 is of exactly the image
     /// a draft restore checks. With the loader's warning, if any. `Err`: the loader's message (a draft is not a
     /// source to open).
-    pub fn open_path(source: EditorSource) -> Result<(Editor, Option<String>), String> {
+    pub fn open_path(
+        source: EditorSource,
+        family: Family,
+    ) -> Result<(Editor, Option<String>), String> {
         if matches!(source, EditorSource::Draft { .. }) {
             return Err("a draft is restored, not opened".into());
         }
         let (image, warning) = load_image(source.image_path())?;
-        Ok((Editor::open(image, source), warning))
+        Ok((Editor::open(image, source, family), warning))
     }
 
     fn with(
@@ -443,7 +454,7 @@ impl Draft {
     /// model's secrets exactly; a keys-missing editor's never would.
     pub fn save(&self, ed: &Editor) -> io::Result<()> {
         let image = ed.encode().map_err(io::Error::other)?;
-        let stripped = without_secrets(&image);
+        let stripped = without_secrets(&image, ed.cp().family());
         let keys_restorable = !ed.keys_missing
             && ed
                 .source_image
@@ -523,7 +534,8 @@ impl Draft {
         let from = meta.source()?;
         let (cp, keys_missing) = match secrets_back(&meta, &image) {
             Some(cp) => (cp, false),
-            None => (decode(&image), true),
+            // R2f: the draft records its family
+            None => (decode(&image, Family::Fork), true),
         };
         let source_image = source_image(&meta);
         Ok(Editor::with(
@@ -554,7 +566,8 @@ fn secrets_back(meta: &Meta, draft: &Image) -> Option<Codeplug> {
         return None;
     }
     let src = source_image(meta)?;
-    let mut cp = decode(draft);
+    // R2f: the draft records its family
+    let mut cp = decode(draft, Family::Fork);
     restore_secrets(&mut cp, &src).ok()?;
     Some(cp)
 }
@@ -562,7 +575,8 @@ fn secrets_back(meta: &Meta, draft: &Image) -> Option<Codeplug> {
 /// `stripped` (the draft's image) with its secrets restored from `src` encodes to an image with exactly the secrets of
 /// `model` (the model's own image): a restore would not put a key where the model has another, or none.
 fn restores_exactly(stripped: &Image, src: &Image, model: &Image) -> bool {
-    let mut cp = decode(stripped);
+    // R2f: the draft records its family
+    let mut cp = decode(stripped, Family::Fork);
     restore_secrets(&mut cp, src).is_ok()
         && cp
             .encode_in_place()

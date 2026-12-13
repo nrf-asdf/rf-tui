@@ -2,6 +2,7 @@
 //!
 //! These are Rust-only safety refusals: `validate()` stays at parity with the web app, and the pass never fires on a
 //! model the web app could have produced. Every key here is FAKE; no test compares images or keys with `assert_eq!`.
+use dm32_codeplug::Family;
 use dm32_codeplug::image::Image;
 use dm32_codeplug::integrity::{IntegrityProblem, check};
 use dm32_codeplug::keyring::{Key, KeyAlg, redacted};
@@ -16,7 +17,7 @@ const CORPUS: &[u8] = include_bytes!("../../../conformance/codeplug/corpus.bin")
 const MODES_CORPUS: &[u8] = include_bytes!("../../../conformance/codeplug/modes-corpus.bin");
 
 fn live(bytes: &[u8]) -> Codeplug {
-    decode(&Image::from_bytes(bytes))
+    decode(&Image::from_bytes(bytes), Family::Fork)
 }
 
 fn opts() -> ValidateOpts {

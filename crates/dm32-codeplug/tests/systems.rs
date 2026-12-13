@@ -3,6 +3,7 @@
 //! encode back to the same bytes, and each scripted edit to the same byte patch. Never edit a golden.
 //!
 //! The corpus holds FAKE secrets. Nothing here prints one: comparisons that could involve key bytes use `assert!`.
+use dm32_codeplug::Family;
 use dm32_codeplug::image::Image;
 use dm32_codeplug::keyring::{Key, KeyAlg};
 use dm32_codeplug::kv::get_value;
@@ -86,7 +87,7 @@ fn modes_corpus_is_the_pinned_image() {
 #[test]
 fn decode_matches_js_json() {
     let golden: Value = serde_json::from_str(CORPUS_JSON).unwrap();
-    let ours = canon(serde_json::to_value(decode(&corpus())).unwrap());
+    let ours = canon(serde_json::to_value(decode(&corpus(), Family::Fork)).unwrap());
     let want = canon(golden["codeplug"].clone());
     // no key bytes in this corpus' JSON on either side, so a diff may be shown
     assert_eq!(ours["systems"], want["systems"]);
@@ -98,13 +99,13 @@ fn decode_matches_js_json() {
 #[test]
 fn roundtrip_byte_identical() {
     let img = corpus();
-    let out = encode(&decode(&img)).unwrap();
+    let out = encode(&decode(&img, Family::Fork)).unwrap();
     assert!(out == img, "encode(decode(modes corpus)) differs");
 }
 
 #[test]
 fn decoded_shape() {
-    let cp = decode(&corpus());
+    let cp = decode(&corpus(), Family::Fork);
     let nums: Vec<u8> = cp.systems().iter().map(|s| s.number()).collect();
     assert_eq!(nums, [1, 2, 3, 5]);
     let s1 = &cp.systems()[0];
@@ -131,7 +132,7 @@ fn decoded_shape() {
 
 #[test]
 fn secrets_are_held_but_never_shown() {
-    let cp = decode(&corpus());
+    let cp = decode(&corpus(), Family::Fork);
     let has: Vec<(u8, bool)> = cp
         .systems()
         .iter()
@@ -182,7 +183,7 @@ fn identity_key_matches_js() {
     // channelmodes.js identityKey of each system, from modes-corpus.mjs
     let golden: Value = serde_json::from_str(CORPUS_JSON).unwrap();
     let want = golden["identity_keys"].as_array().unwrap();
-    let cp = decode(&corpus());
+    let cp = decode(&corpus(), Family::Fork);
     assert_eq!(want.len(), cp.systems().len());
     for (s, w) in cp.systems().iter().zip(want) {
         assert_eq!(u64::from(s.number()), w["number"].as_u64().unwrap());
@@ -440,7 +441,7 @@ fn edits_match_js_patches() {
     let mut failed = Vec::new();
     for e in edits {
         let img = corpus();
-        let mut cp = decode(&img);
+        let mut cp = decode(&img, Family::Fork);
         apply(&mut cp, &e["op"]);
         common::assert_integrity_silent(&cp, e["name"].as_str().unwrap());
         let out = encode(&cp).unwrap();
@@ -478,11 +479,11 @@ fn edits_match_js_patches() {
 #[test]
 fn a_none_settings_record_is_deleted_and_an_unchanged_one_kept() {
     let img = corpus();
-    let mut cp = decode(&img);
+    let mut cp = decode(&img, Family::Fork);
     cp.kind_settings.ysf.src.clear();
     cp.kind_settings.ysf.down.clear();
     cp.kind_settings.ysf.up.clear();
-    let out = decode(&encode(&cp).unwrap());
+    let out = decode(&encode(&cp).unwrap(), Family::Fork);
     assert!(dm32_codeplug::kv::get_value(&out.kv().entries, 0x0A06).is_none());
     assert!(dm32_codeplug::kv::get_value(&out.kv().entries, 0x0A07).is_some());
 }
@@ -490,7 +491,7 @@ fn a_none_settings_record_is_deleted_and_an_unchanged_one_kept() {
 #[test]
 fn a_new_system_gets_the_lowest_free_number_and_its_entries() {
     let img = corpus();
-    let mut cp = decode(&img);
+    let mut cp = decode(&img, Family::Fork);
     let mut s = System::new(3, "New P25").unwrap();
     s.entries.push(Entry {
         cls: 1,
@@ -505,7 +506,7 @@ fn a_new_system_gets_the_lowest_free_number_and_its_entries() {
         raw: None,
     });
     assert_eq!(cp.add_system(s).unwrap(), 4);
-    let back = decode(&encode(&cp).unwrap());
+    let back = decode(&encode(&cp).unwrap(), Family::Fork);
     let s = back.systems().iter().find(|s| s.name == "New P25").unwrap();
     assert_eq!(s.number(), 4);
     assert!(!s.tx());
@@ -523,13 +524,13 @@ fn a_new_system_gets_the_lowest_free_number_and_its_entries() {
 fn only_the_tx_and_needs_key_bits_are_written_from_the_model() {
     // JS models a system's flags as `tx` and `needsKey`; every other bit is the stored record's
     let img = corpus();
-    let mut cp = decode(&img);
+    let mut cp = decode(&img, Family::Fork);
     assert_eq!(sys(&mut cp, 2, |s| s.flags), 0x42);
     sys(&mut cp, 1, |s| s.flags |= 0x40);
     let mut s = System::new(1, "Fresh").unwrap();
     s.flags = 0xF0 | 0x01;
     cp.add_system(s).unwrap();
-    let back = decode(&encode(&cp).unwrap());
+    let back = decode(&encode(&cp).unwrap(), Family::Fork);
     let flags = |n: u8| {
         back.systems()
             .iter()
@@ -544,7 +545,7 @@ fn only_the_tx_and_needs_key_bits_are_written_from_the_model() {
 
 /// A key in the encoded settings area (the image's own sector).
 fn area_value(img: &Image, key: u16) -> Option<Vec<u8>> {
-    let cp = decode(img);
+    let cp = decode(img, Family::Fork);
     get_value(&cp.kv().entries, key).map(<[u8]>::to_vec)
 }
 
@@ -552,7 +553,7 @@ fn area_value(img: &Image, key: u16) -> Option<Vec<u8>> {
 fn a_fresh_system_at_a_deleted_systems_number_has_no_secret() {
     let img = corpus();
     assert!(area_value(&img, 0x0301).is_some());
-    let mut cp = decode(&img);
+    let mut cp = decode(&img, Family::Fork);
     cp.remove_system(2).unwrap();
     let s = System::new(1, "T3 Fresh").unwrap();
     assert!(!s.has_secret());
@@ -560,7 +561,7 @@ fn a_fresh_system_at_a_deleted_systems_number_has_no_secret() {
     let out = encode(&cp).unwrap();
     assert!(area_value(&out, 0x0101).is_some());
     assert!(area_value(&out, 0x0301).is_none());
-    let back = decode(&out);
+    let back = decode(&out, Family::Fork);
     assert!(
         !back
             .systems()
@@ -576,7 +577,7 @@ fn a_renumbered_system_takes_its_secret_and_leaves_its_own_records() {
     let img = corpus();
     let was = area_value(&img, 0x0301).unwrap();
     assert!(area_value(&img, 0x0801).is_some() && area_value(&img, 0x0901).is_some());
-    let mut cp = decode(&img);
+    let mut cp = decode(&img, Family::Fork);
     cp.renumber(Table::Systems, 2, 4).unwrap();
     let out = encode(&cp).unwrap();
     // compared without printing: the record holds a (fake) key

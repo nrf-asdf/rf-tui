@@ -59,6 +59,7 @@ impl From<Bad> for CellError {
 }
 
 /// The exporter's headers of table `t`, in its order.
+// R2d: the CSV column set is per family; this takes a `Family` (or the `Codeplug`) then.
 pub fn columns(t: CsvTable) -> &'static [&'static str] {
     headers(t)
 }

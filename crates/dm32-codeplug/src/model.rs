@@ -1,4 +1,4 @@
-//! The codeplug model: `decode(&Image) -> Codeplug` and `encode(&Codeplug) -> Image` (port of
+//! The codeplug model: `decode(&Image, Family) -> Codeplug` and `encode(&Codeplug) -> Image` (port of
 //! model.js `decode` / `encode`, plus the channel-tag and settings-area parts of channelmodes.js:
 //! tags, and systems with their entries, secrets and the kinds' settings in `systems`).
 //!
@@ -29,6 +29,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::Serialize;
 
+use crate::family::Family;
 use crate::fields::{bcd_id_decode, bcd_id_encode, name_decode, name_encode};
 use crate::image::Image;
 use crate::keyring::{self, Key, KeyAlg, Keyring};
@@ -255,8 +256,8 @@ impl ChannelEntry {
 /// A direct write does not compile:
 ///
 /// ```compile_fail,E0616
-/// # use dm32_codeplug::{image::Image, model::{ChannelEntry, decode}, records::Channel};
-/// let mut cp = decode(&Image::blank());
+/// # use dm32_codeplug::{Family, image::Image, model::{ChannelEntry, decode}, records::Channel};
+/// let mut cp = decode(&Image::blank(), Family::Fork);
 /// cp.channels.push(ChannelEntry::plain(Channel::new_js()));
 /// ```
 ///
@@ -291,22 +292,22 @@ impl ChannelEntry {
 /// ```
 ///
 /// ```compile_fail,E0616
-/// # use dm32_codeplug::{image::Image, model::decode};
-/// let mut cp = decode(&Image::blank());
+/// # use dm32_codeplug::{Family, image::Image, model::decode};
+/// let mut cp = decode(&Image::blank(), Family::Fork);
 /// cp.kv.entries.push((0x1900, vec![0xFF; 37]));
 /// ```
 ///
 /// ```compile_fail,E0616
-/// # use dm32_codeplug::{image::Image, model::decode};
-/// let mut cp = decode(&Image::blank());
+/// # use dm32_codeplug::{Family, image::Image, model::decode};
+/// let mut cp = decode(&Image::blank(), Family::Fork);
 /// cp.orphan_entries.clear();
 /// ```
 ///
 /// while the safe API does:
 ///
 /// ```
-/// # use dm32_codeplug::{image::Image, model::decode, records::Channel};
-/// let mut cp = decode(&Image::blank());
+/// # use dm32_codeplug::{Family, image::Image, model::decode, records::Channel};
+/// let mut cp = decode(&Image::blank(), Family::Fork);
 /// let n = cp.add_channel(Channel::new_js()).unwrap();
 /// cp.edit_channel(n, |ch| ch.name = "Simplex".into()).unwrap();
 /// assert_eq!(cp.channels()[0].channel.number(), n);
@@ -341,12 +342,20 @@ pub struct Codeplug {
     pub(crate) kv: KvArea,
     #[serde(skip)]
     pub(crate) base: Image,
+    /// The firmware family this model was decoded for; encode, validate, CSV and secrets interpret by it.
+    #[serde(skip)]
+    pub(crate) family: Family,
     /// Set only by [`crate::keyring::redacted`]: a model with its secrets taken out. It cannot be encoded.
     #[serde(skip)]
     pub(crate) redacted: bool,
 }
 
 impl Codeplug {
+    /// The firmware family this model was decoded for.
+    pub fn family(&self) -> Family {
+        self.family
+    }
+
     /// The image this model was decoded from.
     pub fn base(&self) -> &Image {
         &self.base
@@ -513,8 +522,10 @@ fn decode_general(b: &[u8]) -> General {
     }
 }
 
-/// model.js `decode`.
-pub fn decode(img: &Image) -> Codeplug {
+/// model.js `decode`, for the firmware family `f` (required: there is no default).
+///
+/// R2b: `Family::Upstream` decodes as `Fork` for now.
+pub fn decode(img: &Image, f: Family) -> Codeplug {
     let b = img.bytes();
     let mut contacts = Vec::new();
     for n in 1..=MAX_CONTACTS {
@@ -557,6 +568,7 @@ pub fn decode(img: &Image) -> Codeplug {
             && tag_is_live(&tag, &entry.channel, &arr(&rec, 0))
         {
             let id = tag.kind.id();
+            // R2d: the kind registry, the NXDN/P25 blocks and the key store follow `f`.
             let codec = kind_codec(id);
             let nf = codec.map_or(0, |c| c.flags().no_fallback);
             entry.kind = match tag.kind {
@@ -666,6 +678,7 @@ pub fn decode(img: &Image) -> Codeplug {
         vfo,
         kv,
         base: img.clone(),
+        family: f,
         redacted: false,
     }
 }
@@ -942,6 +955,7 @@ fn stand_in(c: &mut Channel, t: &TagState, systems: &[System]) {
 
 /// `encode`, and the keyring's slots after it, one per key in order. A model with a record to number
 /// is numbered first, its references following (JS `encode`'s `numberAll`, on a copy here).
+// R2d: encode follows `cp.family()` for the kind registry, the NXDN/P25 blocks, the key store and the record extras.
 fn encode_with_slots(cp: &Codeplug) -> Result<(Image, Vec<Option<u16>>), EncodeError> {
     if cp.redacted {
         return Err(EncodeError::Redacted);
@@ -2760,7 +2774,7 @@ mod tests {
     /// with no number yet, which `unnumber` leaves holding a provisional one above the table's maximum, adds no tag.
     #[test]
     fn area_use_ignores_a_channel_with_a_provisional_number() {
-        let base = decode(&Image::from_bytes(MODES_CORPUS));
+        let base = decode(&Image::from_bytes(MODES_CORPUS), Family::Fork);
         let n = base
             .channels
             .iter()

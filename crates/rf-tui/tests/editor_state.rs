@@ -1,6 +1,7 @@
 //! The codeplug editor's state (`tui::editor`): edits through the cell API with undo/redo, the dirty flag, live
 //! problems, and the autosaved draft with the secrets rule. The corpus keys are FAKE; nothing compares key bytes
 //! with `assert_eq!` (it would print them).
+use dm32_codeplug::Family;
 use std::path::Path;
 
 use dm32_codeplug::csv::{Changed, CsvTable, columns, rows};
@@ -31,7 +32,11 @@ fn name_col() -> usize {
 }
 
 fn editor() -> Editor {
-    Editor::open(corpus(), EditorSource::File("corpus.bin".into()))
+    Editor::open(
+        corpus(),
+        EditorSource::File("corpus.bin".into()),
+        Family::Fork,
+    )
 }
 
 fn name(ed: &Editor, row: usize) -> String {
@@ -188,7 +193,7 @@ fn problems_follow_edits() {
 /// An image whose first channel has no name, and (`other`) whose first system has none either. The cell API refuses
 /// an empty name (as it refuses every value `validate` calls an error), so the error comes in with the image.
 fn with_errors(other: bool) -> Image {
-    let mut cp = decode(&corpus());
+    let mut cp = decode(&corpus(), Family::Fork);
     if other {
         let s = cp.systems()[0].number();
         cp.edit_system(s, |x| x.name = String::new()).unwrap();
@@ -202,7 +207,11 @@ fn with_errors(other: bool) -> Image {
 
 #[test]
 fn problems_follow_edits_errors() {
-    let mut ed = Editor::open(with_errors(false), EditorSource::File("x.bin".into()));
+    let mut ed = Editor::open(
+        with_errors(false),
+        EditorSource::File("x.bin".into()),
+        Family::Fork,
+    );
     let no_name = |ed: &Editor| {
         ed.problems()
             .iter()
@@ -228,7 +237,11 @@ fn problems_follow_edits_errors() {
 
 #[test]
 fn editable_vs_other_errors() {
-    let ed = Editor::open(with_errors(true), EditorSource::File("x.bin".into()));
+    let ed = Editor::open(
+        with_errors(true),
+        EditorSource::File("x.bin".into()),
+        Family::Fork,
+    );
     let errors = |t: ProblemTable| {
         ed.problems()
             .iter()
@@ -274,7 +287,7 @@ fn draft_has_no_key_bytes() {
             .expect("the draft starts with its marker"),
     );
     assert!(
-        have == without_secrets(&full),
+        have == without_secrets(&full, Family::Fork),
         "the draft is not the stripped model"
     );
     assert!(secret_entries(&have).is_empty(), "the draft holds a secret");
@@ -322,7 +335,7 @@ fn draft_restores_secrets_from_source() {
     let draft = Draft {
         dir: dir.path().join("drafts"),
     };
-    let mut ed = Editor::open(img.clone(), EditorSource::File(src.clone()));
+    let mut ed = Editor::open(img.clone(), EditorSource::File(src.clone()), Family::Fork);
     assert!(draft.offer().is_none(), "no draft yet");
     ed.set_cell(CsvTable::Channels, 0, name_col(), "Restored")
         .unwrap();
@@ -370,7 +383,7 @@ fn draft_without_source_is_keys_missing() {
         let draft = Draft {
             dir: dir.path().join("drafts"),
         };
-        let mut ed = Editor::open(img, EditorSource::File(src.clone()));
+        let mut ed = Editor::open(img, EditorSource::File(src.clone()), Family::Fork);
         ed.set_cell(CsvTable::Channels, 0, name_col(), "Edited")
             .unwrap();
         assert!(
@@ -456,7 +469,7 @@ fn draft_of_a_radio_read_names_the_radio() {
         at: "2026-12-04 10:00:00 UTC".into(),
         image: src,
     };
-    let mut ed = Editor::open(img, source.clone());
+    let mut ed = Editor::open(img, source.clone(), Family::Fork);
     ed.set_cell(CsvTable::Channels, 0, name_col(), "Radio")
         .unwrap();
     draft.save(&ed).unwrap();
@@ -480,7 +493,7 @@ fn two_basic_source(dir: &Path) -> (std::path::PathBuf, Image) {
     let p = dir.join("two-basic.bin");
     std::fs::write(&p, &b).unwrap();
     let (img, _) = classify_file(&b).unwrap();
-    let basic: Vec<_> = decode(&img)
+    let basic: Vec<_> = decode(&img, Family::Fork)
         .channels()
         .iter()
         .filter(|e| {
@@ -526,11 +539,11 @@ fn draft_of_moved_basic_channels_is_keys_missing() {
         let draft = Draft {
             dir: dir.path().join("drafts"),
         };
-        let mut ed = Editor::open(img.clone(), EditorSource::File(src));
+        let mut ed = Editor::open(img.clone(), EditorSource::File(src), Family::Fork);
         edit(&mut ed);
         let live = ed.encode().unwrap();
         // the hazard: restored by number, the keys are not the model's
-        let mut naive = decode(&without_secrets(&live));
+        let mut naive = decode(&without_secrets(&live, Family::Fork), Family::Fork);
         restore_secrets(&mut naive, &img).expect("restore_secrets reports success");
         assert!(
             !same_secrets(&naive.encode_in_place().unwrap(), &live),
@@ -571,7 +584,7 @@ fn draft_of_unmoved_basic_channels_restores_exactly() {
         let draft = Draft {
             dir: dir.path().join("drafts"),
         };
-        let mut ed = Editor::open(img, EditorSource::File(src));
+        let mut ed = Editor::open(img, EditorSource::File(src), Family::Fork);
         edit(&mut ed);
         draft.save(&ed).unwrap();
         assert!(draft.offer().unwrap().keys_ok, "{case}");
@@ -592,7 +605,7 @@ fn draft_without_the_restorable_mark_is_keys_missing() {
     let (src, img) = source_file(dir.path());
     let d = dir.path().join("drafts");
     let draft = Draft { dir: d.clone() };
-    let mut ed = Editor::open(img, EditorSource::File(src));
+    let mut ed = Editor::open(img, EditorSource::File(src), Family::Fork);
     ed.set_cell(CsvTable::Channels, 0, name_col(), "Old")
         .unwrap();
     draft.save(&ed).unwrap();

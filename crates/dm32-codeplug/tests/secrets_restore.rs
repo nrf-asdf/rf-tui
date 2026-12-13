@@ -1,6 +1,7 @@
 //! `restore_secrets`, the inverse of `without_secrets`: a model decoded from a stripped image (what the editor's
 //! draft is) gets its secrets back from the source image. Every key here is FAKE; nothing compares key bytes with
 //! `assert_eq!` (it would print them).
+use dm32_codeplug::Family;
 use dm32_codeplug::image::Image;
 use dm32_codeplug::keyring::{Key, NotRestored, is_secret_key, restore_secrets, without_secrets};
 use dm32_codeplug::kv::{KV_ADDR, KV_SIZE, dedupe, parse_area};
@@ -15,7 +16,7 @@ fn source() -> Image {
 
 /// The model the editor's draft restores to: decoded from the stripped image.
 fn stripped() -> Codeplug {
-    decode(&without_secrets(&source()))
+    decode(&without_secrets(&source(), Family::Fork), Family::Fork)
 }
 
 fn secret_entries(img: &Image) -> Vec<(u16, Vec<u8>)> {
@@ -47,7 +48,7 @@ fn strip_then_restore_round_trips() {
     assert!(got.system_secrets > 0, "no system secrets restored");
     assert!(got.privacy_keys > 0, "no privacy keys restored");
 
-    let want = encode(&decode(&src)).unwrap();
+    let want = encode(&decode(&src, Family::Fork)).unwrap();
     let have = encode(&cp).unwrap();
     assert!(
         secret_entries(&have) == secret_entries(&want),
@@ -68,7 +69,7 @@ fn restore_after_edit() {
         .expect("edits");
     restore_secrets(&mut cp, &src).expect("restores");
     assert_eq!(cp.channels()[0].channel.name, "Renamed");
-    let want = encode(&decode(&src)).unwrap();
+    let want = encode(&decode(&src, Family::Fork)).unwrap();
     let have = encode(&cp).unwrap();
     assert!(secret_entries(&have) == secret_entries(&want));
     assert!(basic_key_bytes(&have) == basic_key_bytes(&want));
@@ -87,7 +88,7 @@ fn restore_changes_nothing_but_secrets() {
     let mut cp = stripped();
     edit(&mut cp);
     restore_secrets(&mut cp, &src).expect("restores");
-    let mut want = decode(&src);
+    let mut want = decode(&src, Family::Fork);
     edit(&mut want);
     assert!(
         encode(&cp).unwrap().bytes() == encode(&want).unwrap().bytes(),
@@ -97,7 +98,7 @@ fn restore_changes_nothing_but_secrets() {
 
 #[test]
 fn missing_match_is_mismatch() {
-    let src = decode(&source());
+    let src = decode(&source(), Family::Fork);
     let k = src.keyring().keys()[0].clone();
     // an image whose keyring lacks that key
     let mut without = src.clone();

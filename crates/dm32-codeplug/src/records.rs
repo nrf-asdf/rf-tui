@@ -307,6 +307,7 @@ fn freq_at(r: &[u8], off: usize) -> Option<u32> {
 }
 
 /// The marker's privacy kind, `None` for default / unknown markers.
+// R2d: record 0x34 (DMR privacy marker) is fork-only; upstream has none.
 pub(crate) fn privacy_kind(r: &[u8]) -> Option<PrivacyKind> {
     let marker = u16le(r, 0x34);
     if marker == DMR_AES128_TX {
@@ -350,6 +351,7 @@ fn decode_record(number: u16, r: &[u8; CH_SIZE], memory: bool) -> Option<Channel
         rx_list: r[0x2B],
         tx_contact: u16le(r, 0x2E),
         aprs: r[0x2D],
+        // R2d: record 0x37 squelch is a fork extra (0-22); upstream ignores it (editor 0-21).
         squelch: if r[0x37] <= FM_SQUELCH_OPEN {
             r[0x37]
         } else {
@@ -448,6 +450,7 @@ fn encode_record(c: &Channel, stored: &[u8; CH_SIZE], memory: bool) -> [u8; CH_S
         | if f.all_skip { 0x10 } else { 0 }
         | if f.zone_skip { 0x20 } else { 0 }
         | if f.vox { 0x40 } else { 0 };
+    // R2d: record 0x37 squelch is a fork extra (0-22); upstream ignores it (editor 0-21).
     r[0x37] = c.squelch.min(FM_SQUELCH_OPEN);
     r[0x2C] = (r[0x2C] & 0xF0) | (c.color_code & 0x0F);
     r[0x31] = (r[0x31] & !0x40) | if c.ts2 { 0x40 } else { 0 };

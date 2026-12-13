@@ -18,6 +18,7 @@
 use std::collections::HashSet;
 use std::fmt;
 
+use crate::family::Family;
 use crate::image::Image;
 use crate::keyring::{KEY_BASE, KEY_MAX};
 use crate::kv::{
@@ -215,7 +216,9 @@ pub fn area_for_write(
     radio: &Image,
     base: Option<&Image>,
     force_keys: &[u16],
+    _family: Family,
 ) -> Result<AreaChoice, AreaConflict> {
+    // R2d: kvmerge policy: the fork's `forceKeys`; upstream clears the baseline on a file open or a radio change.
     choose_sector(
         &sector_of(file),
         &sector_of(radio),
@@ -261,7 +264,9 @@ pub fn stock_aes_area_for_write(
     file: &Image,
     radio: &Image,
     base: Option<&Image>,
+    _family: Family,
 ) -> Result<AreaChoice, AreaConflict> {
+    // R2d: the fork's DMR AES-256 keyring records (`is_aes`); upstream keeps its keys per system.
     let file_sector = sector_of(file);
     let radio_sector = sector_of(radio);
     let f = parse_area(&file_sector);
@@ -340,6 +345,7 @@ pub struct AreaOrigin {
 /// The channel-mode tag keys a write forces (editor/app.js :1155): every numbered channel of a kind with no system
 /// link of its own, tag key `0x0400 + number - 1`.
 pub fn forced_tags(model: &Codeplug) -> Vec<u16> {
+    // R2d: the fork's `forceKeys` policy (the family is `model.family()`).
     model
         .channels()
         .iter()
@@ -367,14 +373,14 @@ pub fn choose_area(
 ) -> Result<AreaChoice, AreaConflict> {
     let base = Some(model.base());
     if origin.stock_aes {
-        stock_aes_area_for_write(file, radio, base)
+        stock_aes_area_for_write(file, radio, base, model.family())
     } else {
         let force = if origin.from_radio {
             Vec::new()
         } else {
             forced_tags(model)
         };
-        area_for_write(file, radio, base, &force)
+        area_for_write(file, radio, base, &force, model.family())
     }
 }
 
@@ -497,7 +503,8 @@ pub struct KeyChange {
 /// adds, by slot. Records are the keyring family (`KEY_BASE..+KEY_MAX`) with a 5-byte header (`FF alg id flags`); the
 /// first entry of a key counts, as everywhere. A radio area that is not valid has no records; a `merged_area` that is
 /// not one sector or not valid reads as none, so every radio key is `Deleted`.
-pub fn key_changes(radio: &Image, merged_area: &[u8]) -> Vec<KeyChange> {
+pub fn key_changes(radio: &Image, merged_area: &[u8], _family: Family) -> Vec<KeyChange> {
+    // R2d: the fork's keyring ring (`KEY_BASE..+KEY_MAX`); upstream's keys are per-system traffic records.
     let ring = |a: KvArea| -> Entries {
         dedupe(&a.entries)
             .into_iter()

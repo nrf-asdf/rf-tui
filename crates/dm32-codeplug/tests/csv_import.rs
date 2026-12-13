@@ -7,6 +7,7 @@
 //! bytes from `encode_in_place` (the save path's encoder) and the same export.
 //!
 //! No test compares an image with `assert_eq!` (it would print the bytes): offsets only.
+use dm32_codeplug::Family;
 use dm32_codeplug::csv::{CsvTable, detect, export_all, import_all, import_table, parse};
 use dm32_codeplug::image::Image;
 use dm32_codeplug::model::{Codeplug, decode};
@@ -107,7 +108,7 @@ fn run_import(cp: &mut Codeplug, c: &Value) -> Result<Value, String> {
 fn check(c: &Value) -> Vec<String> {
     let name = c["name"].as_str().unwrap();
     let base = base_image(&c["base"]);
-    let mut cp = decode(&base);
+    let mut cp = decode(&base, Family::Fork);
     let mut out = vec![];
     common::assert_integrity_silent(&cp, name);
     let r = run_import(&mut cp, c);
@@ -215,7 +216,7 @@ fn check(c: &Value) -> Vec<String> {
         ));
     }
     // the export of the image read back
-    let back = decode(&img);
+    let back = decode(&img, Family::Fork);
     for f in export_all(&back) {
         let sha = format!("{:x}", Sha256::digest(&f.bytes));
         if c["export_sha256"][f.name] != sha.as_str() {
@@ -320,7 +321,7 @@ fn the_cases_cover_the_import() {
 #[test]
 fn export_then_import_changes_nothing() {
     for (name, img) in [("corpus", CORPUS), ("modes-corpus", MODES_CORPUS)] {
-        let mut cp = decode(&Image::from_bytes(img));
+        let mut cp = decode(&Image::from_bytes(img), Family::Fork);
         let fs: Vec<(String, String)> = export_all(&cp)
             .into_iter()
             .map(|f| (f.name.to_string(), String::from_utf8(f.bytes).unwrap()))
@@ -376,7 +377,7 @@ fn parse_and_detect_are_the_web_apps() {
 /// can make that) leaves the references to the number, which now name the other channel.
 #[test]
 fn removing_a_channel_with_a_shared_number_keeps_the_others_references() {
-    let mut cp = decode(&Image::from_bytes(CORPUS));
+    let mut cp = decode(&Image::from_bytes(CORPUS), Family::Fork);
     let five = cp.zones()[0].channels().iter().filter(|&&c| c == 5).count();
     assert_eq!(five, 1);
     let i = cp
@@ -402,7 +403,7 @@ fn removing_a_channel_with_a_shared_number_keeps_the_others_references() {
 #[test]
 fn a_blank_number_renumbers_and_references_follow() {
     let c = case("contacts_blank_number");
-    let mut cp = decode(&Image::from_bytes(CORPUS));
+    let mut cp = decode(&Image::from_bytes(CORPUS), Family::Fork);
     run_import(&mut cp, &c).unwrap();
     let n = |name: &str| {
         cp.contacts()
@@ -418,7 +419,7 @@ fn a_blank_number_renumbers_and_references_follow() {
     assert_eq!(cp.rx_lists()[0].members(), [1, 5, 6]);
 
     let c = case("channels_blank_number");
-    let mut cp = decode(&Image::from_bytes(CORPUS));
+    let mut cp = decode(&Image::from_bytes(CORPUS), Family::Fork);
     run_import(&mut cp, &c).unwrap();
     let bank = cp
         .channels()
@@ -437,7 +438,7 @@ fn a_blank_number_renumbers_and_references_follow() {
 #[test]
 fn a_dangling_reference_stays_a_number_when_a_record_takes_it() {
     use dm32_codeplug::model::Table;
-    let mut cp = decode(&Image::from_bytes(CORPUS));
+    let mut cp = decode(&Image::from_bytes(CORPUS), Family::Fork);
     let ch = |cp: &Codeplug, n: u16| cp.channel(n).unwrap().channel.aprs();
     assert_eq!((ch(&cp, 27), ch(&cp, 28)), (3, 2));
     cp.unnumber(Table::Aprs, 3).unwrap();
@@ -485,7 +486,7 @@ fn a_dangling_reference_stays_a_number_when_a_record_takes_it() {
 fn a_dangling_system_link_stays_a_number_when_a_system_takes_it() {
     use dm32_codeplug::model::Table;
     use dm32_codeplug::systems::System;
-    let mut cp = decode(&Image::from_bytes(MODES_CORPUS));
+    let mut cp = decode(&Image::from_bytes(MODES_CORPUS), Family::Fork);
     let n = cp
         .channels()
         .iter()

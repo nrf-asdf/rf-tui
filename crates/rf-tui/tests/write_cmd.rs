@@ -6,6 +6,7 @@
 
 #[path = "common/bin.rs"]
 mod isolated;
+use dm32_codeplug::Family;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -561,7 +562,7 @@ fn gate_1_validation_errors_refuse_before_any_backup() {
     use dm32_codeplug::keyring::{Key, KeyAlg};
     let d = scratch("g1");
     // two keys of one algorithm and ID: an error-level key_duplicate
-    let mut cp = decode(&Image::from_bytes(&corpus_at(F432775)));
+    let mut cp = decode(&Image::from_bytes(&corpus_at(F432775)), Family::Fork);
     let hexkey = "11".repeat(32);
     cp.add_key(Key::new(KeyAlg::Dmr, 7, 0, &hexkey)).unwrap();
     cp.add_key(Key::new(KeyAlg::Dmr, 7, 0, &hexkey)).unwrap();
@@ -605,7 +606,7 @@ fn a_copy_of_the_tuis_draft_is_refused() {
     let d = scratch("draftcopy");
     let src = file(&d, CORPUS);
     let (img, _) = rf_tui::codeplug_cmd::classify_file(CORPUS).unwrap();
-    let mut ed = Editor::open(img, EditorSource::File(src));
+    let mut ed = Editor::open(img, EditorSource::File(src), Family::Fork);
     let name = columns(CsvTable::Channels)
         .iter()
         .position(|h| *h == "Name")
@@ -822,7 +823,7 @@ fn gate_5_a_bad_radio_area_is_replaced_only_with_replace_keys() {
     let mut radio = corpus_key(&corpus_at(F438600), 201, &"7aa7".repeat(16));
     radio[0xE000 + 8] ^= 0xFF; // the CRC: Bad
     assert_eq!(
-        decode(&Image::from_bytes(&radio)).kv_state(),
+        decode(&Image::from_bytes(&radio), Family::Fork).kv_state(),
         dm32_codeplug::kv::AreaState::Bad
     );
     let d = scratch("g5badkeys");
@@ -848,7 +849,7 @@ fn gate_5_a_bad_radio_area_is_replaced_only_with_replace_keys() {
     );
     assert!(done.out.contains("written and verified"), "{}", done.text());
     assert_eq!(
-        decode(&Image::from_bytes(&h.image())).kv_state(),
+        decode(&Image::from_bytes(&h.image()), Family::Fork).kv_state(),
         dm32_codeplug::kv::AreaState::Valid
     );
 }
@@ -859,7 +860,7 @@ fn gate_5_a_bad_radio_area_being_replaced_is_warned_about() {
     // the area's CRC no longer matches: Bad
     radio[0xE000 + 8] ^= 0xFF;
     assert_eq!(
-        decode(&Image::from_bytes(&radio)).kv_state(),
+        decode(&Image::from_bytes(&radio), Family::Fork).kv_state(),
         dm32_codeplug::kv::AreaState::Bad
     );
     let d = scratch("g5bad");
@@ -904,7 +905,9 @@ fn gate_6_a_plan_that_cannot_be_framed_refuses_before_the_backup() {
     let mut want = corpus_at(F438600);
     want[0x5800] = 0x58;
     want[0x5801] = 0x01;
-    let round = decode(&Image::from_bytes(&want)).encode_in_place().unwrap();
+    let round = decode(&Image::from_bytes(&want), Family::Fork)
+        .encode_in_place()
+        .unwrap();
     assert_eq!(
         &round.bytes()[0x5800..0x5802],
         &[0x58, 0x01],
@@ -1257,7 +1260,7 @@ fn p1_a_non_run_byte_of_a_planned_sector_changing_at_the_prompt_refuses() {
 
 fn corpus_key(base: &[u8], id: u16, hex: &str) -> Vec<u8> {
     use dm32_codeplug::keyring::{Key, KeyAlg};
-    let mut cp = decode(&Image::from_bytes(base));
+    let mut cp = decode(&Image::from_bytes(base), Family::Fork);
     cp.add_key(Key::new(KeyAlg::Dmr, id, 0, hex)).unwrap();
     cp.encode_in_place().unwrap().bytes().to_vec()
 }

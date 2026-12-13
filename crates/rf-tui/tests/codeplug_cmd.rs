@@ -1,3 +1,4 @@
+use dm32_codeplug::Family;
 use std::path::{Path, PathBuf};
 
 use dm32_codeplug::csv::export_all;
@@ -189,7 +190,7 @@ fn show_file_lists_channels() {
     let p = corpus_file("showch", CORPUS);
     let (code, out, err) = show(Source::File(p), What::Channels, false);
     assert_eq!(code, 0, "{err}");
-    let cp = decode(&Image::from_bytes(CORPUS));
+    let cp = decode(&Image::from_bytes(CORPUS), Family::Fork);
     let header = out.lines().find(|l| l.starts_with("Number")).expect(&out);
     for col in [
         "Name", "Mode", "RX MHz", "TX MHz", "Power", "Tones/CC", "TS", "Contact",
@@ -213,7 +214,7 @@ fn show_file_lists_channels() {
 #[test]
 fn channels_table_shows_power_words() {
     use dm32_codeplug::records::channel_offset;
-    let cp = decode(&Image::from_bytes(CORPUS));
+    let cp = decode(&Image::from_bytes(CORPUS), Family::Fork);
     let nums: Vec<u16> = cp
         .channels()
         .iter()
@@ -258,7 +259,7 @@ fn channels_table_shows_power_words() {
 #[test]
 fn show_other_tables() {
     let p = corpus_file("showother", CORPUS);
-    let cp = decode(&Image::from_bytes(CORPUS));
+    let cp = decode(&Image::from_bytes(CORPUS), Family::Fork);
     for (what, names) in [
         (
             What::Zones,
@@ -333,7 +334,10 @@ fn show_reports_rfkv_conditions() {
     let mut img = CORPUS.to_vec();
     let hdr = img[0xE005] as usize;
     img[0xE000 + hdr] ^= 0xFF;
-    assert_eq!(decode(&Image::from_bytes(&img)).kv_state(), AreaState::Bad);
+    assert_eq!(
+        decode(&Image::from_bytes(&img), Family::Fork).kv_state(),
+        AreaState::Bad
+    );
     assert!(
         general(&img, "kvbad").contains("settings area: bad (not a valid RFKV area; not decoded)")
     );
@@ -341,7 +345,7 @@ fn show_reports_rfkv_conditions() {
     let mut img = CORPUS.to_vec();
     img[0xE004] = 2;
     assert_eq!(
-        decode(&Image::from_bytes(&img)).kv_state(),
+        decode(&Image::from_bytes(&img), Family::Fork).kv_state(),
         AreaState::Newer
     );
     assert!(general(&img, "kvnewer").contains("settings area: newer (not decoded)"));
@@ -461,7 +465,7 @@ fn export_csv_writes_six_files() {
     let (mut o, mut e) = (Vec::new(), Vec::new());
     let code = run_export_csv_with(Source::File(p), &dir, &mut o, &mut e);
     assert_eq!(code, 0, "{}", String::from_utf8_lossy(&e));
-    let cp = decode(&Image::from_bytes(CORPUS));
+    let cp = decode(&Image::from_bytes(CORPUS), Family::Fork);
     assert_eq!(export_all(&cp).len(), 6);
     for f in export_all(&cp) {
         assert_eq!(
@@ -722,7 +726,7 @@ fn validate_port_checks_the_modes_against_the_radios_features() {
     };
     // a radio that runs FM and DMR only: every channel of a kind is one it cannot run
     let (_, out, err) = validate(port("FM,DMR"));
-    let tagged = decode(&Image::from_bytes(MODES))
+    let tagged = decode(&Image::from_bytes(MODES), Family::Fork)
         .channels()
         .iter()
         .filter(|e| e.kind().is_some())
@@ -751,7 +755,7 @@ fn validate_port_through_the_cps_shim_has_no_features() {
         timing: CpsTiming::fast(),
     };
     let (_, out, err) = validate(src);
-    let tagged = decode(&Image::from_bytes(MODES))
+    let tagged = decode(&Image::from_bytes(MODES), Family::Fork)
         .channels()
         .iter()
         .filter(|e| e.kind().is_some())

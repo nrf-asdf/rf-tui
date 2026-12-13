@@ -6,6 +6,7 @@
 //!
 //! Every key here is FAKE. No test compares an image, an area or key bytes with `assert_eq!` (it would print them):
 //! `assert!(a == b, ..)` with offsets only.
+use dm32_codeplug::Family;
 use std::collections::BTreeSet;
 
 use dm32_codeplug::fields::Tone;
@@ -224,7 +225,7 @@ fn set_extra<T>(list: &mut Vec<(String, T)>, name: &str, v: T) {
 
 /// A model built from a case: its base, then its ops. `Extras` start as what the base image holds.
 fn build(case: &Value) -> (Codeplug, Extras) {
-    let mut cp = decode(&base_image(&case["base"]));
+    let mut cp = decode(&base_image(&case["base"]), Family::Fork);
     let mut x = Extras::of(&cp);
     for op in case["ops"].as_array().unwrap() {
         let a = &op.as_array().unwrap()[1..];
@@ -829,7 +830,7 @@ fn encode_checked_writes_the_web_apps_image() {
 #[test]
 fn extras_of_reads_what_decode_reads() {
     // the corpus holds no startup image or area keys of its own; its APRS configurations are the model's
-    let cp = decode(&Image::from_bytes(CORPUS));
+    let cp = decode(&Image::from_bytes(CORPUS), Family::Fork);
     let x = Extras::of(&cp);
     assert_eq!(cp.aprs().len(), 3);
     assert!(x.boot_image.is_none());

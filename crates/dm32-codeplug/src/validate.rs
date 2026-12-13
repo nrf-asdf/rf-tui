@@ -255,6 +255,7 @@ const SIG_BASE: usize = 5;
 const SIG_HZ_MAX: i64 = 3400;
 const SIG_MS_MAX: i64 = 900;
 const SIG_REC_LEN: usize = 2 + 3 * SIG_STEPS;
+// R2d: kv extras are fork-only (0x1E00 zone priority, 0x2000 startup image, 0xB000 splash); upstream has none.
 const BOOT_IMAGE_KEY: u16 = 0x2000;
 const BOOT_IMAGE_BYTES: usize = 1024;
 
@@ -483,6 +484,7 @@ pub fn validate(cp: &Codeplug, opts: &ValidateOpts) -> Vec<Problem> {
 }
 
 /// [`validate`] with the general settings keys, startup image, DTMF contacts and APRS configurations given.
+// R2d: the validation table is per family (`cp.family()`; reference section 6 fork rows and upstream rows).
 pub fn validate_with(cp: &Codeplug, opts: &ValidateOpts, x: &Extras) -> Vec<Problem> {
     use ProblemTable as T;
     let mut s = Sink::default();
