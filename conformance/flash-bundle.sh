@@ -14,7 +14,7 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 stage_firmware_js "$work/stage"
 node "$here/flash-bundle.mjs" "$work/stage/js" "$work/web-bundle.zip" >"$work/web-bundle.json"
-export PATH="$HOME/.rustup/toolchains/1.97-aarch64-apple-darwin/bin:$PATH"
+export PATH="$user_home/.rustup/toolchains/1.97-aarch64-apple-darwin/bin:$PATH"
 (cd "$root" && cargo run -q -p dm32-flash --example make_bundle -- "$work/rust-bundle.zip")
 node "$here/flash-bundle.mjs" --open "$work/stage/js" "$work/rust-bundle.zip" >"$work/rust-bundle.json"
 if [ "${1:-}" = "--check" ]; then

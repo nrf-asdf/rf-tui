@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The firmware tree's own DMR ID database encoder and reader, as an oracle for crates/dm32-codeplug/src/iddb.rs.
 
-    python3 -I conformance/iddb-oracle.py TREE [--digest] < records.json > out.json
+    python3 -I -B conformance/iddb-oracle.py TREE [--digest] < records.json > out.json
 
 TREE is the RadioFoundry checkout (UPSTREAM.lock [radiofoundry]); its tools/iddb_write.py and tools/iddb_read.py are
 imported by path (run with -I, so nothing else on the machine's Python path is picked up). records.json is a JSON

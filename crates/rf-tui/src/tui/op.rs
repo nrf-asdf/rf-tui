@@ -601,8 +601,15 @@ mod tests {
         let held = decode(&Image::from_bytes(&s.handle().image()));
         assert_eq!(cell(&held, CsvTable::Channels, 0, name), "OP RENAMED");
         // the session's backup, never the real data dir's
-        assert!(d.0.join("sim/backups").is_dir(), "{r:?}");
-        assert!(!d.0.join("backups").exists(), "{r:?}");
+        assert!(
+            d.0.join("sim/radios/11111111-22222222-33333333/backups")
+                .is_dir(),
+            "{r:?}"
+        );
+        assert!(
+            !d.0.join("backups").exists() && !d.0.join("radios").exists(),
+            "{r:?}"
+        );
     }
 
     /// The boot ROM path streams its prompts. The simulator's gate asks for no Enter (it goes on once the line is
@@ -827,6 +834,9 @@ mod tests {
         }
         // the order clap prints them: options as declared, the positional last
         let line = FlashCmd::Write(write_args(&p("fw.bin"))).command_line();
-        assert_eq!(line, "rf-tui flash write --port sim --backup fw.bin");
+        assert_eq!(
+            line,
+            "rf-tui flash write --port sim --backup fw.bin"
+        );
     }
 }

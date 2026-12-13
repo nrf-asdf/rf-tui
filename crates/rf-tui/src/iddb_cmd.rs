@@ -473,14 +473,14 @@ pub fn run_lookup_with<T: Transport>(
 pub const WRITE_HELP: &str = "\
 Before anything is sent: identify (open firmware this build knows, a DM-32 board, programming not locked), the
 radio's storage (ours, codeplug at 0x700000), its openfw_end from CODEPLUG INFO (the database's area 2 ends there; a
-radio that does not report it, reports one past 0xF00000 or off a page boundary, or puts openfw_flash elsewhere
-than 0x720000, is refused), the file placed in
-the radio's room (a database that doesn't fit is refused with the number of users that would), the chip UID and the
-radio's database pages read afresh, a plan of the pages that differ, and a backup of area 1 and area 2 up to the end
-of the new database (never overwrites; mode 0600; default ~/.local/share/rf-tui/backups/). A page that can't be
-framed safely is named and the write refused. Then the plan, its hash and the estimated time are shown and you type
-`write N`, N the number of page writes. Without that answer (--dry-run, no answer, stdin not a terminal) nothing is
-sent. After the answer the chip UID and every planned page are read again.
+radio that does not report it, reports one past 0xF00000 or off a page boundary, or puts openfw_flash elsewhere than
+0x720000, is refused), the file placed in the radio's room (a database that doesn't fit is refused with the number
+of users that would), the chip UID and the radio's database pages read afresh, a plan of the pages that differ, and
+a backup of area 1 and area 2 up to the end of the new database (never overwrites; mode 0600; default
+~/.local/share/rf-tui/radios/<UID>/backups/, the UID just read). A page that can't be framed safely is
+named and the write refused. Then the plan, its hash and the estimated time are shown and you type `write N`, N the
+number of page writes. Without that answer (--dry-run, no answer, stdin not a terminal) nothing is sent. After the
+answer the chip UID and every planned page are read again.
 
 The write (iddb-compact.md 4.3): page 0 (the header) is erased first and read back (if the erase did not take, the
 write stops there, before any other page), then the session is ended (C 5) so the radio reads its erased header
@@ -506,12 +506,12 @@ and nothing written. A record page whose frame would hold hazard bytes is sent w
 never read by the radio) set so it can be; any other such page goes over the X path in the same run. A radio without
 it falls back to the X path with a note.
 
---yes skips the typed answer: the simulated radio only, unless DM32_ALLOW_SCRIPTED_WRITE=1 is set and --expect-plan
+--yes skips the typed answer: the simulated radio only, unless RFTUI_ALLOW_SCRIPTED_WRITE=1 is set and --expect-plan
 gives the hash a dry run printed.
 
 Exit codes:
   0  written, verified and looked up; or nothing sent (a dry run, no confirmation, the radio already holds it)
-  2  usage (--yes on a real port without DM32_ALLOW_SCRIPTED_WRITE=1 and --expect-plan); nothing sent
+  2  usage (--yes on a real port without RFTUI_ALLOW_SCRIPTED_WRITE=1 and --expect-plan); nothing sent
   3  refused or failed before anything was sent (a gate, the file, the fit, an unframable page, the backup, a plan
      hash other than --expect-plan, the radio changed while the prompt waited)
   5  the typed answer was not `write N`; nothing sent

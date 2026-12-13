@@ -386,12 +386,7 @@ fn harness_self_test() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let webapp = std::env::var_os("DM32_WEBAPP_DIR")
         .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME").map(|h| {
-                PathBuf::from(h).join("Projects/github.com/donttellmeimcute/dm32-web-cps-flasher")
-            })
-        })
-        .unwrap();
+        .unwrap_or_else(|| lib_sh_default("webapp"));
     let node = std::process::Command::new("node").arg("--version").output();
     if !webapp.is_dir() || !node.is_ok_and(|o| o.status.success()) {
         eprintln!("skipping: needs node and the web app checkout");
@@ -466,4 +461,20 @@ fn panic_message(f: impl FnOnce() + std::panic::UnwindSafe) -> String {
         .cloned()
         .or_else(|| err.downcast_ref::<&str>().map(|s| s.to_string()))
         .unwrap_or_default()
+}
+
+/// conformance/lib.sh's default for `var` (`firmware`, `webapp`): the checkout under the user's own home, which lib.sh
+/// finds from the account database (under `cargo test`, HOME is a test home: .cargo/config.toml). Empty if bash fails.
+fn lib_sh_default(var: &str) -> std::path::PathBuf {
+    let lib = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/lib.sh");
+    let out = std::process::Command::new("bash")
+        .arg("-c")
+        .arg(format!(". \"$1\" && printf %s \"${var}\""))
+        .arg("bash")
+        .arg(lib)
+        .output();
+    std::path::PathBuf::from(
+        out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default(),
+    )
 }

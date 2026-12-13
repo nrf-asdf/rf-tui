@@ -370,9 +370,10 @@ fn verify_after_write() {
         r.out.contains("done: written, verified byte for byte"),
         "{r:?}"
     );
-    // the backup: saved under DATA/backups, 0600, the radio's program memory and its calibration found
+    // the backup: saved in the radio's folder, DATA/radios/<UID>/backups, 0600, the radio's program memory and its
+    // calibration found
     let b = r.f.bundle.clone().unwrap();
-    assert!(b.starts_with(d.join("backups")));
+    assert!(b.starts_with(d.join("radios/11111111-22222222-33333333/backups")));
     let bundle = open_bundle(&b).unwrap();
     assert_eq!(bundle.part(&What::Progmem).unwrap().data, old);
     assert!(matches!(
@@ -794,8 +795,14 @@ fn backup_gate_required() {
         sh.h.stub_frames()[from..].is_empty(),
         "refused before anything was sent"
     );
+    // the cut write's bundle in the radio's folder, and none anywhere else (a boot ROM one would be in unsorted)
     assert_eq!(
-        std::fs::read_dir(d.join("backups")).unwrap().count(),
+        first_bundle.parent().unwrap(),
+        d.join("radios/11111111-22222222-33333333/backups")
+    );
+    let count = |dir: std::path::PathBuf| std::fs::read_dir(dir).map_or(0, |r| r.count());
+    assert_eq!(
+        count(first_bundle.parent().unwrap().to_path_buf()) + count(d.join("unsorted/backups")),
         1,
         "no backup of the half-written radio was made"
     );

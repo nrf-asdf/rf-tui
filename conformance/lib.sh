@@ -1,9 +1,13 @@
 # Shared by regen.sh and codeplug/decode-local.sh: the pinned web app checkout, staged for Node.
-# Source it; it sets $here (conformance/), $root (repo root), $webapp, $want.
+# Source it; it sets $here (conformance/), $root (repo root), $user_home, $webapp, $firmware (and $want, $fw_want).
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 root="$(dirname "$here")"
-webapp="${DM32_WEBAPP_DIR:-$HOME/Projects/github.com/donttellmeimcute/dm32-web-cps-flasher}"
+# The user's home from the account database, not $HOME: under `cargo test` HOME is a test home under target/
+# (.cargo/config.toml), and the checkouts below are in the real one.
+user_home="$(eval "printf %s ~$(id -un)" 2>/dev/null)"
+[ -d "$user_home" ] || user_home="$HOME"
+webapp="${DM32_WEBAPP_DIR:-$user_home/Projects/github.com/donttellmeimcute/dm32-web-cps-flasher}"
 
 # Fails unless the checkout is at the commit UPSTREAM.lock pins. Sets $want.
 require_pinned_webapp() {
@@ -26,7 +30,7 @@ stage_js() {
 
 # The RadioFoundry firmware tree (UPSTREAM.lock [radiofoundry]): its tools/iddb_write.py and tools/iddb_read.py are the
 # DMR ID database oracle (iddb-oracle.py).
-firmware="${DM32_FIRMWARE_DIR:-$HOME/Projects/github.com/donttellmeimcute/DM32-nxdn-p25/build/current}"
+firmware="${DM32_FIRMWARE_DIR:-$user_home/Projects/github.com/donttellmeimcute/DM32-nxdn-p25/build/current}"
 
 # Fails unless the tree is at the pinned commit with the oracle's files unmodified. Sets $fw_want.
 require_pinned_firmware() {

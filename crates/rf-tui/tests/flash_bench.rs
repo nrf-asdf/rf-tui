@@ -2,9 +2,10 @@
 //! flash command, and `flash bench`'s summary. The simulator never writes it; a real port is stood in for here by the
 //! simulated radio under `Gate0::RealChecked`. No test opens a serial device.
 
+#[path = "common/bin.rs"]
+mod isolated;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use dm32_sim::{Line, SimConfig, synthetic_app};
 use rf_tui::bench::{BenchLine, append, summary};
@@ -230,11 +231,7 @@ fn sim_never_writes_bench() {
 }
 
 fn bin(home: &Path, args: &[&str]) -> (i32, String, String) {
-    let o = Command::new(env!("CARGO_BIN_EXE_rf-tui"))
-        .args(args)
-        .env("HOME", home)
-        .output()
-        .unwrap();
+    let o = isolated::bin_at(home).args(args).output().unwrap();
     (
         o.status.code().unwrap(),
         String::from_utf8(o.stdout).unwrap(),

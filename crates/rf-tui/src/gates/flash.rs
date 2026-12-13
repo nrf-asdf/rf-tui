@@ -1,6 +1,6 @@
 //! The flash gates (stage 6, design 5.6-5.8 and 6): backup, write, restore and recovery of the DM-32UV's program flash,
 //! and the one place a [`FlashPermit`] is minted. A child of the gate module, so it shares stage 4's flag rules
-//! (`check_scripted`: `--expect-plan`'s shape, `--yes` on a real port only with `DM32_ALLOW_SCRIPTED_WRITE=1` and
+//! (`check_scripted`: `--expect-plan`'s shape, `--yes` on a real port only with `RFTUI_ALLOW_SCRIPTED_WRITE=1` and
 //! `--expect-plan`), its exit codes and its typed `write N` confirmation.
 //!
 //! # Gate 0: the port (stage 7a)
@@ -47,14 +47,15 @@
 //!    override's bootloader (its recorded SHA-256, else that of its program memory's first 0xC000 bytes) against the
 //!    radio's.
 //! 5. **The backup**, when made now: program flash and calibration, saved (mode 0600, never overwritten) under
-//!    `DATA/backups/`; calibration found, or refused (fallback only, or missing: the bundle is saved and the refusal
-//!    names it, for `--use-backup`).
+//!    `DATA/radios/<UID>/backups/` (the UID the loader hand-off reported; none: `DATA/unsorted/backups/`);
+//!    calibration found, or refused (fallback only, or missing: the bundle is saved and the refusal names it, for
+//!    `--use-backup`).
 //! 6. **The codec slot** kept: the radio's slot must pass `parse_slot`, or the write is refused (no DMR voice after).
 //! 7. **The plan**: the radio's sums over the image's sectors, only the differing ones, 0x0300C000 last; shown with its
 //!    hash, which covers the chip UID (none on the boot ROM path, which therefore needs a dry run of its own).
 //!    `--expect-plan` must match it; `--dry-run` stops here.
 //! 8. **Confirmation**: `use NAME` for a named override, then `write N` (N the sector count); `--yes` stands for both
-//!    (on the simulator, or with `DM32_ALLOW_SCRIPTED_WRITE=1` and `--expect-plan`). Then the radio's sums again: a
+//!    (on the simulator, or with `RFTUI_ALLOW_SCRIPTED_WRITE=1` and `--expect-plan`). Then the radio's sums again: a
 //!    change since the plan refuses.
 //!
 //! Only then is the permit minted and the [`StubWriter`] built. [`dm32_flash::ops::write`] keeps the journal, verifies
@@ -137,10 +138,10 @@ pub const POWER_CYCLE: &str = "the radio does not answer after the restart. The 
      after the loader's reset (every time, `c7000ui.js:1309`): switch the radio off and on, then check it with \
      `rf-tui flash verify --port PORT IMAGE` (the same port and image). This is not reported as a success";
 
-/// The data dir: `$HOME/.local/share/rf-tui` (`%LOCALAPPDATA%\rf-tui` on Windows): backups under `backups/`, the
+/// The data dir ([`crate::data_dir::data_dir`]): backups under `radios/<UID>/backups/` and `unsorted/backups/`, the
 /// journal at `flash-journal.json`.
 pub fn default_data_dir() -> Option<PathBuf> {
-    super::default_backup_dir().and_then(|d| d.parent().map(Path::to_path_buf))
+    crate::data_dir::data_dir()
 }
 
 /// Timings and the data dir: the defaults are the real ones; tests shorten the waits and give a scratch dir.
@@ -167,8 +168,13 @@ impl FlashEnv {
         }
     }
 
-    pub fn backups(&self) -> PathBuf {
-        self.data_dir.join("backups")
+    /// Where a bundle of the radio with chip UID `uid` is saved: `radios/<UID>/backups/`, or `unsorted/backups/`
+    /// when the connection knew no UID (the boot ROM path; spec §8.1).
+    pub fn backups_for(&self, uid: Option<&[u32; 3]>) -> PathBuf {
+        match uid {
+            Some(u) => crate::data_dir::radio_backups(&self.data_dir, &ops::uid_string(u)),
+            None => crate::data_dir::unsorted_backups(&self.data_dir),
+        }
     }
 
     pub fn journal(&self) -> JournalStore {
@@ -841,7 +847,7 @@ fn fresh_backup(
             return Err(Box::new(refused(err, &format!("the backup failed: {e}"))));
         }
     };
-    let path = match ops::save_bundle(&env.backups(), &b) {
+    let path = match ops::save_bundle(&env.backups_for(link.origin().chip_uid.as_ref()), &b) {
         Ok(p) => p,
         Err(e) => {
             return Err(Box::new(refused(
@@ -1227,9 +1233,9 @@ fn write_tail(
 
 // --- the commands ---
 
-/// `flash backup`: the program flash and calibration (and the data flash if asked), saved under `DATA/backups/`; then
-/// the radio restarted. Reads only: no permit. Taken while a journal is recorded or through the boot ROM, the bundle is
-/// marked `taken_during_recovery` and never satisfies the backup gate.
+/// `flash backup`: the program flash and calibration (and the data flash if asked), saved in the radio's folder
+/// ([`FlashEnv::backups_for`]); then the radio restarted. Reads only: no permit. Taken while a journal is recorded or
+/// through the boot ROM, the bundle is marked `taken_during_recovery` and never satisfies the backup gate.
 pub fn run_flash_backup<T: Transport + Simulated>(
     t: &mut T,
     gate0: Gate0,
@@ -1280,7 +1286,7 @@ pub fn run_flash_backup<T: Transport + Simulated>(
         Ok(b) => b,
         Err(e) => stop!(link, err, refused(err, &format!("the backup failed: {e}"))),
     };
-    let path = match ops::save_bundle(&env.backups(), &b) {
+    let path = match ops::save_bundle(&env.backups_for(link.origin().chip_uid.as_ref()), &b) {
         Ok(p) => p,
         Err(e) => stop!(
             link,

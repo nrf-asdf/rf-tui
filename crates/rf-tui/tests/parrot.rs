@@ -10,9 +10,10 @@
 //! in dm32-proto do: `cargo test --workspace --all-features` (what CI runs) includes them; a plain `cargo test` skips
 //! them.
 
+#[path = "common/bin.rs"]
+mod isolated;
 use std::cell::Cell;
 use std::io::{BufRead, Cursor};
-use std::process::Command;
 use std::time::Duration;
 
 use clap::Parser;
@@ -902,7 +903,7 @@ fn non_tty_refused_nothing_sent() {
     }
     assert_eq!(h.written().len(), n, "the port not even used");
     // and through the real binary, with stdin piped: refused before it opens the port (which does not exist)
-    let o = Command::new(env!("CARGO_BIN_EXE_rf-tui"))
+    let o = isolated::bin()
         .args([
             "test",
             "parrot",
@@ -1334,7 +1335,9 @@ fn probe_refused_ptt_needs_the_word() {
 mod frame {
     use super::*;
     use rf_tui::control::ControlSession;
-    use rf_tui::onair::{Audio, Evidence, OnAirError, OperatorOk, PlanFence, key_up, run_onair};
+    use rf_tui::onair::{
+        Audio, Evidence, OnAirError, OperatorOk, PlanFence, key_up, run_onair,
+    };
     use std::cell::RefCell;
 
     fn session<'a>(r: &'a mut SimRadio) -> ControlSession<Line<'a>> {

@@ -2,8 +2,8 @@
 """The firmware tree's Python LZ4 codec (stub/stubtool.py `lz4_encode`, `lz4_block`; tools/cps_fast.py uses both) as
 an oracle for crates/dm32-proto/src/lz4.rs. One hex line in, one line out, until end of input:
 
-    python3 -I conformance/lz4-oracle.py TREE enc  < blocks   ->  lz4_encode's stream (hex)
-    python3 -I conformance/lz4-oracle.py TREE dec  < streams  ->  "ok HEX" (lz4_block(stream, 4096)) or "refused"
+    python3 -I -B conformance/lz4-oracle.py TREE enc  < blocks   ->  lz4_encode's stream (hex)
+    python3 -I -B conformance/lz4-oracle.py TREE dec  < streams  ->  "ok HEX" (lz4_block(stream, 4096)) or "refused"
 
 TREE holds stub/stubtool.py and tools/rfoundry at the pinned commit (lz4-oracle.sh stages them); it is put on the path
 by hand (run with -I, so nothing else on the machine's Python path is picked up). Exits 2 when TREE lacks them.

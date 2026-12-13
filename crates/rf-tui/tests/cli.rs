@@ -1,8 +1,9 @@
-use std::process::Command;
+#[path = "common/bin.rs"]
+mod isolated;
 
 #[test]
 fn version_names_pins() {
-    let out = Command::new(env!("CARGO_BIN_EXE_rf-tui"))
+    let out = isolated::bin()
         .arg("--version")
         .output()
         .expect("run rf-tui");
@@ -19,7 +20,7 @@ fn version_names_pins() {
 
 #[test]
 fn identify_bad_port_exit3() {
-    let out = Command::new(env!("CARGO_BIN_EXE_rf-tui"))
+    let out = isolated::bin()
         .args(["identify", "--port", "/nonexistent"])
         .output()
         .expect("run rf-tui");
@@ -30,7 +31,7 @@ fn identify_bad_port_exit3() {
 
 #[test]
 fn sim_conflicts_with_subcommands() {
-    let out = Command::new(env!("CARGO_BIN_EXE_rf-tui"))
+    let out = isolated::bin()
         .args(["--sim", "identify", "--port", "x"])
         .output()
         .expect("run rf-tui");

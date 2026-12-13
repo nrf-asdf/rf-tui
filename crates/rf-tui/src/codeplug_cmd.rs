@@ -65,12 +65,13 @@ pub const WRITE_HELP: &str = "\
 Before anything is sent: identify (open firmware this build knows, a DM-32 board, programming not locked), validate
 and encode the file with the radio's features, check the radio's storage (ours, with a flash map, codeplug at
 0x700000), read the chip UID and the radio's codeplug afresh, merge the settings area, plan the sectors, and save
-the fresh read as a backup (never overwrites; mode 0600; default ~/.local/share/rf-tui/backups/). Then the plan,
-the estimated time and any key changes (algorithm and ID only) are shown and you type the number of sectors to
-write, as `write N`. Without that answer (--dry-run, no answer, or stdin not a terminal) it is a dry run: nothing
-is sent. An interactive confirmation needs stdout on the terminal too (the plan is printed there). After the answer
-the chip UID and every planned sector are read again: if the radio changed while the prompt waited, nothing is
-sent. After the write every written sector is read back and compared; only then is the session closed (C 5).
+the fresh read as a backup (never overwrites; mode 0600; default
+~/.local/share/rf-tui/radios/<UID>/backups/, the UID just read). Then the plan, the estimated time and any
+key changes (algorithm and ID only) are shown and you type the number of sectors to write, as `write N`. Without
+that answer (--dry-run, no answer, or stdin not a terminal) it is a dry run: nothing is sent. An interactive
+confirmation needs stdout on the terminal too (the plan is printed there). After the answer the chip UID and every
+planned sector are read again: if the radio changed while the prompt waited, nothing is sent. After the write every
+written sector is read back and compared; only then is the session closed (C 5).
 
 Every dry run and confirmation prints a plan hash (SHA-256 of the runs and the radio's chip UID). --expect-plan
 HASH refuses, sending nothing, unless the fresh plan's hash is HASH.
@@ -84,12 +85,12 @@ CRC-32 before the COMMIT that ends the session. A block whose frame would hold h
 after it, in the same run. A radio without it falls back to the X path with a note.
 
 --yes skips the typed answer. It is for the simulated radio; on a real port it is refused unless
-DM32_ALLOW_SCRIPTED_WRITE=1 is set in the environment and --expect-plan is given: run with --dry-run, show the
+RFTUI_ALLOW_SCRIPTED_WRITE=1 is set in the environment and --expect-plan is given: run with --dry-run, show the
 operator the plan and its hash, then run again with --yes --expect-plan HASH.
 
 Exit codes:
   0  written and verified; or nothing sent: a dry run, no confirmation, or the radio already holds this codeplug
-  2  usage error (bad flags, --yes on a real port without DM32_ALLOW_SCRIPTED_WRITE=1 and --expect-plan, or an
+  2  usage error (bad flags, --yes on a real port without RFTUI_ALLOW_SCRIPTED_WRITE=1 and --expect-plan, or an
      interactive confirmation with stdout not a terminal); nothing sent
   3  refused or failed before anything was sent: a gate (identify, validation errors, storage, chip UID, settings
      area and keys, plan), the file, the port, the read, the backup, a plan hash other than --expect-plan, or the
@@ -248,8 +249,7 @@ const TFTP_SIZE: usize = 0xAEE60;
 pub const DRAFT_MAGIC: &[u8] = b"DM32-TUI DRAFT, NO KEY BYTES\n";
 
 /// [`classify_file`]'s refusal of a draft.
-pub const DRAFT_REFUSED: &str =
-    "this is rf-tui's autosaved draft, which holds no key bytes: restore it in the TUI instead";
+pub const DRAFT_REFUSED: &str = "this is rf-tui's autosaved draft, which holds no key bytes: restore it in the TUI instead";
 
 /// Classifies a file by length, as editor/files.js `openFile` does, and returns the codeplug image plus a
 /// warning (several are joined with `; `). Never refuses a file that has a recognised length: a file with no
@@ -1637,11 +1637,6 @@ fn tui_only(cmd: &CodeplugCmd, err: &mut dyn Write) -> Result<(), i32> {
     }
 }
 
-/// The backups' directory under the data dir `dir` (as [`crate::gates::default_backup_dir`] under the default one).
-fn backups_in(dir: &Path) -> PathBuf {
-    dir.join("backups")
-}
-
 /// `codeplug read` or `codeplug write` with the caller's reader and writers, and none of [`run`]'s terminal checks:
 /// what the TUI runs. The same steps otherwise, on the real port `--port` names; `write`'s typed answer is read from
 /// `io.confirm` (end of input: no answer, a dry run), never with `--yes` and never as a scripted write, and its
@@ -1650,7 +1645,7 @@ pub fn run_with(cmd: CodeplugCmd, io: CodeplugIo<'_>) -> CodeplugDone {
     run_with_in(cmd, io, None)
 }
 
-/// [`run_with`] with the data dir given (`None`: the default one, whose `backups/` the CLI's write uses): for the
+/// [`run_with`] with the data dir given (`None`: the default one, as the CLI's write uses): for the
 /// TUI's worker tests, which must not change `HOME` in a test binary other tests share.
 pub(crate) fn run_with_in(
     cmd: CodeplugCmd,
@@ -1675,7 +1670,7 @@ pub(crate) fn run_with_in(
             let (port, req) = write_request(a, false, false);
             let mut env = crate::gates::WriteEnv::default();
             if let Some(d) = dir {
-                env.backup_dir = Some(backups_in(&d));
+                env.data_dir = Some(d);
             }
             let (code, outcome) = crate::gates::run_write_outcome(
                 dm32_proto::serial::open_readonly,
@@ -1698,7 +1693,7 @@ pub(crate) fn run_with_in(
 /// [`run_with`] on a [`SimSession`]'s radio (the TUI's `--sim`): the radio a flash command on the same session drives,
 /// so a write here is what a later backup or identify sees. `--port` must be the session's simulator port (as for
 /// [`crate::flash_cmd::run_with_session`]); a real port, or other options, is a usage error, exit 2, nothing sent.
-/// The write's default backup goes under `<data_dir>/sim/backups`, never the real data dir.
+/// The write's default backup goes under `<data_dir>/sim/radios/<UID>/backups`, never the real data dir.
 pub fn run_with_session(cmd: CodeplugCmd, io: CodeplugIo<'_>, s: &SimSession) -> CodeplugDone {
     run_with_session_in(cmd, io, s, None)
 }
@@ -1744,7 +1739,7 @@ pub(crate) fn run_with_session_in(
             };
             let (port, req) = write_request(a, false, false);
             let mut env = crate::gates::WriteEnv {
-                backup_dir: Some(backups_in(&base.join(SIM_DIR))),
+                data_dir: Some(base.join(SIM_DIR)),
                 // a simulated radio: nothing to keep awake for
                 keep_awake: Box::new(|_| Box::new(())),
                 ..crate::gates::WriteEnv::default()

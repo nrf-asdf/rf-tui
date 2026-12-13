@@ -2,7 +2,7 @@
 """Synthetic DMR ID database records for the format C conformance vectors (crates/dm32-codeplug/tests/iddb.rs).
 SYNTHETIC ONLY: made-up callsigns, made-up towns and common first names; never RadioID data, which names real people.
 
-    python3 -I conformance/iddb-synthetic.py SET     # prints the set as JSON [{"id": n, "text": "..."}]
+    python3 -I -B conformance/iddb-synthetic.py SET     # prints the set as JSON [{"id": n, "text": "..."}]
 
 Sets:
   synthetic   5,000 records in shuffled order: first names and towns drawn with a heavy skew (so the dictionary gets

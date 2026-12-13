@@ -4,9 +4,10 @@
 //!
 //! Every refusal is checked from the sim's own records: no `X` and no `C 5` reached it.
 
+#[path = "common/bin.rs"]
+mod isolated;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::Duration;
 
 use dm32_codeplug::iddb::{self, AREA1, AREA1_SIZE, AREA2, PAGE, Record};
@@ -31,7 +32,6 @@ mod sim_ports;
 use sim_ports::{DropC5, NotSim, NotSimPort, Shared};
 
 const BASE: u32 = 0x70_0000;
-const BIN: &str = env!("CARGO_BIN_EXE_rf-tui");
 
 fn scratch(name: &str) -> PathBuf {
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -115,7 +115,7 @@ fn env(stop_after: Option<usize>) -> IddbEnv<'static> {
                 delay: Box::new(|_| {}),
             },
             commit_ops: CommitOps::real(),
-            backup_dir: None,
+            data_dir: None,
             keep_awake: Box::new(|_| Box::new(())),
         },
         read_chunk: 32768,
@@ -269,7 +269,7 @@ fn build_reports_counts_and_size() {
     std::fs::write(&input, text).unwrap();
 
     let out = d.join("world.iddb");
-    let o = Command::new(BIN)
+    let o = isolated::bin()
         .args(["iddb", "build", "--csv"])
         .arg(&input)
         .arg("--out")
@@ -309,7 +309,7 @@ fn build_reports_counts_and_size() {
     }
 
     // never overwrites
-    let again = Command::new(BIN)
+    let again = isolated::bin()
         .args(["iddb", "build", "--csv"])
         .arg(&input)
         .arg("--out")
@@ -320,7 +320,7 @@ fn build_reports_counts_and_size() {
 
     // --countries: only those rows; --openfw-end: the fit
     let nz = d.join("nz.iddb");
-    let o = Command::new(BIN)
+    let o = isolated::bin()
         .args([
             "iddb",
             "build",
@@ -349,7 +349,7 @@ fn build_reports_counts_and_size() {
     let many = d.join("many.csv");
     std::fs::write(&many, csv(&users(30_000, 1_000_001), "Utopia")).unwrap();
     let small = d.join("small.iddb");
-    let o = Command::new(BIN)
+    let o = isolated::bin()
         .args(["iddb", "build", "--openfw-end", "0x7D9000", "--csv"])
         .arg(&many)
         .arg("--out")
@@ -551,7 +551,7 @@ fn scripted_write_needs_hash_and_env() {
     let done = write_on(NotSim(radio), &req(&f, &d.join("b0")), &mut env(None));
     assert_eq!(done.code, EXIT_USAGE, "{}", done.text());
     assert!(
-        done.err.contains("DM32_ALLOW_SCRIPTED_WRITE=1"),
+        done.err.contains("RFTUI_ALLOW_SCRIPTED_WRITE=1"),
         "{}",
         done.text()
     );

@@ -28,6 +28,10 @@ use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 const WAIT: Duration = Duration::from_secs(120);
+/// The sim radio's chip UID (`SimConfig::firmware_dm32`), as `chip UID` prints it: synthetic.
+const SIM_UID: &str = "11111111-22222222-33333333";
+/// A second radio's (synthetic), set on the same sim with `configure`.
+const OTHER_UID: [u32; 3] = [0xAAAA_0000, 0xBBBB_0000, 0xCCCC_9F2E];
 
 /// A release source that is never reached: these tests open no release list.
 struct NoNet;
@@ -269,7 +273,12 @@ fn backup_step_runs_and_lists_bundle() {
     assert_eq!((step, f.code), (Step::Backup, 0), "{:?}", app.log);
     let bundle = f.bundle.expect("a bundle");
     assert!(
-        bundle.starts_with(dir.join(SIM_DIR).join("backups")),
+        bundle.starts_with(
+            dir.join(SIM_DIR)
+                .join("radios")
+                .join(SIM_UID)
+                .join("backups")
+        ),
         "{bundle:?}"
     );
     assert!(
@@ -390,6 +399,103 @@ fn install_esc_writes_nothing() {
     assert!(s.handle().program_flash() == before, "nothing written");
     assert_eq!(result_text(&app), "not confirmed: nothing written");
     assert_eq!(git_of(&app).as_deref(), Some("144fc773"));
+}
+
+/// A Backup step run on the sim: its bundle.
+fn backup_now(app: &mut App) -> PathBuf {
+    open_step(app, Step::Backup);
+    run(app);
+    wait_done(app);
+    let (step, f) = app.last_done.take().expect("done");
+    assert_eq!((step, f.code), (Step::Backup, 0), "{:?}", app.log);
+    f.bundle.expect("a bundle")
+}
+
+/// Spec §8.1: the Backups list shows every radio's folder and `unsorted`, each row labelled `...<last 4 hex>` of its
+/// radio's chip UID, or `unsorted`.
+#[test]
+fn backups_list_shows_all_radios() {
+    let (mut app, dir) = sim_app("radios");
+    let sim = dir.join(SIM_DIR);
+    let a = backup_now(&mut app);
+    assert_eq!(
+        a.parent().unwrap(),
+        sim.join("radios").join(SIM_UID).join("backups")
+    );
+    app.session
+        .as_ref()
+        .unwrap()
+        .handle()
+        .configure(|c| c.uid = OTHER_UID);
+    let b = backup_now(&mut app);
+    assert_eq!(
+        b.parent().unwrap(),
+        sim.join("radios/AAAA0000-BBBB0000-CCCC9F2E/backups")
+    );
+    open_step(&mut app, Step::Backup);
+    go_to(&mut app, Field::ViaRom);
+    act(&mut app, Action::Select);
+    assert!(app.flasher.forms.backup.via_rom);
+    let c = backup_now(&mut app);
+    assert_eq!(c.parent().unwrap(), sim.join("unsorted/backups"));
+
+    open_step(&mut app, Step::Backups);
+    let rows = &app.flasher.backups;
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    let label = |p: &Path| {
+        rows.iter()
+            .find(|r| r.path == p)
+            .unwrap_or_else(|| panic!("{} not listed: {rows:?}", p.display()))
+            .radio
+            .clone()
+    };
+    assert_eq!(label(&a), "...3333");
+    assert_eq!(label(&b), "...9F2E");
+    assert_eq!(label(&c), "unsorted");
+    let all = screen(&app).join("\n");
+    for (p, want) in [(&a, "...3333"), (&b, "...9F2E"), (&c, "unsorted")] {
+        let name = p.file_name().unwrap().to_string_lossy().into_owned();
+        let line = all
+            .lines()
+            .find(|l| l.contains(&name))
+            .unwrap_or_else(|| panic!("{name} not shown: {all}"));
+        assert!(line.contains(want), "{want}: {line}");
+    }
+}
+
+/// Using a backup still goes through the existing UID check: radio A's bundle, picked in the list while radio B is on
+/// the cable, is refused, and nothing is written.
+#[test]
+fn other_radios_bundle_refused() {
+    let (mut app, _dir) = sim_app("other-radio");
+    let a = backup_now(&mut app);
+    let s = app.session.clone().unwrap();
+    s.handle().configure(|c| c.uid = OTHER_UID);
+    let before = s.handle().program_flash();
+    open_step(&mut app, Step::Backups);
+    while app.flasher.backups[app.flasher.row].path != a {
+        let row = app.flasher.row;
+        act(&mut app, Action::Down);
+        assert_ne!(row, app.flasher.row, "radio A's backup is listed");
+    }
+    act(&mut app, Action::Select);
+    assert_eq!(app.flasher.step, Step::Restore);
+    assert_eq!(app.flasher.forms.restore.bundle.as_ref(), Some(&a));
+    act(&mut app, Action::Select); // Run is selected
+    assert!(app.op.is_some(), "{:?}", app.message);
+    answer_all(&mut app);
+    let (step, f) = app.last_done.take().unwrap();
+    assert_eq!(step, Step::Restore);
+    assert_ne!(f.code, 0, "{:?}", app.log);
+    assert!(f.report.is_none(), "{:?}", app.log);
+    assert!(
+        app.log
+            .iter()
+            .any(|l| l.text.contains("is of another radio")),
+        "{:?}",
+        app.log
+    );
+    assert!(s.handle().program_flash() == before, "nothing written");
 }
 
 #[test]
@@ -663,7 +769,10 @@ fn radio_esc_keeps_the_port_while_busy() {
     app.identifying = Some(rx);
     app.tab = Tab::Radio;
     act(&mut app, Action::Back);
-    assert_eq!(app.message.as_deref(), Some(rf_tui::app::IDENTIFYING));
+    assert_eq!(
+        app.message.as_deref(),
+        Some(rf_tui::app::IDENTIFYING)
+    );
     assert_eq!(app.port.as_deref(), Some(sim::SIM_PORT));
     assert!(app.firmware.is_some());
 }
@@ -984,10 +1093,16 @@ fn release_list_shows_labels() {
     assert!(known.contains("known to this rf-tui"), "{known}");
     let newer = row_with(&all, NEW_TAG);
     assert!(newer.contains("2026-12-03"), "{newer}");
-    assert!(newer.contains("newer than this rf-tui knows"), "{newer}");
+    assert!(
+        newer.contains("newer than this rf-tui knows"),
+        "{newer}"
+    );
     assert!(!newer.contains("on the radio"), "{newer}");
     let older = row_with(&all, OLD_TAG);
-    assert!(older.contains("older than this rf-tui knows"), "{older}");
+    assert!(
+        older.contains("older than this rf-tui knows"),
+        "{older}"
+    );
     // newest first
     let at = |t: &str| all.iter().position(|l| l.contains(t)).unwrap();
     assert!(at(NEW_TAG) < at(KNOWN_TAG) && at(KNOWN_TAG) < at(OLD_TAG));

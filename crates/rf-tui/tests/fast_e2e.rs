@@ -4,7 +4,7 @@
 //! link's routing), one radio carrying its state from command to command as one cable would ([`Shared`]).
 //!
 //! The rungs are rehearsed as an operator runs them: the dry run first, then the write bound to its hash with `--yes
-//! --expect-plan` and `DM32_ALLOW_SCRIPTED_WRITE=1`, on a port that does not claim to be the sim ([`NotSimPort`], so
+//! --expect-plan` and `RFTUI_ALLOW_SCRIPTED_WRITE=1`, on a port that does not claim to be the sim ([`NotSimPort`], so
 //! the sim's `--yes` bypass is not what lets it through).
 //!
 //! Each scenario asserts what only its intended outcome could cause: the exact CODEPLUG ops and frames that reached the
@@ -308,7 +308,7 @@ fn env() -> WriteEnv<'static> {
             delay: Box::new(|_| {}),
         },
         commit_ops: CommitOps::real(),
-        backup_dir: None,
+        data_dir: None,
         keep_awake: Box::new(|_| Box::new(())),
     }
 }
@@ -336,7 +336,7 @@ fn dry(file: &Path, d: &Path) -> WriteRequest {
     r
 }
 
-/// `DM32_ALLOW_SCRIPTED_WRITE=1 codeplug write <file> --yes --expect-plan <hash>`.
+/// `RFTUI_ALLOW_SCRIPTED_WRITE=1 codeplug write <file> --yes --expect-plan <hash>`.
 fn scripted(file: &Path, d: &Path, hash: &str) -> WriteRequest {
     let mut r = req(file, d, false);
     r.allow_scripted = true;
@@ -1796,17 +1796,18 @@ fn eta_matches_measured_fast_one_block() {
     let s = rf_tui::fast_path::write_secs(1, &[440]);
     assert!((0.2..=1.0).contains(&s), "{s:.2} s (the radio: 0.4 s)");
     // a page of names that compresses to 3 KB: 50 DATA frames, about 0.36 s of 115200-baud wire on its own
-    let dense =
-        rf_tui::fast_path::write_secs(1, &[3_000]) - rf_tui::fast_path::write_secs(1, &[]);
-    let sparse =
-        rf_tui::fast_path::write_secs(1, &[440]) - rf_tui::fast_path::write_secs(1, &[]);
+    let dense = rf_tui::fast_path::write_secs(1, &[3_000])
+        - rf_tui::fast_path::write_secs(1, &[]);
+    let sparse = rf_tui::fast_path::write_secs(1, &[440])
+        - rf_tui::fast_path::write_secs(1, &[]);
     assert!(
         dense >= 0.6,
         "{dense:.2} s a dense block (the old flat rate: 0.35 s)"
     );
     assert!(dense - sparse >= 0.25, "{dense:.2} s vs {sparse:.2} s");
     // a blank block (page 0's erase) sends no stream
-    let blank = rf_tui::fast_path::write_secs(1, &[0]) - rf_tui::fast_path::write_secs(1, &[]);
+    let blank = rf_tui::fast_path::write_secs(1, &[0])
+        - rf_tui::fast_path::write_secs(1, &[]);
     assert!(blank < sparse);
 }
 

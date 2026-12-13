@@ -465,7 +465,8 @@ fn the_operator_test_token_stays_out_of_shipped_code() {
     }
     // the rule has something to check: the on-air tests use it
     assert!(
-        u.iter().any(|f| f.starts_with("crates/rf-tui/tests/")),
+        u.iter()
+            .any(|f| f.starts_with("crates/rf-tui/tests/")),
         "no test uses {OPERATOR_TEST_TOKEN}: {u:?}"
     );
     // and it exists only with the test-util feature
@@ -612,7 +613,7 @@ fn no_target_holds_the_test_token_and_a_port() {
 }
 
 /// The files that may say a transport is (or is not) the simulated radio, which decides whether `--yes` may drive it
-/// without `DM32_ALLOW_SCRIPTED_WRITE=1` and `--expect-plan`: the sim's own impl, the gate file's (`SerialTransport`,
+/// without `RFTUI_ALLOW_SCRIPTED_WRITE=1` and `--expect-plan`: the sim's own impl, the gate file's (`SerialTransport`,
 /// false), and the tests' shared sim ports.
 const SIMULATED_IMPLS: [&str; 3] = [
     "crates/rf-tui/src/sim.rs",

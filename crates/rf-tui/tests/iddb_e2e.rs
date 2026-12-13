@@ -234,7 +234,7 @@ fn env() -> IddbEnv<'static> {
                 delay: Box::new(|_| {}),
             },
             commit_ops: CommitOps::real(),
-            backup_dir: None,
+            data_dir: None,
             keep_awake: Box::new(|_| Box::new(())),
         },
         read_chunk: 32768,
@@ -574,7 +574,7 @@ fn full_flow_build_dry_run_scripted_write_lookups() {
     );
     assert_eq!(writes(&radio.h), 0, "{}", dr.text());
 
-    // R3: the scripted write, as on a real port: DM32_ALLOW_SCRIPTED_WRITE=1 and --expect-plan
+    // R3: the scripted write, as on a real port: RFTUI_ALLOW_SCRIPTED_WRITE=1 and --expect-plan
     let mut w = wreq(&file, &d);
     w.allow_scripted = true;
     w.expect_plan = Some(hash);
@@ -1448,4 +1448,45 @@ fn calls_heard_during_the_write_find_no_database_after_the_erase() {
         count_of(&new),
         "after the write",
     );
+}
+
+// --- the default backup's place (spec §8.1) ---
+
+/// `iddb write` with no `--backup` files its backup under the radio it read the chip UID of: `radios/<UID>/backups/`
+/// of the data dir given, never a shared `backups/`.
+#[test]
+fn iddb_backup_in_radio_folder() {
+    let d = scratch("radio-folder");
+    let data = d.join("data");
+    let radio = radio();
+    let (file, _) = build(&radio, &d, &population(40, 3_100_001, 3), &[], "small");
+    let mut r = wreq(&file, &d);
+    r.backup = None;
+    r.yes = false;
+    r.dry_run = true;
+    let mut env = env();
+    env.write.data_dir = Some(data.clone());
+    let (mut o, mut e) = (Vec::new(), Vec::new());
+    let code = run_iddb_write_with(
+        move |_| Ok(ReadOnlyGuard::new(radio.port(quiet))),
+        "sim",
+        &r,
+        &mut env,
+        &mut Cursor::new(Vec::new()),
+        &mut o,
+        &mut e,
+    );
+    let dn = done(code, o, e);
+    assert_eq!(dn.code, 0, "{}", dn.text());
+    // SimConfig::firmware_dm32's chip UID (synthetic)
+    let dir = data.join("radios/11111111-22222222-33333333/backups");
+    let saved: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap_or_else(|err| panic!("{}: {err}: {}", dir.display(), dn.text()))
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert!(
+        saved.len() == 1 && saved[0].starts_with("iddb-before-write-"),
+        "{saved:?}"
+    );
+    assert!(!data.join("backups").exists() && !data.join("unsorted").exists());
 }

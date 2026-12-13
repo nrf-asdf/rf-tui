@@ -5,9 +5,10 @@
 //!
 //! Synthetic images only (`dm32_sim::synthetic_app`).
 
+#[path = "common/bin.rs"]
+mod isolated;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use dm32_flash::image::dev_build_manifest;
 use dm32_sim::{Line, SimConfig, SimHandle, synthetic_app};
@@ -68,10 +69,9 @@ impl std::fmt::Debug for Out {
 
 /// The binary with `HOME` at `home` (the data dir is `HOME/.local/share/rf-tui`) and no scripted-write variable.
 fn bin(home: &Path, args: &[&str]) -> Out {
-    let o = Command::new(env!("CARGO_BIN_EXE_rf-tui"))
+    let o = isolated::bin_at(home)
         .args(args)
-        .env("HOME", home)
-        .env_remove("DM32_ALLOW_SCRIPTED_WRITE")
+        .env_remove("RFTUI_ALLOW_SCRIPTED_WRITE")
         .output()
         .unwrap();
     Out {
@@ -310,7 +310,7 @@ fn help_documents_each_subcommand() {
         for needle in [
             "`write N`",
             "use NAME",
-            "DM32_ALLOW_SCRIPTED_WRITE=1",
+            "RFTUI_ALLOW_SCRIPTED_WRITE=1",
             "--yes --expect-plan",
             "DMR voice is off until the radio restarts",
             "1a86:7523",
@@ -395,7 +395,7 @@ fn dry_run_plan_and_hash() {
     // a dry run changes no flash, so its sim was never written: no journal; the backup it made is there
     assert!(!data_dir(&h1).join("flash-journal.json").exists());
     assert_eq!(
-        std::fs::read_dir(data_dir(&h1).join("backups"))
+        std::fs::read_dir(data_dir(&h1).join("radios/11111111-22222222-33333333/backups"))
             .unwrap()
             .count(),
         1
@@ -498,8 +498,9 @@ fn recover_after_a_cut_through_the_binary() {
     assert_eq!(r.code, EXIT_WRITE_FAILED, "{r:?}");
     assert!(data_dir(&home).join("flash-journal.json").exists());
     assert!(
-        r.err
-            .contains(&format!("rf-tui flash recover --port sim:cut=2 {img}")),
+        r.err.contains(&format!(
+            "rf-tui flash recover --port sim:cut=2 {img}"
+        )),
         "the real next command: {r:?}"
     );
     let dry = bin(
@@ -802,7 +803,10 @@ fn silent_radio_write_power_cycle_then_verify() {
     w.yes = true;
     let r = run_lib(&sh, &FlashCmd::Write(w), &data, "", false);
     assert_eq!(r.code, EXIT_NOT_CONFIRMED_AFTER, "{r:?}");
-    assert!(r.err.contains("rf-tui flash verify --port"), "{r:?}");
+    assert!(
+        r.err.contains("rf-tui flash verify --port"),
+        "{r:?}"
+    );
     assert_eq!(sh.h.program_flash(), want_after(&old, &img_bytes));
     sh.h.power_cycle();
     let v = FlashCmd::Verify(VerifyArgs {

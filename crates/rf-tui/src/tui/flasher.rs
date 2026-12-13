@@ -11,6 +11,7 @@ use dm32_flash::bundle::{Calibration, open_bundle};
 use serde_json::Value;
 
 use crate::app::{Action, App};
+use crate::data_dir::{radio_backups, unsorted_backups};
 use crate::flash_cmd::{
     BackupArgs, CheckArgs, FlashCmd, RecoverArgs, RestoreArgs, SIM_DIR, VerifyArgs, WriteArgs,
 };
@@ -336,6 +337,9 @@ impl Forms {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackupRow {
     pub path: PathBuf,
+    /// The radio it is filed under: `...` and the last 4 hex digits of its folder's chip UID ([`radio_label`]), or
+    /// `unsorted`.
+    pub radio: String,
     /// When it was taken (`backup.json`'s `created`); empty when unreadable.
     pub created: String,
     pub size: u64,
@@ -353,9 +357,10 @@ impl BackupRow {
         file_name(&self.path)
     }
 
-    fn read(path: &Path, size: u64) -> BackupRow {
+    fn read(path: &Path, size: u64, radio: &str) -> BackupRow {
         let mut row = BackupRow {
             path: path.to_path_buf(),
+            radio: radio.to_string(),
             created: String::new(),
             size,
             git: String::new(),
@@ -464,30 +469,43 @@ impl Flasher {
         }
     }
 
-    /// Read `dir`'s `*.zip` again (newest first; a file unchanged since it was last read is not opened again).
-    pub fn refresh_backups(&mut self, dir: Option<&Path>) {
-        let mut rows = Vec::new();
-        let entries = dir.and_then(|d| std::fs::read_dir(d).ok());
-        for e in entries.into_iter().flatten().flatten() {
-            let path = e.path();
-            let zip = path
-                .extension()
-                .is_some_and(|x| x.eq_ignore_ascii_case("zip"));
-            let Ok(meta) = e.metadata() else { continue };
-            if !zip || !meta.is_file() {
-                continue;
+    /// Read the `*.zip` of every radio's folder under the data dir `base` (`radios/*/backups/`) and of
+    /// `unsorted/backups/` again, newest first, each row labelled with its folder's radio (spec §8.1). A file
+    /// unchanged since it was last read is not opened again.
+    pub fn refresh_backups(&mut self, base: Option<&Path>) {
+        let mut dirs: Vec<(PathBuf, String)> = Vec::new();
+        if let Some(base) = base {
+            let radios = std::fs::read_dir(base.join("radios")).ok();
+            for e in radios.into_iter().flatten().flatten() {
+                let uid = e.file_name().to_string_lossy().into_owned();
+                dirs.push((radio_backups(base, &uid), radio_label(&uid)));
             }
-            let (size, modified) = (meta.len(), meta.modified().ok());
-            let row = match self.cache.get(&path) {
-                Some((s, m, row)) if *s == size && *m == modified => row.clone(),
-                _ => {
-                    let row = BackupRow::read(&path, size);
-                    self.cache
-                        .insert(path.clone(), (size, modified, row.clone()));
-                    row
+            dirs.push((unsorted_backups(base), UNSORTED.to_string()));
+        }
+        let mut rows = Vec::new();
+        for (dir, radio) in dirs {
+            let entries = std::fs::read_dir(&dir).ok();
+            for e in entries.into_iter().flatten().flatten() {
+                let path = e.path();
+                let zip = path
+                    .extension()
+                    .is_some_and(|x| x.eq_ignore_ascii_case("zip"));
+                let Ok(meta) = e.metadata() else { continue };
+                if !zip || !meta.is_file() {
+                    continue;
                 }
-            };
-            rows.push(row);
+                let (size, modified) = (meta.len(), meta.modified().ok());
+                let row = match self.cache.get(&path) {
+                    Some((s, m, row)) if *s == size && *m == modified => row.clone(),
+                    _ => {
+                        let row = BackupRow::read(&path, size, &radio);
+                        self.cache
+                            .insert(path.clone(), (size, modified, row.clone()));
+                        row
+                    }
+                };
+                rows.push(row);
+            }
         }
         rows.sort_by(|a, b| {
             b.created
@@ -518,21 +536,32 @@ impl Flasher {
     }
 }
 
-/// The backups dir operations save to: `<data_dir>/backups`, or `<data_dir>/sim/backups` on a simulated session.
-pub fn backups_dir(app: &App) -> Option<PathBuf> {
+/// The row label for backups filed under `radios/<uid>/`: `...` and the UID's last 4 characters (its last 4 hex
+/// digits), as `...XXXX`; the whole name when it is shorter.
+pub fn radio_label(uid: &str) -> String {
+    let chars: Vec<char> = uid.chars().collect();
+    let tail: String = chars[chars.len().saturating_sub(4)..].iter().collect();
+    format!("...{}", tail.to_ascii_uppercase())
+}
+
+/// The row label for `unsorted/backups/` (no chip UID known when the backup was taken).
+pub const UNSORTED: &str = "unsorted";
+
+/// The data dir whose backups operations save and the list shows: the app's, or `<data_dir>/sim` on a simulated
+/// session.
+pub fn backups_base(app: &App) -> Option<PathBuf> {
     let base = app.data_dir.clone().or_else(default_data_dir)?;
-    let base = if app.session.is_some() {
+    Some(if app.session.is_some() {
         base.join(SIM_DIR)
     } else {
         base
-    };
-    Some(base.join("backups"))
+    })
 }
 
-/// Re-read the backups list from the app's backups dir.
+/// Re-read the backups list: every radio's folder and `unsorted`, under [`backups_base`].
 pub fn refresh_backups(app: &mut App) {
-    let dir = backups_dir(app);
-    app.flasher.refresh_backups(dir.as_deref());
+    let base = backups_base(app);
+    app.flasher.refresh_backups(base.as_deref());
 }
 
 /// The Flasher tab's keys (the input line's are the app's; it is closed here).

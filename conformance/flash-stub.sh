@@ -14,7 +14,7 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 mkdir "$work/tree"
 git -C "$firmware" archive "$fw_want" stub/stubtool.py | tar -x -C "$work/tree"
-python3 -I "$here/flash-stub.py" "$work/tree/stub/stubtool.py" "$work/c7000-stub.bin" >/dev/null
+python3 -I -B "$here/flash-stub.py" "$work/tree/stub/stubtool.py" "$work/c7000-stub.bin" >/dev/null
 
 if [ "${1:-}" = "--check" ]; then
 	if cmp -s "$out" "$work/c7000-stub.bin"; then

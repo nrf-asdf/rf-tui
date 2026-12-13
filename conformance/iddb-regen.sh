@@ -19,13 +19,13 @@ mkdir "$work/out"
 stage_firmware_js "$work/stage"
 js() { node "$here/iddb-js.mjs" "$work/stage/js" "$@"; }
 for s in synthetic unicode edges; do
-	python3 -I "$here/iddb-synthetic.py" "$s" >"$work/out/$s.records.json"
-	js --clean <"$work/out/$s.records.json" | python3 -I "$here/iddb-oracle.py" "$firmware" >"$work/out/$s.oracle.json"
+	python3 -I -B "$here/iddb-synthetic.py" "$s" >"$work/out/$s.records.json"
+	js --clean <"$work/out/$s.records.json" | python3 -I -B "$here/iddb-oracle.py" "$firmware" >"$work/out/$s.oracle.json"
 done
 # too large to commit as records and bytes: the rules are mirrored in tests/iddb.rs, the answers are digests
-python3 -I "$here/iddb-synthetic.py" dictmax | js --clean | python3 -I "$here/iddb-oracle.py" "$firmware" --digest \
+python3 -I -B "$here/iddb-synthetic.py" dictmax | js --clean | python3 -I -B "$here/iddb-oracle.py" "$firmware" --digest \
 	>"$work/out/dictmax.oracle.json"
-python3 -I "$here/iddb-synthetic.py" crossing | js --digest >"$work/out/crossing.js.json"
+python3 -I -B "$here/iddb-synthetic.py" crossing | js --digest >"$work/out/crossing.js.json"
 
 if [ "${1:-}" = "--check" ]; then
 	if diff -r "$out" "$work/out" >"$work.diff" 2>&1; then

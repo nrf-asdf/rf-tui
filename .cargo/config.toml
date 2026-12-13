@@ -1,0 +1,14 @@
+# Every process cargo runs (tests above all; also build scripts, rustc and `cargo run`) gets HOME and LOCALAPPDATA in
+# a test home under target/, so no test can reach the user's real data dir (~/.local/share/rf-tui or an old
+# one), not even an in-process library test that leaves the backup dir or data dir to the default. `force`:
+# HOME is always set, and [env] does not otherwise override a variable that is. The dir need not exist: whatever
+# writes under it creates what it needs. tests/test_home.rs holds the data dir to it.
+#
+# Only in-tree: cargo finds this file from the working directory, so `cargo test --manifest-path` run from
+# elsewhere is NOT isolated.
+#
+# Cost: `cargo run` gets the test home too (dev only; the installed binary is unaffected). Tests that look for a
+# checkout under ~/Projects (the conformance oracles) find the user's home from the account database instead.
+[env]
+HOME = { value = "target/test-home", relative = true, force = true }
+LOCALAPPDATA = { value = "target/test-home/.local/share", relative = true, force = true }

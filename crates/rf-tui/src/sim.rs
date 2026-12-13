@@ -13,7 +13,7 @@ pub fn connect(_port: &str) -> Result<Firmware, String> {
     identify(&mut t, &Timing::default()).map_err(|e| e.to_string())
 }
 
-/// The simulated radio: `--yes` may drive it without `DM32_ALLOW_SCRIPTED_WRITE=1` (gates.rs).
+/// The simulated radio: `--yes` may drive it without `RFTUI_ALLOW_SCRIPTED_WRITE=1` (gates.rs).
 impl crate::gates::Simulated for SimRadio {
     const SIMULATED: bool = true;
 }

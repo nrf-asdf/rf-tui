@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The firmware tree's own release-manifest, board-string and codec-slot code, as an oracle for crates/dm32-flash.
 
-    python3 -I conformance/flash-oracle.py TREE > flash.oracle.json
+    python3 -I -B conformance/flash-oracle.py TREE > flash.oracle.json
 
 TREE holds the RadioFoundry tree's tools/ and stub/ (flash-regen.sh stages them from the pinned commit with
 git archive, never the working tree). Imported by path:

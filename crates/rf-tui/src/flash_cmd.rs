@@ -90,14 +90,15 @@ const TYPED_WORDS: &str = "\
 Typed confirmations (from a terminal): `write N` (N the number of sectors in the plan; for a restore, `restore
 NAME` when the bundle can't prove it came from this radio), `use NAME` first when --use-backup names a bundle.
 No terminal and no typed answer is a dry run: the plan is shown and nothing is written.
-Scripted: --yes --expect-plan HASH (the hash a dry run printed); on a real port also DM32_ALLOW_SCRIPTED_WRITE=1
+Scripted: --yes --expect-plan HASH (the hash a dry run printed); on a real port also RFTUI_ALLOW_SCRIPTED_WRITE=1
 in the environment. --yes alone is refused there. A restore of a bundle that can't prove it came from this radio
 (no chip UID in the bundle or on the connection) also needs --accept-unproven with --yes (it stands for
 `restore NAME`).";
 
 const BACKUP_MANDATORY: &str = "\
 The backup is mandatory: --backup backs the radio up now (program flash and calibration, every sector checked,
-saved under ~/.local/share/rf-tui/backups/, never overwritten), or --use-backup BUNDLE names an existing one.
+saved under ~/.local/share/rf-tui/radios/<UID>/backups/, never overwritten; through the boot ROM, which
+reports no UID, under unsorted/backups/), or --use-backup BUNDLE names an existing one.
 A write with neither is refused before anything is sent, unless a journal of this same write names its bundle.";
 
 const CHECK_HELP: &str = "\
@@ -122,7 +123,7 @@ const WRITE_HELP: &str = "\
 Exit codes:
   0  written, verified, identity matched (VERSION git= is the image's) and codec present; or nothing sent (a dry run,
      or no typed confirmation)
-  2  usage error: --yes on a real port without DM32_ALLOW_SCRIPTED_WRITE=1 and --expect-plan, a malformed
+  2  usage error: --yes on a real port without RFTUI_ALLOW_SCRIPTED_WRITE=1 and --expect-plan, a malformed
      --expect-plan, or --backup with --use-backup
   3  refused before anything was written (the port, image, journal, backup gate, which radio, codec slot, plan
      hash), or a failure before the first sector (the radio is restarted)
@@ -276,7 +277,7 @@ pub struct WriteArgs {
     /// Show the plan and its hash and stop.
     #[arg(long)]
     pub dry_run: bool,
-    /// Skip the typed confirmation (needs --expect-plan; on a real port also DM32_ALLOW_SCRIPTED_WRITE=1).
+    /// Skip the typed confirmation (needs --expect-plan; on a real port also RFTUI_ALLOW_SCRIPTED_WRITE=1).
     #[arg(long)]
     pub yes: bool,
     /// Refuse unless the plan's hash is this one (from a dry run).

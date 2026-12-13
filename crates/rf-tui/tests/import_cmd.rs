@@ -1,6 +1,7 @@
 //! `codeplug import-csv` and `codeplug validate`, run as the binary (exit codes, files written).
+#[path = "common/bin.rs"]
+mod isolated;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use dm32_codeplug::image::Image;
 use dm32_codeplug::model::decode;
@@ -21,10 +22,7 @@ fn scratch(name: &str) -> PathBuf {
 }
 
 fn run(args: &[&str]) -> (i32, String, String) {
-    let o = Command::new(env!("CARGO_BIN_EXE_rf-tui"))
-        .args(args)
-        .output()
-        .unwrap();
+    let o = isolated::bin().args(args).output().unwrap();
     (
         o.status.code().unwrap(),
         String::from_utf8_lossy(&o.stdout).into_owned(),

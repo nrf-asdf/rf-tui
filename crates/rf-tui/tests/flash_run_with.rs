@@ -47,7 +47,7 @@ fn home(name: &str) -> (MutexGuard<'static, ()>, Scratch) {
     #[allow(unsafe_code)]
     unsafe {
         std::env::set_var("HOME", &d);
-        std::env::remove_var("DM32_ALLOW_SCRIPTED_WRITE");
+        std::env::remove_var("RFTUI_ALLOW_SCRIPTED_WRITE");
     }
     (g, Scratch(d))
 }
@@ -185,7 +185,10 @@ fn run_with_eof_at_typed_word_writes_nothing() {
         r.out.to_lowercase().contains("nothing was written"),
         "{r:?}"
     );
-    assert!(!h.join(".local/share/rf-tui/flash-journal.json").exists());
+    assert!(
+        !h.join(".local/share/rf-tui/flash-journal.json")
+            .exists()
+    );
 }
 
 /// `rom_countdown` on the boot ROM path: the first time-left line is said as soon as "Switch it on." is (then every
@@ -214,7 +217,7 @@ fn sim_session_persists_flash() {
     let (_g, h) = home("session");
     let img = image(&h, 4);
     let s = sim_session("sim").unwrap();
-    // a dry run for the plan's hash, then the scripted install (the simulator needs no DM32_ALLOW_SCRIPTED_WRITE)
+    // a dry run for the plan's hash, then the scripted install (the simulator needs no RFTUI_ALLOW_SCRIPTED_WRITE)
     let mut a = write_args(&img);
     a.dry_run = true;
     let r = go_session(FlashCmd::Write(a.clone()), &s);
@@ -293,14 +296,19 @@ fn session_uses_its_own_data_dir() {
     a.yes = true;
     a.expect_plan = Some(r.f.plan.unwrap().hash);
     let r = go_session(FlashCmd::Write(a), &s);
-    assert_eq!(r.f.code, rf_tui::gates::EXIT_WRITE_FAILED, "{r:?}");
+    assert_eq!(
+        r.f.code,
+        rf_tui::gates::EXIT_WRITE_FAILED,
+        "{r:?}"
+    );
     assert!(
         h.join(".local/share/rf-tui/sim/flash-journal.json")
             .is_file(),
         "{r:?}"
     );
     assert!(
-        !h.join(".local/share/rf-tui/flash-journal.json").exists(),
+        !h.join(".local/share/rf-tui/flash-journal.json")
+            .exists(),
         "{r:?}"
     );
 }
@@ -334,4 +342,62 @@ fn session_refuses_other_sim_options() {
     a.port = "sim:dm32-144fc773".into();
     let r = go_session(FlashCmd::Backup(a), &s);
     assert_eq!(r.f.code, 0, "{r:?}");
+}
+
+/// The session radio's chip UID (`SimConfig::firmware_dm32`), as `chip UID` prints it: synthetic.
+const SIM_UID: &str = "11111111-22222222-33333333";
+
+/// Spec §8.1: `flash backup` files its bundle under the radio whose chip UID the loader hand-off reported:
+/// `radios/<UID>/backups/`, for a fresh sim radio (the data dir) and a session's (its `sim/`).
+#[test]
+fn flash_backup_in_radio_folder() {
+    let (_g, h) = home("radio-folder");
+    let data = h.join(".local/share/rf-tui");
+    let r = go(FlashCmd::Backup(backup_args()), "", false);
+    assert_eq!(r.f.code, 0, "{r:?}");
+    let b =
+        r.f.bundle
+            .clone()
+            .unwrap_or_else(|| panic!("no bundle: {r:?}"));
+    assert_eq!(
+        b.parent().unwrap(),
+        data.join("radios").join(SIM_UID).join("backups"),
+        "{r:?}"
+    );
+    let s = sim_session("sim").unwrap();
+    let r = go_session(FlashCmd::Backup(backup_args()), &s);
+    assert_eq!(r.f.code, 0, "{r:?}");
+    let b =
+        r.f.bundle
+            .clone()
+            .unwrap_or_else(|| panic!("no bundle: {r:?}"));
+    assert_eq!(
+        b.parent().unwrap(),
+        data.join("sim/radios").join(SIM_UID).join("backups"),
+        "{r:?}"
+    );
+    assert!(!data.join("backups").exists() && !data.join("sim/backups").exists());
+}
+
+/// A backup through the boot ROM, before any identify: the connection knows no chip UID, so the bundle goes to
+/// `unsorted/backups/`.
+#[test]
+fn no_uid_goes_unsorted() {
+    let (_g, h) = home("unsorted");
+    let mut a = backup_args();
+    a.via_rom = true;
+    let r = go(FlashCmd::Backup(a), "", false);
+    assert_eq!(r.f.code, 0, "{r:?}");
+    let b =
+        r.f.bundle
+            .clone()
+            .unwrap_or_else(|| panic!("no bundle: {r:?}"));
+    assert_eq!(
+        b.parent().unwrap(),
+        h.join(".local/share/rf-tui/unsorted/backups"),
+        "{r:?}"
+    );
+    let meta = dm32_flash::bundle::open_bundle(&b).unwrap().meta;
+    assert_eq!(meta.radio.chip, None, "the bundle carries no UID either");
+    assert!(!h.join(".local/share/rf-tui/radios").exists());
 }

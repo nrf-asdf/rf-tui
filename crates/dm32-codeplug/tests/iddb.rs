@@ -754,13 +754,11 @@ fn radioid_csv_matches_oracle() {
     let script = conformance("iddb-oracle.py");
     let tree = std::env::var_os("DM32_FIRMWARE_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
-                .join("Projects/github.com/donttellmeimcute/DM32-nxdn-p25/build/current")
-        });
+        .unwrap_or_else(|| lib_sh_default("firmware"));
     let (code, out) = run(
         Command::new("python3")
             .arg("-I")
+            .arg("-B")
             .arg(script)
             .arg(tree)
             .arg("--digest"),
@@ -799,4 +797,20 @@ fn radioid_csv_matches_oracle() {
          decoded as iddb_read does",
         ours.len()
     );
+}
+
+/// conformance/lib.sh's default for `var` (`firmware`, `webapp`): the checkout under the user's own home, which lib.sh
+/// finds from the account database (under `cargo test`, HOME is a test home: .cargo/config.toml). Empty if bash fails.
+fn lib_sh_default(var: &str) -> std::path::PathBuf {
+    let lib = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/lib.sh");
+    let out = std::process::Command::new("bash")
+        .arg("-c")
+        .arg(format!(". \"$1\" && printf %s \"${var}\""))
+        .arg("bash")
+        .arg(lib)
+        .output();
+    std::path::PathBuf::from(
+        out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default(),
+    )
 }

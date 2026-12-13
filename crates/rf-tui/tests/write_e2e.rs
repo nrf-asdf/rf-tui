@@ -76,7 +76,7 @@ fn env() -> WriteEnv<'static> {
             delay: Box::new(|_| {}),
         },
         commit_ops: CommitOps::real(),
-        backup_dir: None,
+        data_dir: None,
         keep_awake: Box::new(|_| Box::new(())),
     }
 }
@@ -1209,7 +1209,7 @@ fn s12_the_rung_c_rehearsal_one_six_byte_run_and_nothing_else_changes() {
 // --- 11b. rung B through the real command form ---
 
 /// A dry run of `--touch 0x3000` shows the plan hash; the write is bound to it with `--yes --expect-plan` and
-/// `DM32_ALLOW_SCRIPTED_WRITE`, on a port that does not claim to be the sim (so the `--yes` bypass for the sim is not
+/// `RFTUI_ALLOW_SCRIPTED_WRITE`, on a port that does not claim to be the sim (so the `--yes` bypass for the sim is not
 /// what lets it through). A wrong hash is refused with nothing sent.
 #[test]
 fn s11_touch_through_the_scripted_form_is_bound_to_the_dry_runs_hash() {

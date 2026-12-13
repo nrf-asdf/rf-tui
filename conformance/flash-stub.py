@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Extract the universal C7000 RAM stub from the firmware tree's stub/stubtool.py, for crates/dm32-flash.
 
-    python3 -I conformance/flash-stub.py STUBTOOL OUT
+    python3 -I -B conformance/flash-stub.py STUBTOOL OUT
 
 STUBTOOL is stub/stubtool.py from the pinned commit (flash-stub.sh stages it with git archive, never the working
 tree). The image sits between the `# --- STUB UNIV begin` and `# --- STUB UNIV end` markers as STUB_UNIV_B64

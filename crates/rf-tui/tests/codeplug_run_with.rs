@@ -18,10 +18,14 @@ use rf_tui::codeplug_cmd::{
     WriteArgs, WriteOutcome, run_with, run_with_session,
 };
 use rf_tui::flash_cmd::{SimSession, sim_session, sim_session_with_codeplug};
-use rf_tui::gates::{EXIT_CLOSE_FAILED, EXIT_NOT_CONFIRMED, EXIT_USAGE, NOTHING_TO_WRITE};
+use rf_tui::gates::{
+    EXIT_CLOSE_FAILED, EXIT_NOT_CONFIRMED, EXIT_USAGE, NOTHING_TO_WRITE,
+};
 
 const CORPUS: &[u8] = include_bytes!("../../../conformance/codeplug/corpus.bin");
 const MODES_CORPUS: &[u8] = include_bytes!("../../../conformance/codeplug/modes-corpus.bin");
+/// The session radio's chip UID (`SimConfig::firmware_dm32`), as `chip UID` prints it: synthetic.
+const SIM_UID: &str = "11111111-22222222-33333333";
 /// The fast protocol's COMMIT request.
 const COMMIT: u8 = 7;
 
@@ -53,7 +57,7 @@ fn home(name: &str) -> (MutexGuard<'static, ()>, Scratch) {
     #[allow(unsafe_code)]
     unsafe {
         std::env::set_var("HOME", &d);
-        std::env::remove_var("DM32_ALLOW_SCRIPTED_WRITE");
+        std::env::remove_var("RFTUI_ALLOW_SCRIPTED_WRITE");
     }
     (g, Scratch(d))
 }
@@ -306,7 +310,9 @@ fn end_of_input_is_dry_run() {
     assert_eq!(r.done.outcome, Some(WriteOutcome::DryRun), "{r:?}");
     assert!(r.out.contains("nothing was sent"), "{r:?}");
     assert!(s.handle().image() == before, "the radio changed: {r:?}");
-    let dir = h.join(".local/share/rf-tui/sim/backups");
+    let dir = h.join(format!(
+        ".local/share/rf-tui/sim/radios/{SIM_UID}/backups"
+    ));
     let saved: Vec<_> = std::fs::read_dir(&dir)
         .unwrap_or_else(|e| panic!("{}: {e}: {r:?}", dir.display()))
         .map(|e| e.unwrap().file_name().into_string().unwrap())
@@ -316,6 +322,37 @@ fn end_of_input_is_dry_run() {
         "{saved:?}"
     );
     assert!(!h.join(".local/share/rf-tui/backups").exists());
+}
+
+/// Spec §8.1: the write gate files its default backup under the radio it read the chip UID of, never in a shared
+/// `backups/`; and a second radio's write goes in its own folder.
+#[test]
+fn codeplug_backup_in_radio_folder() {
+    let (_g, h) = home("radio-folder");
+    let data = h.join(".local/share/rf-tui/sim");
+    let s = seeded();
+    let f = file(&h, "renamed.bin", &renamed("RENAMED"));
+    let r = go(CodeplugCmd::Write(write_args(&f)), "", &s);
+    assert_eq!(r.done.outcome, Some(WriteOutcome::DryRun), "{r:?}");
+    let ours = data.join("radios").join(SIM_UID).join("backups");
+    let saved: Vec<_> = std::fs::read_dir(&ours)
+        .unwrap_or_else(|e| panic!("{}: {e}: {r:?}", ours.display()))
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(saved.len(), 1, "{saved:?}");
+    assert!(
+        r.out.contains(&saved[0].display().to_string()),
+        "the backup line names it: {r:?}"
+    );
+    assert!(!data.join("backups").exists() && !data.join("unsorted").exists());
+    // another radio on the cable: its own folder
+    s.handle()
+        .configure(|c| c.uid = [0xAAAA_0000, 0xBBBB_0000, 0xCCCC_0001]);
+    let r = go(CodeplugCmd::Write(write_args(&f)), "", &s);
+    assert_eq!(r.done.outcome, Some(WriteOutcome::DryRun), "{r:?}");
+    let theirs = data.join("radios/AAAA0000-BBBB0000-CCCC0001/backups");
+    assert_eq!(std::fs::read_dir(&theirs).unwrap().count(), 1, "{r:?}");
+    assert_eq!(std::fs::read_dir(&ours).unwrap().count(), 1, "{r:?}");
 }
 
 #[test]

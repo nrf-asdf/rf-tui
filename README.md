@@ -1,6 +1,10 @@
 # rf-tui
 
+**rf-tui is an independent, unofficial tool. It is not part of, and not endorsed by, the RadioFoundry project.** It supports the Baofeng DM-32UV running RadioFoundry firmware and the DM32-nxdn-p25 fork.
+
 A Rust terminal UI for programming and flashing the Baofeng DM-32UV radio.
+
+This tool was renamed, and its earlier command no longer exists: install and run `rf-tui`. The scripted-write switch was renamed too: `DM32_ALLOW_SCRIPTED_WRITE` is now `RFTUI_ALLOW_SCRIPTED_WRITE`, and the old name is refused (exit 2, nothing sent) even if the new one is set. The refusal applies only to `--yes` on a real port without `--dry-run`; no other command reads the old name. The data dir moved as well: see [The data dir](#the-data-dir).
 
 Upstream revisions are pinned in `UPSTREAM.lock`.
 
@@ -29,6 +33,28 @@ Upstream revisions are pinned in `UPSTREAM.lock`.
     rf-tui flash check IMAGE [--manifest M]                                # offline
     rf-tui flash backup|write|restore|recover|verify --port P ...          # P: a serial port, or sim
 
+### The data dir
+
+`~/.local/share/rf-tui` (`%LOCALAPPDATA%\rf-tui` on Windows), called `<data_dir>` below:
+
+    radios/<UID>/backups/    each radio's backups, the UID as `info` prints it (XXXXXXXX-XXXXXXXX-XXXXXXXX)
+    unsorted/backups/        backups whose radio could not be told (no chip UID known when they were taken)
+    codeplugs/               the editor's images (-from-radio.bin, -to-radio.bin, saved images): shared
+    firmware/  images/  drafts/  sim/  bench.jsonl  flash-journal.json
+
+A backup goes in its radio's folder only when the command taking it has already read the radio's chip UID: the
+`codeplug write` and `iddb write` backups (the UID their gates read) and flash bundles (the UID the loader hand-off
+reports). Nothing extra is read from the radio to file one. A flash backup through the boot ROM knows no UID and goes
+in `unsorted/backups/`. The TUI's Backups list shows every radio's folder and `unsorted`; using a backup still checks
+the bundle's chip UID against the radio's, so another radio's bundle is refused as before.
+
+On the first start after the rename, the data folder left by the tool's earlier name is moved here once (with a notice on stderr),
+and its `backups/` sorted: flash bundles by the chip UID in their `backup.json` into `radios/<UID>/backups/`,
+everything else into `unsorted/backups/`; nothing is overwritten. While the old dir holds a flash journal it is not
+moved and stays the data dir: finish the pending write or recovery first, and it moves on a later start. A
+`backups/` left in the data dir (a sort that was interrupted) is sorted on every start, except while a flash journal
+is recorded.
+
 `--sim` only applies to the TUI; combining it with a subcommand is a usage error. In the
 TUI, `q` or Ctrl-C quits, `Esc` goes back, `r` refreshes the port list. See [The terminal UI](#the-terminal-ui).
 
@@ -51,8 +77,9 @@ arrows move, Enter picks or runs, Esc goes back, `r` refreshes, PgUp/PgDn scroll
 80x24.
 
 - **Radio**: pick the port; the radio is identified read-only. Every Flasher step runs on this port, so pick it first.
-- **Flasher**: the steps Backup, Install, Restore, Recover, Verify, and the Backups list (Enter on a backup takes it to
-  Restore). Each step's form shows the exact `rf-tui flash …` command it runs; the command runs the same code as the
+- **Flasher**: the steps Backup, Install, Restore, Recover, Verify, and the Backups list: every radio's backups, each
+  row labelled with its radio (the last four hex digits of its chip UID, as `...XXXX`) or `unsorted` (Enter on a
+  backup takes it to Restore). Each step's form shows the exact `rf-tui flash …` command it runs; the command runs the same code as the
   CLI, its output streams into the log, and its result is shown above the log.
 - **Install** takes its firmware from one of two sources (Enter on `source` switches):
   - **release**: the fork's GitHub releases (`UPSTREAM.lock` `[firmware] repo`), fetched when you pick this source
@@ -267,7 +294,7 @@ and reads nothing.
 
 Writes a full codeplug image (from `codeplug read`, or from `import-csv` on one) to the radio, sending only the
 bytes that differ from what the radio holds. Before anything is sent, in this order (the file is read and checked,
-and the backup path checked free, before the port is opened):
+and, when `--backup PATH` is given, that path checked free, before the port is opened; the default backup path is checked at gate 7, before anything is sent):
 
 1. **identify**: open firmware over the debug link, at a version this build knows (see below), programming not
    locked, a DM-32 board (`DM-32`, `DM-32UV`, `dm32`);
@@ -286,7 +313,7 @@ and the backup path checked free, before the port is opened):
    file's, and goes with any write of sector 0x7000. If nothing differs: `the radio already holds this codeplug`,
    exit 0, nothing sent;
 7. **the backup**: the fresh read, saved through the same safe writer as `read` (never overwrites, 0600), to
-   `--backup PATH` or `~/.local/share/rf-tui/backups/codeplug-before-write-<UTC time>.bin`. If it cannot be saved,
+   `--backup PATH` or `<data_dir>/radios/<UID>/backups/codeplug-before-write-<UTC time>.bin`. If it cannot be saved,
    nothing is sent;
 8. **the typed confirmation**: the radio (board and the last four hex digits of its chip UID), the file, whether
    `--keep-identity` is on, the plan (sectors, bytes, each run's address and length and what it touches, such as
@@ -320,12 +347,12 @@ radio held. A radio change inside a planned run is overwritten with the approved
 refuses (exit 3, nothing sent) unless the freshly built plan's hash is that one.
 
 `--yes` skips the typed confirmation. It exists for scripted tests against the simulated radio; on a real port it is
-refused (exit 2) unless `DM32_ALLOW_SCRIPTED_WRITE=1` is set in the environment **and** `--expect-plan` is given. The
+refused (exit 2) unless `RFTUI_ALLOW_SCRIPTED_WRITE=1` is set in the environment **and** `--expect-plan` is given. The
 workflow for a controller driving a write on the operator's behalf:
 
 1. `rf-tui codeplug write --port PATH --file NEW.bin --dry-run` (this saves a backup too);
 2. show the operator the plan and its hash, and get their approval of exactly that plan;
-3. `DM32_ALLOW_SCRIPTED_WRITE=1 rf-tui codeplug write --port PATH --file NEW.bin --yes --expect-plan HASH`.
+3. `RFTUI_ALLOW_SCRIPTED_WRITE=1 rf-tui codeplug write --port PATH --file NEW.bin --yes --expect-plan HASH`.
 
 If the file changed in between, or the radio changed outside the planned runs in a way that changes the plan (or is
 another radio), step 3 builds another plan, its hash differs, and nothing is sent. A change on the radio inside a
@@ -335,7 +362,7 @@ is caught by the re-read after the answer.
 | code | meaning |
 |------|---------|
 | 0 | written and verified; or nothing sent: a dry run, no confirmation, or the radio already holds the codeplug |
-| 2 | usage error (bad flags, `--yes` on a real port without `DM32_ALLOW_SCRIPTED_WRITE=1` and `--expect-plan`, or an interactive confirmation with stdout not a terminal); nothing sent |
+| 2 | usage error (bad flags, `--yes` on a real port without `RFTUI_ALLOW_SCRIPTED_WRITE=1` and `--expect-plan`, or an interactive confirmation with stdout not a terminal); nothing sent |
 | 3 | refused or failed before anything was sent: a gate (identify, validation errors, storage, chip UID, settings area and keys, plan), the file, the port, the read, the backup, a plan hash other than `--expect-plan`, or the radio changed while the prompt waited |
 | 4 | the codeplug passed validation but a safety check or the encoder refused it (as `import-csv`); nothing sent |
 | 5 | the typed answer was not `write N`; nothing sent |
@@ -375,7 +402,7 @@ CODEPLUG INFO (op 0, the only fast-protocol request rf-tui sends; a radio that d
 past 0xF00000 or off a page boundary, or puts `openfw_flash` elsewhere than 0x720000, where the areas are counted
 from, is refused), the fit, the chip UID and a fresh read of area 1 and area 2 up to
 the new database's end, the plan (the pages that differ), the backup of that read (a database file: `iddb write
---file BACKUP` puts it back; never overwrites, 0600, default `~/.local/share/rf-tui/backups/iddb-before-write-<UTC
+--file BACKUP` puts it back; never overwrites, 0600, default `<data_dir>/radios/<UID>/backups/iddb-before-write-<UTC
 time>.bin`), the plan and its hash, the typed `write N` (N page writes), the chip UID and every planned page read
 again. A page that can't be framed safely for the CPS shim is named, and the write refused with nothing sent. The
 write guard admits whole pages of the two database areas only, never the codeplug, the settings ring, the journal or
@@ -403,12 +430,12 @@ ends its session after 10 s of quiet, so a computer that sleeps mid-write stops 
 awake itself from the confirmation on (`caffeinate -dimsu -w <its pid>`, ended with the write; if caffeinate can't
 be started it says so and recommends running under `caffeinate -dimsu`); elsewhere it reminds you to keep the machine
 awake.
-Scripted writes take `--yes --expect-plan` and `DM32_ALLOW_SCRIPTED_WRITE=1` exactly as `codeplug write`.
+Scripted writes take `--yes --expect-plan` and `RFTUI_ALLOW_SCRIPTED_WRITE=1` exactly as `codeplug write`.
 
 | code | meaning |
 |------|---------|
 | 0 | written, verified and looked up; or nothing sent (a dry run, no confirmation, the radio already holds it) |
-| 2 | usage (`--yes` on a real port without `DM32_ALLOW_SCRIPTED_WRITE=1` and `--expect-plan`); nothing sent |
+| 2 | usage (`--yes` on a real port without `RFTUI_ALLOW_SCRIPTED_WRITE=1` and `--expect-plan`); nothing sent |
 | 3 | refused or failed before anything was sent: a gate, the file, the fit, an unframable page, the backup, a plan hash other than `--expect-plan`, the radio changed while the prompt waited |
 | 5 | the typed answer was not `write N`; nothing sent |
 | 6 | the write failed after sending (a failure or Ctrl-C): see the message for the radio's state; write again |
@@ -436,7 +463,8 @@ The real-radio ladder (stage 7a): every rung, 1 to 7, passed on a real DM-32UV o
   "none: identity can't be checked after a write"), whether the manifest was supplied or built from the image ("no
   manifest"), and every reason the image would be refused (exit 3).
 - `backup` saves program flash and calibration as an `rfoundry-backup/1` bundle (mode 0600, never overwritten) under
-  `~/.local/share/rf-tui/backups/`; `--out FILE` also copies it there.
+  `<data_dir>/radios/<UID>/backups/` (through the boot ROM, which knows no UID: `<data_dir>/unsorted/backups/`);
+  `--out FILE` also copies it there.
 - `write` shows a plan (the differing 4 KB sectors, bytes, an estimate, a plan hash) and stops there as a dry run
   unless you type `write N` at a terminal, or pass `--yes --expect-plan HASH`. The backup is mandatory: `--backup` makes
   one now, `--use-backup BUNDLE` names an existing one (you also type `use NAME`). The bootloader and calibration are
@@ -447,7 +475,7 @@ The real-radio ladder (stage 7a): every rung, 1 to 7, passed on a real DM-32UV o
   `--accept-unproven` with `--yes`. A bundle with no RadioFoundry application is refused: restore to stock comes in a
   later stage.
 - `recover` finishes an interrupted write or restore through the boot ROM from the journal
-  (`~/.local/share/rf-tui/flash-journal.json`); give it the image (or the bundle) the journal was writing. It says
+  (`<data_dir>/flash-journal.json`); give it the image (or the bundle) the journal was writing. It says
   "switch the radio off, then on now" when it starts waiting (up to 120 s). With no journal, name a backup with
   `--use-backup BUNDLE` (you type `use NAME`). A recovery dry run restarts the radio, so the real run needs another
   power cycle.
@@ -659,6 +687,15 @@ write to it (the git hashes in `crates/rf-tui/compat.toml`). Otherwise it report
 
 On Linux your user needs access to the serial device: add yourself to the `dialout` group
 (`uucp` on Arch), then log out and in. A permission error says so.
+
+## Developer notes
+
+`.cargo/config.toml` points `HOME` and `LOCALAPPDATA` of every process cargo runs at `target/test-home`, so tests
+never reach your real data dir. This holds only when cargo runs inside the repo tree: cargo finds `.cargo/config.toml`
+from the working directory, so `cargo test --manifest-path ...` from elsewhere is NOT isolated.
+
+Never drive a real radio through `cargo run`: it runs with the test home under `target/`, so a backup or flash
+journal written there would be lost on `cargo clean`. Use the installed binary.
 
 ## Release builds
 

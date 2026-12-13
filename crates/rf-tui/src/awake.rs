@@ -125,7 +125,10 @@ mod tests {
             e.starts_with("warning: caffeinate could not be started (no such file)"),
             "{e}"
         );
-        assert!(e.contains("caffeinate -dimsu rf-tui iddb write"), "{e}");
+        assert!(
+            e.contains("caffeinate -dimsu rf-tui iddb write"),
+            "{e}"
+        );
     }
 
     #[cfg(unix)]

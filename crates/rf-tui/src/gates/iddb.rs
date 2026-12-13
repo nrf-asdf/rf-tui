@@ -5,8 +5,8 @@
 //!
 //! # The gates, as built
 //!
-//! Before the port is opened: the flags (`--yes` on a real port needs `DM32_ALLOW_SCRIPTED_WRITE=1` and
-//! `--expect-plan`), the backup path free, the file a whole number of database pages. Then, over one port:
+//! Before the port is opened: the flags (`--yes` on a real port needs `RFTUI_ALLOW_SCRIPTED_WRITE=1` and
+//! `--expect-plan`), a `--backup` path free, the file a whole number of database pages. Then, over one port:
 //!
 //! 2. **Identify**: stage 4's gate (known firmware, a DM-32 board, programming not locked).
 //! 3. **STORAGE INFO**: stage 4's gate (our region, the codeplug at 0x700000). Then gate 3b, **the room**
@@ -22,7 +22,8 @@
 //! 6. **Plan** ([`Planned`]): the file's pages that differ from the fresh read; when any does (page 0 included),
 //!    page 0 erased (all `FF`) first, the others in address order, page 0 last. Each page is one whole-page run,
 //!    framed by `cps::merge_frames`; a page that can't be framed is named, and the write refused.
-//! 7. **Backup**: the fresh read, as a database file (its pages from offset 0: `iddb write --file` restores it).
+//! 7. **Backup**: the fresh read, as a database file (its pages from offset 0: `iddb write --file` restores it), by
+//!    default in `DATA/radios/<UID>/backups/`.
 //! 8. **Typed confirmation** `write N` (N page writes) or `--yes` (+ `--expect-plan`, whose hash is over the runs in
 //!    write order and the chip UID); then the chip UID and every planned page read again.
 //!
@@ -68,8 +69,8 @@ use dm32_proto::transport::Transport;
 
 use super::{
     BackedUp, CHANGED_AT_PROMPT, Confirmed, EXIT_CLOSE_FAILED, EXIT_NOT_CONFIRMED, EXIT_REFUSED,
-    EXIT_WRITE_FAILED, Simulated, WriteEnv, backup_target, check_scripted, gate_identify,
-    gate_storage, hash_runs, plural, refuse, save_backup, uid_of,
+    EXIT_WRITE_FAILED, Simulated, WriteEnv, backup_path, backup_target, check_scripted,
+    gate_identify, gate_storage, hash_runs, plural, refuse, save_backup, uid_of,
 };
 mod fast;
 
@@ -137,10 +138,7 @@ pub struct IddbEnv<'a> {
 impl Default for IddbEnv<'_> {
     fn default() -> Self {
         Self {
-            write: WriteEnv {
-                backup_dir: super::default_backup_dir(),
-                ..WriteEnv::default()
-            },
+            write: WriteEnv::default(),
             read_chunk: READ_CHUNK,
             arm_stop: Box::new(crate::onair::install_interrupt_handler),
             stop: Box::new(crate::onair::interrupted),
@@ -494,13 +492,8 @@ pub fn run_iddb_write_with<T: Transport + Simulated>(
     ) {
         return c;
     }
-    let backup = match backup_target(
-        req.backup.as_deref(),
-        env.write.backup_dir.as_deref(),
-        "iddb-before-write",
-        err,
-    ) {
-        Ok(p) => p,
+    let backup_at = match backup_target(req.backup.as_deref(), env.write.data_dir.as_deref(), err) {
+        Ok(at) => at,
         Err(c) => return c,
     };
     let pages = match crate::iddb_cmd::load_db(&req.file) {
@@ -571,6 +564,11 @@ pub fn run_iddb_write_with<T: Transport + Simulated>(
             );
             return 0;
         }
+        Err(c) => return c,
+    };
+    // the backup, by default in the radio's own folder: the UID just read
+    let backup = match backup_path(&backup_at, "iddb-before-write", &fresh.uid, err) {
+        Ok(p) => p,
         Err(c) => return c,
     };
     let backed_up = match gate_backup(&fresh, &backup, env, out, err) {

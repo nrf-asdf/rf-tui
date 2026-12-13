@@ -59,10 +59,13 @@ pub trait ReleaseSource {
 /// `rf-tui/<version>` and nothing else identifies the user.
 pub struct GitHub;
 
+/// The User-Agent every request sends.
+pub const USER_AGENT: &str = concat!("rf-tui/", env!("CARGO_PKG_VERSION"));
+
 fn agent() -> ureq::Agent {
     let t = Some(Duration::from_secs(10));
     ureq::Agent::config_builder()
-        .user_agent(concat!("rf-tui/", env!("CARGO_PKG_VERSION")))
+        .user_agent(USER_AGENT)
         .timeout_resolve(t)
         .timeout_connect(t)
         .timeout_recv_response(t)

@@ -14,7 +14,9 @@ use dm32_flash::ops::RestartTiming;
 use dm32_flash::stub::Timing;
 use dm32_proto::transport::Transport;
 use dm32_sim::{BadWrite, Line, SimConfig, synthetic_app};
-use rf_tui::flash_cmd::{BackupArgs, FlashCmd, RestoreArgs, VerifyArgs, WriteArgs, run_on};
+use rf_tui::flash_cmd::{
+    BackupArgs, FlashCmd, RestoreArgs, VerifyArgs, WriteArgs, run_on,
+};
 use rf_tui::gates::EXIT_REFUSED;
 use rf_tui::gates::EXIT_WRITE_FAILED;
 use rf_tui::gates::flash::{

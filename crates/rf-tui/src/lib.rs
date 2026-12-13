@@ -12,6 +12,7 @@ pub mod codeplug_cmd;
 pub mod compat;
 pub mod confirm;
 pub mod control;
+pub mod data_dir;
 pub mod dump;
 pub mod fast_path;
 pub mod flash_cmd;

@@ -17,7 +17,7 @@ use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{self, DisableBracketedPaste, EnableBracketedPaste, Event};
 use ratatui::crossterm::execute;
 
-/// Terminal programmer and flasher for the Baofeng DM-32UV.
+/// rf-tui: terminal programmer and flasher for the Baofeng DM-32UV (unofficial; not part of RadioFoundry).
 #[derive(Parser)]
 #[command(
     name = "rf-tui",
@@ -44,6 +44,15 @@ fn main() {
                 "--sim only applies to the TUI and cannot be combined with a subcommand",
             )
             .exit();
+    }
+    // once, before anything reads the data dir (CLI and TUI alike), and the data dir fixed for the process; a failure
+    // has moved nothing, keeps the old dir as the data dir, and does not stop the tool
+    match rf_tui::data_dir::migrate_at_start() {
+        Ok(m) => m
+            .notices
+            .iter()
+            .for_each(|n| eprintln!("rf-tui: {n}")),
+        Err(e) => eprintln!("rf-tui: {e}; the old data dir stays in use for now"),
     }
     match cli.command {
         Some(cmd) => std::process::exit(cli::run(cmd)),

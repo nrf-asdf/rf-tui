@@ -26,6 +26,6 @@ c-*)
 	;;
 py-*)
 	git -C "$firmware" archive "$fw_want" stub/stubtool.py tools/rfoundry | tar -x -C "$work"
-	python3 -I "$here/lz4-oracle.py" "$work" "${mode#py-}"
+	python3 -I -B "$here/lz4-oracle.py" "$work" "${mode#py-}"
 	;;
 esac

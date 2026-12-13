@@ -5,8 +5,9 @@
 //! refusal), while the image `import-csv` writes DOES carry every key: it is the user's complete codeplug.
 //! `write` (run through its library entry on the sim: the binary has no sim port) prints no key either, on a write, a
 //! dry run and a refusal, and names the keys it changes by algorithm and ID only.
+#[path = "common/bin.rs"]
+mod isolated;
 use std::path::PathBuf;
-use std::process::Command;
 
 const CORPUS: &[u8] = include_bytes!("../../../conformance/codeplug/modes-corpus.bin");
 
@@ -109,10 +110,7 @@ fn image() -> PathBuf {
 
 /// Runs the binary; returns (exit code, stdout, stderr) as bytes.
 fn run(args: &[&str]) -> (i32, Vec<u8>, Vec<u8>) {
-    let o = Command::new(env!("CARGO_BIN_EXE_rf-tui"))
-        .args(args)
-        .output()
-        .unwrap();
+    let o = isolated::bin().args(args).output().unwrap();
     (o.status.code().unwrap(), o.stdout, o.stderr)
 }
 
@@ -408,7 +406,7 @@ fn write_on_sim_with(
     cfg.faults = faults;
     let sim = dm32_sim::SimRadio::new(cfg);
     let mut env = WriteEnv {
-        backup_dir: None,
+        data_dir: None,
         pacing: rf_tui::write::Pacing {
             delay: Box::new(|_| {}),
         },

@@ -15,7 +15,7 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 mkdir "$work/tree"
 git -C "$firmware" archive "$fw_want" tools stub | tar -x -C "$work/tree"
-python3 -I "$here/flash-oracle.py" "$work/tree" >"$work/flash.oracle.json"
+python3 -I -B "$here/flash-oracle.py" "$work/tree" >"$work/flash.oracle.json"
 
 if [ "${1:-}" = "--check" ]; then
 	if cmp -s "$out" "$work/flash.oracle.json"; then

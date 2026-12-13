@@ -186,7 +186,7 @@ fn env() -> WriteEnv<'static> {
             delay: Box::new(|_| {}),
         },
         commit_ops: CommitOps::real(),
-        backup_dir: None,
+        data_dir: None,
         keep_awake: Box::new(|_| Box::new(())),
     }
 }
@@ -406,7 +406,8 @@ fn session_timeout_mid_write() {
     );
     assert_eq!(done.code, EXIT_WRITE_FAILED, "{}", done.text());
     assert!(
-        done.err.contains(rf_tui::fast_path::SESSION_ENDED),
+        done.err
+            .contains(rf_tui::fast_path::SESSION_ENDED),
         "{}",
         done.text()
     );
@@ -750,7 +751,11 @@ fn iddb_record_page_hazard_is_padded() {
     }
     // the radio's reader finds every user as the file has them
     let fb = pages.concat();
-    let fdb = iddb::decode_in(rf_tui::iddb_cmd::file_reader(&fb), iddb::DM32_OPENFW_END).unwrap();
+    let fdb = iddb::decode_in(
+        rf_tui::iddb_cmd::file_reader(&fb),
+        iddb::DM32_OPENFW_END,
+    )
+    .unwrap();
     for r in &recs {
         let (fmt, count, text) = radio.h.heard(r.id);
         assert_eq!((fmt, count), (b'C', recs.len() as u32));
@@ -972,7 +977,9 @@ fn iddb_a_failed_first_block_is_never_nothing_written() {
     assert_eq!(done.code, EXIT_WRITE_FAILED, "{}", done.text());
     assert!(done.err.contains(NONE_OR_NEW), "{}", done.text());
     assert!(
-        !done.err.contains(rf_tui::gates::iddb::NO_DATABASE_NOW),
+        !done
+            .err
+            .contains(rf_tui::gates::iddb::NO_DATABASE_NOW),
         "{}",
         done.text()
     );

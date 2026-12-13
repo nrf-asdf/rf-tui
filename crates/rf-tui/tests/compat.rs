@@ -83,7 +83,9 @@ fn every_locked_git_is_known() {
     let doc: toml::Table = lock.parse().expect("UPSTREAM.lock is TOML");
     let git = doc["firmware"]["git"].as_str().expect("[firmware].git");
     assert!(
-        rf_tui::compat::known_gits().iter().any(|k| k == git),
+        rf_tui::compat::known_gits()
+            .iter()
+            .any(|k| k == git),
         "UPSTREAM.lock firmware git {git} is missing from compat.toml"
     );
 }

@@ -2,9 +2,10 @@
 //!
 //! # The gates, as built
 //!
-//! Before the port is opened, the flags are checked (`--yes` on a real port needs `DM32_ALLOW_SCRIPTED_WRITE=1` and
-//! `--expect-plan`; `--touch`'s sector) and the file is read, size-checked and decoded, and the backup path is checked
-//! to be free: a wrong file or flag never touches the radio. Then, over one port:
+//! Before the port is opened, the flags are checked (`--yes` on a real port needs `RFTUI_ALLOW_SCRIPTED_WRITE=1` and
+//! `--expect-plan`; `--touch`'s sector) and the file is read, size-checked and decoded, and a `--backup` path is checked
+//! to be free (the default one, in the radio's own folder, once the chip UID is read): a wrong file or flag never
+//! touches the radio. Then, over one port:
 //!
 //! 2. **Identify.** Open firmware over the debug link, at a firmware this build knows (`compat`), programming lock
 //!    not closed, and a board in the web app's DM-32 list (radios.json `codeplug.names`).
@@ -26,7 +27,8 @@
 //!    window added as a run whenever sector 0x7000 is written (`X 1` loads the stored bytes, which would revert the
 //!    live VFO), `make_framable`, `cps::preflight`. An empty plan says "the radio already holds this codeplug" and
 //!    exits 0 having sent nothing.
-//! 7. **Backup**: *have*, the full image, through the safe writer (never overwrites, 0600). A failure sends nothing.
+//! 7. **Backup**: *have*, the full image, through the safe writer (never overwrites, 0600), by default in
+//!    `DATA/radios/<UID>/backups/` (the UID read above). A failure sends nothing.
 //! 8. **Typed confirmation**: the radio (board, the last four hex digits of its chip UID), the file, `--keep-identity`,
 //!    the plan with what each run touches (channel 1's RX and TX frequency, the settings area, ...), its hash, the
 //!    time, the key changes, the warnings; the user types `write N`, N the number of sectors. Without it
@@ -117,7 +119,7 @@ pub mod flash;
 pub mod iddb;
 pub mod real_port;
 
-/// `--yes` refused (on a real port without `DM32_ALLOW_SCRIPTED_WRITE=1`), or another flag that cannot be met.
+/// `--yes` refused (on a real port without `RFTUI_ALLOW_SCRIPTED_WRITE=1`), or another flag that cannot be met.
 pub const EXIT_USAGE: i32 = 2;
 /// Refused or failed before anything was sent: a gate, the file, the port, the read, the backup.
 pub const EXIT_REFUSED: i32 = 3;
@@ -129,7 +131,10 @@ pub const EXIT_WRITE_FAILED: i32 = 6;
 pub const EXIT_CLOSE_FAILED: i32 = 7;
 
 /// The environment variable that lets `--yes` drive a real port.
-pub const ALLOW_SCRIPTED_WRITE: &str = "DM32_ALLOW_SCRIPTED_WRITE";
+pub const ALLOW_SCRIPTED_WRITE: &str = "RFTUI_ALLOW_SCRIPTED_WRITE";
+
+/// The variable's old name: refused where the switch is read, never honoured.
+pub const OLD_ALLOW_SCRIPTED_WRITE: &str = "DM32_ALLOW_SCRIPTED_WRITE";
 
 /// The board names the web app's codeplug editor knows as the DM-32UV (data/radios.json `codeplug.names`), compared
 /// without case.
@@ -186,7 +191,7 @@ pub const BAD_AREA_WARNING: &str = "the radio's settings area is unreadable and 
      lost";
 
 /// Whether a port's transport is the simulated radio: the only kind `--yes` may drive without
-/// `DM32_ALLOW_SCRIPTED_WRITE=1` and `--expect-plan`. A property of the type, so a port path can never claim it.
+/// `RFTUI_ALLOW_SCRIPTED_WRITE=1` and `--expect-plan`. A property of the type, so a port path can never claim it.
 /// `SimRadio`'s (true) is in `sim.rs`; `dm32-proto/tests/permit_callers.rs` allows `impl Simulated for` only there,
 /// here (`SerialTransport`, false) and in the tests' shared sim ports.
 pub trait Simulated {
@@ -216,12 +221,12 @@ pub enum WriteWhat {
 pub struct WriteRequest {
     pub what: WriteWhat,
     pub keep_identity: bool,
-    /// The backup's path; `None`: [`default_backup_path`].
+    /// The backup's path; `None`: [`default_backup_path`] in the radio's folder under [`WriteEnv::data_dir`].
     pub backup: Option<PathBuf>,
     pub dry_run: bool,
     /// Confirmed without the typed answer.
     pub yes: bool,
-    /// `DM32_ALLOW_SCRIPTED_WRITE=1` was set: `--yes` may drive a real port (with `expect_plan`).
+    /// `RFTUI_ALLOW_SCRIPTED_WRITE=1` was set: `--yes` may drive a real port (with `expect_plan`).
     pub allow_scripted: bool,
     /// `--expect-plan`: the [`plan_hash`] a dry run showed; the write refuses unless the fresh plan's is the same.
     pub expect_plan: Option<String>,
@@ -245,8 +250,9 @@ pub struct WriteEnv<'a> {
     pub reply_timeout: Duration,
     pub pacing: Pacing<'a>,
     pub commit_ops: CommitOps,
-    /// The directory a default backup goes in; `None`: refuse without `--backup`.
-    pub backup_dir: Option<PathBuf>,
+    /// The data dir a default backup goes under: `radios/<UID>/backups/`, the UID the gates read from the radio
+    /// (spec §8.1). `None`: refuse without `--backup`.
+    pub data_dir: Option<PathBuf>,
     /// Called once, right after the confirmation, by a write that runs a radio session the host must keep alive (the
     /// fast protocol's ends 10 s after the last request; `iddb write` on either path): keeps the computer awake,
     /// saying so on the writer given. What it returns is held until the command returns. The default is
@@ -263,25 +269,9 @@ impl Default for WriteEnv<'_> {
             reply_timeout: dm32_proto::guard::REPLY_TIMEOUT,
             pacing: Pacing::default(),
             commit_ops: CommitOps::real(),
-            backup_dir: default_backup_dir(),
+            data_dir: crate::data_dir::data_dir(),
             keep_awake: Box::new(|err| Box::new(crate::awake::keep_awake(err))),
         }
-    }
-}
-
-/// `$HOME/.local/share/rf-tui/backups` (`%LOCALAPPDATA%\rf-tui\backups` on Windows): the user's own data, never
-/// the working directory (which may be the repo).
-pub fn default_backup_dir() -> Option<PathBuf> {
-    if cfg!(windows) {
-        std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("rf-tui").join("backups"))
-    } else {
-        std::env::var_os("HOME").map(|h| {
-            PathBuf::from(h)
-                .join(".local")
-                .join("share")
-                .join("rf-tui")
-                .join("backups")
-        })
     }
 }
 
@@ -523,7 +513,7 @@ pub fn touch_refusal(sector: u32) -> Option<String> {
 }
 
 /// The flags a scripted write needs, before the port is opened: `--expect-plan` is 64 hex digits, and `--yes` on a
-/// real port needs `DM32_ALLOW_SCRIPTED_WRITE=1` and `--expect-plan`. `Err`: the exit code, the reason written.
+/// real port needs `RFTUI_ALLOW_SCRIPTED_WRITE=1` and `--expect-plan`. `Err`: the exit code, the reason written.
 fn check_scripted<T: Simulated>(
     expect_plan: Option<&str>,
     yes: bool,
@@ -540,6 +530,13 @@ fn check_scripted<T: Simulated>(
         );
         return Err(EXIT_USAGE);
     }
+    if yes && !dry_run && !T::SIMULATED && std::env::var_os(OLD_ALLOW_SCRIPTED_WRITE).is_some() {
+        let _ = writeln!(
+            err,
+            "{OLD_ALLOW_SCRIPTED_WRITE} was renamed {ALLOW_SCRIPTED_WRITE}; nothing was sent"
+        );
+        return Err(EXIT_USAGE);
+    }
     if yes && !dry_run && !T::SIMULATED && !(allow_scripted && expect_plan.is_some()) {
         let _ = writeln!(
             err,
@@ -552,31 +549,61 @@ fn check_scripted<T: Simulated>(
     Ok(())
 }
 
-/// The backup's path (`--backup`, else `DIR/STEM-<UTC stamp>.bin` in the default directory), checked free, its
-/// `.partial` too: never overwritten.
+/// Where a write's backup goes: `--backup`'s path, or a stamped name in the radio's own folder under the data dir,
+/// which needs the chip UID the gates read later (spec §8.1).
+pub(crate) enum BackupAt {
+    Given(PathBuf),
+    /// The data dir: the backup goes in `radios/<UID>/backups/`.
+    Radio(PathBuf),
+}
+
+/// Before the port is opened: `--backup`'s path, checked free; else the data dir, or refused without one.
 fn backup_target(
     given: Option<&Path>,
-    dir: Option<&Path>,
+    data_dir: Option<&Path>,
+    err: &mut dyn Write,
+) -> Result<BackupAt, i32> {
+    match (given, data_dir) {
+        (Some(p), _) => {
+            backup_free(p, err)?;
+            Ok(BackupAt::Given(p.to_path_buf()))
+        }
+        (None, Some(d)) => Ok(BackupAt::Radio(d.to_path_buf())),
+        (None, None) => Err(refuse(
+            err,
+            "no place for the backup (no home directory): give --backup PATH",
+        )),
+    }
+}
+
+/// The backup's path for the radio with chip UID `uid`: `--backup`'s, or `DATA/radios/<UID>/backups/STEM-<UTC
+/// stamp>.bin`, checked free. Nothing has been written to the radio yet.
+fn backup_path(
+    at: &BackupAt,
     stem: &str,
+    uid: &[u32; 3],
     err: &mut dyn Write,
 ) -> Result<PathBuf, i32> {
-    let backup = match (given, dir) {
-        (Some(p), _) => p.to_path_buf(),
-        (None, Some(d)) => stamped_path(d, stem, std::time::SystemTime::now()),
-        (None, None) => {
-            return Err(refuse(
-                err,
-                "no place for the backup (no home directory): give --backup PATH",
-            ));
+    match at {
+        BackupAt::Given(p) => Ok(p.clone()),
+        BackupAt::Radio(data) => {
+            let dir = crate::data_dir::radio_backups(data, &dm32_flash::ops::uid_string(uid));
+            let p = stamped_path(&dir, stem, std::time::SystemTime::now());
+            backup_free(&p, err)?;
+            Ok(p)
         }
-    };
-    for p in [backup.clone(), partial_path(&backup)] {
+    }
+}
+
+/// `path` and its `.partial` are free: a backup is never overwritten.
+fn backup_free(path: &Path, err: &mut dyn Write) -> Result<(), i32> {
+    for p in [path.to_path_buf(), partial_path(path)] {
         if p.symlink_metadata().is_ok() {
             let _ = writeln!(err, "{}", exists_message(&p, true));
             return Err(refuse(err, "the backup path is taken"));
         }
     }
-    Ok(backup)
+    Ok(())
 }
 
 /// What a `codeplug write` came to, beside its exit code: exit 0 alone does not tell a write from a dry run or from a
@@ -661,13 +688,8 @@ fn run_write_gates<T: Transport + Simulated>(
             return refuse(err, &format!("--touch: {why}"));
         }
     }
-    let backup = match backup_target(
-        req.backup.as_deref(),
-        env.backup_dir.as_deref(),
-        "codeplug-before-write",
-        err,
-    ) {
-        Ok(p) => p,
+    let backup_at = match backup_target(req.backup.as_deref(), env.data_dir.as_deref(), err) {
+        Ok(at) => at,
         Err(c) => return c,
     };
     let file_model = match &req.what {
@@ -766,7 +788,11 @@ fn run_write_gates<T: Transport + Simulated>(
             }
         }
     };
-    // --- gate 7: the backup ---
+    // --- gate 7: the backup (by default in the radio's own folder: the UID just read) ---
+    let backup = match backup_path(&backup_at, "codeplug-before-write", &fresh.uid, err) {
+        Ok(p) => p,
+        Err(c) => return c,
+    };
     let backed_up = match gate_backup(&fresh, &backup, &env.commit_ops, out, err) {
         Ok(b) => b,
         Err(c) => return c,

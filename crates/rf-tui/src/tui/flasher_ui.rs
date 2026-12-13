@@ -395,7 +395,8 @@ fn size(bytes: u64) -> String {
     }
 }
 
-/// The Backups step: time, size, firmware, recovery flag, calibration, name; newest first.
+/// The Backups step: time, radio (`...<last 4 hex>` or `unsorted`), size, firmware, recovery flag, calibration, name;
+/// newest first.
 fn backup_lines(rows: &[BackupRow], selected: Option<usize>) -> Vec<Line<'static>> {
     if rows.is_empty() {
         return vec![Line::from("no backups saved yet")];
@@ -404,11 +405,12 @@ fn backup_lines(rows: &[BackupRow], selected: Option<usize>) -> Vec<Line<'static
         .enumerate()
         .map(|(i, r)| {
             let text = match &r.error {
-                Some(e) => format!("{}: unreadable: {e}", r.name()),
+                Some(e) => format!("{:<8}  {}: unreadable: {e}", r.radio, r.name()),
                 None => {
                     let when: String = r.created.replace('T', " ").chars().take(19).collect();
                     format!(
-                        "{when}  {:>7}  {}  {}{}  {}",
+                        "{when}  {:<8}  {:>7}  {}  {}{}  {}",
+                        r.radio,
                         size(r.size),
                         r.git,
                         if r.recovery { "recovery  " } else { "" },

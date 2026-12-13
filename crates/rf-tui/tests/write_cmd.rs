@@ -4,9 +4,10 @@
 //! Every refusal is checked from the sim's own records: no `X` and no `C 5` reached it, and no backup exists where
 //! the gate comes before the backup.
 
+#[path = "common/bin.rs"]
+mod isolated;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::Duration;
 
 use dm32_codeplug::image::{CODEPLUG_SPAN, EDITOR_REGIONS, Image};
@@ -78,7 +79,7 @@ fn env() -> WriteEnv<'static> {
             delay: Box::new(|_| {}),
         },
         commit_ops: CommitOps::real(),
-        backup_dir: None,
+        data_dir: None,
         keep_awake: Box::new(|_| Box::new(())),
     }
 }
@@ -114,7 +115,11 @@ impl Done {
 }
 
 /// Runs the command over `t` with `answer` typed at the prompt.
-fn run_on<T: Transport + rf_tui::gates::Simulated>(t: T, r: &WriteRequest, answer: &str) -> Done {
+fn run_on<T: Transport + rf_tui::gates::Simulated>(
+    t: T,
+    r: &WriteRequest,
+    answer: &str,
+) -> Done {
     let (mut o, mut e) = (Vec::new(), Vec::new());
     let mut confirm = Cursor::new(answer.as_bytes().to_vec());
     let code = run_write_with(
@@ -416,7 +421,9 @@ fn a_failed_write_says_the_radio_loads_what_it_holds() {
     );
     assert!(!done.err.contains("unchanged"), "{}", done.text());
     assert!(
-        !done.err.contains(rf_tui::gates::NOTHING_COMMITTED),
+        !done
+            .err
+            .contains(rf_tui::gates::NOTHING_COMMITTED),
         "{}",
         done.text()
     );
@@ -466,7 +473,8 @@ fn a_write_stopped_at_its_first_x1_says_nothing_was_committed() {
         done.text()
     );
     assert!(
-        done.err.contains(rf_tui::gates::NOTHING_COMMITTED),
+        done.err
+            .contains(rf_tui::gates::NOTHING_COMMITTED),
         "{}",
         done.text()
     );
@@ -535,7 +543,8 @@ fn three_refused_x1s_stop_with_nothing_written() {
     );
     assert!(done.err.contains("the radio refused"), "{}", done.text());
     assert!(
-        done.err.contains(rf_tui::gates::NOTHING_COMMITTED),
+        done.err
+            .contains(rf_tui::gates::NOTHING_COMMITTED),
         "{}",
         done.text()
     );
@@ -821,7 +830,8 @@ fn gate_5_a_bad_radio_area_is_replaced_only_with_replace_keys() {
     let (done, h) = run(SimConfig::firmware_dm32().with_codeplug(&radio), &r);
     assert_eq!(done.code, EXIT_REFUSED, "{}", done.text());
     assert!(
-        done.err.contains(rf_tui::gates::BAD_AREA_NEEDS_FLAG),
+        done.err
+            .contains(rf_tui::gates::BAD_AREA_NEEDS_FLAG),
         "{}",
         done.text()
     );
@@ -1006,7 +1016,7 @@ fn yes_is_refused_on_a_port_that_is_not_the_sim() {
     );
     assert_eq!(done.code, EXIT_USAGE, "{}", done.text());
     assert!(
-        done.err.contains("DM32_ALLOW_SCRIPTED_WRITE=1"),
+        done.err.contains("RFTUI_ALLOW_SCRIPTED_WRITE=1"),
         "{}",
         done.text()
     );
@@ -1086,9 +1096,9 @@ fn a_scripted_write_on_a_real_port_is_bound_to_the_dry_runs_plan_hash() {
 }
 
 fn bin(args: &[&str]) -> (i32, String, String) {
-    let o = Command::new(env!("CARGO_BIN_EXE_rf-tui"))
+    let o = isolated::bin()
         .args(args)
-        .env_remove("DM32_ALLOW_SCRIPTED_WRITE")
+        .env_remove("RFTUI_ALLOW_SCRIPTED_WRITE")
         .output()
         .unwrap();
     (
@@ -1115,7 +1125,7 @@ fn the_binary_refuses_yes_on_a_real_port_before_opening_it() {
         "--yes",
     ]);
     assert_eq!(code, 2, "{err}");
-    assert!(err.contains("DM32_ALLOW_SCRIPTED_WRITE=1"), "{err}");
+    assert!(err.contains("RFTUI_ALLOW_SCRIPTED_WRITE=1"), "{err}");
     assert!(
         !err.contains("no such port"),
         "refused before the port: {err}"
@@ -1152,7 +1162,7 @@ fn write_help_documents_the_exit_codes_and_hides_touch() {
         "  6  the write or its read-back verify failed",
         "--dry-run",
         "--yes",
-        "DM32_ALLOW_SCRIPTED_WRITE=1",
+        "RFTUI_ALLOW_SCRIPTED_WRITE=1",
         "--expect-plan",
         "--replace-keys",
         "`write N`",
@@ -1229,7 +1239,8 @@ fn changed_at_prompt(cfg: SimConfig, r: &WriteRequest, change: impl Fn(&SimHandl
     let done = run_on(t, r, "");
     assert_eq!(done.code, EXIT_REFUSED, "{}", done.text());
     assert!(
-        done.err.contains(rf_tui::gates::CHANGED_AT_PROMPT),
+        done.err
+            .contains(rf_tui::gates::CHANGED_AT_PROMPT),
         "{}",
         done.text()
     );
@@ -1442,7 +1453,8 @@ fn a_lock_at_the_first_x1_says_nothing_was_committed() {
             done.text()
         );
         assert!(
-            done.err.contains(rf_tui::gates::NOTHING_COMMITTED),
+            done.err
+                .contains(rf_tui::gates::NOTHING_COMMITTED),
             "touch={touch}\n{}",
             done.text()
         );
@@ -1497,7 +1509,7 @@ fn the_binary_wants_a_plan_hash_with_yes_on_a_real_port() {
     let d = scratch("bin3");
     let f = hotspot_file(&d);
     let backup = d.join("b.bin");
-    let o = Command::new(env!("CARGO_BIN_EXE_rf-tui"))
+    let o = isolated::bin()
         .args([
             "codeplug",
             "write",
@@ -1509,7 +1521,7 @@ fn the_binary_wants_a_plan_hash_with_yes_on_a_real_port() {
             backup.to_str().unwrap(),
             "--yes",
         ])
-        .env("DM32_ALLOW_SCRIPTED_WRITE", "1")
+        .env("RFTUI_ALLOW_SCRIPTED_WRITE", "1")
         .output()
         .unwrap();
     let err = String::from_utf8(o.stderr).unwrap();
