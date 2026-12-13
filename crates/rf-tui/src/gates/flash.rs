@@ -1298,6 +1298,25 @@ fn migration_gate<T: Transport>(
     if to == radio || entry != Entry::DebugLink || port.recovery_only {
         return Ok(Migration::default());
     }
+    // a loader left running (an earlier run of this write or restore failed with the radio still powered) can't
+    // answer a codeplug read, and the earlier run checked the codeplug: asked as `connect` asks it (a quiet line, one
+    // HELLO), and if it answers the check is skipped and the run attaches to it (ruling R4: "run the same command
+    // again"). A real port whose identify heard nothing is already `recovery_only` above.
+    if enter_with(
+        &mut *t,
+        Entry::AlreadyRunning,
+        env.timing.clone(),
+        &mut QuietPrompt,
+    )
+    .is_ok()
+    {
+        let _ = writeln!(
+            err,
+            "migration check: skipped: a loader left running answers (an earlier run of this command checked the \
+             radio's codeplug; its firmware can't answer a codeplug read now)"
+        );
+        return Ok(Migration::default());
+    }
     let _ = writeln!(
         err,
         "migration check: this firmware is for {}, the radio runs {}: reading the radio's codeplug first (into \
@@ -1318,6 +1337,9 @@ fn migration_gate<T: Transport>(
             )));
         }
     };
+    if !crate::codeplug_cmd::has_codeplug_evidence(&codeplug) {
+        let _ = writeln!(err, "warning: {}", crate::codeplug_cmd::NO_RECORDS_READ);
+    }
     // the read went through the read-only guard, which kept the gap between its frames; the stub link's first frame
     // keeps it too
     std::thread::sleep(MIN_WRITE_GAP);

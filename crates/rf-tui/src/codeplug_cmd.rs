@@ -401,7 +401,7 @@ pub fn classify_file(bytes: &[u8]) -> Result<(Image, Option<String>), String> {
 
 const NO_RECORDS: &str =
     "the file holds no codeplug records (empty codeplug, or not a codeplug image?)";
-const NO_RECORDS_READ: &str = "the image read from the radio holds no codeplug records (an empty codeplug, or the radio is \
+pub(crate) const NO_RECORDS_READ: &str = "the image read from the radio holds no codeplug records (an empty codeplug, or the radio is \
      running stock firmware?)";
 
 /// Whether the window holds any open-firmware records (a light version of detect.js

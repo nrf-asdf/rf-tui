@@ -14,7 +14,7 @@ use dm32_codeplug::image::Image;
 use dm32_codeplug::model::decode;
 use dm32_flash::handoff::Entry;
 use dm32_proto::version::RadioFamily;
-use dm32_sim::{SimConfig, SimHandle, synthetic_app};
+use dm32_sim::{BadWrite, Line, SimConfig, SimHandle, synthetic_app};
 use rf_tui::flash_cmd::{FlashCmd, WriteArgs, run_on, sim_env};
 use rf_tui::gates::flash::{
     BackupChoice, FlashBackupRequest, FlashEnv, FlashRestoreRequest, FlashWriteRequest, Flashed,
@@ -592,12 +592,9 @@ fn unknown_family_either_side_warns_only() {
     assert!(!r.out.contains("warning: this firmware"), "{}", r.text());
 }
 
-/// A restore across the families: a fork bundle (its `firmware_now` git the fork's) to an upstream radio holding
-/// upstream's corpus, whose NXDN scrambler channel (U2) may transmit in the clear on the fork: refused without the
-/// acceptance; restored with it.
-#[test]
-fn restore_across_families_checked() {
-    let made = scratch("fork-bundle");
+/// A fork bundle (`flash backup` of a fork radio holding the fork's corpus; its `firmware_now` git the fork's), saved
+/// under `dir`.
+fn fork_bundle(dir: &Path) -> PathBuf {
     let mut port = SimPort::new(fork_radio(CORPUS), false);
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let b = run_flash_backup(
@@ -607,7 +604,7 @@ fn restore_across_families_checked() {
             entry: Entry::DebugLink,
             data_flash: false,
         },
-        &env(&made, Some(RadioFamily::Fork)),
+        &env(dir, Some(RadioFamily::Fork)),
         &mut Cursor::new(Vec::new()),
         &mut out,
         &mut err,
@@ -616,42 +613,67 @@ fn restore_across_families_checked() {
     let bundle = b.bundle.unwrap();
     let meta = dm32_flash::bundle::open_bundle(&bundle).unwrap().meta;
     assert_eq!(meta.firmware_now["git"], FORK_GIT);
+    bundle
+}
 
-    let restore = |accept: bool, dir: &Path| -> Run {
-        let mut port = SimPort::new(upstream_radio(UPSTREAM), false);
-        let h = port.handle();
-        let before = h.program_flash();
-        let (mut out, mut err) = (Vec::new(), Vec::new());
-        let f = run_flash_restore(
-            &mut port,
-            Gate0::Simulator,
-            &FlashRestoreRequest {
-                bundle: bundle.clone(),
-                entry: Entry::DebugLink,
-                backup: BackupChoice::Fresh,
-                dry_run: false,
-                yes: true,
-                allow_scripted: false,
-                expect_plan: None,
-                accept_unproven: false,
-                accept_clear_transmit: accept,
-                clear_by_typing: false,
-            },
-            &env(dir, Some(RadioFamily::Upstream)),
-            &mut Cursor::new(Vec::new()),
-            &mut out,
-            &mut err,
-        );
-        Run {
-            f,
-            out: String::from_utf8(out).unwrap(),
-            err: String::from_utf8(err).unwrap(),
-            h,
-            before,
-        }
-    };
+fn restore_req(bundle: &Path) -> FlashRestoreRequest {
+    FlashRestoreRequest {
+        bundle: bundle.to_path_buf(),
+        entry: Entry::DebugLink,
+        backup: BackupChoice::Fresh,
+        dry_run: false,
+        yes: true,
+        allow_scripted: false,
+        expect_plan: None,
+        accept_unproven: false,
+        accept_clear_transmit: false,
+        clear_by_typing: false,
+    }
+}
+
+fn restore_on(
+    cfg: SimConfig,
+    req: &FlashRestoreRequest,
+    e: &FlashEnv,
+    tweak: impl FnOnce(&SimHandle),
+) -> Run {
+    let mut port = SimPort::new(cfg, false);
+    let h = port.handle();
+    tweak(&h);
+    let before = h.program_flash();
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let f = run_flash_restore(
+        &mut port,
+        Gate0::Simulator,
+        req,
+        e,
+        &mut Cursor::new(Vec::new()),
+        &mut out,
+        &mut err,
+    );
+    Run {
+        f,
+        out: String::from_utf8(out).unwrap(),
+        err: String::from_utf8(err).unwrap(),
+        h,
+        before,
+    }
+}
+
+/// A restore across the families: a fork bundle to an upstream radio holding upstream's corpus, whose NXDN scrambler
+/// channel (U2) may transmit in the clear on the fork: refused without the acceptance; restored with it.
+#[test]
+fn restore_across_families_checked() {
+    let made = scratch("fork-bundle");
+    let bundle = fork_bundle(&made);
     let d = scratch("restore-refused");
-    let r = restore(false, &d);
+    let up = Some(RadioFamily::Upstream);
+    let r = restore_on(
+        upstream_radio(UPSTREAM),
+        &restore_req(&bundle),
+        &env(&d, up),
+        |_| {},
+    );
     r.assert_refused_nothing_sent(&d);
     assert!(r.out.contains("  U2 channel "), "{}", r.text());
     assert!(
@@ -662,11 +684,149 @@ fn restore_across_families_checked() {
         r.text()
     );
     let d = scratch("restore-accepted");
-    let r = restore(true, &d);
+    let req = FlashRestoreRequest {
+        accept_clear_transmit: true,
+        ..restore_req(&bundle)
+    };
+    let r = restore_on(upstream_radio(UPSTREAM), &req, &env(&d, up), |_| {});
     assert_eq!(r.f.code, 0, "{}", r.text());
     assert!(r.f.report.is_some(), "{}", r.text());
     assert_ne!(r.h.program_flash(), r.before);
     assert_eq!(accepted_ids(&r), vec!["U2"]);
+}
+
+/// A cross-family restore's dry run (ruling 8.2): not refused; U2 listed, the plan shown, the line naming
+/// `--accept-clear-transmit`, the hit bound; nothing written.
+#[test]
+fn restore_cross_family_dry_run_lists_without_refusing() {
+    let made = scratch("fork-bundle-dry");
+    let bundle = fork_bundle(&made);
+    let d = scratch("restore-dry");
+    let req = FlashRestoreRequest {
+        dry_run: true,
+        yes: false,
+        ..restore_req(&bundle)
+    };
+    let r = restore_on(
+        upstream_radio(UPSTREAM),
+        &req,
+        &env(&d, Some(RadioFamily::Upstream)),
+        |_| {},
+    );
+    assert_eq!(r.f.code, 0, "{}", r.text());
+    assert!(r.out.contains("  U2 channel "), "{}", r.text());
+    assert!(
+        r.out
+            .lines()
+            .any(|l| l.contains("--accept-clear-transmit") && l.contains("class (a)")),
+        "{}",
+        r.text()
+    );
+    assert!(
+        r.out.contains("dry run: nothing was written"),
+        "{}",
+        r.text()
+    );
+    assert_eq!(r.h.program_flash(), r.before);
+    assert_eq!(accepted_ids(&r), vec!["U2"]);
+}
+
+/// A cross-family restore whose codeplug read fails: refused, nothing sent, no backup, even with the acceptance.
+#[test]
+fn restore_cross_family_read_failure_refuses() {
+    let made = scratch("fork-bundle-fail");
+    let bundle = fork_bundle(&made);
+    let d = scratch("restore-read-fails");
+    let req = FlashRestoreRequest {
+        accept_clear_transmit: true,
+        ..restore_req(&bundle)
+    };
+    let r = restore_on(
+        upstream_radio(UPSTREAM),
+        &req,
+        &env(&d, Some(RadioFamily::Upstream)),
+        |h| {
+            let mut f = h.faults();
+            f.drop_fast_frame = (1..=400).map(|k| (2, k)).collect();
+            h.set_faults(f);
+        },
+    );
+    r.assert_refused_nothing_sent(&d);
+    assert!(r.err.contains("codeplug could not be read"), "{}", r.text());
+}
+
+/// The same-family restore's output, pinned before R3 Task 2 (as `SAME_FAMILY_DRY`; the bundle's creation time written
+/// `$CREATED`).
+const RESTORE_SAME_DRY: &str = "\
+backup saved: $DIR/dry/radios/11111111-22222222-33333333/backups/BACKUP.zip
+calibration: found (page id 2) at data flash 0x005000
+radio: Baofeng DM-32UV through the debug link, chip UID 11111111-22222222-33333333
+restore: $DIR/made/radios/11111111-22222222-33333333/backups/BACKUP.zip (made $CREATED, rf-tui 0.1.0), program memory SHA-256 81e6e18f84267d857a5c3bbdb1e7f6cdc5a836c41e0ecedf7d0d523c103be973: the application area and the codec slot, never the bootloader
+which radio: the backup's chip UID is this radio's
+backup: made now, $DIR/dry/radios/11111111-22222222-33333333/backups/BACKUP.zip
+plan: 1 of 244 sectors differ: 4096 bytes to write, about 3 s; the first application sector last
+  sectors: 0x0300D000
+after the restart VERSION must say git=144fc773
+plan hash 219aa4a2db318b9dfa170ab895ea4e05925535298b82890520909f15373c44a1
+dry run: nothing was written
+";
+const RESTORE_SAME_WRITE: &str = "\
+backup saved: $DIR/write/radios/11111111-22222222-33333333/backups/BACKUP.zip
+calibration: found (page id 2) at data flash 0x005000
+radio: Baofeng DM-32UV through the debug link, chip UID 11111111-22222222-33333333
+restore: $DIR/made/radios/11111111-22222222-33333333/backups/BACKUP.zip (made $CREATED, rf-tui 0.1.0), program memory SHA-256 81e6e18f84267d857a5c3bbdb1e7f6cdc5a836c41e0ecedf7d0d523c103be973: the application area and the codec slot, never the bootloader
+which radio: the backup's chip UID is this radio's
+backup: made now, $DIR/write/radios/11111111-22222222-33333333/backups/BACKUP.zip
+plan: 1 of 244 sectors differ: 4096 bytes to write, about 3 s; the first application sector last
+  sectors: 0x0300D000
+after the restart VERSION must say git=144fc773
+plan hash 219aa4a2db318b9dfa170ab895ea4e05925535298b82890520909f15373c44a1
+restored 1 sectors (0 rewritten after a wrong read-back), 243 already right; verified all 244 byte for byte; bootloader unchanged (SHA-256 136349acae4b164813e6bcd9b48b75b53a9870a8510aa50617fcc1560c5404cd)
+the radio answers: git=144fc773, codec=dm32-048
+identity matched (VERSION git= is the image's own git string)
+done: written, verified byte for byte, the radio runs the image with its codec
+";
+
+/// A fork bundle restored to a fork radio whose application differs in one sector: the output and plan hash as
+/// pinned before this task, and no codeplug read.
+#[test]
+fn restore_same_family_byte_identical() {
+    let d = scratch("restore-same");
+    let bundle = fork_bundle(&d.join("made"));
+    let changed = || {
+        let mut c = fork_radio(CORPUS);
+        for b in &mut c.program_flash[0xD000..0xD100] {
+            *b ^= 0x5A;
+        }
+        c
+    };
+    let created = |out: &str| {
+        let s = normalised(out, &d);
+        match (s.find("(made "), s.find(", rf-tui ")) {
+            (Some(a), Some(b)) => format!("{}(made $CREATED{}", &s[..a], &s[b..]),
+            _ => s,
+        }
+    };
+    for (dry, sub, want) in [
+        (true, "dry", RESTORE_SAME_DRY),
+        (false, "write", RESTORE_SAME_WRITE),
+    ] {
+        let req = FlashRestoreRequest {
+            dry_run: dry,
+            yes: !dry,
+            ..restore_req(&bundle)
+        };
+        let r = restore_on(
+            changed(),
+            &req,
+            &env(&d.join(sub), Some(RadioFamily::Fork)),
+            |_| {},
+        );
+        assert_eq!(r.f.code, 0, "{}", r.text());
+        assert_eq!(created(&r.out), want);
+        assert_eq!(r.codeplug_reads(), 0, "{}", r.text());
+        assert_eq!(accepted_ids(&r), Vec::<&str>::new());
+    }
 }
 
 /// The typed `clear N` is taken only where the request allows it (the TUI): `clear 2` for the two hits goes on to
@@ -773,4 +933,125 @@ fn cli_flag_accepts_typed_clear_does_not() {
         "{}",
         r.text()
     );
+}
+
+/// The TUI's "Plan only" (a dry run with `clear_by_typing`): the pending line names the typed `clear N`, not the flag.
+#[test]
+fn tui_plan_only_names_the_typed_clear() {
+    let d = scratch("plan-only");
+    let req = FlashWriteRequest {
+        clear_by_typing: true,
+        ..dry(&write_req(&image(UPSTREAM_GIT)))
+    };
+    let r = write(
+        fork_radio(&fork_class_a()),
+        &req,
+        &env(&d, Some(RadioFamily::Fork)),
+        "",
+    );
+    assert_eq!(r.f.code, 0, "{}", r.text());
+    assert!(
+        r.out.contains(
+            "2 class (a), not accepted: these channels may transmit in the clear, and the write will need the typed \
+             `clear 2`"
+        ),
+        "{}",
+        r.text()
+    );
+    assert!(!r.out.contains("--accept-clear-transmit,"), "{}", r.text());
+}
+
+/// Ruling R4: a cross-family write that fails part way with the radio still powered leaves the loader running; the
+/// same command again attaches to it and completes without reading the codeplug (the loader can't answer a codeplug
+/// read; the first run checked it) and without asking for the acceptance again.
+#[test]
+fn rerun_after_failed_cross_family_write_attaches_without_read() {
+    let d = scratch("rerun");
+    let e = env(&d, Some(RadioFamily::Fork));
+    let mut port = SimPort::new(fork_radio(&fork_class_a()), false);
+    let h = port.handle();
+    let old = h.program_flash();
+    h.arm_bad_writes(BadWrite { after: 0, count: 3 });
+    let mut run = |req: &FlashWriteRequest| {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let f = run_flash_write(
+            &mut port,
+            Gate0::Simulator,
+            req,
+            &e,
+            &mut Cursor::new(Vec::new()),
+            &mut out,
+            &mut err,
+        );
+        let r = Run {
+            f,
+            out: String::from_utf8(out).unwrap(),
+            err: String::from_utf8(err).unwrap(),
+            h: h.clone(),
+            before: old.clone(),
+        };
+        // the fast protocol's SUMS and READ over the radio's life (the X path's counter restarts with the radio)
+        (h.fast_requests(1) + h.fast_requests(2), r)
+    };
+    let first = FlashWriteRequest {
+        accept_clear_transmit: true,
+        ..write_req(&image(UPSTREAM_GIT))
+    };
+    let (reads, r) = run(&first);
+    assert_eq!(
+        r.f.code,
+        rf_tui::gates::EXIT_WRITE_FAILED,
+        "{}",
+        r.text()
+    );
+    assert!(reads > 0, "the first run read the codeplug: {}", r.text());
+    assert_eq!(h.line(), Line::Stub, "the loader still runs");
+    assert!(r.err.contains("run the same command again"), "{}", r.text());
+    // the same command again (the journal's backup stands; no acceptance given this time)
+    let again = FlashWriteRequest {
+        backup: BackupChoice::Neither,
+        ..write_req(&image(UPSTREAM_GIT))
+    };
+    let (after, r) = run(&again);
+    r.assert_written(UPSTREAM_GIT);
+    assert_eq!(
+        after,
+        reads,
+        "no codeplug read from the loader: {}",
+        r.text()
+    );
+    assert!(
+        r.out.contains("through a loader left running"),
+        "{}",
+        r.text()
+    );
+    assert!(r.err.contains("migration check: skipped"), "{}", r.text());
+    assert!(
+        !r.err.contains("path: "),
+        "no codeplug read path chosen: {}",
+        r.text()
+    );
+    assert!(!r.out.contains("migration check"), "{}", r.text());
+    assert!(!d.join("flash-journal.json").exists());
+}
+
+/// A codeplug read that holds no records (an erased codeplug): the same warning `codeplug read` gives, then the
+/// check as for a Neutral codeplug (no class (a)): written.
+#[test]
+fn empty_codeplug_read_warns() {
+    let d = scratch("empty");
+    let r = write(
+        fork_radio(&vec![0xFF; dm32_codeplug::image::CODEPLUG_SPAN]),
+        &write_req(&image(UPSTREAM_GIT)),
+        &env(&d, Some(RadioFamily::Fork)),
+        "",
+    );
+    assert!(
+        r.err
+            .contains("warning: the image read from the radio holds no codeplug records"),
+        "{}",
+        r.text()
+    );
+    r.assert_written(UPSTREAM_GIT);
+    assert_eq!(accepted_ids(&r), Vec::<&str>::new());
 }
