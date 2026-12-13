@@ -1,0 +1,9 @@
+﻿Number,Name,ID,Call Type,Timeslot
+1,TG91 World,91,Group,
+2,TG9 Local,9,Group,1
+3,Test Private,9990202,Private,
+4,All Call,16777215,All,
+5,TG530 NZ,530,Group,2
+6,TG100 NXDN,100,Group,
+7,Unit 4000,4000,Private,
+9,通话组,4660,Group,

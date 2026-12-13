@@ -81,6 +81,39 @@ checkout and `?v=` stripping as `regen.sh`, shared in `lib.sh`) and writes `deco
 empty `OUTDIR` outside the repo. `crates/dm32-codeplug/tests/real_codeplug.rs` then holds the Rust crate to them
 when `DM32_CODEPLUG_FILE` and `DM32_CODEPLUG_JS_DIR` are set. Failures name paths and offsets, never values.
 
+## Upstream RadioFoundry codeplug oracle
+
+`codeplug-upstream/` holds goldens written by **upstream** RadioFoundry's own codeplug editor: `site/static/js` and
+`site/i18n/en.json` at UPSTREAM.lock's `[radiofoundry_site]` commit, staged from the local clone with `git archive`
+(never its working tree; `require_pinned_upstream_site` and `stage_upstream_site` in `lib.sh`; `DM32_UPSTREAM_DIR`,
+default `~/Projects/github.com/RadioFoundry/RadioFoundry`, whose HEAD may be anywhere as long as it holds the pin).
+`upstream/regen.mjs` writes them:
+
+- `corpus.bin`, `decode.json`, `csv-export/` (`upstream/corpus.mjs`): a fake codeplug built through upstream's model
+  API with every upstream kind (1 T3, 2 P25, 3 P25T, 4 NXDN, 5 DMR AES-256), every system type (1, 3, 4, 5 and an
+  unknown 9), per-system traffic keys, the kinds' radio-wide records, the general settings' keys and signaling
+  records, and every channel, contact, list, zone, DTMF and APRS field upstream's CSV and validation touch; plus what
+  the API cannot make (an unknown key, a live tag of kind 6, a fork keyring record, an old APRS record, a stale tag). A
+  fixed point of upstream's `encode(decode())`. `decode.json` never holds a secret (traffic keys as slot, ID, flags).
+- `encode-cases.json` (`upstream/encode-cases.mjs`): a base, ops (the vocabulary in `upstream/ops.mjs`, the fork's
+  validate ops plus upstream's own), the bytes `encode` wrote or the error it threw, and the modes the written image
+  reads back; `redact` is `withoutSecrets` of the corpus.
+- `validate-cases.json` (`upstream/validate-cases.mjs`): `validate()`'s exact problem list with the English line,
+  and the image Save writes when there is no error.
+- `csv-import-cases.json` (`upstream/csv-import-cases.mjs`): `detect`, `parse` and import cases, recorded as the
+  fork's are.
+- `kvmerge-cases.json` (`upstream/kvmerge-cases.mjs`): `areaForWrite(file, radio, base)` (no forced keys, no stock
+  path).
+
+Some bases are the fork oracle's committed `codeplug/corpus.bin`, `modes-corpus.bin` and `csv/`: a fork image or
+export as upstream's editor reads it.
+
+    conformance/upstream/regen.sh           # rewrite codeplug-upstream/
+    conformance/upstream/regen.sh --check   # fail if it differs (exit 3: no node or no clone holding the pin)
+
+`crates/dm32-codeplug/tests/upstream_oracle.rs` runs `regen.sh --check` (skipping with a message on exit 3) and checks
+every golden names the pin and `decode.json` the committed corpus.
+
 ## DMR ID database (format C)
 
 The oracle is the RadioFoundry firmware tree at UPSTREAM.lock's `[radiofoundry]` commit (`DM32_FIRMWARE_DIR`,

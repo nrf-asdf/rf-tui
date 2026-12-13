@@ -1,2 +1,4 @@
 conformance/codeplug/corpus.bin binary
 conformance/codeplug/csv/*.csv -text
+conformance/codeplug-upstream/corpus.bin binary
+conformance/codeplug-upstream/csv-export/*.csv -text
