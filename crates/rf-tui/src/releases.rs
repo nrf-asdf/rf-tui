@@ -13,13 +13,16 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use dm32_flash::image::Manifest;
+use dm32_proto::version::RadioFamily;
 
 use crate::flash_cmd::{CheckArgs, run_check};
 
-/// The release repo, from `UPSTREAM.lock` `[firmware] repo` (build.rs).
+/// The fork's release repo, from `UPSTREAM.lock` `[firmware] repo` (build.rs).
 pub const REPO: &str = env!("DM32_FW_REPO");
-/// The family every release of [`REPO`] is for: the fork's releases (ruling R23 compares it with the radio's).
-pub const RELEASE_FAMILY: dm32_proto::version::RadioFamily = dm32_proto::version::RadioFamily::Fork;
+/// Upstream RadioFoundry's release repo, from `UPSTREAM.lock` `[radiofoundry] repo` (build.rs).
+pub const UPSTREAM_REPO: &str = env!("RF_UPSTREAM_REPO");
+/// The file-name prefix of the DM-32's assets in an upstream release (`tools/release.py` writes one set per board).
+const UPSTREAM_PREFIX: &str = "rfoundry-dm32-";
 /// Releases per page of the list (GitHub's maximum).
 const PER_PAGE: usize = 100;
 /// Pages one refresh may ask for. The fork publishes several releases a day, so the release this rf-tui knows
@@ -53,13 +56,91 @@ pub struct Release {
 
 /// Where releases come from. The one real source is [`GitHub`]; tests give a fake.
 pub trait ReleaseSource {
+    /// The firmware family every release of this source is for (ruling R23 compares it with the radio's).
+    fn family(&self) -> RadioFamily;
     fn list(&self) -> Result<Vec<Release>, String>;
     fn fetch(&self, url: &str) -> Result<Vec<u8>, String>;
 }
 
-/// The fork's GitHub releases, over HTTPS (rustls). Fetched only when asked, never on a timer; the User-Agent is
+/// One family's GitHub releases, over HTTPS (rustls). Fetched only when asked, never on a timer; the User-Agent is
 /// `rf-tui/<version>` and nothing else identifies the user.
-pub struct GitHub;
+pub struct GitHub {
+    /// The repo's `https://github.com/<owner>/<name>` URL.
+    pub repo: &'static str,
+    pub family: RadioFamily,
+}
+
+impl GitHub {
+    /// The DM32-nxdn-p25 fork's releases.
+    pub fn fork() -> Self {
+        GitHub {
+            repo: REPO,
+            family: RadioFamily::Fork,
+        }
+    }
+
+    /// Upstream RadioFoundry's releases.
+    pub fn upstream() -> Self {
+        GitHub {
+            repo: UPSTREAM_REPO,
+            family: RadioFamily::Upstream,
+        }
+    }
+
+    /// The source for a family (`None`: [`RadioFamily::Unknown`] has no releases).
+    pub fn for_family(f: RadioFamily) -> Option<Self> {
+        match f {
+            RadioFamily::Fork => Some(Self::fork()),
+            RadioFamily::Upstream => Some(Self::upstream()),
+            RadioFamily::Unknown => None,
+        }
+    }
+}
+
+/// An upstream release tag (`tools/release_version.py`): `vYY.M` or `vYY.M.N`, with `bN` after it for a pre-release.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UpstreamTag {
+    /// A `bN` tag: never offered (like a GitHub `prerelease`).
+    pub pre: bool,
+}
+
+/// `^v(\d\d)\.([1-9]|1[0-2])(\.[1-9]\d*)?(b[1-9]\d*)?$`, or `None`.
+pub fn upstream_tag(tag: &str) -> Option<UpstreamTag> {
+    fn digits(s: &str) -> (&str, &str) {
+        let n = s.bytes().take_while(u8::is_ascii_digit).count();
+        s.split_at(n)
+    }
+    // a number with no leading zero and a value of at least 1
+    fn positive(d: &str) -> bool {
+        !d.is_empty() && !d.starts_with('0')
+    }
+    let s = tag.strip_prefix('v')?;
+    let (yy, s) = digits(s);
+    if yy.len() != 2 {
+        return None;
+    }
+    let (month, mut s) = digits(s.strip_prefix('.')?);
+    if !positive(month) || month.len() > 2 || month.parse::<u8>().ok()? > 12 {
+        return None;
+    }
+    if let Some(r) = s.strip_prefix('.') {
+        let (n, r) = digits(r);
+        if !positive(n) {
+            return None;
+        }
+        s = r;
+    }
+    let mut pre = false;
+    if let Some(r) = s.strip_prefix('b') {
+        let (n, r) = digits(r);
+        if !positive(n) {
+            return None;
+        }
+        pre = true;
+        s = r;
+    }
+    s.is_empty().then_some(UpstreamTag { pre })
+}
 
 /// The User-Agent every request sends.
 pub const USER_AGENT: &str = concat!("rf-tui/", env!("CARGO_PKG_VERSION"));
@@ -98,29 +179,67 @@ fn http_get(url: &str, accept: Option<&str>) -> Result<Vec<u8>, String> {
         .map_err(|e| e.to_string())
 }
 
-/// Page `n` (from 1) of the release list.
-fn page_url(n: u32) -> Result<String, String> {
-    Ok(format!("{}&page={n}", api_url()?))
+/// Page `n` (from 1) of the release list of `repo`.
+fn page_url_of(repo: &str, n: u32) -> Result<String, String> {
+    Ok(format!("{}&page={n}", api_url(repo)?))
 }
 
-fn api_url() -> Result<String, String> {
-    let path = REPO
+/// Page `n` of the fork's release list.
+#[cfg(test)]
+fn page_url(n: u32) -> Result<String, String> {
+    page_url_of(REPO, n)
+}
+
+fn api_url(repo: &str) -> Result<String, String> {
+    let path = repo
         .strip_prefix("https://github.com/")
-        .ok_or_else(|| format!("release repo {REPO:?} is not a github.com URL"))?;
+        .ok_or_else(|| format!("release repo {repo:?} is not a github.com URL"))?;
     Ok(format!(
         "https://api.github.com/repos/{}/releases?per_page={PER_PAGE}",
         path.trim_end_matches('/')
     ))
 }
 
-/// The release list, page by page (`get(n)` is the body of page `n`, from 1): pages are read until one holds a
-/// release whose git is in `known`, a page is short (the end of the list), or `MAX_PAGES` were read. A failure on
-/// any page is the error, so the cached list is shown instead (a list cut short before a known release would label
-/// every release "not known" and replace the cached list). A tag already read (the list moved between pages) is
-/// not added twice.
+/// [`list_paged_for`] for the fork: the release whose git is in `known` ends the paging.
 pub fn list_paged(
     get: &dyn Fn(u32) -> Result<Vec<u8>, String>,
     known: &[String],
+) -> Result<Vec<Release>, String> {
+    list_paged_by(get, &|_| true, &|r| {
+        r.git.as_ref().is_some_and(|g| known.contains(g))
+    })
+}
+
+/// The release list of one family, page by page (`get(n)` is the body of page `n`, from 1). The fork ends at the
+/// first page with a release whose git is known; upstream keeps only final tags ([`upstream_tag`]) and ends at the
+/// first page with a tag that [`crate::compat::known_release`] knows (its git is in the manifest, not the tag).
+/// Paging otherwise stops as [`list_paged_by`] says.
+pub fn list_paged_for(
+    family: RadioFamily,
+    get: &dyn Fn(u32) -> Result<Vec<u8>, String>,
+) -> Result<Vec<Release>, String> {
+    match family {
+        RadioFamily::Upstream => list_paged_by(
+            get,
+            &|r| upstream_tag(&r.tag).is_some_and(|t| !t.pre),
+            &|r| crate::compat::known_release(RadioFamily::Upstream, &r.tag),
+        ),
+        _ => {
+            let known = crate::compat::known_gits(RadioFamily::Fork);
+            list_paged(get, &known)
+        }
+    }
+}
+
+/// The release list, page by page (`get(n)` is the body of page `n`, from 1): releases that fail `keep` are
+/// dropped; pages are read until one holds a release that `is_known`, a page is short (the end of the list), or
+/// `MAX_PAGES` were read. A failure on any page is the error, so the cached list is shown instead (a list cut
+/// short before a known release would label every release "not known" and replace the cached list). A tag already
+/// read (the list moved between pages) is not added twice.
+fn list_paged_by(
+    get: &dyn Fn(u32) -> Result<Vec<u8>, String>,
+    keep: &dyn Fn(&Release) -> bool,
+    is_known: &dyn Fn(&Release) -> bool,
 ) -> Result<Vec<Release>, String> {
     let mut out: Vec<Release> = Vec::new();
     for page in 1..=MAX_PAGES {
@@ -130,9 +249,8 @@ pub fn list_paged(
             Err(e) if page == 1 => return Err(e),
             Err(e) => return Err(format!("page {page} of the release list: {e}")),
         };
-        let found = rs
-            .iter()
-            .any(|r| r.git.as_ref().is_some_and(|g| known.contains(g)));
+        let rs: Vec<Release> = rs.into_iter().filter(|r| keep(r)).collect();
+        let found = rs.iter().any(is_known);
         for r in rs {
             if !out.iter().any(|o| o.tag == r.tag) {
                 out.push(r);
@@ -146,12 +264,16 @@ pub fn list_paged(
 }
 
 impl ReleaseSource for GitHub {
+    fn family(&self) -> RadioFamily {
+        self.family
+    }
     fn list(&self) -> Result<Vec<Release>, String> {
-        let known = crate::compat::known_gits(dm32_proto::version::RadioFamily::Fork);
-        list_paged(
-            &|n| http_get(&page_url(n)?, Some("application/vnd.github+json")),
-            &known,
-        )
+        list_paged_for(self.family, &|n| {
+            http_get(
+                &page_url_of(self.repo, n)?,
+                Some("application/vnd.github+json"),
+            )
+        })
     }
     fn fetch(&self, url: &str) -> Result<Vec<u8>, String> {
         http_get(url, None)
@@ -253,15 +375,23 @@ pub struct ReleaseFirmware {
     pub bin: Option<Asset>,
     pub manifest: Option<Asset>,
     pub sums: Option<Asset>,
+    /// The build variant, once known from the manifest (the list cannot tell: the asset names do not carry it).
+    pub variant: Option<String>,
     /// Why this firmware is never downloaded (set by [`firmwares`]; `Cache::get` refuses it).
     pub unusable: Option<String>,
 }
 
-/// Pair each `<stem>.bin` with `<stem>.json`, in the order the stems first appear.
-pub fn firmwares(r: &Release) -> Vec<ReleaseFirmware> {
+/// Pair each `<stem>.bin` with `<stem>.json`, in the order the stems first appear. For [`RadioFamily::Upstream`]
+/// only the DM-32's assets (`rfoundry-dm32-<version>` and `rfoundry-dm32-<variant>-<value>-<version>`, the version
+/// being the release's tag) are offered, the plain one first; another board's assets are not.
+pub fn firmwares(r: &Release, family: RadioFamily) -> Vec<ReleaseFirmware> {
+    let upstream = family == RadioFamily::Upstream;
     let sums = r.assets.iter().find(|a| a.name == "SHA256SUMS").cloned();
     let mut out: Vec<ReleaseFirmware> = Vec::new();
     for a in &r.assets {
+        if upstream && !a.name.starts_with(UPSTREAM_PREFIX) {
+            continue;
+        }
         let (stem, is_bin) = if let Some(s) = a.name.strip_suffix(".bin") {
             (s, true)
         } else if let Some(s) = a.name.strip_suffix(".json") {
@@ -278,6 +408,7 @@ pub fn firmwares(r: &Release) -> Vec<ReleaseFirmware> {
                     bin: None,
                     manifest: None,
                     sums: sums.clone(),
+                    variant: None,
                     unusable: None,
                 });
                 out.len() - 1
@@ -289,10 +420,46 @@ pub fn firmwares(r: &Release) -> Vec<ReleaseFirmware> {
             out[at].manifest = Some(a.clone());
         }
     }
+    if upstream {
+        let plain = format!("{UPSTREAM_PREFIX}{}", r.tag);
+        // a stem that does not end in the release's tag is not a build of this release
+        out.retain(|f| f.stem == plain || f.stem.ends_with(&format!("-{}", r.tag)));
+        // stable: the plain build first, the others in the order they appear
+        out.sort_by_key(|f| f.stem != plain);
+    }
     for f in &mut out {
         f.unusable = unusable_reason(r, f);
     }
     out
+}
+
+/// A manifest of an upstream release must be a DM-32's: format `rfoundry-release/1`, board `dm32`, a `git` of
+/// 8 hex characters (it is the release's git, which the tag does not carry).
+fn check_upstream_manifest(m: &Manifest) -> Result<String, String> {
+    match m.format.as_deref() {
+        Some("rfoundry-release/1") => {}
+        other => {
+            return Err(format!(
+                "the manifest's format is {other:?}, not \"rfoundry-release/1\""
+            ));
+        }
+    }
+    match m.board.as_deref() {
+        Some("dm32") => {}
+        other => {
+            return Err(format!(
+                "the manifest is for board {other:?}, not \"dm32\" (the DM-32UV)"
+            ));
+        }
+    }
+    match m.git.as_deref() {
+        Some(g) if g.len() == 8 && g.bytes().all(|b| b.is_ascii_hexdigit()) => {
+            Ok(g.to_ascii_lowercase())
+        }
+        other => Err(format!(
+            "the manifest's git is {other:?}, not 8 hex characters"
+        )),
+    }
 }
 
 fn unusable_reason(r: &Release, f: &ReleaseFirmware) -> Option<String> {
@@ -433,6 +600,18 @@ fn flash_check(image: &Path, manifest: &Path) -> Result<(), String> {
     ))
 }
 
+/// `<owner>-<name>` of a GitHub repo URL, as a plain directory name.
+fn repo_key(repo: &str) -> String {
+    repo.trim_end_matches('/')
+        .rsplit('/')
+        .take(2)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+        .join("-")
+}
+
 fn manifest_sha(manifest: &[u8]) -> Result<String, String> {
     let m: Manifest = serde_json::from_slice(manifest)
         .map_err(|e| format!("the manifest is not a release manifest ({e})"))?;
@@ -466,32 +645,70 @@ impl Cache {
         Cache { dir }
     }
 
-    fn list_path(&self) -> PathBuf {
-        self.dir.join("list.json")
+    /// Where a family's releases are kept. The fork's stay where they always were (`<dir>/<tag>/`, `<dir>/list.json`:
+    /// nothing is moved); upstream's are keyed by repo, `<dir>/<owner>-<name>/<tag>/`, so a tag of one source never
+    /// reads as the other's.
+    fn root(&self, family: RadioFamily) -> PathBuf {
+        match family {
+            RadioFamily::Fork => self.dir.clone(),
+            RadioFamily::Upstream => self.dir.join(repo_key(UPSTREAM_REPO)),
+            RadioFamily::Unknown => self.dir.join("unknown"),
+        }
     }
 
-    fn read_list(&self) -> Option<ListFile> {
-        serde_json::from_slice(&fs::read(self.list_path()).ok()?).ok()
+    fn list_path(&self, family: RadioFamily) -> PathBuf {
+        self.root(family).join("list.json")
+    }
+
+    fn read_list(&self, family: RadioFamily) -> Option<ListFile> {
+        serde_json::from_slice(&fs::read(self.list_path(family)).ok()?).ok()
+    }
+
+    /// Fill the git of an upstream release (its tag does not carry one) from its cached DM-32 manifest, when that
+    /// is there and is a DM-32's. Nothing is fetched: a release not opened yet keeps `None`.
+    fn fill_git(&self, family: RadioFamily, r: &mut Release) {
+        if family != RadioFamily::Upstream || r.git.is_some() || r.unusable.is_some() {
+            return;
+        }
+        for fw in firmwares(r, family) {
+            let Some(a) = fw.manifest.as_ref().filter(|_| fw.unusable.is_none()) else {
+                continue;
+            };
+            let p = self.root(family).join(&r.tag).join(&a.name);
+            if let Some(g) = fs::read(&p)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<Manifest>(&b).ok())
+                .and_then(|m| check_upstream_manifest(&m).ok())
+            {
+                r.git = Some(g);
+                return;
+            }
+        }
     }
 
     /// Fetch the list ([`ReleaseSource::list`]) and keep it as the last good one. A failed fetch (offline, 403, 5xx, malformed)
     /// gives the cached list with `offline` set, or `no releases cached yet: <why>` when there is none.
     pub fn list(&self, src: &dyn ReleaseSource) -> Result<ListResult, String> {
+        let family = src.family();
         match src.list() {
             Ok(mut releases) => {
                 sort_newest_first(&mut releases);
+                releases.iter_mut().for_each(|r| self.fill_git(family, r));
                 let now = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .map_or(0, |d| d.as_secs());
                 // a cache that cannot be written costs the next offline start, not this refresh
-                if fs::create_dir_all(&self.dir).is_ok() {
+                let root = self.root(family);
+                if fs::create_dir_all(&root).is_ok() {
                     let f = ListFile {
                         fetched: now,
                         releases: releases.clone(),
                     };
                     if let Ok(b) = serde_json::to_vec(&f) {
-                        let p = self.dir.join("list.json.partial");
-                        if fs::write(&p, b).is_ok() && fs::rename(&p, self.list_path()).is_err() {
+                        let p = root.join("list.json.partial");
+                        if fs::write(&p, b).is_ok()
+                            && fs::rename(&p, self.list_path(family)).is_err()
+                        {
                             let _ = fs::remove_file(&p);
                         }
                     }
@@ -501,11 +718,12 @@ impl Cache {
                     offline: None,
                 })
             }
-            Err(why) => match self.read_list() {
+            Err(why) => match self.read_list(family) {
                 Some(f) => {
                     // a list cached before the sort existed
                     let mut releases = f.releases;
                     sort_newest_first(&mut releases);
+                    releases.iter_mut().for_each(|r| self.fill_git(family, r));
                     Ok(ListResult {
                         offline: Some(format!("offline: cached list from {}", fmt_time(f.fetched))),
                         releases,
@@ -545,7 +763,7 @@ impl Cache {
         }
         safe_name(&fw.release)?;
         safe_name(&a.name)?;
-        let p = self.dir.join(&fw.release).join(&a.name);
+        let p = self.root(src.family()).join(&fw.release).join(&a.name);
         if let Ok(b) = fs::read(&p)
             && ok(&b)
         {
@@ -569,7 +787,14 @@ impl Cache {
             .as_ref()
             .ok_or_else(|| format!("{} has no manifest", fw.stem))?;
         let ok = |b: &[u8]| serde_json::from_slice::<Manifest>(b).is_ok();
-        self.cached(src, fw, a, "release manifest", &ok)
+        let b = self.cached(src, fw, a, "release manifest", &ok)?;
+        if src.family() == RadioFamily::Upstream {
+            // read here, not in `ok`: a manifest of another board is refused with its reason, not fetched again
+            let m: Manifest = serde_json::from_slice(&b)
+                .map_err(|e| format!("the manifest is not a release manifest ({e})"))?;
+            check_upstream_manifest(&m).map_err(|e| format!("{}: {e}", a.name))?;
+        }
+        Ok(b)
     }
 
     /// The manifest of a firmware (for its variant): read from `<tag>/<name>` when cached, else fetched once and
@@ -587,7 +812,12 @@ impl Cache {
     /// firmware the list marks unusable and for a `.bin` with no `SHA256SUMS` line (`no SHA256SUMS line for
     /// <name>`). Costs at most one small request per release.
     pub fn usable(&self, src: &dyn ReleaseSource, fw: &ReleaseFirmware) -> Result<(), String> {
-        self.sums_hash(src, fw).map(|_| ())
+        self.sums_hash(src, fw)?;
+        if src.family() == RadioFamily::Upstream {
+            // an upstream asset is a DM-32's only if its manifest says so
+            self.manifest_bytes(src, fw)?;
+        }
+        Ok(())
     }
 
     /// The hash on the `.bin`'s `SHA256SUMS` line. The sums are kept in `<tag>/SHA256SUMS`; a kept copy with no
@@ -608,7 +838,7 @@ impl Cache {
         })?;
         safe_name(&fw.release)?;
         safe_name(&a.name)?;
-        let p = self.dir.join(&fw.release).join(&a.name);
+        let p = self.root(src.family()).join(&fw.release).join(&a.name);
         if let Ok(b) = fs::read(&p)
             && let Some(h) = sums_line(&String::from_utf8_lossy(&b), &bin.name)
         {
@@ -641,7 +871,7 @@ impl Cache {
         for n in [&fw.release, &bin_a.name, &man_a.name] {
             safe_name(n)?;
         }
-        let dir = self.dir.join(&fw.release);
+        let dir = self.root(src.family()).join(&fw.release);
         let (bin_p, man_p) = (dir.join(&bin_a.name), dir.join(&man_a.name));
         let bin_t = dir.join(format!("{}.partial", bin_a.name));
 
@@ -650,6 +880,7 @@ impl Cache {
                 .ok()
                 .zip(fs::read(&man_p).ok())
                 .is_some_and(|(b, m)| manifest_sha(&m).is_ok_and(|s| s == hex(&b)))
+                && (src.family() != RadioFamily::Upstream || self.manifest_bytes(src, fw).is_ok())
                 && flash_check(&bin_p, &man_p).is_ok();
             if ok {
                 return Ok((bin_p, man_p));
@@ -751,6 +982,9 @@ mod tests {
     }
 
     impl ReleaseSource for Fake {
+        fn family(&self) -> dm32_proto::version::RadioFamily {
+            dm32_proto::version::RadioFamily::Fork
+        }
         fn list(&self) -> Result<Vec<Release>, String> {
             self.list.clone()
         }
@@ -793,7 +1027,7 @@ mod tests {
         files.insert(url(&names[0]), img.to_vec());
         files.insert(url(&names[1]), manifest);
         files.insert(url(&names[2]), sums.into_bytes());
-        let fw = firmwares(&rel).remove(0);
+        let fw = firmwares(&rel, RadioFamily::Fork).remove(0);
         (
             Fake {
                 list: Ok(vec![rel]),
@@ -830,7 +1064,7 @@ mod tests {
         assert_eq!(rs[0].git.as_deref(), Some("144fc773"));
         assert_eq!(rs[1].git.as_deref(), Some("a62baffb"));
         assert_eq!(rs[0].published, "2026-11-29T21:00:00Z");
-        let fws = firmwares(&rs[0]);
+        let fws = firmwares(&rs[0], RadioFamily::Fork);
         assert_eq!(fws.len(), 2);
         assert_eq!(fws[0].stem, STEM);
         assert_eq!(fws[0].release, TAG);
@@ -844,7 +1078,7 @@ mod tests {
         // a stem with only one half pairs with None
         let mut r = rs[0].clone();
         r.assets.retain(|a| a.name != format!("{STEM}.json"));
-        assert!(firmwares(&r)[0].manifest.is_none());
+        assert!(firmwares(&r, RadioFamily::Fork)[0].manifest.is_none());
         // a tag that does not end in 8 hex chars has no git
         let odd =
             parse_releases(br#"[{"tag_name":"v9-zzz","published_at":"x","assets":[]}]"#).unwrap();
@@ -928,6 +1162,9 @@ mod tests {
 
     struct Raw(Vec<u8>);
     impl ReleaseSource for Raw {
+        fn family(&self) -> dm32_proto::version::RadioFamily {
+            dm32_proto::version::RadioFamily::Fork
+        }
         fn list(&self) -> Result<Vec<Release>, String> {
             parse_releases(&self.0)
         }
@@ -1080,7 +1317,7 @@ mod tests {
     #[test]
     fn preferred_matches_preset() {
         let rs = parse_releases(API.as_bytes()).unwrap();
-        let fws = firmwares(&rs[0]);
+        let fws = firmwares(&rs[0], RadioFamily::Fork);
         let variant = |fw: &ReleaseFirmware| {
             Some(
                 if fw.stem.contains("dmr-fm") {
@@ -1195,9 +1432,9 @@ mod tests {
         let known = vec!["144fc773".to_string()];
         assert_eq!(label(&list[1], None, &known, &list), vec![Known::NotInList]);
         // firmwares of the undated release: usable (a date is not a path), the no-tag one: not
-        let fws = firmwares(&rs[3]);
+        let fws = firmwares(&rs[3], RadioFamily::Fork);
         assert_eq!(fws[0].unusable, None);
-        assert!(firmwares(&rs[1]).is_empty());
+        assert!(firmwares(&rs[1], RadioFamily::Fork).is_empty());
         let mut bad = rs[0].clone();
         bad.assets = vec![
             Asset {
@@ -1213,7 +1450,10 @@ mod tests {
                 unusable: None,
             },
         ];
-        assert_eq!(firmwares(&bad)[0].unusable.as_deref(), Some("why"));
+        assert_eq!(
+            firmwares(&bad, RadioFamily::Fork)[0].unusable.as_deref(),
+            Some("why")
+        );
     }
 
     #[test]
@@ -1414,5 +1654,272 @@ mod tests {
         };
         assert_eq!(list_paged(&get, &none).unwrap().len(), PER_PAGE);
         assert_eq!(*asked.borrow(), vec![1, 2]);
+    }
+
+    // ---- release sources per family ----
+
+    #[test]
+    fn upstream_tag_rule() {
+        let fin = Some(UpstreamTag { pre: false });
+        let pre = Some(UpstreamTag { pre: true });
+        assert_eq!(upstream_tag("v26.11"), fin);
+        assert_eq!(upstream_tag("v26.11.2"), fin);
+        assert_eq!(upstream_tag("v26.1"), fin);
+        assert_eq!(upstream_tag("v26.12b1"), pre);
+        assert_eq!(upstream_tag("v26.12.3b2"), pre);
+        for bad in [
+            "v26.13",
+            "v2026.11.29-144fc773",
+            "26.11",
+            "v26.011",
+            "v26.0",
+            "v26.11.0",
+            "v26.11.02",
+            "v26.12b0",
+            "v26.12b",
+            "v6.11",
+            "v26.11b1.2",
+            "v26.11 ",
+            "",
+        ] {
+            assert_eq!(upstream_tag(bad), None, "{bad}");
+        }
+    }
+
+    /// The same fake, as upstream's source.
+    struct Up(Fake);
+    impl ReleaseSource for Up {
+        fn family(&self) -> RadioFamily {
+            RadioFamily::Upstream
+        }
+        fn list(&self) -> Result<Vec<Release>, String> {
+            self.0.list()
+        }
+        fn fetch(&self, url: &str) -> Result<Vec<u8>, String> {
+            self.0.fetch(url)
+        }
+    }
+
+    const UTAG: &str = "v26.11";
+
+    fn up_manifest(board: &str, git: &str) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
+            "format": "rfoundry-release/1", "board": board, "board_name": "DM-32UV",
+            "version": UTAG, "git": git,
+            "image": {"file": "x.bin", "size": 1, "sha256": "00"},
+            "codec": {"included": false}, "variant": "full",
+        }))
+        .unwrap()
+    }
+
+    fn up_release(names: &[&str]) -> Release {
+        parse_release(&serde_json::json!({
+            "tag_name": UTAG, "published_at": "2026-12-01T00:00:00Z",
+            "assets": names.iter().map(|n| serde_json::json!({
+                "name": n, "browser_download_url": format!("https://example.invalid/{UTAG}/{n}"), "size": 1
+            })).collect::<Vec<_>>(),
+        }))
+    }
+
+    fn up_source(rel: &Release, files: &[(&str, Vec<u8>)]) -> Up {
+        Up(Fake {
+            list: Ok(vec![rel.clone()]),
+            files: RefCell::new(
+                files
+                    .iter()
+                    .map(|(n, b)| (format!("https://example.invalid/{UTAG}/{n}"), b.clone()))
+                    .collect(),
+            ),
+            fetches: Cell::new(0),
+            log: RefCell::new(Vec::new()),
+        })
+    }
+
+    #[test]
+    fn upstream_release_offers_only_dm32() {
+        let r = up_release(&[
+            "rfoundry-dm32-v26.11.bin",
+            "rfoundry-dm32-v26.11.json",
+            "rfoundry-dm32-amateur-x-v26.11.bin",
+            "rfoundry-dm32-amateur-x-v26.11.json",
+            "rfoundry-md380-v26.11.bin",
+            "rfoundry-md380-v26.11.json",
+            "SHA256SUMS",
+            "../evil.bin",
+        ]);
+        let fws = firmwares(&r, RadioFamily::Upstream);
+        let stems: Vec<_> = fws.iter().map(|f| f.stem.as_str()).collect();
+        assert_eq!(
+            stems,
+            ["rfoundry-dm32-v26.11", "rfoundry-dm32-amateur-x-v26.11"]
+        );
+        assert!(fws.iter().all(|f| f.unusable.is_none() && f.sums.is_some()));
+        // the plain one is first even when it is listed second
+        let r2 = up_release(&[
+            "rfoundry-dm32-amateur-x-v26.11.bin",
+            "rfoundry-dm32-amateur-x-v26.11.json",
+            "rfoundry-dm32-v26.11.bin",
+            "rfoundry-dm32-v26.11.json",
+            "SHA256SUMS",
+        ]);
+        assert_eq!(
+            firmwares(&r2, RadioFamily::Upstream)[0].stem,
+            "rfoundry-dm32-v26.11"
+        );
+        // the fork's rule offers everything, as before
+        assert_eq!(firmwares(&r, RadioFamily::Fork).len(), 4);
+        // the bad name is unusable, with its reason, and never offered as a firmware
+        let evil = r.assets.iter().find(|a| a.name == "../evil.bin").unwrap();
+        assert!(
+            evil.unusable
+                .as_deref()
+                .unwrap()
+                .contains("not a plain file name")
+        );
+        let sneaky = up_release(&[
+            "rfoundry-dm32-../x.bin",
+            "rfoundry-dm32-../x.json",
+            "SHA256SUMS",
+        ]);
+        // a stem that does not end in the tag is not offered
+        assert!(firmwares(&sneaky, RadioFamily::Upstream).is_empty());
+        let sneaky = up_release(&["rfoundry-dm32-a/b-v26.11.bin", "SHA256SUMS"]);
+        let f = &firmwares(&sneaky, RadioFamily::Upstream)[0];
+        assert!(
+            f.unusable
+                .as_deref()
+                .unwrap()
+                .contains("not a plain file name")
+        );
+
+        // a manifest that is another board's, or has a git that is not 8 hex, makes that firmware unusable
+        for (board, git, why) in [
+            ("md380", "dd35ee19", "board"),
+            ("dm32", "xyz", "git"),
+            ("dm32", "dd35ee1", "git"),
+        ] {
+            let d = tempfile::tempdir().unwrap();
+            let c = Cache::new(d.path().to_path_buf());
+            let src = up_source(
+                &r,
+                &[
+                    ("rfoundry-dm32-v26.11.json", up_manifest(board, git)),
+                    ("SHA256SUMS", b"00  rfoundry-dm32-v26.11.bin\n".to_vec()),
+                ],
+            );
+            let fw = &fws[0];
+            let e = c.manifest(&src, fw).unwrap_err();
+            assert!(e.contains(why), "{e}");
+            assert!(c.usable(&src, fw).unwrap_err().contains(why));
+            assert!(c.get(&src, fw).unwrap_err().contains(why));
+        }
+    }
+
+    #[test]
+    fn upstream_git_from_manifest() {
+        let r = up_release(&[
+            "rfoundry-dm32-v26.11.bin",
+            "rfoundry-dm32-v26.11.json",
+            "SHA256SUMS",
+        ]);
+        assert_eq!(r.git, None);
+        let src = up_source(
+            &r,
+            &[("rfoundry-dm32-v26.11.json", up_manifest("dm32", "dd35ee19"))],
+        );
+        let d = tempfile::tempdir().unwrap();
+        let c = Cache::new(d.path().to_path_buf());
+        // not opened yet: no git
+        assert_eq!(c.list(&src).unwrap().releases[0].git, None);
+        let fw = firmwares(&r, RadioFamily::Upstream).remove(0);
+        let m = c.manifest(&src, &fw).unwrap();
+        assert_eq!(m.variant.as_deref(), Some("full"));
+        let listed = c.list(&src).unwrap().releases;
+        assert_eq!(listed[0].git.as_deref(), Some("dd35ee19"));
+        let known = crate::compat::known_gits(RadioFamily::Upstream);
+        assert_eq!(label(&listed[0], None, &known, &listed), vec![Known::Known]);
+        assert_eq!(
+            label(&listed[0], Some("dd35ee19"), &known, &listed),
+            vec![Known::OnRadio, Known::Known]
+        );
+        // the cached manifest is under the upstream repo's own directory, not the fork's `<tag>/`
+        assert!(!d.path().join(UTAG).exists());
+        assert!(
+            d.path()
+                .join(repo_key(UPSTREAM_REPO))
+                .join(UTAG)
+                .join("rfoundry-dm32-v26.11.json")
+                .is_file()
+        );
+        // the filled git also comes back offline
+        let off = Up(Fake {
+            list: Err("offline".into()),
+            files: RefCell::new(HashMap::new()),
+            fetches: Cell::new(0),
+            log: RefCell::new(Vec::new()),
+        });
+        let l = c.list(&off).unwrap();
+        assert!(l.offline.is_some());
+        assert_eq!(l.releases[0].git.as_deref(), Some("dd35ee19"));
+    }
+
+    #[test]
+    fn upstream_paging_without_known_release_stops_at_ten() {
+        let asked = RefCell::new(0u32);
+        let get = |n: u32| {
+            *asked.borrow_mut() += 1;
+            let v: Vec<String> = (0..PER_PAGE)
+                .map(|i| {
+                    format!(
+                        r#"{{"tag_name":"v26.{}.{}","published_at":"2026-12-01T00:00:00Z","assets":[]}}"#,
+                        1 + (n - 1) % 12,
+                        1 + i
+                    )
+                })
+                .collect();
+            Ok(format!("[{}]", v.join(",")).into_bytes())
+        };
+        let rs = list_paged_for(RadioFamily::Upstream, &get).unwrap();
+        assert_eq!(*asked.borrow(), MAX_PAGES);
+        assert!(!rs.is_empty());
+        // pre-releases and tags that are not upstream's never get in
+        let mixed = |_: u32| {
+            Ok(br#"[{"tag_name":"v26.12b1","assets":[]},{"tag_name":"v2026.11.29-144fc773","assets":[]},{"tag_name":"v26.11","assets":[]}]"#.to_vec())
+        };
+        let rs = list_paged_for(RadioFamily::Upstream, &mixed).unwrap();
+        assert_eq!(
+            rs.iter().map(|r| r.tag.as_str()).collect::<Vec<_>>(),
+            ["v26.11"]
+        );
+    }
+
+    #[test]
+    fn fork_source_unchanged() {
+        let g = GitHub::fork();
+        assert_eq!((g.repo, g.family), (REPO, RadioFamily::Fork));
+        assert_eq!(g.family(), RadioFamily::Fork);
+        let u = GitHub::upstream();
+        assert_eq!((u.repo, u.family), (UPSTREAM_REPO, RadioFamily::Upstream));
+        assert!(UPSTREAM_REPO.ends_with("RadioFoundry/RadioFoundry"));
+        assert_eq!(GitHub::for_family(RadioFamily::Fork).unwrap().repo, REPO);
+        assert_eq!(
+            GitHub::for_family(RadioFamily::Upstream).unwrap().repo,
+            UPSTREAM_REPO
+        );
+        assert!(GitHub::for_family(RadioFamily::Unknown).is_none());
+        assert_eq!(
+            page_url_of(UPSTREAM_REPO, 2).unwrap(),
+            "https://api.github.com/repos/RadioFoundry/RadioFoundry/releases?per_page=100&page=2"
+        );
+        // the fork stays at <dir>/<tag>/, as before the families
+        let (f, fw, _) = good();
+        let d = tempfile::tempdir().unwrap();
+        let (bin, _) = Cache::new(d.path().to_path_buf()).get(&f, &fw).unwrap();
+        assert!(bin.starts_with(d.path().join(TAG)));
+        // and the fork's paging is still decided by known gits
+        let known = vec!["144fc773".to_string()];
+        let get = |n: u32| Ok(page_json(n, 1, &["v2026.11.29-144fc773"]));
+        assert_eq!(list_paged_for(RadioFamily::Fork, &get).unwrap().len(), 2);
+        assert_eq!(list_paged(&get, &known).unwrap().len(), 2);
     }
 }

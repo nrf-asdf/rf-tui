@@ -36,6 +36,9 @@ const MODES_CORPUS: &[u8] = include_bytes!("../../../conformance/codeplug/modes-
 struct NoNet;
 
 impl ReleaseSource for NoNet {
+    fn family(&self) -> dm32_proto::version::RadioFamily {
+        dm32_proto::version::RadioFamily::Fork
+    }
     fn list(&self) -> Result<Vec<Release>, String> {
         Err("no network in tests".into())
     }

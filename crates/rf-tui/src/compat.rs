@@ -43,6 +43,21 @@ pub fn known_gits(f: RadioFamily) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Whether `tag` is a release this build was ported and tested against for `family`: a `known` entry of that family
+/// whose `release` is the tag. (An upstream entry has none until an upstream release exists: its git is in the
+/// manifest, not the tag, so `known_gits` still decides what is writable.)
+pub fn known_release(family: RadioFamily, tag: &str) -> bool {
+    let doc: toml::Table = COMPAT_TOML.parse().expect("compat.toml is valid TOML");
+    doc.get("known")
+        .and_then(|k| k.as_array())
+        .is_some_and(|a| {
+            a.iter().any(|e| {
+                e.get("family").and_then(|g| g.as_str()) == Some(family.name())
+                    && e.get("release").and_then(|r| r.as_str()) == Some(tag)
+            })
+        })
+}
+
 /// The family the radio runs: from the VERSION reply over the debug link; on the CPS-shim path (no VERSION) from the
 /// `R 9` git matched against the per-family known lists, else unknown (spec §8.2). `None` for stock firmware.
 pub fn radio_family(fw: &Firmware) -> Option<RadioFamily> {
@@ -177,6 +192,18 @@ pub fn describe(a: &Access) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn known_release_is_by_family_and_tag() {
+        assert!(known_release(RadioFamily::Fork, "v2026.11.29-144fc773"));
+        assert!(!known_release(
+            RadioFamily::Upstream,
+            "v2026.11.29-144fc773"
+        ));
+        assert!(!known_release(RadioFamily::Fork, "v2026.11.30-aaaaaaaa"));
+        assert!(!known_release(RadioFamily::Upstream, "v26.11"));
+        assert!(!known_release(RadioFamily::Unknown, "v26.11"));
+    }
 
     /// Ruling R23: a firmware's family from its git (the known lists) or its manifest's switches.
     #[test]

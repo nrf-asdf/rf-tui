@@ -37,6 +37,9 @@ const OTHER_UID: [u32; 3] = [0xAAAA_0000, 0xBBBB_0000, 0xCCCC_9F2E];
 struct NoNet;
 
 impl ReleaseSource for NoNet {
+    fn family(&self) -> dm32_proto::version::RadioFamily {
+        dm32_proto::version::RadioFamily::Fork
+    }
     fn list(&self) -> Result<Vec<Release>, String> {
         Err("no network in tests".into())
     }
@@ -878,6 +881,9 @@ struct FakeReleases {
 }
 
 impl ReleaseSource for FakeReleases {
+    fn family(&self) -> dm32_proto::version::RadioFamily {
+        dm32_proto::version::RadioFamily::Fork
+    }
     fn list(&self) -> Result<Vec<Release>, String> {
         self.list.clone()
     }
@@ -1569,6 +1575,9 @@ fn panic_on_a_writing_step_advises_recover() {
 struct PanicNet;
 
 impl ReleaseSource for PanicNet {
+    fn family(&self) -> dm32_proto::version::RadioFamily {
+        dm32_proto::version::RadioFamily::Fork
+    }
     fn list(&self) -> Result<Vec<Release>, String> {
         panic!("a release source bug")
     }

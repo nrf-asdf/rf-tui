@@ -14,8 +14,7 @@ use crate::compat::known_gits;
 use crate::flash_cmd::SIM_DIR;
 use crate::gates::flash::default_data_dir;
 use crate::releases::{
-    Cache, Known, ListResult, RELEASE_FAMILY, Release, ReleaseFirmware, ReleaseSource, firmwares,
-    label, preferred,
+    Cache, Known, ListResult, Release, ReleaseFirmware, ReleaseSource, firmwares, label, preferred,
 };
 use crate::tui::flasher::Field;
 use dm32_proto::version::RadioFamily;
@@ -124,10 +123,10 @@ fn radio_family_of(app: &App) -> Option<RadioFamily> {
     app.firmware.as_ref().and_then(crate::compat::radio_family)
 }
 
-/// Ruling R23, on a release row: the releases are the fork's ([`RELEASE_FAMILY`]), so on a radio that runs the other
+/// Ruling R23, on a release row: the releases are the source's family (`app.releases.family()`), so on a radio that runs the other
 /// family each says so, beside its other labels. `None`: the same family, or the radio's not known.
 pub fn family_label(app: &App) -> Option<String> {
-    let release = crate::compat::codeplug_family(Some(RELEASE_FAMILY))?;
+    let release = crate::compat::codeplug_family(Some(app.releases.family()))?;
     let radio = crate::compat::codeplug_family(radio_family_of(app))?;
     (release != radio).then(|| {
         format!(
@@ -141,7 +140,7 @@ pub fn family_label(app: &App) -> Option<String> {
 /// Ruling R23, before the Run that would install a release: the release is for one family and the radio runs the
 /// other ([`crate::compat::cross_family_warning`]). A warning only; nothing is blocked.
 pub fn family_warning(app: &App) -> Option<String> {
-    crate::compat::cross_family_warning(Some(RELEASE_FAMILY), radio_family_of(app))
+    crate::compat::cross_family_warning(Some(app.releases.family()), radio_family_of(app))
 }
 
 /// `<data_dir>/firmware`, or `<data_dir>/sim/firmware` on a simulated session (as the sim backups).
@@ -183,6 +182,9 @@ impl Logged<'_> {
 }
 
 impl ReleaseSource for Logged<'_> {
+    fn family(&self) -> RadioFamily {
+        self.inner.family()
+    }
     fn list(&self) -> Result<Vec<Release>, String> {
         self.say("asking for the release list".into());
         let r = self.inner.list();
@@ -273,7 +275,7 @@ fn open_release(app: &mut App) {
     }
     let preset = preset_of(app);
     spawn(app, move |src, cache, tx| {
-        let fws = firmwares(&r);
+        let fws = firmwares(&r, src.family());
         let mut rows: Vec<VariantRow> = fws
             .iter()
             .map(|fw| {
