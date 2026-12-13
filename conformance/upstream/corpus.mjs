@@ -146,7 +146,7 @@ export async function writeCorpus(load, outDir, commit) {
 	const m = decode(CodeplugImage.blank());
 	const sig = (dmr, fm, hz, ms) => ({ dmr, fm, hz: [...hz, ...Array(10 - hz.length).fill(0)], ms: [...ms, ...Array(10 - ms.length).fill(0)] });
 	Object.assign(m.general, {
-		radioName: "ZL0UPS", dmrId: 9990201, groupHang: 4, privateHang: 7,
+		radioName: "N0CALL", dmrId: 9990201, groupHang: 4, privateHang: 7,
 		bootLine1: "UPSTREAM TEST", bootLine2: "FAKE 上游",
 		arsServer: 9990299, ipGateway: 9990298, callEndTone: true, totWarnTone: false, batteryTone: true, txDenyTone: false,
 		sigBegin: sig(3, 4, [1000, 1500, 2000, 2500, 3000, 3400], [100, 50, 30, 20, 10, 900]),
@@ -289,6 +289,11 @@ export async function writeCorpus(load, outDir, commit) {
 	kinded(50, "AES No Key", 5, 431300000, { contact: tg9 }, (c) => { c.system = sysN(7); });
 	// a base that stands alone: an FM record the radio uses as it is where it lacks NXDN
 	kinded(51, "NXDN Own Base", 4, 441300000, { rxTone: "67.0", power: 9 }, (c) => { Object.assign(c, { baseOwn: true, tagTx: false, mode: "fm", rxOnly: false }); });
+	// P25 "any" NACs on the wire, all through encodeConv: channel 42's TX NAC field holds 0x8F7E (any; decodes as the
+	// RX NAC), channel 54's RX NAC 0x8F7E (any: TX defaults to 0x293, its field 0), channel 55's RX NAC 0x8F7F (repeat
+	// any; decodes as 0x293) with TX 0x123 (field 0x8123)
+	kinded(54, "P25 RX Any", 2, 453100000, { contact: tg530 }, (c) => { Object.assign(c.params, { rxNac: 0xF7E, txNac: 0x293 }); });
+	kinded(55, "P25 Repeat Any", 2, 453200000, { contact: tg530 }, (c) => { Object.assign(c.params, { rxNac: 0xF7F, txNac: 0x123 }); });
 	m.modeSettings[2] = { unitId: 1234567 };
 	m.modeSettings[4] = { unitId: 4321 };
 	// a system fallback to a plain channel, and one to a channel of a kind
@@ -335,6 +340,14 @@ export async function writeCorpus(load, outDir, commit) {
 	const again = encode(decode(new CodeplugImage(corpus.slice()))).bytes;
 	const drift = runs(corpus, again);
 	if (drift.length) throw new Error("the upstream corpus is not a fixed point of encode(decode()): " + JSON.stringify(drift.slice(0, 5)));
+
+	{ // the P25 NAC fields as written (tag block bytes 1-2 RX, 3-4 TX, little endian)
+		const area = dedupe(decodeArea(corpus).entries);
+		const block = (n) => { const v = area.find((e) => e.key === MODE_KEY.tag + n - 1).value; return v.subarray(v[4] & 4 ? 9 : 5); };
+		const nac = (n, o) => block(n)[o] | (block(n)[o + 1] << 8);
+		for (const [n, rx, tx] of [[42, 0x8123, 0x8F7E], [54, 0x8F7E, 0], [55, 0x8F7F, 0x8123]])
+			if (nac(n, 1) !== rx || nac(n, 3) !== tx) throw new Error(`channel ${n}: NAC fields ${nac(n, 1).toString(16)}/${nac(n, 3).toString(16)}`);
+	}
 
 	// ---- decode.json, csv-export ----
 	const cm = decode(new CodeplugImage(corpus.slice()));

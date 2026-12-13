@@ -103,6 +103,12 @@ export async function writeEncodeCases(load, outDir, commit) {
 	C("params_aes", "AES params: channel 48 key 0, channel 50 key 255, channel 49 none", "corpus", [["params", 48, { id: 0 }], ["params", 50, { id: 255 }], ["params", 49, { id: null }]]);
 	C("params_p25", "P25 params: channel 42 squelch 0, NACs 0xF7F / 0x001; P25T channel 43 follow-all off", "corpus",
 		[["params", 42, { squelch: 0, rx_nac: 0xF7F, tx_nac: 1 }], ["params", 43, { follow_all: false }]]);
+	C("params_p25_rx_any", "P25 channel 42 given RX NAC 0xF7E (any): the RX field 0x8F7E, the TX NAC 0x123 now differs from the any default 0x293 and is written", "corpus",
+		[["params", 42, { rx_nac: 0xF7E }]]);
+	C("params_p25_rx_any_tx_default", "P25 channel 42 given RX NAC 0xF7E and TX NAC 0x293 (the default under any): the TX field 0", "corpus",
+		[["params", 42, { rx_nac: 0xF7E, tx_nac: 0x293 }]]);
+	C("params_p25_tx_any", "a channel made P25 on a blank image with TX NAC 0xF7E: written 0x8F7E", "blank",
+		[ch(1, { name: "P25", rxHz: 453000000, txHz: 453000000 }), ["setk", 1, 2], ["params", 1, { tx_nac: 0xF7E }]]);
 	C("tag_flags", "channel 49's tag allowed to transmit, channel 48's not; channel 45's base made to stand alone", "corpus",
 		[["tagtx", 49, true], ["tagtx", 48, false], ["baseown", 45, true]]);
 	C("chsys_moves", "channel 48 to AES South, channel 46 to no system, channel 41 to a system number no system has", "corpus",

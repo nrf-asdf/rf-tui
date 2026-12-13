@@ -673,6 +673,34 @@
       "fallback": null,
       "no_fallback": null,
       "params": null
+     },
+     {
+      "number": 54,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 3966,
+       "tx_nac": 659
+      }
+     },
+     {
+      "number": 55,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 659,
+       "tx_nac": 291
+      }
      }
     ]
    }
@@ -1931,6 +1959,34 @@
       "fallback": null,
       "no_fallback": null,
       "params": null
+     },
+     {
+      "number": 54,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 3966,
+       "tx_nac": 659
+      }
+     },
+     {
+      "number": 55,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 659,
+       "tx_nac": 291
+      }
      }
     ]
    }
@@ -2006,11 +2062,11 @@
    "expect_patch": [
     [
      57350,
-     "bf"
+     "db"
     ],
     [
      57352,
-     "f4176a53"
+     "15eda47d"
     ],
     [
      57360,
@@ -2258,26 +2314,26 @@
     ],
     [
      58431,
-     "3404080004ff86a20100"
+     "35040a0002ff000c01007e8f"
     ],
     [
-     58443,
-     "020a"
+     58444,
+     "0036040a0002ff9af901007f8f23813404080004ff86a201000000020a"
     ],
     [
-     58446,
+     58474,
      "0087d61200040a02"
     ],
     [
-     58455,
+     58483,
      "e11077770300010203330412"
     ],
     [
-     58468,
+     58496,
      "06ff597b01010000004e3043414c4c202020080120"
     ],
     [
-     58490,
+     58518,
      "090201022a000000000000004f4444535953ffffffffffffffffffff0102030408030800a55ac33ca55ac33c06192500ff25030000c44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cffffffffffffffffffffffffff"
     ]
    ],
@@ -2940,6 +2996,34 @@
       "fallback": null,
       "no_fallback": null,
       "params": null
+     },
+     {
+      "number": 54,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 3966,
+       "tx_nac": 659
+      }
+     },
+     {
+      "number": 55,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 659,
+       "tx_nac": 291
+      }
      }
     ]
    }
@@ -3058,11 +3142,11 @@
    "expect_patch": [
     [
      57350,
-     "a8"
+     "c4"
     ],
     [
      57352,
-     "fc7cbc0b"
+     "c605f5d3"
     ],
     [
      57432,
@@ -3394,42 +3478,46 @@
     ],
     [
      58401,
-     "ff83b1020000003404080004ff86a20100"
+     "ff83b10200000035040a0002ff000c01007e8f"
     ],
     [
-     58419,
-     "00020a"
-    ],
-    [
-     58423,
-     "0087d61200040a02"
+     58421,
+     "0036040a0002ff9af901"
     ],
     [
      58432,
-     "e110777703000102033304120006ff597b01010000"
+     "7f8f23813404080004ff86a2010000"
     ],
     [
-     58454,
+     58449,
+     "0a040087d61200040a0200e11077770300"
+    ],
+    [
+     58467,
+     "02033304120006ff597b01010000"
+    ],
+    [
+     58482,
      "4e3043414c4c20202008012000090201022a00"
     ],
     [
-     58474,
+     58502,
      "00000000004f444453"
     ],
     [
-     58484,
+     58512,
      "53ffffffffffffffffffff01020304"
     ],
     [
-     58500,
+     58528,
      "0308"
     ],
     [
-     58503,
+     58531,
      "a55ac33ca55ac33c061925"
     ],
     [
-     58515,
+     58543,
      "ff25030000c44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
     ]
    ],
@@ -4092,6 +4180,34 @@
       "fallback": null,
       "no_fallback": null,
       "params": null
+     },
+     {
+      "number": 54,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 3966,
+       "tx_nac": 659
+      }
+     },
+     {
+      "number": 55,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 659,
+       "tx_nac": 291
+      }
      }
     ]
    }
@@ -5666,6 +5782,34 @@
       "fallback": null,
       "no_fallback": null,
       "params": null
+     },
+     {
+      "number": 54,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 3966,
+       "tx_nac": 659
+      }
+     },
+     {
+      "number": 55,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 659,
+       "tx_nac": 291
+      }
      }
     ]
    }
@@ -6369,6 +6513,34 @@
       "fallback": null,
       "no_fallback": null,
       "params": null
+     },
+     {
+      "number": 54,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 3966,
+       "tx_nac": 659
+      }
+     },
+     {
+      "number": 55,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 659,
+       "tx_nac": 291
+      }
      }
     ]
    }
@@ -7081,6 +7253,34 @@
       "fallback": null,
       "no_fallback": null,
       "params": null
+     },
+     {
+      "number": 54,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 3966,
+       "tx_nac": 659
+      }
+     },
+     {
+      "number": 55,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 659,
+       "tx_nac": 291
+      }
      }
     ]
    }
@@ -7773,6 +7973,34 @@
       "fallback": null,
       "no_fallback": null,
       "params": null
+     },
+     {
+      "number": 54,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 3966,
+       "tx_nac": 659
+      }
+     },
+     {
+      "number": 55,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 659,
+       "tx_nac": 291
+      }
      }
     ]
    }
@@ -8457,6 +8685,34 @@
       "fallback": null,
       "no_fallback": null,
       "params": null
+     },
+     {
+      "number": 54,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 3966,
+       "tx_nac": 659
+      }
+     },
+     {
+      "number": 55,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 659,
+       "tx_nac": 291
+      }
      }
     ]
    }
@@ -9301,6 +9557,34 @@
       "fallback": null,
       "no_fallback": null,
       "params": null
+     },
+     {
+      "number": 54,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 3966,
+       "tx_nac": 659
+      }
+     },
+     {
+      "number": 55,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 659,
+       "tx_nac": 291
+      }
      }
     ]
    }
@@ -9435,11 +9719,11 @@
     ],
     [
      57350,
-     "c8"
+     "e4"
     ],
     [
      57352,
-     "7a503840"
+     "a98e07c9"
     ],
     [
      58303,
@@ -9471,50 +9755,58 @@
     ],
     [
      58432,
-     "04ff83b102000000340408"
+     "04ff83b10200000035040a"
     ],
     [
      58444,
-     "04ff86a201000000020a04"
+     "02ff000c01007e8f00"
     ],
     [
-     58456,
+     58454,
+     "36040a"
+    ],
+    [
+     58458,
+     "02ff9af901007f8f23813404080004ff86a201000000020a04"
+    ],
+    [
+     58484,
      "87d612"
     ],
     [
-     58460,
+     58488,
      "040a02"
     ],
     [
-     58464,
+     58492,
      "e110777703000102"
     ],
     [
-     58473,
+     58501,
      "3304120006ff597b01010000004e3043414c4c2020200801"
     ],
     [
-     58498,
+     58526,
      "00090201022a00000000"
     ],
     [
-     58511,
+     58539,
      "4f4444535953ffffffff"
     ],
     [
-     58527,
+     58555,
      "0102030408030800a55ac33c"
     ],
     [
-     58543,
+     58571,
      "06192500ff2503"
     ],
     [
-     58551,
+     58579,
      "00c44cc44c"
     ],
     [
-     58584,
+     58612,
      "ffffffff"
     ]
    ],
@@ -10175,6 +10467,34 @@
       "fallback": null,
       "no_fallback": null,
       "params": null
+     },
+     {
+      "number": 54,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 3966,
+       "tx_nac": 659
+      }
+     },
+     {
+      "number": 55,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 659,
+       "tx_nac": 291
+      }
      }
     ]
    }
@@ -10293,7 +10613,11 @@
     ],
     [
      57352,
-     "40618165"
+     "79"
+    ],
+    [
+     57354,
+     "5c4d"
     ],
     [
      57516,
@@ -10961,6 +11285,34 @@
       "fallback": null,
       "no_fallback": null,
       "params": null
+     },
+     {
+      "number": 54,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 3966,
+       "tx_nac": 659
+      }
+     },
+     {
+      "number": 55,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 659,
+       "tx_nac": 291
+      }
      }
     ]
    }
@@ -11004,7 +11356,7 @@
     ],
     [
      57352,
-     "e0f4b015"
+     "a862e3e7"
     ],
     [
      58399,
@@ -11036,18 +11388,26 @@
     ],
     [
      58432,
-     "003404080004ff86a201"
+     "0035040a0002ff000c01"
     ],
     [
-     58444,
-     "00020a040087d61200040a0200e110777703000102033304120006ff597b"
+     58443,
+     "7e8f000036040a"
     ],
     [
-     58475,
-     "010000004e3043414c4c20202008012000090201022a0000000000"
+     58451,
+     "02ff9af901"
+    ],
+    [
+     58457,
+     "7f8f23813404080004ff86a201000000020a040087d61200040a0200e110777703000102033304120006ff597b"
     ],
     [
      58503,
+     "010000004e3043414c4c20202008012000090201022a0000000000"
+    ],
+    [
+     58531,
      "004f4444535953ffffffffffffffffffff0102030408030800a55ac33ca55ac33c06192500ff25030000c44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44c3b040700050607070125ff"
     ]
    ],
@@ -11698,6 +12058,34 @@
       "params": null
      },
      {
+      "number": 54,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 3966,
+       "tx_nac": 659
+      }
+     },
+     {
+      "number": 55,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 659,
+       "tx_nac": 291
+      }
+     },
+     {
       "number": 60,
       "kind": 5,
       "system": {
@@ -11761,7 +12149,7 @@
     ],
     [
      57352,
-     "1f5d0db2"
+     "8bfbbcde"
     ],
     [
      58310,
@@ -12427,6 +12815,34 @@
       "fallback": null,
       "no_fallback": null,
       "params": null
+     },
+     {
+      "number": 54,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 3966,
+       "tx_nac": 659
+      }
+     },
+     {
+      "number": 55,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 659,
+       "tx_nac": 291
+      }
      }
     ]
    }
@@ -13136,6 +13552,34 @@
       "fallback": null,
       "no_fallback": null,
       "params": null
+     },
+     {
+      "number": 54,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 3966,
+       "tx_nac": 659
+      }
+     },
+     {
+      "number": 55,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 659,
+       "tx_nac": 291
+      }
      }
     ]
    }
@@ -13842,6 +14286,34 @@
       "fallback": null,
       "no_fallback": null,
       "params": null
+     },
+     {
+      "number": 54,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 3966,
+       "tx_nac": 659
+      }
+     },
+     {
+      "number": 55,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 659,
+       "tx_nac": 291
+      }
      }
     ]
    }
@@ -13866,7 +14338,7 @@
     ],
     [
      57352,
-     "0dfe680c"
+     "a8bb86d3"
     ],
     [
      57683,
@@ -14536,6 +15008,34 @@
       "fallback": null,
       "no_fallback": null,
       "params": null
+     },
+     {
+      "number": 54,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 3966,
+       "tx_nac": 659
+      }
+     },
+     {
+      "number": 55,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 659,
+       "tx_nac": 291
+      }
      }
     ]
    }
@@ -14560,38 +15060,38 @@
     ],
     [
      57350,
-     "c0"
+     "dc"
     ],
     [
      57352,
-     "3ade0dbd"
+     "ca16ff19"
     ],
     [
-     58444,
+     58472,
      "020a04"
     ],
     [
-     58448,
+     58476,
      "87d61200040a02"
     ],
     [
-     58456,
+     58484,
      "e110777703000102033304120006ff597b01"
     ],
     [
-     58475,
+     58503,
      "0000004e3043414c4c20202008012000090201022a000000000000"
     ],
     [
-     58503,
+     58531,
      "4f4444535953ffffffffffffffffffff0102030408030800a55ac33ca55ac33c061925"
     ],
     [
-     58539,
+     58567,
      "ff25030000c44cc44cc44cc44cc44cc44c"
     ],
     [
-     58576,
+     58604,
      "ffffffffffffffffffffffff"
     ]
    ],
@@ -15254,6 +15754,34 @@
       "fallback": null,
       "no_fallback": null,
       "params": null
+     },
+     {
+      "number": 54,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 3966,
+       "tx_nac": 659
+      }
+     },
+     {
+      "number": 55,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 659,
+       "tx_nac": 291
+      }
      }
     ]
    }
@@ -15278,10 +15806,10 @@
     ],
     [
      57352,
-     "bfc7621b"
+     "da6b74e9"
     ],
     [
-     58483,
+     58511,
      "705b"
     ]
    ],
@@ -15944,6 +16472,34 @@
       "fallback": null,
       "no_fallback": null,
       "params": null
+     },
+     {
+      "number": 54,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 3966,
+       "tx_nac": 659
+      }
+     },
+     {
+      "number": 55,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 659,
+       "tx_nac": 291
+      }
      }
     ]
    }
@@ -15974,14 +16530,14 @@
     ],
     [
      57350,
-     "d5"
+     "f1"
     ],
     [
      57352,
-     "1040864c"
+     "de67c4fb"
     ],
     [
-     58588,
+     58616,
      "090405000100d87a01"
     ]
    ],
@@ -16656,6 +17212,34 @@
       "fallback": null,
       "no_fallback": null,
       "params": null
+     },
+     {
+      "number": 54,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 3966,
+       "tx_nac": 659
+      }
+     },
+     {
+      "number": 55,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 659,
+       "tx_nac": 291
+      }
      }
     ]
    }
@@ -16682,18 +17266,18 @@
     ],
     [
      57350,
-     "da"
+     "f6"
     ],
     [
      57352,
-     "a0774e54"
+     "4cd714e7"
     ],
     [
-     58588,
+     58616,
      "09040a0002"
     ],
     [
-     58594,
+     58622,
      "d87a010000000000"
     ]
    ],
@@ -17370,6 +17954,34 @@
       "fallback": null,
       "no_fallback": null,
       "params": null
+     },
+     {
+      "number": 54,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 3966,
+       "tx_nac": 659
+      }
+     },
+     {
+      "number": 55,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 659,
+       "tx_nac": 291
+      }
      }
     ]
    }
@@ -17400,14 +18012,14 @@
     ],
     [
      57350,
-     "d6"
+     "f2"
     ],
     [
      57352,
-     "60bd656f"
+     "f0100e13"
     ],
     [
-     58588,
+     58616,
      "090406000302d87a0000"
     ]
    ],
@@ -18084,6 +18696,34 @@
       "fallback": null,
       "no_fallback": null,
       "params": null
+     },
+     {
+      "number": 54,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 3966,
+       "tx_nac": 659
+      }
+     },
+     {
+      "number": 55,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 659,
+       "tx_nac": 291
+      }
      }
     ]
    }
@@ -18110,18 +18750,18 @@
     ],
     [
      57350,
-     "d8"
+     "f4"
     ],
     [
      57352,
-     "dadced38"
+     "fef5cbe1"
     ],
     [
-     58588,
+     58616,
      "0904080004"
     ],
     [
-     58594,
+     58622,
      "d87a01000000"
     ]
    ],
@@ -18799,6 +19439,34 @@
       "fallback": null,
       "no_fallback": null,
       "params": null
+     },
+     {
+      "number": 54,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 3966,
+       "tx_nac": 659
+      }
+     },
+     {
+      "number": 55,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 659,
+       "tx_nac": 291
+      }
      }
     ]
    }
@@ -18825,14 +19493,14 @@
     ],
     [
      57350,
-     "d7"
+     "f3"
     ],
     [
      57352,
-     "30e22771"
+     "d91a5481"
     ],
     [
-     58588,
+     58616,
      "090407000506d87a010000"
     ]
    ],
@@ -19509,6 +20177,34 @@
       "fallback": null,
       "no_fallback": null,
       "params": null
+     },
+     {
+      "number": 54,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 3966,
+       "tx_nac": 659
+      }
+     },
+     {
+      "number": 55,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 659,
+       "tx_nac": 291
+      }
      }
     ]
    }
@@ -19854,14 +20550,14 @@
     ],
     [
      57350,
-     "d7"
+     "f3"
     ],
     [
      57352,
-     "0184d619"
+     "e87ca5e9"
     ],
     [
-     58588,
+     58616,
      "05040700050682af000000"
     ]
    ],
@@ -20538,6 +21234,34 @@
       "fallback": null,
       "no_fallback": null,
       "params": null
+     },
+     {
+      "number": 54,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 3966,
+       "tx_nac": 659
+      }
+     },
+     {
+      "number": 55,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 659,
+       "tx_nac": 291
+      }
      }
     ]
    }
@@ -20560,11 +21284,11 @@
     ],
     [
      57350,
-     "c1"
+     "dd"
     ],
     [
      57352,
-     "f4e34a0f"
+     "bb55b479"
     ],
     [
      58399,
@@ -20596,18 +21320,26 @@
     ],
     [
      58432,
-     "003404080004ff86a201"
+     "0035040a0002ff000c01"
     ],
     [
-     58444,
-     "00020a040087d61200040a0200e110777703000102033304120006ff597b"
+     58443,
+     "7e8f000036040a"
     ],
     [
-     58475,
-     "010000004e3043414c4c20202008012000090201022a0000000000"
+     58451,
+     "02ff9af901"
+    ],
+    [
+     58457,
+     "7f8f23813404080004ff86a201000000020a040087d61200040a0200e110777703000102033304120006ff597b"
     ],
     [
      58503,
+     "010000004e3043414c4c20202008012000090201022a0000000000"
+    ],
+    [
+     58531,
      "004f4444535953ffffffffffffffffffff0102030408030800a55ac33ca55ac33c06192500ff25030000c44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cffffffffffffffffffffff"
     ]
    ],
@@ -21256,6 +21988,34 @@
       "fallback": null,
       "no_fallback": null,
       "params": null
+     },
+     {
+      "number": 54,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 3966,
+       "tx_nac": 659
+      }
+     },
+     {
+      "number": 55,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 659,
+       "tx_nac": 291
+      }
      }
     ]
    }
@@ -21279,11 +22039,11 @@
     ],
     [
      57350,
-     "bf"
+     "db"
     ],
     [
      57352,
-     "a997ed2c"
+     "1ae436a4"
     ],
     [
      58301,
@@ -21319,26 +22079,26 @@
     ],
     [
      58431,
-     "3404080004ff86a20100"
+     "35040a0002ff000c01007e8f"
     ],
     [
-     58443,
-     "020a"
+     58444,
+     "0036040a0002ff9af901007f8f23813404080004ff86a201000000020a"
     ],
     [
-     58446,
+     58474,
      "0087d61200040a02"
     ],
     [
-     58455,
+     58483,
      "e11077770300010203330412"
     ],
     [
-     58468,
+     58496,
      "06ff597b01010000004e3043414c4c202020080120"
     ],
     [
-     58490,
+     58518,
      "090201022a000000000000004f4444535953ffffffffffffffffffff0102030408030800a55ac33ca55ac33c06192500ff25030000c44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cffffffffffffffffffffffffff"
     ]
    ],
@@ -21987,6 +22747,34 @@
       "fallback": null,
       "no_fallback": null,
       "params": null
+     },
+     {
+      "number": 54,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 3966,
+       "tx_nac": 659
+      }
+     },
+     {
+      "number": 55,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 659,
+       "tx_nac": 291
+      }
      }
     ]
    }
@@ -22005,11 +22793,11 @@
    "expect_patch": [
     [
      57350,
-     "cb"
+     "e7"
     ],
     [
      57352,
-     "bfa979fb"
+     "1b39d074"
     ],
     [
      58363,
@@ -22037,46 +22825,50 @@
     ],
     [
      58443,
-     "3404080004ff86a20100"
+     "35040a0002ff000c01007e8f00"
     ],
     [
-     58455,
+     58457,
+     "36040a0002ff9af901007f8f23813404080004ff86a20100"
+    ],
+    [
+     58483,
      "020a040087d61200040a0200e11077"
     ],
     [
-     58471,
+     58499,
      "03000102033304120006ff597b01"
     ],
     [
-     58486,
+     58514,
      "00"
     ],
     [
-     58489,
+     58517,
      "4e3043414c"
     ],
     [
-     58495,
+     58523,
      "20"
     ],
     [
-     58498,
+     58526,
      "08012000090201022a00"
     ],
     [
-     58514,
+     58542,
      "4f44"
     ],
     [
-     58517,
+     58545,
      "535953ff"
     ],
     [
-     58530,
+     58558,
      "0102030408030800a55ac33ca55ac33c06192500ff250300"
     ],
     [
-     58555,
+     58583,
      "c44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cff"
     ]
    ],
@@ -22738,6 +23530,34 @@
       "fallback": null,
       "no_fallback": null,
       "params": null
+     },
+     {
+      "number": 54,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 3966,
+       "tx_nac": 659
+      }
+     },
+     {
+      "number": 55,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 659,
+       "tx_nac": 291
+      }
      }
     ]
    }
@@ -22756,34 +23576,34 @@
    "expect_patch": [
     [
      57350,
-     "c2"
+     "de"
     ],
     [
      57352,
-     "946a7e32"
+     "59657db3"
     ],
     [
-     58479,
+     58507,
      "08"
     ],
     [
-     58481,
+     58509,
      "04"
     ],
     [
-     58486,
+     58514,
      "00"
     ],
     [
-     58489,
+     58517,
      "08012000090201022a00000000"
     ],
     [
-     58503,
+     58531,
      "00004f4444535953ffffffffffffffffffff0102030408030800a55ac33ca55ac33c06192500ff25030000c44cc44cc44cc44cc44c"
     ],
     [
-     58578,
+     58606,
      "ffffffffffffffffffff"
     ]
    ],
@@ -23451,6 +24271,34 @@
        "rx_ran": 0,
        "tx_ran": 1
       }
+     },
+     {
+      "number": 54,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 3966,
+       "tx_nac": 659
+      }
+     },
+     {
+      "number": 55,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 659,
+       "tx_nac": 291
+      }
      }
     ]
    }
@@ -23488,11 +24336,11 @@
    "expect_patch": [
     [
      57350,
-     "ce"
+     "ea"
     ],
     [
      57352,
-     "29f260c5"
+     "fcd5838a"
     ],
     [
      58370,
@@ -23516,42 +24364,42 @@
     ],
     [
      58444,
-     "00003404080004ff86a201"
+     "000035040a0002ff000c01007e8f000036040a0002ff9af901007f8f23813404080004ff86a201"
     ],
     [
-     58456,
+     58484,
      "0000020a040087d61200040a0200e110777703000102033304120006ff597b0101"
     ],
     [
-     58490,
+     58518,
      "00004e3043414c4c"
     ],
     [
-     58499,
+     58527,
      "20200801200009"
     ],
     [
-     58507,
+     58535,
      "01022a"
     ],
     [
-     58515,
+     58543,
      "00004f4444"
     ],
     [
-     58521,
+     58549,
      "5953"
     ],
     [
-     58531,
+     58559,
      "ffff01020304"
     ],
     [
-     58538,
+     58566,
      "030800a55ac33ca55ac33c06192500ff25030000"
     ],
     [
-     58588,
+     58616,
      "c44c"
     ]
    ],
@@ -24214,6 +25062,34 @@
       "fallback": null,
       "no_fallback": null,
       "params": null
+     },
+     {
+      "number": 54,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 3966,
+       "tx_nac": 659
+      }
+     },
+     {
+      "number": 55,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 659,
+       "tx_nac": 291
+      }
      }
     ]
    }
@@ -24248,7 +25124,7 @@
    "expect_patch": [
     [
      57352,
-     "deb9047c"
+     "b7d7566a"
     ],
     [
      58409,
@@ -24922,6 +25798,34 @@
       "fallback": null,
       "no_fallback": null,
       "params": null
+     },
+     {
+      "number": 54,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 3966,
+       "tx_nac": 659
+      }
+     },
+     {
+      "number": 55,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 659,
+       "tx_nac": 291
+      }
      }
     ]
    }
@@ -24951,7 +25855,7 @@
    "expect_patch": [
     [
      57352,
-     "86592094"
+     "5555c6be"
     ],
     [
      58332,
@@ -25621,6 +26525,1536 @@
       "fallback": null,
       "no_fallback": null,
       "params": null
+     },
+     {
+      "number": 54,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 3966,
+       "tx_nac": 659
+      }
+     },
+     {
+      "number": 55,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 659,
+       "tx_nac": 291
+      }
+     }
+    ]
+   }
+  },
+  {
+   "name": "params_p25_rx_any",
+   "desc": "P25 channel 42 given RX NAC 0xF7E (any): the RX field 0x8F7E, the TX NAC 0x123 now differs from the any default 0x293 and is written",
+   "base": "corpus",
+   "ops": [
+    [
+     "params",
+     42,
+     {
+      "rx_nac": 3966
+     }
+    ]
+   ],
+   "expect_patch": [
+    [
+     57352,
+     "67d02ba0"
+    ],
+    [
+     58333,
+     "7e8f2381"
+    ]
+   ],
+   "read_back": {
+    "systems": [
+     {
+      "number": 1,
+      "type_id": 1,
+      "flags": 3,
+      "tx": true,
+      "needs_key": true,
+      "sharing": 2,
+      "own_id": 1234567,
+      "name": "T3 Alpha",
+      "fallback": {
+       "channel": 2
+      },
+      "has_secret": true,
+      "fields": {
+       "system": "t3",
+       "model": 1,
+       "net": 5,
+       "category": "b",
+       "color_code": 3,
+       "fallback_hold": 30,
+       "plan_base_hz": 450000000,
+       "plan_first_lcn": 1,
+       "plan_sep": 3,
+       "plan_tx_low": true,
+       "plan_no_learn": true,
+       "plan_split_hz": 5000000,
+       "leave_dbm": -100,
+       "power_save": 3,
+       "sites": [
+        1,
+        2
+       ],
+       "all_calls": true,
+       "emergency_any": true,
+       "follow_all": true,
+       "learn_system": true,
+       "private_calls": false,
+       "register_talkgroups": true,
+       "accept_als": true,
+       "accept_kill": true,
+       "no_roaming": true,
+       "accept_stun": true,
+       "ip_gateway": true
+      },
+      "entries": [
+       {
+        "cls": 0,
+        "group": 255,
+        "control": true,
+        "flags": 0,
+        "freq": {
+         "chan": 1,
+         "rx_hz": 451000000,
+         "tx_hz": 456000000
+        },
+        "fields": {
+         "entry": "t3_channel",
+         "cc": null
+        }
+       },
+       {
+        "cls": 0,
+        "group": 255,
+        "control": true,
+        "flags": 0,
+        "freq": {
+         "chan": 2,
+         "rx_hz": 451012500,
+         "tx_hz": 456012500
+        },
+        "fields": {
+         "entry": "t3_channel",
+         "cc": 5
+        }
+       },
+       {
+        "cls": 0,
+        "group": 255,
+        "control": false,
+        "flags": 0,
+        "freq": {
+         "chan": 9,
+         "rx_hz": 451100000,
+         "tx_hz": 456100000
+        },
+        "fields": {
+         "entry": "t3_channel",
+         "cc": 15
+        }
+       }
+      ],
+      "traffic_keys": []
+     },
+     {
+      "number": 2,
+      "type_id": 1,
+      "flags": 2,
+      "tx": true,
+      "needs_key": false,
+      "sharing": 1,
+      "own_id": 0,
+      "name": "Ham Tier III",
+      "fallback": null,
+      "has_secret": false,
+      "fields": {
+       "system": "t3",
+       "model": 3,
+       "net": 1,
+       "category": "a",
+       "color_code": 1,
+       "fallback_hold": 0,
+       "plan_base_hz": 0,
+       "plan_first_lcn": 0,
+       "plan_sep": 0,
+       "plan_tx_low": false,
+       "plan_no_learn": false,
+       "plan_split_hz": 0,
+       "leave_dbm": 0,
+       "power_save": 0,
+       "sites": [],
+       "all_calls": false,
+       "emergency_any": false,
+       "follow_all": false,
+       "learn_system": false,
+       "private_calls": true,
+       "register_talkgroups": true,
+       "accept_als": false,
+       "accept_kill": false,
+       "no_roaming": false,
+       "accept_stun": false,
+       "ip_gateway": false
+      },
+      "entries": [
+       {
+        "cls": 0,
+        "group": 255,
+        "control": true,
+        "flags": 0,
+        "freq": {
+         "chan": 21,
+         "rx_hz": 442012500,
+         "tx_hz": 447012500
+        },
+        "fields": {
+         "entry": "t3_channel",
+         "cc": null
+        }
+       }
+      ],
+      "traffic_keys": []
+     },
+     {
+      "number": 3,
+      "type_id": 3,
+      "flags": 2,
+      "tx": true,
+      "needs_key": false,
+      "sharing": 1,
+      "own_id": 7654321,
+      "name": "P25 County",
+      "fallback": {
+       "channel": 45
+      },
+      "has_secret": false,
+      "fields": {
+       "system": "p25",
+       "wacn": 74565,
+       "sysid": 291,
+       "cc_nac": 659,
+       "skip_enc": true,
+       "plan_only": true,
+       "no_reg": true,
+       "hold_s": 5,
+       "roam_dbm": -90
+      },
+      "entries": [
+       {
+        "cls": 1,
+        "group": 4,
+        "control": false,
+        "flags": 0,
+        "freq": null,
+        "fields": {
+         "entry": "p25_site",
+         "rfss": 1,
+         "site": 2
+        }
+       },
+       {
+        "cls": 1,
+        "group": 5,
+        "control": false,
+        "flags": 0,
+        "freq": null,
+        "fields": {
+         "entry": "p25_site",
+         "rfss": null,
+         "site": null
+        }
+       },
+       {
+        "cls": 0,
+        "group": 4,
+        "control": true,
+        "flags": 0,
+        "freq": {
+         "chan": 4196,
+         "rx_hz": 460000000,
+         "tx_hz": 465000000
+        },
+        "fields": {
+         "entry": "p25_control",
+         "iden": 1,
+         "chan_no": 100
+        }
+       },
+       {
+        "cls": 0,
+        "group": 5,
+        "control": true,
+        "flags": 0,
+        "freq": {
+         "chan": 0,
+         "rx_hz": 460100000,
+         "tx_hz": 0
+        },
+        "fields": {
+         "entry": "p25_control",
+         "iden": 0,
+         "chan_no": 0
+        }
+       },
+       {
+        "cls": 2,
+        "group": 1,
+        "control": false,
+        "flags": 0,
+        "freq": null,
+        "fields": {
+         "entry": "p25_plan",
+         "base_hz": 851006250,
+         "spacing_hz": 6250,
+         "tx_offset_hz": -45000000,
+         "bw_hz": 12500,
+         "tdma": false,
+         "slots": 2
+        }
+       },
+       {
+        "cls": 2,
+        "group": 2,
+        "control": false,
+        "flags": 0,
+        "freq": null,
+        "fields": {
+         "entry": "p25_plan",
+         "base_hz": 762006250,
+         "spacing_hz": 12500,
+         "tx_offset_hz": 30000000,
+         "bw_hz": 6250,
+         "tdma": true,
+         "slots": 2
+        }
+       }
+      ],
+      "traffic_keys": []
+     },
+     {
+      "number": 4,
+      "type_id": 3,
+      "flags": 0,
+      "tx": false,
+      "needs_key": false,
+      "sharing": 1,
+      "own_id": 0,
+      "name": "P25 NoTx",
+      "fallback": null,
+      "has_secret": false,
+      "fields": {
+       "system": "p25",
+       "wacn": 781829,
+       "sysid": 11,
+       "cc_nac": null,
+       "skip_enc": false,
+       "plan_only": false,
+       "no_reg": false,
+       "hold_s": 0,
+       "roam_dbm": 0
+      },
+      "entries": [
+       {
+        "cls": 0,
+        "group": 0,
+        "control": true,
+        "flags": 0,
+        "freq": {
+         "chan": 0,
+         "rx_hz": 461000000,
+         "tx_hz": 466000000
+        },
+        "fields": {
+         "entry": "p25_control",
+         "iden": 0,
+         "chan_no": 0
+        }
+       }
+      ],
+      "traffic_keys": []
+     },
+     {
+      "number": 5,
+      "type_id": 3,
+      "flags": 2,
+      "tx": true,
+      "needs_key": false,
+      "sharing": 1,
+      "own_id": 0,
+      "name": "Club P25",
+      "fallback": null,
+      "has_secret": false,
+      "fields": {
+       "system": "p25",
+       "wacn": 205648,
+       "sysid": null,
+       "cc_nac": 659,
+       "skip_enc": true,
+       "plan_only": false,
+       "no_reg": false,
+       "hold_s": 0,
+       "roam_dbm": 0
+      },
+      "entries": [
+       {
+        "cls": 0,
+        "group": 0,
+        "control": true,
+        "flags": 0,
+        "freq": {
+         "chan": 0,
+         "rx_hz": 442037500,
+         "tx_hz": 442037500
+        },
+        "fields": {
+         "entry": "p25_control",
+         "iden": 0,
+         "chan_no": 0
+        }
+       }
+      ],
+      "traffic_keys": []
+     },
+     {
+      "number": 6,
+      "type_id": 4,
+      "flags": 2,
+      "tx": true,
+      "needs_key": false,
+      "sharing": 1,
+      "own_id": 4321,
+      "name": "NXDN Ops",
+      "fallback": null,
+      "has_secret": false,
+      "fields": {
+       "system": "nxdn"
+      },
+      "entries": [],
+      "traffic_keys": [
+       {
+        "slot": 6400,
+        "id": 0,
+        "flags": 0
+       },
+       {
+        "slot": 6401,
+        "id": 63,
+        "flags": 1
+       },
+       {
+        "slot": 6402,
+        "id": 7,
+        "flags": 0
+       }
+      ]
+     },
+     {
+      "number": 7,
+      "type_id": 5,
+      "flags": 2,
+      "tx": true,
+      "needs_key": false,
+      "sharing": 0,
+      "own_id": 0,
+      "name": "AES North",
+      "fallback": null,
+      "has_secret": false,
+      "fields": {
+       "system": "aes",
+       "network": 7
+      },
+      "entries": [],
+      "traffic_keys": [
+       {
+        "slot": 6403,
+        "id": 0,
+        "flags": 0
+       },
+       {
+        "slot": 6404,
+        "id": 255,
+        "flags": 1
+       }
+      ]
+     },
+     {
+      "number": 8,
+      "type_id": 5,
+      "flags": 2,
+      "tx": true,
+      "needs_key": false,
+      "sharing": 1,
+      "own_id": 0,
+      "name": "AES South",
+      "fallback": null,
+      "has_secret": false,
+      "fields": {
+       "system": "aes",
+       "network": 9
+      },
+      "entries": [],
+      "traffic_keys": [
+       {
+        "slot": 6405,
+        "id": 0,
+        "flags": 0
+       }
+      ]
+     },
+     {
+      "number": 9,
+      "type_id": 9,
+      "flags": 2,
+      "tx": true,
+      "needs_key": false,
+      "sharing": 1,
+      "own_id": 42,
+      "name": "ODDSYS",
+      "fallback": null,
+      "has_secret": true,
+      "fields": null,
+      "entries": [],
+      "traffic_keys": []
+     },
+     {
+      "number": 10,
+      "type_id": 4,
+      "flags": 2,
+      "tx": true,
+      "needs_key": false,
+      "sharing": 1,
+      "own_id": 0,
+      "name": "NXDN Empty",
+      "fallback": null,
+      "has_secret": false,
+      "fields": {
+       "system": "nxdn"
+      },
+      "entries": [],
+      "traffic_keys": []
+     }
+    ],
+    "tags": [
+     {
+      "number": 40,
+      "kind": 1,
+      "system": {
+       "system": 1
+      },
+      "tx": true,
+      "base_own": false,
+      "fallback": {
+       "channel": 1
+      },
+      "no_fallback": false,
+      "params": {}
+     },
+     {
+      "number": 41,
+      "kind": 1,
+      "system": {
+       "system": 2
+      },
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": true,
+      "params": {}
+     },
+     {
+      "number": 42,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 1,
+       "rx_nac": 3966,
+       "tx_nac": 291
+      }
+     },
+     {
+      "number": 43,
+      "kind": 3,
+      "system": {
+       "system": 3
+      },
+      "tx": true,
+      "base_own": false,
+      "fallback": {
+       "number": 99
+      },
+      "no_fallback": false,
+      "params": {
+       "follow_all": true
+      }
+     },
+     {
+      "number": 44,
+      "kind": 3,
+      "system": {
+       "system": 4
+      },
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": false,
+      "params": {
+       "follow_all": false
+      }
+     },
+     {
+      "number": 45,
+      "kind": 4,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "rate9600": false,
+       "squelch": 1,
+       "rx_ran": 5,
+       "tx_ran": 7
+      }
+     },
+     {
+      "number": 46,
+      "kind": 4,
+      "system": {
+       "system": 6
+      },
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "rate9600": true,
+       "squelch": 0,
+       "rx_ran": 0,
+       "tx_key_id": 63,
+       "tx_ran": 1
+      }
+     },
+     {
+      "number": 47,
+      "kind": 4,
+      "system": {
+       "system": 6
+      },
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "rate9600": true,
+       "squelch": 0,
+       "rx_ran": 63,
+       "tx_ran": 63
+      }
+     },
+     {
+      "number": 48,
+      "kind": 5,
+      "system": {
+       "system": 7
+      },
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "id": 255
+      }
+     },
+     {
+      "number": 49,
+      "kind": 5,
+      "system": {
+       "system": 8
+      },
+      "tx": false,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "id": 0
+      }
+     },
+     {
+      "number": 50,
+      "kind": 5,
+      "system": {
+       "system": 7
+      },
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "id": null
+      }
+     },
+     {
+      "number": 51,
+      "kind": 4,
+      "system": null,
+      "tx": false,
+      "base_own": true,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "rate9600": true,
+       "squelch": 0,
+       "rx_ran": 0,
+       "tx_ran": 1
+      }
+     },
+     {
+      "number": 52,
+      "kind": 6,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": null
+     },
+     {
+      "number": 54,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 3966,
+       "tx_nac": 659
+      }
+     },
+     {
+      "number": 55,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 659,
+       "tx_nac": 291
+      }
+     }
+    ]
+   }
+  },
+  {
+   "name": "params_p25_rx_any_tx_default",
+   "desc": "P25 channel 42 given RX NAC 0xF7E and TX NAC 0x293 (the default under any): the TX field 0",
+   "base": "corpus",
+   "ops": [
+    [
+     "params",
+     42,
+     {
+      "rx_nac": 3966,
+      "tx_nac": 659
+     }
+    ]
+   ],
+   "expect_patch": [
+    [
+     57352,
+     "b1bf87e1"
+    ],
+    [
+     58333,
+     "7e8f0000"
+    ]
+   ],
+   "read_back": {
+    "systems": [
+     {
+      "number": 1,
+      "type_id": 1,
+      "flags": 3,
+      "tx": true,
+      "needs_key": true,
+      "sharing": 2,
+      "own_id": 1234567,
+      "name": "T3 Alpha",
+      "fallback": {
+       "channel": 2
+      },
+      "has_secret": true,
+      "fields": {
+       "system": "t3",
+       "model": 1,
+       "net": 5,
+       "category": "b",
+       "color_code": 3,
+       "fallback_hold": 30,
+       "plan_base_hz": 450000000,
+       "plan_first_lcn": 1,
+       "plan_sep": 3,
+       "plan_tx_low": true,
+       "plan_no_learn": true,
+       "plan_split_hz": 5000000,
+       "leave_dbm": -100,
+       "power_save": 3,
+       "sites": [
+        1,
+        2
+       ],
+       "all_calls": true,
+       "emergency_any": true,
+       "follow_all": true,
+       "learn_system": true,
+       "private_calls": false,
+       "register_talkgroups": true,
+       "accept_als": true,
+       "accept_kill": true,
+       "no_roaming": true,
+       "accept_stun": true,
+       "ip_gateway": true
+      },
+      "entries": [
+       {
+        "cls": 0,
+        "group": 255,
+        "control": true,
+        "flags": 0,
+        "freq": {
+         "chan": 1,
+         "rx_hz": 451000000,
+         "tx_hz": 456000000
+        },
+        "fields": {
+         "entry": "t3_channel",
+         "cc": null
+        }
+       },
+       {
+        "cls": 0,
+        "group": 255,
+        "control": true,
+        "flags": 0,
+        "freq": {
+         "chan": 2,
+         "rx_hz": 451012500,
+         "tx_hz": 456012500
+        },
+        "fields": {
+         "entry": "t3_channel",
+         "cc": 5
+        }
+       },
+       {
+        "cls": 0,
+        "group": 255,
+        "control": false,
+        "flags": 0,
+        "freq": {
+         "chan": 9,
+         "rx_hz": 451100000,
+         "tx_hz": 456100000
+        },
+        "fields": {
+         "entry": "t3_channel",
+         "cc": 15
+        }
+       }
+      ],
+      "traffic_keys": []
+     },
+     {
+      "number": 2,
+      "type_id": 1,
+      "flags": 2,
+      "tx": true,
+      "needs_key": false,
+      "sharing": 1,
+      "own_id": 0,
+      "name": "Ham Tier III",
+      "fallback": null,
+      "has_secret": false,
+      "fields": {
+       "system": "t3",
+       "model": 3,
+       "net": 1,
+       "category": "a",
+       "color_code": 1,
+       "fallback_hold": 0,
+       "plan_base_hz": 0,
+       "plan_first_lcn": 0,
+       "plan_sep": 0,
+       "plan_tx_low": false,
+       "plan_no_learn": false,
+       "plan_split_hz": 0,
+       "leave_dbm": 0,
+       "power_save": 0,
+       "sites": [],
+       "all_calls": false,
+       "emergency_any": false,
+       "follow_all": false,
+       "learn_system": false,
+       "private_calls": true,
+       "register_talkgroups": true,
+       "accept_als": false,
+       "accept_kill": false,
+       "no_roaming": false,
+       "accept_stun": false,
+       "ip_gateway": false
+      },
+      "entries": [
+       {
+        "cls": 0,
+        "group": 255,
+        "control": true,
+        "flags": 0,
+        "freq": {
+         "chan": 21,
+         "rx_hz": 442012500,
+         "tx_hz": 447012500
+        },
+        "fields": {
+         "entry": "t3_channel",
+         "cc": null
+        }
+       }
+      ],
+      "traffic_keys": []
+     },
+     {
+      "number": 3,
+      "type_id": 3,
+      "flags": 2,
+      "tx": true,
+      "needs_key": false,
+      "sharing": 1,
+      "own_id": 7654321,
+      "name": "P25 County",
+      "fallback": {
+       "channel": 45
+      },
+      "has_secret": false,
+      "fields": {
+       "system": "p25",
+       "wacn": 74565,
+       "sysid": 291,
+       "cc_nac": 659,
+       "skip_enc": true,
+       "plan_only": true,
+       "no_reg": true,
+       "hold_s": 5,
+       "roam_dbm": -90
+      },
+      "entries": [
+       {
+        "cls": 1,
+        "group": 4,
+        "control": false,
+        "flags": 0,
+        "freq": null,
+        "fields": {
+         "entry": "p25_site",
+         "rfss": 1,
+         "site": 2
+        }
+       },
+       {
+        "cls": 1,
+        "group": 5,
+        "control": false,
+        "flags": 0,
+        "freq": null,
+        "fields": {
+         "entry": "p25_site",
+         "rfss": null,
+         "site": null
+        }
+       },
+       {
+        "cls": 0,
+        "group": 4,
+        "control": true,
+        "flags": 0,
+        "freq": {
+         "chan": 4196,
+         "rx_hz": 460000000,
+         "tx_hz": 465000000
+        },
+        "fields": {
+         "entry": "p25_control",
+         "iden": 1,
+         "chan_no": 100
+        }
+       },
+       {
+        "cls": 0,
+        "group": 5,
+        "control": true,
+        "flags": 0,
+        "freq": {
+         "chan": 0,
+         "rx_hz": 460100000,
+         "tx_hz": 0
+        },
+        "fields": {
+         "entry": "p25_control",
+         "iden": 0,
+         "chan_no": 0
+        }
+       },
+       {
+        "cls": 2,
+        "group": 1,
+        "control": false,
+        "flags": 0,
+        "freq": null,
+        "fields": {
+         "entry": "p25_plan",
+         "base_hz": 851006250,
+         "spacing_hz": 6250,
+         "tx_offset_hz": -45000000,
+         "bw_hz": 12500,
+         "tdma": false,
+         "slots": 2
+        }
+       },
+       {
+        "cls": 2,
+        "group": 2,
+        "control": false,
+        "flags": 0,
+        "freq": null,
+        "fields": {
+         "entry": "p25_plan",
+         "base_hz": 762006250,
+         "spacing_hz": 12500,
+         "tx_offset_hz": 30000000,
+         "bw_hz": 6250,
+         "tdma": true,
+         "slots": 2
+        }
+       }
+      ],
+      "traffic_keys": []
+     },
+     {
+      "number": 4,
+      "type_id": 3,
+      "flags": 0,
+      "tx": false,
+      "needs_key": false,
+      "sharing": 1,
+      "own_id": 0,
+      "name": "P25 NoTx",
+      "fallback": null,
+      "has_secret": false,
+      "fields": {
+       "system": "p25",
+       "wacn": 781829,
+       "sysid": 11,
+       "cc_nac": null,
+       "skip_enc": false,
+       "plan_only": false,
+       "no_reg": false,
+       "hold_s": 0,
+       "roam_dbm": 0
+      },
+      "entries": [
+       {
+        "cls": 0,
+        "group": 0,
+        "control": true,
+        "flags": 0,
+        "freq": {
+         "chan": 0,
+         "rx_hz": 461000000,
+         "tx_hz": 466000000
+        },
+        "fields": {
+         "entry": "p25_control",
+         "iden": 0,
+         "chan_no": 0
+        }
+       }
+      ],
+      "traffic_keys": []
+     },
+     {
+      "number": 5,
+      "type_id": 3,
+      "flags": 2,
+      "tx": true,
+      "needs_key": false,
+      "sharing": 1,
+      "own_id": 0,
+      "name": "Club P25",
+      "fallback": null,
+      "has_secret": false,
+      "fields": {
+       "system": "p25",
+       "wacn": 205648,
+       "sysid": null,
+       "cc_nac": 659,
+       "skip_enc": true,
+       "plan_only": false,
+       "no_reg": false,
+       "hold_s": 0,
+       "roam_dbm": 0
+      },
+      "entries": [
+       {
+        "cls": 0,
+        "group": 0,
+        "control": true,
+        "flags": 0,
+        "freq": {
+         "chan": 0,
+         "rx_hz": 442037500,
+         "tx_hz": 442037500
+        },
+        "fields": {
+         "entry": "p25_control",
+         "iden": 0,
+         "chan_no": 0
+        }
+       }
+      ],
+      "traffic_keys": []
+     },
+     {
+      "number": 6,
+      "type_id": 4,
+      "flags": 2,
+      "tx": true,
+      "needs_key": false,
+      "sharing": 1,
+      "own_id": 4321,
+      "name": "NXDN Ops",
+      "fallback": null,
+      "has_secret": false,
+      "fields": {
+       "system": "nxdn"
+      },
+      "entries": [],
+      "traffic_keys": [
+       {
+        "slot": 6400,
+        "id": 0,
+        "flags": 0
+       },
+       {
+        "slot": 6401,
+        "id": 63,
+        "flags": 1
+       },
+       {
+        "slot": 6402,
+        "id": 7,
+        "flags": 0
+       }
+      ]
+     },
+     {
+      "number": 7,
+      "type_id": 5,
+      "flags": 2,
+      "tx": true,
+      "needs_key": false,
+      "sharing": 0,
+      "own_id": 0,
+      "name": "AES North",
+      "fallback": null,
+      "has_secret": false,
+      "fields": {
+       "system": "aes",
+       "network": 7
+      },
+      "entries": [],
+      "traffic_keys": [
+       {
+        "slot": 6403,
+        "id": 0,
+        "flags": 0
+       },
+       {
+        "slot": 6404,
+        "id": 255,
+        "flags": 1
+       }
+      ]
+     },
+     {
+      "number": 8,
+      "type_id": 5,
+      "flags": 2,
+      "tx": true,
+      "needs_key": false,
+      "sharing": 1,
+      "own_id": 0,
+      "name": "AES South",
+      "fallback": null,
+      "has_secret": false,
+      "fields": {
+       "system": "aes",
+       "network": 9
+      },
+      "entries": [],
+      "traffic_keys": [
+       {
+        "slot": 6405,
+        "id": 0,
+        "flags": 0
+       }
+      ]
+     },
+     {
+      "number": 9,
+      "type_id": 9,
+      "flags": 2,
+      "tx": true,
+      "needs_key": false,
+      "sharing": 1,
+      "own_id": 42,
+      "name": "ODDSYS",
+      "fallback": null,
+      "has_secret": true,
+      "fields": null,
+      "entries": [],
+      "traffic_keys": []
+     },
+     {
+      "number": 10,
+      "type_id": 4,
+      "flags": 2,
+      "tx": true,
+      "needs_key": false,
+      "sharing": 1,
+      "own_id": 0,
+      "name": "NXDN Empty",
+      "fallback": null,
+      "has_secret": false,
+      "fields": {
+       "system": "nxdn"
+      },
+      "entries": [],
+      "traffic_keys": []
+     }
+    ],
+    "tags": [
+     {
+      "number": 40,
+      "kind": 1,
+      "system": {
+       "system": 1
+      },
+      "tx": true,
+      "base_own": false,
+      "fallback": {
+       "channel": 1
+      },
+      "no_fallback": false,
+      "params": {}
+     },
+     {
+      "number": 41,
+      "kind": 1,
+      "system": {
+       "system": 2
+      },
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": true,
+      "params": {}
+     },
+     {
+      "number": 42,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 1,
+       "rx_nac": 3966,
+       "tx_nac": 659
+      }
+     },
+     {
+      "number": 43,
+      "kind": 3,
+      "system": {
+       "system": 3
+      },
+      "tx": true,
+      "base_own": false,
+      "fallback": {
+       "number": 99
+      },
+      "no_fallback": false,
+      "params": {
+       "follow_all": true
+      }
+     },
+     {
+      "number": 44,
+      "kind": 3,
+      "system": {
+       "system": 4
+      },
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": false,
+      "params": {
+       "follow_all": false
+      }
+     },
+     {
+      "number": 45,
+      "kind": 4,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "rate9600": false,
+       "squelch": 1,
+       "rx_ran": 5,
+       "tx_ran": 7
+      }
+     },
+     {
+      "number": 46,
+      "kind": 4,
+      "system": {
+       "system": 6
+      },
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "rate9600": true,
+       "squelch": 0,
+       "rx_ran": 0,
+       "tx_key_id": 63,
+       "tx_ran": 1
+      }
+     },
+     {
+      "number": 47,
+      "kind": 4,
+      "system": {
+       "system": 6
+      },
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "rate9600": true,
+       "squelch": 0,
+       "rx_ran": 63,
+       "tx_ran": 63
+      }
+     },
+     {
+      "number": 48,
+      "kind": 5,
+      "system": {
+       "system": 7
+      },
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "id": 255
+      }
+     },
+     {
+      "number": 49,
+      "kind": 5,
+      "system": {
+       "system": 8
+      },
+      "tx": false,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "id": 0
+      }
+     },
+     {
+      "number": 50,
+      "kind": 5,
+      "system": {
+       "system": 7
+      },
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "id": null
+      }
+     },
+     {
+      "number": 51,
+      "kind": 4,
+      "system": null,
+      "tx": false,
+      "base_own": true,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "rate9600": true,
+       "squelch": 0,
+       "rx_ran": 0,
+       "tx_ran": 1
+      }
+     },
+     {
+      "number": 52,
+      "kind": 6,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": null
+     },
+     {
+      "number": 54,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 3966,
+       "tx_nac": 659
+      }
+     },
+     {
+      "number": 55,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 659,
+       "tx_nac": 291
+      }
+     }
+    ]
+   }
+  },
+  {
+   "name": "params_p25_tx_any",
+   "desc": "a channel made P25 on a blank image with TX NAC 0xF7E: written 0x8F7E",
+   "base": "blank",
+   "ops": [
+    [
+     "ch",
+     {
+      "number": 1,
+      "name": "P25",
+      "rxHz": 453000000,
+      "txHz": 453000000
+     }
+    ],
+    [
+     "setk",
+     1,
+     2
+    ],
+    [
+     "params",
+     1,
+     {
+      "tx_nac": 3966
+     }
+    ]
+   ],
+   "expect_patch": [
+    [
+     14208,
+     "01"
+    ],
+    [
+     14224,
+     "503235"
+    ],
+    [
+     14240,
+     "00003045000030450100000000000000"
+    ],
+    [
+     14260,
+     "0000000016000000010000000000000400000000"
+    ],
+    [
+     57344,
+     "52464b5601100e00b69fb07e0000000000040a0002"
+    ],
+    [
+     57366,
+     "bffa010000007e8f"
+    ]
+   ],
+   "read_back": {
+    "systems": [],
+    "tags": [
+     {
+      "number": 1,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 659,
+       "tx_nac": 659
+      }
      }
     ]
    }
@@ -25649,7 +28083,7 @@
    "expect_patch": [
     [
      57352,
-     "a5addeea"
+     "ac2545f8"
     ],
     [
      58369,
@@ -26323,6 +28757,34 @@
       "fallback": null,
       "no_fallback": null,
       "params": null
+     },
+     {
+      "number": 54,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 3966,
+       "tx_nac": 659
+      }
+     },
+     {
+      "number": 55,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 659,
+       "tx_nac": 291
+      }
      }
     ]
    }
@@ -26351,7 +28813,7 @@
    "expect_patch": [
     [
      57352,
-     "08231703"
+     "0bf1a6f5"
     ],
     [
      58319,
@@ -27023,6 +29485,34 @@
       "fallback": null,
       "no_fallback": null,
       "params": null
+     },
+     {
+      "number": 54,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 3966,
+       "tx_nac": 659
+      }
+     },
+     {
+      "number": 55,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 659,
+       "tx_nac": 291
+      }
      }
     ]
    }
@@ -27055,7 +29545,7 @@
    "expect_patch": [
     [
      57352,
-     "28ee3e66"
+     "113b175a"
     ],
     [
      57681,
@@ -27733,6 +30223,34 @@
       "fallback": null,
       "no_fallback": null,
       "params": null
+     },
+     {
+      "number": 54,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 3966,
+       "tx_nac": 659
+      }
+     },
+     {
+      "number": 55,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 659,
+       "tx_nac": 291
+      }
      }
     ]
    }
@@ -28221,10 +30739,10 @@
    "expect_patch": [
     [
      57350,
-     "0005cb2c493c"
+     "1c05f1f7660f"
     ],
     [
-     58588,
+     58616,
      "071907000501090000e703081925000625050000c33cc33cc33cc33cc33cc33cc33cc33cc33cc33cc33cc33cc33cc33cc33cc33c"
     ]
    ],
@@ -28897,6 +31415,34 @@
       "fallback": null,
       "no_fallback": null,
       "params": null
+     },
+     {
+      "number": 54,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 3966,
+       "tx_nac": 659
+      }
+     },
+     {
+      "number": 55,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 659,
+       "tx_nac": 291
+      }
      }
     ]
    }
@@ -28915,11 +31461,11 @@
    "expect_patch": [
     [
      57350,
-     "a3"
+     "bf"
     ],
     [
      57352,
-     "c9e7fe5b"
+     "73ee897a"
     ],
     [
      57958,
@@ -29035,42 +31581,58 @@
     ],
     [
      58403,
-     "3404080004ff86a20100"
+     "35040a0002ff000c01007e8f000036040a"
     ],
     [
-     58414,
-     "00020a04"
+     58421,
+     "02ff9af901007f8f23813404080004ff86a20100"
     ],
     [
-     58419,
-     "87d61200040a0200e110777703000102033304120006ff597b010100"
+     58443,
+     "020a"
     ],
     [
-     58448,
-     "004e3043414c4c20202008012000090201022a"
+     58446,
+     "0087d612"
+    ],
+    [
+     58451,
+     "040a0200e1107777030001"
+    ],
+    [
+     58463,
+     "03330412"
     ],
     [
      58468,
+     "06ff597b010100"
+    ],
+    [
+     58476,
+     "004e3043414c4c20202008012000090201022a"
+    ],
+    [
+     58496,
      "0000000000"
     ],
     [
-     58474,
+     58502,
      "4f4444535953ffff"
     ],
     [
-     58483,
+     58511,
      "ffffffffffffff0102030408030800a55ac33ca55ac33c061925"
     ],
     [
-     58510,
+     58538,
      "ff2503"
     ],
     [
-     58515,
+     58543,
      "c44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cffffffff"
     ],
     [
-     58552,
+     58580,
      "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
     ]
    ],
@@ -29728,6 +32290,34 @@
       "fallback": null,
       "no_fallback": null,
       "params": null
+     },
+     {
+      "number": 54,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 3966,
+       "tx_nac": 659
+      }
+     },
+     {
+      "number": 55,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 659,
+       "tx_nac": 291
+      }
      }
     ]
    }
@@ -29754,7 +32344,7 @@
    "expect_patch": [
     [
      57352,
-     "3c15056f"
+     "a55b4e5c"
     ],
     [
      57958,
@@ -29870,50 +32460,66 @@
     ],
     [
      58403,
-     "3404080004ff86a20100"
+     "35040a0002ff000c01007e8f000036040a"
     ],
     [
-     58414,
-     "00020a04"
+     58421,
+     "02ff9af901007f8f23813404080004ff86a20100"
     ],
     [
-     58419,
-     "87d61200040a0200e110777703000102033304120006ff597b010100"
+     58443,
+     "020a"
     ],
     [
-     58448,
-     "004e3043414c4c20202008012000090201022a"
+     58446,
+     "0087d612"
+    ],
+    [
+     58451,
+     "040a0200e1107777030001"
+    ],
+    [
+     58463,
+     "03330412"
     ],
     [
      58468,
+     "06ff597b010100"
+    ],
+    [
+     58476,
+     "004e3043414c4c20202008012000090201022a"
+    ],
+    [
+     58496,
      "0000000000"
     ],
     [
-     58474,
+     58502,
      "4f4444535953ffff"
     ],
     [
-     58483,
+     58511,
      "ffffffffffffff0102030408030800a55ac33ca55ac33c061925"
     ],
     [
-     58510,
+     58538,
      "ff2503"
     ],
     [
-     58515,
+     58543,
      "c44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44c03"
     ],
     [
-     58551,
+     58579,
      "07"
     ],
     [
-     58553,
+     58581,
      "01"
     ],
     [
-     58556,
+     58584,
      "a55aa55aa55aa55aa55aa55aa55aa55aa55aa55aa55aa55aa55aa55aa55aa55a"
     ]
    ],
@@ -30576,6 +33182,34 @@
       "fallback": null,
       "no_fallback": null,
       "params": null
+     },
+     {
+      "number": 54,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 3966,
+       "tx_nac": 659
+      }
+     },
+     {
+      "number": 55,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 659,
+       "tx_nac": 291
+      }
      }
     ]
    }
@@ -30617,7 +33251,7 @@
    "expect_patch": [
     [
      57352,
-     "a12130a7"
+     "85942977"
     ],
     [
      57925,
@@ -30721,34 +33355,46 @@
     ],
     [
      58391,
-     "003404080004ff86a20100"
+     "0035040a0002ff"
     ],
     [
-     58403,
-     "00020a040087d61200040a0200e110777703000102033304120006ff597b0101"
+     58399,
+     "0c01007e8f000036040a0002ff9af901007f8f23813404080004ff86a20100"
+    ],
+    [
+     58432,
+     "020a04"
     ],
     [
      58436,
-     "00004e3043414c4c20202008012000090201022a000000"
+     "87d61200040a02"
     ],
     [
-     58460,
+     58444,
+     "e11077770300010203330412"
+    ],
+    [
+     58457,
+     "06ff597b01010000004e3043414c4c20202008012000090201022a000000"
+    ],
+    [
+     58488,
      "0000004f4444535953ffffffffffffffffffff0102030408030800a55ac33ca55ac33c06192500ff2503"
     ],
     [
-     58503,
+     58531,
      "00c44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44c001907000501000001ff7f04"
     ],
     [
-     58551,
+     58579,
      "06"
     ],
     [
-     58553,
+     58581,
      "ff"
     ],
     [
-     58556,
+     58584,
      "c33cc33cc33cc33cc33cc33cc33cc33cc33cc33cc33cc33cc33cc33cc33cc33c"
     ]
    ],
@@ -31411,6 +34057,34 @@
       "fallback": null,
       "no_fallback": null,
       "params": null
+     },
+     {
+      "number": 54,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 3966,
+       "tx_nac": 659
+      }
+     },
+     {
+      "number": 55,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 659,
+       "tx_nac": 291
+      }
      }
     ]
    }
@@ -32022,11 +34696,11 @@
    "expect_patch": [
     [
      57350,
-     "43"
+     "5f"
     ],
     [
      57352,
-     "0aa9a2c6"
+     "6ad89b85"
     ],
     [
      57827,
@@ -32142,38 +34816,38 @@
     ],
     [
      58307,
-     "3404080004ff86a20100"
+     "35040a0002ff000c01007e8f000036040a0002ff9af901007f8f"
     ],
     [
-     58318,
-     "00020a040087d612"
+     58335,
+     "3404080004ff86a201000000020a040087d612"
     ],
     [
-     58327,
-     "040a0200e110777703000102033304120006ff597b01010000004e3043414c4c20202008012000090201022a0000000000"
+     58355,
+     "040a0200e110777703"
     ],
     [
-     58377,
-     "004f4444535953ffffffffffffffffffff0102030408030800a55ac33ca55ac33c061925"
+     58365,
+     "0102033304120006ff597b01010000004e3043414c4c20202008012000090201022a000000"
     ],
     [
-     58414,
-     "ff250300"
+     58403,
+     "0000004f4444535953ffffffffffffffffffff0102030408030800a55ac33ca55ac33c061925"
     ],
     [
-     58419,
-     "c44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+     58442,
+     "ff25030000c44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
     ],
     [
-     58483,
+     58511,
      "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
     ],
     [
-     58531,
+     58559,
      "ffffffffffffffffffffffffffffffffffffffff"
     ],
     [
-     58552,
+     58580,
      "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
     ]
    ],
@@ -32779,6 +35453,34 @@
       "fallback": null,
       "no_fallback": null,
       "params": null
+     },
+     {
+      "number": 54,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 3966,
+       "tx_nac": 659
+      }
+     },
+     {
+      "number": 55,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 659,
+       "tx_nac": 291
+      }
      }
     ]
    }
@@ -32797,11 +35499,11 @@
    "expect_patch": [
     [
      57350,
-     "8b"
+     "a7"
     ],
     [
      57352,
-     "c0cffbfe"
+     "75ee4386"
     ],
     [
      57795,
@@ -32937,58 +35639,62 @@
     ],
     [
      58377,
-     "0000340408"
+     "000035040a"
     ],
     [
      58383,
-     "04ff86a2010000"
+     "02ff000c01007e8f000036040a"
     ],
     [
-     58391,
-     "020a040087d612"
-    ],
-    [
-     58399,
-     "040a02"
+     58397,
+     "02ff9af901"
     ],
     [
      58403,
-     "e110777703000102033304120006ff597b01010000"
+     "7f8f238134040800"
     ],
     [
-     58425,
-     "4e3043414c4c202020"
+     58412,
+     "ff86a2010000"
     ],
     [
-     58435,
-     "012000090201022a"
+     58419,
+     "020a040087d61200040a02"
+    ],
+    [
+     58431,
+     "e11077770300010203330412"
     ],
     [
      58444,
-     "000000"
+     "06ff597b0101"
     ],
     [
-     58448,
+     58451,
+     "00004e3043414c4c20202008012000090201022a00000000"
+    ],
+    [
+     58476,
      "00004f4444535953ffffffffffffffffffff01020304080308"
     ],
     [
-     58474,
+     58502,
      "a55ac33ca55ac33c06192500ff2503"
     ],
     [
-     58490,
+     58518,
      "00c44cc4"
     ],
     [
-     58495,
+     58523,
      "c44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44c"
     ],
     [
-     58531,
+     58559,
      "ffffffffffffffffffffffffffffffffffffffff"
     ],
     [
-     58552,
+     58580,
      "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
     ]
    ],
@@ -33614,6 +36320,34 @@
       "fallback": null,
       "no_fallback": null,
       "params": null
+     },
+     {
+      "number": 54,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 3966,
+       "tx_nac": 659
+      }
+     },
+     {
+      "number": 55,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 659,
+       "tx_nac": 291
+      }
      }
     ]
    }
@@ -33632,11 +36366,11 @@
    "expect_patch": [
     [
      57350,
-     "28"
+     "44"
     ],
     [
      57352,
-     "2463e685"
+     "580562b8"
     ],
     [
      57504,
@@ -33760,98 +36494,94 @@
     ],
     [
      58105,
-     "3204080004ff83b1020000003404080004ff86a201"
+     "3204080004ff83b10200000035040a0002ff"
+    ],
+    [
+     58124,
+     "0c01"
     ],
     [
      58127,
-     "00"
-    ],
-    [
-     58129,
-     "020a040087d61200040a"
-    ],
-    [
-     58140,
-     "00e110777703000102033304120006ff597b0101"
+     "7e8f000036040a0002ff9af901007f8f23813404080004ff86a201000000020a04"
     ],
     [
      58161,
-     "00004e3043414c4c20202008012000090201022a00"
+     "87d612"
     ],
     [
-     58183,
-     "00000000"
+     58165,
+     "040a0200e110777703"
     ],
     [
-     58188,
-     "4f4444535953ffffffffffffffffffff01020304080308"
+     58175,
+     "0102033304120006ff597b01010000004e3043414c4c202020080120"
     ],
     [
-     58212,
-     "a55ac33ca55ac33c06192500ff2503"
+     58204,
+     "090201022a"
     ],
     [
-     58229,
-     "c44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44c"
+     58213,
+     "0000004f4444535953ffffffffffffffffffff0102030408030800a55ac33ca55ac33c06192500ff25030000c44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44c"
     ],
     [
-     58262,
-     "020f000100ff0115"
+     58290,
+     "020f"
     ],
     [
-     58271,
-     "5493581a94dea41aff01020600"
+     58293,
+     "0100ff0115005493581a94dea41aff010206"
     ],
     [
-     58285,
-     "01040001020202060002010500ffff03020e00020004016410000b6b1b4056b71b04020e0002000501"
+     58312,
+     "0201040001020202060002010500ffff03020e00020004016410000b6b1b4056b71b04020e"
     ],
     [
-     58327,
-     "00a0916c1b0000000005021600020201002a53b9326a180000c05a51fdd4300000"
+     58350,
+     "02000501"
+    ],
+    [
+     58355,
+     "00a0916c1b"
     ],
     [
      58361,
-     "000602160002020200ea4a6b"
+     "00000005021600020201002a53b9326a180000c05a51fdd430000000000602160002020200ea4a6b2dd430000080c3c9016a1800"
     ],
     [
-     58374,
-     "d430"
+     58414,
+     "010207020e0003000001"
     ],
     [
-     58377,
-     "0080c3c9"
+     58425,
+     "00404d7a1b8098c61b"
     ],
     [
-     58382,
-     "6a18"
+     58435,
+     "020e0004000001"
     ],
     [
-     58385,
-     "00010207020e00030000"
+     58444,
+     "fcf4581afcf4581affffffffffffffffffffff"
     ],
     [
-     58397,
-     "00404d7a1b8098c61b08020e00040000010000fcf4581afcf4581affffffffffffffffffffffffff"
+     58464,
+     "ffffffffffffffffffffffffff"
     ],
     [
-     58438,
-     "ffffffffffffffffffffff"
-    ],
-    [
-     58450,
+     58478,
      "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
     ],
     [
-     58483,
+     58511,
      "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
     ],
     [
-     58531,
+     58559,
      "ffffffffffffffffffffffffffffffffffffffff"
     ],
     [
-     58552,
+     58580,
      "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
     ]
    ],
@@ -34407,6 +37137,34 @@
       "fallback": null,
       "no_fallback": null,
       "params": null
+     },
+     {
+      "number": 54,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 3966,
+       "tx_nac": 659
+      }
+     },
+     {
+      "number": 55,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 659,
+       "tx_nac": 291
+      }
      }
     ]
    }
@@ -34426,11 +37184,11 @@
    "expect_patch": [
     [
      57350,
-     "7a"
+     "96"
     ],
     [
      57352,
-     "9121d123"
+     "c1cfb34c"
     ],
     [
      57827,
@@ -34538,54 +37296,50 @@
     ],
     [
      58327,
-     "00003404080004ff86a2010000"
+     "000035040a0002ff000c01007e8f000036040a0002ff9af901007f8f2381340408"
     ],
     [
-     58341,
-     "020a040087d612"
+     58361,
+     "04ff86a201000000020a040087d612"
     ],
     [
-     58349,
-     "040a0200e11077770300"
+     58378,
+     "0a0200e1107777030001020333"
     ],
     [
-     58360,
-     "02033304120006ff597b01010000004e3043414c4c20202008"
+     58392,
+     "120006ff597b01010000"
     ],
     [
-     58386,
-     "2000090201022a000000"
+     58403,
+     "4e3043414c4c20202008012000090201022a000000"
     ],
     [
-     58397,
-     "00"
+     58425,
+     "0000004f4444535953ffffff"
     ],
     [
-     58399,
-     "004f4444535953ffffff"
+     58438,
+     "ffffffffffff0102030408030800a55ac33ca55ac33c06192500ff2503"
     ],
     [
-     58410,
-     "ffffffffffff0102030408030800a55ac33ca55ac33c061925"
+     58468,
+     "00c44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44c0a"
     ],
     [
-     58436,
-     "ff25030000c44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44c0a"
-    ],
-    [
-     58475,
+     58503,
      "1d0005020001000000000000"
     ],
     [
-     58489,
+     58517,
      "414553204e6f727468ffffffffffffff07ffffffffffffffffffffffffffffff"
     ],
     [
-     58531,
+     58559,
      "ffffffffffffffffffffffffffffffffffffffff"
     ],
     [
-     58552,
+     58580,
      "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
     ]
    ],
@@ -35237,6 +37991,34 @@
       "fallback": null,
       "no_fallback": null,
       "params": null
+     },
+     {
+      "number": 54,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 3966,
+       "tx_nac": 659
+      }
+     },
+     {
+      "number": 55,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 659,
+       "tx_nac": 291
+      }
      }
     ]
    }
@@ -35256,11 +38038,11 @@
    "expect_patch": [
     [
      57350,
-     "ab"
+     "c7"
     ],
     [
      57352,
-     "1fb574d2"
+     "38d1aee2"
     ],
     [
      57795,
@@ -35396,58 +38178,62 @@
     ],
     [
      58377,
-     "0000340408"
+     "000035040a"
     ],
     [
      58383,
-     "04ff86a2010000"
+     "02ff000c01007e8f000036040a"
     ],
     [
-     58391,
-     "020a040087d612"
-    ],
-    [
-     58399,
-     "040a02"
+     58397,
+     "02ff9af901"
     ],
     [
      58403,
-     "e110777703000102033304120006ff597b01010000"
+     "7f8f238134040800"
     ],
     [
-     58425,
-     "4e3043414c4c202020"
+     58412,
+     "ff86a2010000"
     ],
     [
-     58435,
-     "012000090201022a"
+     58419,
+     "020a040087d61200040a02"
+    ],
+    [
+     58431,
+     "e11077770300010203330412"
     ],
     [
      58444,
-     "000000"
+     "06ff597b0101"
     ],
     [
-     58448,
+     58451,
+     "00004e3043414c4c20202008012000090201022a00000000"
+    ],
+    [
+     58476,
      "00004f4444535953ffffffffffffffffffff01020304080308"
     ],
     [
-     58474,
+     58502,
      "a55ac33ca55ac33c06192500ff2503"
     ],
     [
-     58490,
+     58518,
      "00c44cc4"
     ],
     [
-     58495,
+     58523,
      "c44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44c0b011c0004020100e1100000000000"
     ],
     [
-     58539,
+     58567,
      "4e58444e204f7073ffffffff"
     ],
     [
-     58552,
+     58580,
      "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
     ]
    ],
@@ -36094,6 +38880,34 @@
       "fallback": null,
       "no_fallback": null,
       "params": null
+     },
+     {
+      "number": 54,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 3966,
+       "tx_nac": 659
+      }
+     },
+     {
+      "number": 55,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 659,
+       "tx_nac": 291
+      }
      }
     ]
    }
@@ -36138,7 +38952,7 @@
    "expect_patch": [
     [
      57352,
-     "16aa260b"
+     "3485433a"
     ],
     [
      57537,
@@ -36827,6 +39641,34 @@
       "fallback": null,
       "no_fallback": null,
       "params": null
+     },
+     {
+      "number": 54,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 3966,
+       "tx_nac": 659
+      }
+     },
+     {
+      "number": 55,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 659,
+       "tx_nac": 291
+      }
      }
     ]
    }
@@ -36862,7 +39704,7 @@
    "expect_patch": [
     [
      57352,
-     "cf39e556"
+     "25e91e1c"
     ],
     [
      57510,
@@ -37540,6 +40382,34 @@
       "fallback": null,
       "no_fallback": null,
       "params": null
+     },
+     {
+      "number": 54,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 3966,
+       "tx_nac": 659
+      }
+     },
+     {
+      "number": 55,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 659,
+       "tx_nac": 291
+      }
      }
     ]
    }
@@ -37569,11 +40439,11 @@
    "expect_patch": [
     [
      57350,
-     "e0"
+     "fc"
     ],
     [
      57352,
-     "a29779ff"
+     "a24b645a"
     ],
     [
      57577,
@@ -37801,30 +40671,42 @@
     ],
     [
      58434,
-     "ff83b10200000034040800"
+     "ff83b10200000035040a0002ff"
     ],
     [
-     58446,
+     58448,
+     "0c01"
+    ],
+    [
+     58451,
+     "7e8f"
+    ],
+    [
+     58454,
+     "0036040a0002ff9af901007f8f238134040800"
+    ],
+    [
+     58474,
      "ff86a201000000020a040087d61200040a0200e110777703000102033304120006ff597b01010000004e3043414c4c2020200801"
     ],
     [
-     58499,
+     58527,
      "00090201022a000000"
     ],
     [
-     58512,
+     58540,
      "4f4444535953ffffff"
     ],
     [
-     58528,
+     58556,
      "0102030408"
     ],
     [
-     58534,
+     58562,
      "0800a55ac33ca55ac33c06192500ff"
     ],
     [
-     58550,
+     58578,
      "030000c44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44c01031300c33cc33cc33cc33cc33cc33cc33cc33c000001"
     ]
    ],
@@ -38487,6 +41369,34 @@
       "fallback": null,
       "no_fallback": null,
       "params": null
+     },
+     {
+      "number": 54,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 3966,
+       "tx_nac": 659
+      }
+     },
+     {
+      "number": 55,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 659,
+       "tx_nac": 291
+      }
      }
     ]
    }
@@ -38505,11 +41415,11 @@
    "expect_patch": [
     [
      57350,
-     "b5"
+     "d1"
     ],
     [
      57352,
-     "17dc9380"
+     "d47496c9"
     ],
     [
      57575,
@@ -38709,26 +41619,30 @@
     ],
     [
      58421,
-     "34"
+     "35"
     ],
     [
      58423,
-     "08"
+     "0a"
     ],
     [
      58425,
-     "04ff86a2"
+     "02ff000c"
     ],
     [
-     58432,
-     "00020a040087d61200040a0200e110777703000102033304120006ff597b01010000004e3043414c4c20202008012000090201022a0000"
+     58431,
+     "7e8f000036"
     ],
     [
-     58490,
+     58437,
+     "0a0002ff9af901007f8f23813404080004ff86a201000000020a040087d61200040a0200e110777703000102033304120006ff597b01010000004e3043414c4c20202008012000090201022a0000"
+    ],
+    [
+     58518,
      "00004f4444535953ffffffffffffffffffff0102030408030800a55ac33ca55ac33c06192500"
     ],
     [
-     58529,
+     58557,
      "25030000c44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cffffffffffffffffffffffffffffffffffffffffffffff"
     ]
    ],
@@ -39391,6 +42305,34 @@
       "fallback": null,
       "no_fallback": null,
       "params": null
+     },
+     {
+      "number": 54,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 3966,
+       "tx_nac": 659
+      }
+     },
+     {
+      "number": 55,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 659,
+       "tx_nac": 291
+      }
      }
     ]
    }
@@ -39428,11 +42370,7 @@
    "expect_patch": [
     [
      57350,
-     "e9"
-    ],
-    [
-     57352,
-     "9efb6ad6"
+     "0505ae3ba25c"
     ],
     [
      58081,
@@ -39484,78 +42422,94 @@
     ],
     [
      58212,
-     "3204080004ff83b102000000340408"
+     "3204080004ff83b10200000035040a"
     ],
     [
      58228,
-     "04ff86a2010000"
+     "02ff000c01007e8f"
     ],
     [
-     58236,
-     "020a040087d61200040a0200e110777703"
+     58238,
+     "36040a0002ff9af901007f8f23813404080004ff86a201"
     ],
     [
-     58254,
-     "0102033304120006ff597b010100"
-    ],
-    [
-     58269,
-     "004e3043414c4c2020200801200009"
-    ],
-    [
-     58285,
-     "01022a"
-    ],
-    [
-     58290,
+     58263,
      "00"
     ],
     [
-     58293,
-     "00004f4444535953ffffffffffffffffffff0102030408030800a55ac33ca55ac33c06192500ff25030000c44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44c00020f000000ff010100c0b6e11a"
+     58266,
+     "040087d612"
     ],
     [
-     58383,
-     "022e1bff01020f"
+     58272,
+     "040a0200e11077770300010203330412"
     ],
     [
-     58391,
-     "0000ff0102"
+     58289,
+     "06ff597b01010000004e3043414c4c20202008012000090201022a00"
+    ],
+    [
+     58318,
+     "00000000004f4444535953ff"
+    ],
+    [
+     58331,
+     "ffffffffffffffff0102"
+    ],
+    [
+     58342,
+     "0408030800a55ac33ca55ac33c06192500ff25030000c44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44c"
     ],
     [
      58397,
+     "020f000000ff010100c0b6e11a00022e1bff01020f"
+    ],
+    [
+     58419,
+     "00"
+    ],
+    [
+     58421,
+     "ff0102"
+    ],
+    [
+     58425,
      "94e7e11ad4322e1b0502020f000000ff"
     ],
     [
-     58414,
-     "0900603de31aa0882f1b0f03020f00"
+     58442,
+     "09"
     ],
     [
-     58431,
-     "ff0115005493581a94dea41aff04020f"
+     58444,
+     "603de31aa0882f1b0f03020f"
     ],
     [
-     58448,
+     58457,
+     "0100ff0115005493581a94dea41aff04020f"
+    ],
+    [
+     58476,
      "0100ff0119"
     ],
     [
-     58454,
+     58482,
      "28c4581a680fa51a070502060002010400010206020600020105"
     ],
     [
-     58481,
+     58509,
      "ff"
     ],
     [
-     58483,
+     58511,
      "07020e0002"
     ],
     [
-     58489,
+     58517,
      "04016410000b6b1b4056b71b08020e0002000501"
     ],
     [
-     58511,
+     58539,
      "a0916c1b0000000009021600020201002a53b9326a180000c05a51fdd430000000000a02160002020200ea4a6b2dd430000080c3c9016a18000001020b020e00030000010000404d7a1b8098c61b0c0206000301000003040d020e00040000010000fcf4581afcf4581a"
     ]
    ],
@@ -40245,6 +43199,34 @@
       "fallback": null,
       "no_fallback": null,
       "params": null
+     },
+     {
+      "number": 54,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 3966,
+       "tx_nac": 659
+      }
+     },
+     {
+      "number": 55,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 659,
+       "tx_nac": 291
+      }
      }
     ]
    }
@@ -40275,7 +43257,7 @@
     ],
     [
      57352,
-     "5515536a"
+     "34275cda"
     ],
     [
      58081,
@@ -40327,82 +43309,102 @@
     ],
     [
      58212,
-     "3204080004ff83b102000000340408"
+     "3204080004ff83b10200000035040a"
     ],
     [
      58228,
-     "04ff86a2010000"
+     "02ff000c01007e8f"
     ],
     [
-     58236,
-     "020a040087d61200040a0200e110777703"
+     58238,
+     "36040a0002ff9af901007f8f23813404080004ff86a201"
     ],
     [
-     58254,
-     "0102033304120006ff597b010100"
-    ],
-    [
-     58269,
-     "004e3043414c4c2020200801200009"
-    ],
-    [
-     58285,
-     "01022a"
-    ],
-    [
-     58290,
+     58263,
      "00"
     ],
     [
-     58293,
-     "00004f4444535953ffffffffffffffffffff0102030408030800a55ac33ca55ac33c06192500ff25030000c44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44c00020f000000ff01010000f9f01a40443d1bff01020f"
+     58266,
+     "040087d612"
     ],
     [
-     58391,
-     "0000ff0102"
+     58272,
+     "040a0200e11077770300010203330412"
+    ],
+    [
+     58289,
+     "06ff597b01010000004e3043414c4c20202008012000090201022a00"
+    ],
+    [
+     58318,
+     "00000000004f4444535953ff"
+    ],
+    [
+     58331,
+     "ffffffffffffffff0102"
+    ],
+    [
+     58342,
+     "0408030800a55ac33ca55ac33c06192500ff25030000c44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44cc44c"
     ],
     [
      58397,
+     "020f000000ff01010000f9f01a40443d1bff01020f"
+    ],
+    [
+     58419,
+     "00"
+    ],
+    [
+     58421,
+     "ff0102"
+    ],
+    [
+     58425,
      "94e7e11ad4322e1b0502020f000000ff"
     ],
     [
-     58414,
-     "0900603de31aa0882f1b0f03020f00"
+     58442,
+     "09"
     ],
     [
-     58431,
-     "ff0115005493581a94dea41aff040206"
+     58444,
+     "603de31aa0882f1b0f03020f"
     ],
     [
-     58448,
+     58457,
+     "0100ff0115005493581a94dea41aff040206"
+    ],
+    [
+     58476,
      "02010400"
     ],
     [
-     58453,
+     58481,
      "020502060002010500ffff06020e"
     ],
     [
-     58468,
+     58496,
      "020004016410000b6b1b4056b71b07020e0002"
     ],
     [
-     58488,
+     58516,
      "05010000a0916c1b0000000008021600"
     ],
     [
-     58505,
+     58533,
      "0201002a53b9326a18"
     ],
     [
-     58515,
+     58543,
      "00c05a51fdd43000000000090216000202"
     ],
     [
-     58533,
+     58561,
      "00ea4a6b2dd430000080c3c9016a18000001020a020e"
     ],
     [
-     58556,
+     58584,
      "030000010000404d7a1b8098c61b0b020e00040000010000fcf4581afcf4581a"
     ]
    ],
@@ -41065,6 +44067,34 @@
       "fallback": null,
       "no_fallback": null,
       "params": null
+     },
+     {
+      "number": 54,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 3966,
+       "tx_nac": 659
+      }
+     },
+     {
+      "number": 55,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 659,
+       "tx_nac": 291
+      }
      }
     ]
    }
@@ -41092,38 +44122,38 @@
    "expect_patch": [
     [
      57350,
-     "c4"
+     "e0"
     ],
     [
      57352,
-     "cc93bed1"
+     "5da6553f"
     ],
     [
-     58456,
+     58484,
      "04"
     ],
     [
-     58458,
+     58486,
      "02"
     ],
     [
-     58460,
+     58488,
      "efff777703000102033304120006ff597b010100"
     ],
     [
-     58481,
+     58509,
      "004e3043414c4c20202008012000090201022a0000"
     ],
     [
-     58503,
+     58531,
      "000000004f4444535953ffffffffffffffff"
     ],
     [
-     58523,
+     58551,
      "0102030408030800a55ac33ca55ac33c06192500ff25030000c44cc44cc44cc44c"
     ],
     [
-     58580,
+     58608,
      "ffffffffffffffff"
     ]
    ],
@@ -41786,6 +44816,34 @@
       "fallback": null,
       "no_fallback": null,
       "params": null
+     },
+     {
+      "number": 54,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 3966,
+       "tx_nac": 659
+      }
+     },
+     {
+      "number": 55,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 659,
+       "tx_nac": 291
+      }
      }
     ]
    }
@@ -41924,14 +44982,10 @@
     ],
     [
      57350,
-     "f5"
+     "11053fadd401"
     ],
     [
-     57352,
-     "ea113634"
-    ],
-    [
-     58588,
+     58616,
      "0719250007250300003cc33cc33cc33cc33cc33cc33cc33cc33cc33cc33cc33cc33cc33cc33cc33cc3"
     ],
     [
@@ -42603,6 +45657,34 @@
       "fallback": null,
       "no_fallback": null,
       "params": null
+     },
+     {
+      "number": 54,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 3966,
+       "tx_nac": 659
+      }
+     },
+     {
+      "number": 55,
+      "kind": 2,
+      "system": null,
+      "tx": true,
+      "base_own": false,
+      "fallback": null,
+      "no_fallback": null,
+      "params": {
+       "squelch": 0,
+       "rx_nac": 659,
+       "tx_nac": 291
+      }
      }
     ]
    }
@@ -42614,7 +45696,11 @@
   "expect_patch": [
    [
     57350,
-    "e403f13528e1"
+    "00"
+   ],
+   [
+    57352,
+    "f2426f18"
    ],
    [
     57575,
@@ -42734,27 +45820,31 @@
    ],
    [
     58263,
-    "0000340408"
+    "000035040a"
    ],
    [
     58269,
-    "04ff86a201"
+    "02ff"
+   ],
+   [
+    58272,
+    "0c01"
    ],
    [
     58275,
-    "0000020a040087d61200040a02"
+    "7e8f000036040a0002ff9af901"
    ],
    [
     58289,
-    "e110777703000102033304120006ff597b01010000004e3043414c4c20202008012000090201"
+    "7f8f23813404080004ff86a2010000"
    ],
    [
-    58328,
-    "2a000000000000004f4444535953ffffffffffffffffffff01020304ffffffffffffffffffff"
+    58305,
+    "020a040087d61200040a0200e110777703000102033304120006ff597b01010000004e3043414c4c20202008012000090201022a000000"
    ],
    [
-    58367,
-    "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+    58361,
+    "0000004f4444535953ffffffffffffffffffff01020304ffffffffffffffffffffffffffffffffffffffffffffffffff"
    ],
    [
     58410,
@@ -42766,18 +45856,26 @@
    ],
    [
     58450,
+    "ffffffffffffffffffffffffff"
+   ],
+   [
+    58464,
+    "ffffffffffffffffffffffffff"
+   ],
+   [
+    58478,
     "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
    ],
    [
-    58483,
+    58511,
     "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
    ],
    [
-    58531,
+    58559,
     "ffffffffffffffffffffffffffffffffffffffff"
    ],
    [
-    58552,
+    58580,
     "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
    ]
   ],

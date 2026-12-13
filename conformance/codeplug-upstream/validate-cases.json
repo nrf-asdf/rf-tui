@@ -12031,6 +12031,30 @@
      },
      "item_index": 34,
      "message": "A channel of a mode this editor doesn't know (6). It is kept as it is."
+    },
+    {
+     "level": "warning",
+     "table": "channels",
+     "item": 54,
+     "field": "mode",
+     "code": "mode_not_in_radio",
+     "params": {
+      "mode": "P25"
+     },
+     "item_index": 36,
+     "message": "The connected radio's firmware doesn't run P25: the radio shows this channel as a mode not in this build and stays silent on it."
+    },
+    {
+     "level": "warning",
+     "table": "channels",
+     "item": 55,
+     "field": "mode",
+     "code": "mode_not_in_radio",
+     "params": {
+      "mode": "P25"
+     },
+     "item_index": 37,
+     "message": "The connected radio's firmware doesn't run P25: the radio shows this channel as a mode not in this build and stays silent on it."
     }
    ],
    "encoded": []
@@ -12218,6 +12242,432 @@
     }
    ],
    "encoded": []
+  },
+  {
+   "name": "corpus_p25_nac_repeat",
+   "desc": "the corpus's P25 channel 42 given RX NAC 0xF7F (repeat any): p25_nac_repeat",
+   "base": "corpus",
+   "ops": [
+    [
+     "params",
+     42,
+     {
+      "rx_nac": 3967
+     }
+    ]
+   ],
+   "opts": {
+    "bands": null,
+    "features": null
+   },
+   "problems": [
+    {
+     "level": "warning",
+     "table": "channels",
+     "item": 17,
+     "field": "contact",
+     "code": "dangling",
+     "params": {
+      "number": 8
+     },
+     "item_index": 16,
+     "message": "The TX contact refers to record 8, which is not stored."
+    },
+    {
+     "level": "warning",
+     "table": "channels",
+     "item": 17,
+     "field": "rxList",
+     "code": "dangling",
+     "params": {
+      "number": 3
+     },
+     "item_index": 16,
+     "message": "The RX group list refers to record 3, which is not stored."
+    },
+    {
+     "level": "warning",
+     "table": "channels",
+     "item": 17,
+     "field": "aprs",
+     "code": "dangling",
+     "params": {
+      "number": 6
+     },
+     "item_index": 16,
+     "message": "The APRS configuration refers to record 6, which is not stored."
+    },
+    {
+     "level": "warning",
+     "table": "systems",
+     "item": 3,
+     "field": "fallback",
+     "code": "mode_fallback_kind",
+     "params": {},
+     "item_index": 2,
+     "message": "The fallback channel must be a plain FM or DMR channel."
+    },
+    {
+     "level": "warning",
+     "table": "systems",
+     "item": 9,
+     "field": "type",
+     "code": "mode_type_unknown",
+     "params": {
+      "type": 9
+     },
+     "item_index": 8,
+     "message": "A system of a type this editor doesn't know (9). It is kept as it is."
+    },
+    {
+     "level": "error",
+     "table": "channels",
+     "item": 42,
+     "field": "rxNac",
+     "code": "p25_nac_repeat",
+     "params": {},
+     "item_index": 24,
+     "message": "F7F is a repeater's NAC, never a radio's: the radio uses 293."
+    },
+    {
+     "level": "warning",
+     "table": "channels",
+     "item": 43,
+     "field": "fallback",
+     "code": "mode_fallback_stale",
+     "params": {
+      "number": 99
+     },
+     "item_index": 25,
+     "message": "The fallback channel 99 was changed or deleted: the radio ignores it."
+    },
+    {
+     "level": "warning",
+     "table": "channels",
+     "item": 46,
+     "field": "txHz",
+     "code": "crypto_amateur",
+     "params": {},
+     "item_index": 28,
+     "message": "This channel transmits encrypted or scrambled voice on an amateur frequency. Most countries, including the US, do not allow encrypted messages on amateur bands."
+    },
+    {
+     "level": "warning",
+     "table": "channels",
+     "item": 48,
+     "field": "txHz",
+     "code": "crypto_amateur",
+     "params": {},
+     "item_index": 30,
+     "message": "This channel transmits encrypted or scrambled voice on an amateur frequency. Most countries, including the US, do not allow encrypted messages on amateur bands."
+    },
+    {
+     "level": "warning",
+     "table": "channels",
+     "item": 50,
+     "field": "system",
+     "code": "mode_no_secret",
+     "params": {},
+     "item_index": 32,
+     "message": "The system needs its key and has none: the radio can't use it."
+    },
+    {
+     "level": "warning",
+     "table": "channels",
+     "item": 52,
+     "field": "mode",
+     "code": "mode_kind_unknown",
+     "params": {
+      "kind": 6
+     },
+     "item_index": 34,
+     "message": "A channel of a mode this editor doesn't know (6). It is kept as it is."
+    }
+   ]
+  },
+  {
+   "name": "corpus_p25_nac_any_tx",
+   "desc": "the corpus's P25 channel 42 given TX NAC 0xF7E (any): p25_nac_any_tx",
+   "base": "corpus",
+   "ops": [
+    [
+     "params",
+     42,
+     {
+      "tx_nac": 3966
+     }
+    ]
+   ],
+   "opts": {
+    "bands": null,
+    "features": null
+   },
+   "problems": [
+    {
+     "level": "warning",
+     "table": "channels",
+     "item": 17,
+     "field": "contact",
+     "code": "dangling",
+     "params": {
+      "number": 8
+     },
+     "item_index": 16,
+     "message": "The TX contact refers to record 8, which is not stored."
+    },
+    {
+     "level": "warning",
+     "table": "channels",
+     "item": 17,
+     "field": "rxList",
+     "code": "dangling",
+     "params": {
+      "number": 3
+     },
+     "item_index": 16,
+     "message": "The RX group list refers to record 3, which is not stored."
+    },
+    {
+     "level": "warning",
+     "table": "channels",
+     "item": 17,
+     "field": "aprs",
+     "code": "dangling",
+     "params": {
+      "number": 6
+     },
+     "item_index": 16,
+     "message": "The APRS configuration refers to record 6, which is not stored."
+    },
+    {
+     "level": "warning",
+     "table": "systems",
+     "item": 3,
+     "field": "fallback",
+     "code": "mode_fallback_kind",
+     "params": {},
+     "item_index": 2,
+     "message": "The fallback channel must be a plain FM or DMR channel."
+    },
+    {
+     "level": "warning",
+     "table": "systems",
+     "item": 9,
+     "field": "type",
+     "code": "mode_type_unknown",
+     "params": {
+      "type": 9
+     },
+     "item_index": 8,
+     "message": "A system of a type this editor doesn't know (9). It is kept as it is."
+    },
+    {
+     "level": "error",
+     "table": "channels",
+     "item": 42,
+     "field": "txNac",
+     "code": "p25_nac_any_tx",
+     "params": {},
+     "item_index": 24,
+     "message": "F7E and F7F can't be sent: the radio sends the RX NAC."
+    },
+    {
+     "level": "warning",
+     "table": "channels",
+     "item": 43,
+     "field": "fallback",
+     "code": "mode_fallback_stale",
+     "params": {
+      "number": 99
+     },
+     "item_index": 25,
+     "message": "The fallback channel 99 was changed or deleted: the radio ignores it."
+    },
+    {
+     "level": "warning",
+     "table": "channels",
+     "item": 46,
+     "field": "txHz",
+     "code": "crypto_amateur",
+     "params": {},
+     "item_index": 28,
+     "message": "This channel transmits encrypted or scrambled voice on an amateur frequency. Most countries, including the US, do not allow encrypted messages on amateur bands."
+    },
+    {
+     "level": "warning",
+     "table": "channels",
+     "item": 48,
+     "field": "txHz",
+     "code": "crypto_amateur",
+     "params": {},
+     "item_index": 30,
+     "message": "This channel transmits encrypted or scrambled voice on an amateur frequency. Most countries, including the US, do not allow encrypted messages on amateur bands."
+    },
+    {
+     "level": "warning",
+     "table": "channels",
+     "item": 50,
+     "field": "system",
+     "code": "mode_no_secret",
+     "params": {},
+     "item_index": 32,
+     "message": "The system needs its key and has none: the radio can't use it."
+    },
+    {
+     "level": "warning",
+     "table": "channels",
+     "item": 52,
+     "field": "mode",
+     "code": "mode_kind_unknown",
+     "params": {
+      "kind": 6
+     },
+     "item_index": 34,
+     "message": "A channel of a mode this editor doesn't know (6). It is kept as it is."
+    }
+   ]
+  },
+  {
+   "name": "corpus_p25_nac_repeat_tx",
+   "desc": "the corpus's P25 channel 42 given TX NAC 0xF7F: p25_nac_any_tx",
+   "base": "corpus",
+   "ops": [
+    [
+     "params",
+     42,
+     {
+      "tx_nac": 3967
+     }
+    ]
+   ],
+   "opts": {
+    "bands": null,
+    "features": null
+   },
+   "problems": [
+    {
+     "level": "warning",
+     "table": "channels",
+     "item": 17,
+     "field": "contact",
+     "code": "dangling",
+     "params": {
+      "number": 8
+     },
+     "item_index": 16,
+     "message": "The TX contact refers to record 8, which is not stored."
+    },
+    {
+     "level": "warning",
+     "table": "channels",
+     "item": 17,
+     "field": "rxList",
+     "code": "dangling",
+     "params": {
+      "number": 3
+     },
+     "item_index": 16,
+     "message": "The RX group list refers to record 3, which is not stored."
+    },
+    {
+     "level": "warning",
+     "table": "channels",
+     "item": 17,
+     "field": "aprs",
+     "code": "dangling",
+     "params": {
+      "number": 6
+     },
+     "item_index": 16,
+     "message": "The APRS configuration refers to record 6, which is not stored."
+    },
+    {
+     "level": "warning",
+     "table": "systems",
+     "item": 3,
+     "field": "fallback",
+     "code": "mode_fallback_kind",
+     "params": {},
+     "item_index": 2,
+     "message": "The fallback channel must be a plain FM or DMR channel."
+    },
+    {
+     "level": "warning",
+     "table": "systems",
+     "item": 9,
+     "field": "type",
+     "code": "mode_type_unknown",
+     "params": {
+      "type": 9
+     },
+     "item_index": 8,
+     "message": "A system of a type this editor doesn't know (9). It is kept as it is."
+    },
+    {
+     "level": "error",
+     "table": "channels",
+     "item": 42,
+     "field": "txNac",
+     "code": "p25_nac_any_tx",
+     "params": {},
+     "item_index": 24,
+     "message": "F7E and F7F can't be sent: the radio sends the RX NAC."
+    },
+    {
+     "level": "warning",
+     "table": "channels",
+     "item": 43,
+     "field": "fallback",
+     "code": "mode_fallback_stale",
+     "params": {
+      "number": 99
+     },
+     "item_index": 25,
+     "message": "The fallback channel 99 was changed or deleted: the radio ignores it."
+    },
+    {
+     "level": "warning",
+     "table": "channels",
+     "item": 46,
+     "field": "txHz",
+     "code": "crypto_amateur",
+     "params": {},
+     "item_index": 28,
+     "message": "This channel transmits encrypted or scrambled voice on an amateur frequency. Most countries, including the US, do not allow encrypted messages on amateur bands."
+    },
+    {
+     "level": "warning",
+     "table": "channels",
+     "item": 48,
+     "field": "txHz",
+     "code": "crypto_amateur",
+     "params": {},
+     "item_index": 30,
+     "message": "This channel transmits encrypted or scrambled voice on an amateur frequency. Most countries, including the US, do not allow encrypted messages on amateur bands."
+    },
+    {
+     "level": "warning",
+     "table": "channels",
+     "item": 50,
+     "field": "system",
+     "code": "mode_no_secret",
+     "params": {},
+     "item_index": 32,
+     "message": "The system needs its key and has none: the radio can't use it."
+    },
+    {
+     "level": "warning",
+     "table": "channels",
+     "item": 52,
+     "field": "mode",
+     "code": "mode_kind_unknown",
+     "params": {
+      "kind": 6
+     },
+     "item_index": 34,
+     "message": "A channel of a mode this editor doesn't know (6). It is kept as it is."
+    }
+   ]
   },
   {
    "name": "corpus_edit",

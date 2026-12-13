@@ -201,6 +201,9 @@ export async function writeValidateCases(load, outDir, commit, strings) {
 	C("corpus_full", "the upstream corpus, unedited", [], { base: "corpus", noId: true });
 	C("corpus_features", "the upstream corpus against a radio with only FM and DMR", [], { base: "corpus", noId: true, features: "FM,DMR" });
 	C("corpus_bands", "the upstream corpus against the DM-32's bands", [], { base: "corpus", noId: true, bands: BANDS });
+	C("corpus_p25_nac_repeat", "the corpus's P25 channel 42 given RX NAC 0xF7F (repeat any): p25_nac_repeat", [["params", 42, { rx_nac: 0xF7F }]], { base: "corpus", noId: true });
+	C("corpus_p25_nac_any_tx", "the corpus's P25 channel 42 given TX NAC 0xF7E (any): p25_nac_any_tx", [["params", 42, { tx_nac: 0xF7E }]], { base: "corpus", noId: true });
+	C("corpus_p25_nac_repeat_tx", "the corpus's P25 channel 42 given TX NAC 0xF7F: p25_nac_any_tx", [["params", 42, { tx_nac: 0xF7F }]], { base: "corpus", noId: true });
 	C("corpus_edit", "the corpus with a duplicate AES identity, a stale fallback and a missing NXDN key", [aess(11, "EXTRA", { fields: { network: 7 } }), ["sysfb", 11, { stale: 999 }], ["params", 47, { tx_key_id: 50 }]], { base: "corpus", noId: true });
 	C("fork_corpus_full", "the fork oracle's corpus read by upstream's editor", [], { base: "fork-corpus", noId: true });
 	C("fork_modes_corpus_full", "the fork oracle's modes corpus read by upstream's editor (fork kinds 6-9 unknown, kind 5 read as AES)", [], { base: "fork-modes-corpus", noId: true });

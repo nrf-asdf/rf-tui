@@ -63,10 +63,11 @@ stage_firmware_js() {
 # is the upstream codeplug oracle (upstream/regen.sh). Read with git archive only: the clone's working tree may move.
 upstream_site="${DM32_UPSTREAM_DIR:-$user_home/Projects/github.com/RadioFoundry/RadioFoundry}"
 
-# Fails unless the clone holds the pinned commit (its HEAD may be anywhere). Sets $up_want.
+# Fails unless the clone holds the pinned commit (its HEAD may be anywhere): 2 when the lock's commit is not a full
+# 40-hex hash (a broken pin, never a missing clone), 1 otherwise. Sets $up_want.
 require_pinned_upstream_site() {
 	up_want="$(awk -F'"' '/^\[/{s=($0=="[radiofoundry_site]")} s && /^commit *=/{print $2}' "$root/UPSTREAM.lock")"
-	[ -n "$up_want" ] || { echo "UPSTREAM.lock has no [radiofoundry_site] commit" >&2; return 1; }
+	[[ "$up_want" =~ ^[0-9a-f]{40}$ ]] || { echo "UPSTREAM.lock [radiofoundry_site] commit is not 40 hex characters: '${up_want}'" >&2; return 2; }
 	git -C "$upstream_site" rev-parse --git-dir >/dev/null 2>&1 || { echo "no upstream RadioFoundry clone at $upstream_site" >&2; return 1; }
 	if ! git -C "$upstream_site" cat-file -e "$up_want^{commit}" 2>/dev/null; then
 		echo "upstream clone at $upstream_site lacks the pinned commit $up_want" >&2

@@ -35,4 +35,6 @@
 51,NXDN Own Base,FM,441.300,441.300,High,0,12.5,67.0,,0,1,1,,,,,No,No,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0
 52,Fork YSF,DMR,440.100,440.100,Default,0,12.5,,,0,1,1,,,,,Yes,No,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0
 53,Stale New,DMR,441.400,441.400,Default,0,12.5,,,0,1,1,,,,,Yes,No,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0
+54,P25 RX Any,DMR,453.100,453.100,Default,0,12.5,,,0,1,1,TG530 NZ,,,,Yes,No,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0
+55,P25 Repeat Any,DMR,453.200,453.200,Default,0,12.5,,,0,1,1,TG530 NZ,,,,Yes,No,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0
 200,Bank One,FM,145.500,145.500,Default,0,12.5,,,0,1,1,,,,,No,No,No,No,No,No,No,No,No,No,0,0,No,,,No,0,0
