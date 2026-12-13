@@ -90,6 +90,14 @@ pub struct NetJob {
     pub events: Receiver<NetEvent>,
     /// Its result arrived (a worker that ends without one stopped on an error).
     pub done: bool,
+    /// A download (not a list or a release's firmwares): its source cannot be switched away from.
+    download: bool,
+}
+
+impl NetJob {
+    pub fn is_download(&self) -> bool {
+        self.download
+    }
 }
 
 /// The words of a label on a release row.
@@ -128,10 +136,10 @@ fn radio_family_of(app: &App) -> Option<RadioFamily> {
     app.firmware.as_ref().and_then(crate::compat::radio_family)
 }
 
-/// Ruling R23, on a release row: the releases are the source's family (`app.releases.family()`), so on a radio that runs the other
+/// Ruling R23, on a release row: the releases are the source's family (`app.release_source().family()`), so on a radio that runs the other
 /// family each says so, beside its other labels. `None`: the same family, or the radio's not known.
 pub fn family_label(app: &App) -> Option<String> {
-    let release = crate::compat::codeplug_family(Some(app.releases.family()))?;
+    let release = crate::compat::codeplug_family(Some(app.release_source().family()))?;
     let radio = crate::compat::codeplug_family(radio_family_of(app))?;
     (release != radio).then(|| {
         format!(
@@ -145,7 +153,7 @@ pub fn family_label(app: &App) -> Option<String> {
 /// Ruling R23, before the Run that would install a release: the release is for one family and the radio runs the
 /// other ([`crate::compat::cross_family_warning`]). A warning only; nothing is blocked.
 pub fn family_warning(app: &App) -> Option<String> {
-    crate::compat::cross_family_warning(Some(app.releases.family()), radio_family_of(app))
+    crate::compat::cross_family_warning(Some(app.release_source().family()), radio_family_of(app))
 }
 
 /// `<data_dir>/firmware`, or `<data_dir>/sim/firmware` on a simulated session (as the sim backups).
@@ -214,6 +222,7 @@ impl ReleaseSource for Logged<'_> {
 /// runs, or when there is no data dir.
 fn spawn(
     app: &mut App,
+    download: bool,
     work: impl FnOnce(&dyn ReleaseSource, &Cache, &Sender<NetEvent>) + Send + 'static,
 ) {
     if app.fetching.is_some() {
@@ -229,7 +238,7 @@ fn spawn(
         return;
     };
     let (tx, rx) = mpsc::channel();
-    let src = Arc::clone(&app.releases);
+    let src = Arc::clone(app.release_source());
     let started = std::thread::Builder::new()
         .name(crate::tui::op::NET_THREAD.into())
         .spawn(move || {
@@ -246,13 +255,14 @@ fn spawn(
     app.fetching = Some(NetJob {
         events: rx,
         done: false,
+        download,
     });
 }
 
 /// Ask for the release list (`Cache::list`: the release pages, the cached list when it fails).
 pub fn refresh(app: &mut App) {
     app.flasher.picker.listed = true;
-    spawn(app, |src, cache, tx| {
+    spawn(app, false, |src, cache, tx| {
         let _ = tx.send(NetEvent::Listed(cache.list(src)));
     });
 }
@@ -279,7 +289,7 @@ fn open_release(app: &mut App) {
         return;
     }
     let preset = preset_of(app);
-    spawn(app, move |src, cache, tx| {
+    spawn(app, false, move |src, cache, tx| {
         let fws = firmwares(&r, src.family());
         let mut rows: Vec<VariantRow> = fws
             .iter()
@@ -343,11 +353,11 @@ fn download(app: &mut App) {
         labels: label(
             &v.release,
             radio_git(app).as_deref(),
-            &known_gits(app.releases.family()),
+            &known_gits(app.release_source().family()),
             &app.flasher.picker.releases,
         ),
     };
-    spawn(app, move |src, cache, tx| {
+    spawn(app, true, move |src, cache, tx| {
         let _ = tx.send(NetEvent::Line(format!(
             "{}: {} (checked against SHA256SUMS, its manifest and flash check before use)",
             picked.tag, picked.stem
@@ -357,9 +367,12 @@ fn download(app: &mut App) {
     });
 }
 
-/// The picker's keys (Install, source `release`, the picker open). Nothing is started while network work runs.
+/// The picker's keys (Install, source `release`, the picker open). Nothing is started while network work runs; Esc
+/// still goes back unless a download is in flight.
 pub fn update(app: &mut App, action: Action) {
-    if app.fetching.is_some() {
+    // Esc is free while only a list or a release's firmwares loads: the form's `source` can then be switched
+    let leaving = action == Action::Back && app.fetching.as_ref().is_some_and(|j| !j.is_download());
+    if app.fetching.is_some() && !leaving {
         app.message = Some(DOWNLOADING.into());
         return;
     }

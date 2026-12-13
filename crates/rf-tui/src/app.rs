@@ -4,8 +4,10 @@
 use dm32_proto::identify::{Firmware, Link, Timing, identify};
 use dm32_proto::ports::{PortInfo, list_ports};
 use dm32_proto::serial::open_readonly;
+use dm32_proto::version::RadioFamily;
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Duration;
 
@@ -126,6 +128,8 @@ pub struct App {
     pub codeplug: CodeplugView,
     /// Where releases come from (`GitHub` in the binary; tests give a fake).
     pub releases: SharedSource,
+    /// Where upstream RadioFoundry's releases come from (`GitHub::upstream()` in the binary; see [`App::with_upstream`]).
+    pub upstream_releases: SharedSource,
     /// Network work on its worker (the release list, a release's firmwares, a download), while it runs.
     pub fetching: Option<NetJob>,
     /// The identify that refreshes the status bar and Radio tab after an operation, while it runs.
@@ -255,12 +259,42 @@ fn sim_port() -> PortInfo {
     }
 }
 
+/// The upstream release source until [`App::with_upstream`] gives one: never reaches the network.
+struct NoUpstream;
+
+impl ReleaseSource for NoUpstream {
+    fn family(&self) -> RadioFamily {
+        RadioFamily::Upstream
+    }
+    fn list(&self) -> Result<Vec<crate::releases::Release>, String> {
+        Err("no upstream release source".into())
+    }
+    fn fetch(&self, url: &str) -> Result<Vec<u8>, String> {
+        Err(format!("no upstream release source: {url}"))
+    }
+}
+
 impl App {
+    /// The upstream RadioFoundry release source the Install form's second release source reads.
+    pub fn with_upstream(mut self, upstream: Box<dyn ReleaseSource + Send + Sync>) -> Self {
+        self.upstream_releases = upstream.into();
+        self
+    }
+
+    /// The release source the Install form's source selects (the fork's for a custom file, which has none).
+    pub fn release_source(&self) -> &SharedSource {
+        match self.flasher.forms.install.source {
+            crate::tui::flasher::Source::UpstreamRelease => &self.upstream_releases,
+            _ => &self.releases,
+        }
+    }
+
     /// `releases` is the release source the Install step's picker reads (`releases::GitHub` in the binary).
     pub fn new(sim: bool, releases: Box<dyn ReleaseSource + Send + Sync>) -> Self {
         let mut app = App {
             tab: Tab::Radio,
             releases: releases.into(),
+            upstream_releases: Arc::new(NoUpstream),
             fetching: None,
             op: None,
             log: Vec::new(),

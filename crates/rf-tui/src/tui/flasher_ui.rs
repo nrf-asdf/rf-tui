@@ -10,7 +10,7 @@ use ratatui::widgets::{Block, Gauge, List, ListItem, ListState, Paragraph, Wrap}
 
 use crate::app::App;
 use crate::releases::label;
-use crate::tui::flasher::{BackupRow, Field, Focus, NO_PORT, Step};
+use crate::tui::flasher::{BackupRow, Field, Focus, NO_PORT, Source, Step};
 use crate::tui::picker;
 
 pub fn render(app: &App, frame: &mut Frame, body: Rect) {
@@ -222,13 +222,16 @@ fn picker_lines(app: &App) -> Vec<Line<'static>> {
         lines.push(bold(e.clone()));
     }
     if p.releases.is_empty() && p.error.is_none() && app.fetching.is_none() {
-        lines.push(Line::from("no releases listed"));
+        lines.push(Line::from(match app.flasher.forms.install.source {
+            Source::UpstreamRelease => "no upstream RadioFoundry release yet (custom file works)",
+            _ => "no releases listed",
+        }));
     }
     let radio_git = match &app.firmware {
         Some(dm32_proto::identify::Firmware::OpenFw { version, .. }) => Some(version.git.as_str()),
         _ => None,
     };
-    let known = crate::compat::known_gits(dm32_proto::version::RadioFamily::Fork);
+    let known = crate::compat::known_gits(app.release_source().family());
     let family = picker::family_label(app);
     for (i, r) in p.releases.iter().enumerate() {
         let date: String = r.published.chars().take(10).collect();
@@ -292,7 +295,12 @@ fn form_lines(app: &App) -> Vec<Line<'static>> {
             (_, Field::Release) => match &forms.install.release {
                 // the cached `.bin` and `.json` are in the command line below
                 Some(p) => format!("release:  {}  {}", p.tag, p.stem),
-                None => "release:  (Enter to pick from the fork's releases)".into(),
+                None => match forms.install.source {
+                    Source::UpstreamRelease => {
+                        "release:  (Enter to pick from upstream RadioFoundry's releases)".into()
+                    }
+                    _ => "release:  (Enter to pick from the fork's releases)".into(),
+                },
             },
             (Step::Install, Field::Image) => format!(
                 "file:     {}",
@@ -351,7 +359,7 @@ fn form_lines(app: &App) -> Vec<Line<'static>> {
             && let Some(p) = forms.install.release.as_ref()
         {
             // before the Run that would install it
-            for w in picker::warning_for(app.releases.family(), &p.labels)
+            for w in picker::warning_for(app.release_source().family(), &p.labels)
                 .into_iter()
                 .chain(picker::family_warning(app))
             {

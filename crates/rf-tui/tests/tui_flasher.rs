@@ -874,6 +874,9 @@ fn sha(b: &[u8]) -> String {
 /// The fork's releases as a fake source serves them: the list, and every asset's bytes by URL. `gate`: each `.bin`
 /// fetch waits for one message on it (a download that is still running).
 struct FakeReleases {
+    family: dm32_proto::version::RadioFamily,
+    /// `list` waits for one message on it (a list load that is still pending).
+    list_gate: Option<Mutex<Receiver<()>>>,
     list: Result<Vec<Release>, String>,
     files: HashMap<String, Vec<u8>>,
     fetched: Arc<Mutex<Vec<String>>>,
@@ -882,9 +885,15 @@ struct FakeReleases {
 
 impl ReleaseSource for FakeReleases {
     fn family(&self) -> dm32_proto::version::RadioFamily {
-        dm32_proto::version::RadioFamily::Fork
+        self.family
     }
     fn list(&self) -> Result<Vec<Release>, String> {
+        if let Some(g) = &self.list_gate {
+            g.lock()
+                .unwrap()
+                .recv_timeout(WAIT)
+                .map_err(|e| format!("list gate: {e}"))?;
+        }
         self.list.clone()
     }
     fn fetch(&self, url: &str) -> Result<Vec<u8>, String> {
@@ -994,10 +1003,79 @@ fn fake_releases() -> FakeReleases {
     );
     rels.sort_by(|a, b| b.published.cmp(&a.published));
     FakeReleases {
+        family: dm32_proto::version::RadioFamily::Fork,
+        list_gate: None,
         list: Ok(rels),
         files,
         fetched: Arc::new(Mutex::new(Vec::new())),
         gate: None,
+    }
+}
+
+const UP_TAG: &str = "v26.11";
+const UP_STEM: &str = "rfoundry-dm32-v26.11";
+const UP_GIT: &str = "dd35ee19";
+
+/// Upstream RadioFoundry's one DM-32 release `v26.11` (an image of git `dd35ee19`, its manifest, `SHA256SUMS`).
+fn fake_upstream() -> FakeReleases {
+    let img = dm32_sim::synthetic_app(UP_GIT, 0x8000, 9);
+    let mut m = serde_json::to_value(dm32_flash::image::dev_build_manifest(&img)).unwrap();
+    m["dev_build"] = serde_json::Value::Bool(false);
+    m["git"] = UP_GIT.into();
+    m["version"] = UP_TAG.into();
+    m["image"]["file"] = format!("{UP_STEM}.bin").into();
+    m["variant"] = "full".into();
+    let mut files = HashMap::new();
+    let mut assets = Vec::new();
+    for (name, bytes) in [
+        (format!("{UP_STEM}.bin"), img.clone()),
+        (format!("{UP_STEM}.json"), serde_json::to_vec(&m).unwrap()),
+        (
+            "SHA256SUMS".to_string(),
+            format!("{}  {UP_STEM}.bin\n", sha(&img)).into_bytes(),
+        ),
+    ] {
+        files.insert(url(UP_TAG, &name), bytes.clone());
+        assets.push(Asset {
+            name: name.clone(),
+            url: url(UP_TAG, &name),
+            size: bytes.len() as u64,
+            unusable: None,
+        });
+    }
+    FakeReleases {
+        family: dm32_proto::version::RadioFamily::Upstream,
+        list_gate: None,
+        list: Ok(vec![Release {
+            tag: UP_TAG.into(),
+            published: "2026-12-10T10:00:00Z".into(),
+            git: Some(UP_GIT.into()),
+            assets,
+            unusable: None,
+        }]),
+        files,
+        fetched: Arc::new(Mutex::new(Vec::new())),
+        gate: None,
+    }
+}
+
+/// [`sim_app_with`] with upstream's releases from `up`.
+fn sim_app_two(name: &str, fork: FakeReleases, up: FakeReleases) -> (App, PathBuf) {
+    let dir = scratch(name);
+    let mut app = App::new(true, Box::new(fork)).with_upstream(Box::new(up));
+    app.data_dir = Some(dir.clone());
+    update(&mut app, Action::Select, &mut sim::connect);
+    app.tab = Tab::Flasher;
+    (app, dir)
+}
+
+/// Enter on `source` once; the list load it starts is waited for.
+fn cycle_source(app: &mut App) {
+    go_to(app, Field::Source);
+    act(app, Action::Select);
+    if app.flasher.picker.open {
+        wait_net(app);
+        act(app, Action::Back);
     }
 }
 
@@ -1018,9 +1096,18 @@ fn wait_net(app: &mut App) {
 /// Install, source `release`: the picker opens on the release list.
 fn open_releases(app: &mut App) {
     open_step(app, Step::Install);
-    go_to(app, Field::Source);
-    act(app, Action::Select);
-    assert_eq!(app.flasher.forms.install.source, Source::Release);
+    // the fork's source: a radio that runs upstream is offered upstream's first
+    loop {
+        go_to(app, Field::Source);
+        act(app, Action::Select);
+        if app.flasher.forms.install.source == Source::ForkRelease {
+            break;
+        }
+        if app.flasher.picker.open {
+            wait_net(app);
+            act(app, Action::Back);
+        }
+    }
     assert!(app.flasher.picker.open, "the picker opens");
     wait_net(app);
 }
@@ -1612,4 +1699,238 @@ fn network_worker_panic_shows_a_message() {
         app.log
     );
     assert!(app.fetching.is_none());
+}
+
+// ---- R3 Task 3: three sources, the typed acceptance ----
+
+#[test]
+fn source_cycles_three_ways_radio_family_first() {
+    let (mut app, _dir) = sim_app_two("src-cycle", fake_releases(), fake_upstream());
+    set_family(&mut app, "upstream");
+    open_step(&mut app, Step::Install);
+    let order = [
+        Source::UpstreamRelease,
+        Source::CustomFile,
+        Source::ForkRelease,
+        Source::UpstreamRelease,
+    ];
+    for want in order {
+        cycle_source(&mut app);
+        assert_eq!(app.flasher.forms.install.source, want);
+    }
+    assert!(
+        Source::UpstreamRelease
+            .label()
+            .contains("upstream RadioFoundry's GitHub releases")
+    );
+    assert_eq!(
+        Source::ForkRelease.label(),
+        "release (the fork's GitHub releases)"
+    );
+    assert_eq!(Source::CustomFile.label(), "custom file");
+
+    // a fork radio starts on the fork's: fork, upstream, custom
+    let (mut app, _dir) = sim_app_two("src-cycle-fork", fake_releases(), fake_upstream());
+    set_family(&mut app, "fork");
+    open_step(&mut app, Step::Install);
+    for want in [
+        Source::ForkRelease,
+        Source::UpstreamRelease,
+        Source::CustomFile,
+        Source::ForkRelease,
+    ] {
+        cycle_source(&mut app);
+        assert_eq!(app.flasher.forms.install.source, want);
+    }
+}
+
+#[test]
+fn upstream_list_empty_says_so() {
+    let up = FakeReleases {
+        list: Ok(Vec::new()),
+        ..fake_upstream()
+    };
+    let (mut app, _dir) = sim_app_two("up-empty", fake_releases(), up);
+    set_family(&mut app, "upstream");
+    open_step(&mut app, Step::Install);
+    go_to(&mut app, Field::Source);
+    act(&mut app, Action::Select);
+    wait_net(&mut app);
+    assert_eq!(app.flasher.forms.install.source, Source::UpstreamRelease);
+    let all = screen_w(&app, 200).join("\n");
+    assert!(
+        all.contains("no upstream RadioFoundry release yet (custom file works)"),
+        "{all}"
+    );
+}
+
+#[test]
+fn other_family_rows_warn() {
+    const ROW: &str = "warning: for upstream RadioFoundry, the radio runs the DM32-nxdn-p25 fork";
+    let (mut app, _dir) = sim_app_two("up-warn", fake_releases(), fake_upstream());
+    set_family(&mut app, "fork");
+    open_step(&mut app, Step::Install);
+    cycle_source(&mut app);
+    cycle_source(&mut app);
+    assert_eq!(app.flasher.forms.install.source, Source::UpstreamRelease);
+    go_to(&mut app, Field::Release);
+    act(&mut app, Action::Select);
+    let all = screen_w(&app, 400);
+    assert!(row_with(&all, UP_TAG).contains(ROW), "{}", all.join("\n"));
+    assert!(!row_with(&all, UP_TAG).contains("(144fc773)"));
+}
+
+/// A fork sim radio whose codeplug is `fork_class_a()`, an upstream release picked and Run: the form is on the
+/// Install step with the migration check's question asked.
+fn cross_family_run(name: &str) -> (App, PathBuf) {
+    let (mut app, dir) = sim_app_two(name, fake_releases(), fake_upstream());
+    app.session = Some(
+        rf_tui::flash_cmd::sim_session_cfg("sim", |c| c.with_codeplug(&fork_class_a()))
+            .unwrap(),
+    );
+    update(&mut app, Action::Select, &mut sim::connect);
+    app.tab = Tab::Flasher;
+    set_family(&mut app, "fork");
+    open_step(&mut app, Step::Install);
+    cycle_source(&mut app);
+    cycle_source(&mut app);
+    assert_eq!(app.flasher.forms.install.source, Source::UpstreamRelease);
+    go_to(&mut app, Field::Release);
+    act(&mut app, Action::Select);
+    pick_release(&mut app, UP_TAG);
+    pick_variant(&mut app, UP_STEM);
+    assert!(!app.flasher.picker.open);
+    (app, dir)
+}
+
+fn fork_class_a() -> Vec<u8> {
+    const MODES: &[u8] = include_bytes!("../../../conformance/codeplug/modes-corpus.bin");
+    use dm32_codeplug::Family;
+    use dm32_codeplug::image::Image;
+    use dm32_codeplug::model::{decode, encode};
+    let mut cp = decode(&Image::from_bytes(MODES), Family::Fork);
+    cp.remove_channel(8).unwrap();
+    encode(&cp).unwrap().bytes().to_vec()
+}
+
+#[test]
+fn install_cross_family_asks_clear_n() {
+    let (mut app, _dir) = cross_family_run("up-clear");
+    let s = app.session.clone().unwrap();
+    let before = s.handle().program_flash();
+    go_to(&mut app, Field::Run);
+    act(&mut app, Action::Select);
+    assert!(app.op.is_some(), "{:?}", app.message);
+    wait_for_input(&mut app);
+    let log: Vec<&str> = app.log.iter().map(|l| l.text.as_str()).collect();
+    assert!(log.iter().any(|l| l.contains("A1")), "{log:#?}");
+    assert!(log.iter().any(|l| l.contains("A2")), "{log:#?}");
+    assert_eq!(asked_word(&app), "clear 2", "{log:#?}");
+    assert!(s.handle().program_flash() == before);
+    answer(&mut app, "clear 2");
+    wait_for_input(&mut app);
+    assert!(asked_word(&app).starts_with("write "), "{:?}", app.log);
+    let w = asked_word(&app);
+    answer(&mut app, &w);
+    wait_done(&mut app);
+    assert!(s.handle().program_flash() != before, "written");
+
+    // Esc at the question: stopped, nothing written
+    let (mut app, _dir) = cross_family_run("up-clear-esc");
+    let s = app.session.clone().unwrap();
+    let before = s.handle().program_flash();
+    go_to(&mut app, Field::Run);
+    act(&mut app, Action::Select);
+    wait_for_input(&mut app);
+    assert_eq!(asked_word(&app), "clear 2");
+    act(&mut app, Action::Back);
+    wait_done(&mut app);
+    assert!(s.handle().program_flash() == before, "nothing written");
+    assert!(app.last_done.is_some());
+}
+
+/// Ruling 8.2: Plan only lists the hits and shows the plan, asking nothing.
+#[test]
+fn plan_only_cross_family_shows_plan() {
+    let (mut app, dir) = cross_family_run("up-plan");
+    // a saved backup first
+    open_step(&mut app, Step::Backup);
+    go_to(&mut app, Field::Run);
+    act(&mut app, Action::Select);
+    answer_all(&mut app);
+    open_step(&mut app, Step::Install);
+    go_to(&mut app, Field::Backup);
+    act(&mut app, Action::Select);
+    assert!(
+        app.flasher.forms.install.backup.is_some(),
+        "{:?}",
+        app.message
+    );
+    let s = app.session.clone().unwrap();
+    let before = s.handle().program_flash();
+    go_to(&mut app, Field::PlanOnly);
+    act(&mut app, Action::Select);
+    wait_done(&mut app);
+    assert!(!app.input.open);
+    let log: Vec<&str> = app.log.iter().map(|l| l.text.as_str()).collect();
+    assert!(log.iter().any(|l| l.contains("A1")), "{log:#?}");
+    assert!(log.iter().any(|l| l.contains("plan")), "{log:#?}");
+    assert!(!log.iter().any(|l| l.contains("Type `clear")), "{log:#?}");
+    assert!(s.handle().program_flash() == before);
+    let _ = dir;
+}
+
+#[test]
+fn source_switch_mid_load_discards_old_list() {
+    let (tx, rx) = mpsc::channel();
+    let fork = FakeReleases {
+        list_gate: Some(Mutex::new(rx)),
+        ..fake_releases()
+    };
+    let (mut app, _dir) = sim_app_two("src-switch", fork, fake_upstream());
+    set_family(&mut app, "fork");
+    open_step(&mut app, Step::Install);
+    go_to(&mut app, Field::Source);
+    act(&mut app, Action::Select);
+    assert_eq!(app.flasher.forms.install.source, Source::ForkRelease);
+    assert!(app.fetching.is_some(), "the fork's list is pending");
+    // Esc leaves the picker while the list loads; the source can then be switched
+    act(&mut app, Action::Back);
+    assert!(!app.flasher.picker.open);
+    go_to(&mut app, Field::Source);
+    act(&mut app, Action::Select);
+    assert_eq!(app.flasher.forms.install.source, Source::UpstreamRelease);
+    wait_net(&mut app);
+    let _ = tx.send(());
+    std::thread::sleep(Duration::from_millis(50));
+    app.drain_events();
+    let tags: Vec<&str> = app
+        .flasher
+        .picker
+        .releases
+        .iter()
+        .map(|r| r.tag.as_str())
+        .collect();
+    assert_eq!(tags, vec![UP_TAG], "only the new source's list");
+
+    // a download in flight is refused a source switch
+    let (gtx, grx) = mpsc::channel();
+    let up = FakeReleases {
+        gate: Some(Mutex::new(grx)),
+        ..fake_upstream()
+    };
+    let (mut app, _dir) = sim_app_two("src-switch-dl", fake_releases(), up);
+    set_family(&mut app, "upstream");
+    open_step(&mut app, Step::Install);
+    go_to(&mut app, Field::Source);
+    act(&mut app, Action::Select);
+    wait_net(&mut app);
+    pick_release(&mut app, UP_TAG);
+    act(&mut app, Action::Select);
+    assert!(app.fetching.is_some(), "the download is running");
+    act(&mut app, Action::Back);
+    assert!(app.flasher.picker.open, "Esc refused during a download");
+    assert_eq!(app.message.as_deref(), Some(DOWNLOADING));
+    let _ = gtx.send(());
+    wait_net(&mut app);
 }
