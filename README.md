@@ -759,9 +759,12 @@ manifest). It prints the image's SHA-256.
 
 `--clone` defaults to `~/Projects/github.com/RadioFoundry/RadioFoundry`; `--toolchain` is the csky-elf cross
 toolchain's `bin` directory (default `$RFOUNDRY_CROSS_BIN`, else `csky-elf-gcc` on `PATH`); `--out` defaults to
-`<data_dir>/images/upstream-<git8>/` and must be absent or empty. `RFTUI_BIN` names the rf-tui used for the
+`$HOME/.local/share/rf-tui/images/upstream-<git8>/` on macOS and Linux (elsewhere pass `--out`; the
+default is refused while only the data folder left by the tool's earlier name exists: run rf-tui once first) and must be absent
+or empty. Nothing reaches it unless the build verified, so a failure leaves it untouched. `RFTUI_BIN` names the rf-tui used for the
 check. It needs the network for the submodules. Exit codes: 0 built and verified, 1 build or verification failed (or
-`--out` is not empty), 2 usage, 3 the clone, the pinned commit, the toolchain or python is missing.
+`--out` is not empty), 2 usage, 3 the clone, the pinned commit, the toolchain, python, git, make, shasum or rf-tui (`RFTUI_BIN`)
+is missing, or the default `--out` is refused as above.
 
 ### Linux serial access
 

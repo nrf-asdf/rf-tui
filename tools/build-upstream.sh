@@ -8,12 +8,12 @@
 # Usage: tools/build-upstream.sh [--clone DIR] [--toolchain BIN_DIR] [--out DIR]
 #   --clone      a RadioFoundry clone holding the pin (default ~/Projects/github.com/RadioFoundry/RadioFoundry)
 #   --toolchain  the csky-elf cross toolchain's bin dir (default: $RFOUNDRY_CROSS_BIN, else csky-elf-gcc on PATH)
-#   --out        where the three files go; must be absent or empty (default <data_dir>/images/upstream-<git8>/)
+#   --out        where the three files go; absent or empty (default ~/.local/share/rf-tui/images/upstream-<git8>/)
 # Environment: RFTUI_BIN is the rf-tui used for `flash check` (default: rf-tui on PATH).
 # Exit:  0 built and verified (the image's SHA-256 is printed)
 #        1 the build or the verification failed
 #        2 usage
-#        3 the clone, the pinned commit, the toolchain or python is missing
+#        3 the clone, the pinned commit, the toolchain, python, git, make, shasum or rf-tui is missing
 set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -42,8 +42,14 @@ esac
 git8=$(printf '%s' "$commit" | cut -c1-8)
 
 if [ -z "$out" ]; then
+	# the binary moves an old dm32-tui data dir on its first start: never create the new one ahead of that
+	if [ -d "$HOME/.local/share/dm32-tui" ] && [ ! -e "$HOME/.local/share/rf-tui" ]; then
+		echo "$HOME/.local/share/dm32-tui is the old data dir: run rf-tui once (it moves the old data dir), or pass --out" >&2
+		exit 3
+	fi
 	out="$HOME/.local/share/rf-tui/images/upstream-$git8"
 fi
+case "$out" in /*) ;; *) out="$PWD/$out" ;; esac
 if [ -e "$out" ] && { [ ! -d "$out" ] || [ -n "$(ls -A "$out")" ]; }; then
 	echo "refusing: $out exists and is not an empty directory" >&2
 	exit 1
@@ -56,19 +62,22 @@ if [ -n "$toolchain" ]; then
 else
 	command -v csky-elf-gcc >/dev/null 2>&1 || { echo "csky-elf-gcc not on PATH (pass --toolchain or set RFOUNDRY_CROSS_BIN)" >&2; exit 3; }
 fi
+for tool in git make shasum; do
+	command -v "$tool" >/dev/null 2>&1 || { echo "$tool not found" >&2; exit 3; }
+done
 command -v python3 >/dev/null 2>&1 || { echo "python3 not found" >&2; exit 3; }
 rftui="${RFTUI_BIN:-rf-tui}"
 command -v "$rftui" >/dev/null 2>&1 || { echo "rf-tui not found (set RFTUI_BIN)" >&2; exit 3; }
 
 # absolute paths, before the working directory changes
-mkdir -p "$out"
-out=$(cd "$out" && pwd)
 clone=$(cd "$clone" && pwd)
 case "$rftui" in */*) rftui="$(cd "$(dirname "$rftui")" && pwd)/$(basename "$rftui")" ;; esac
 if [ -n "$toolchain" ]; then toolchain=$(cd "$toolchain" && pwd); fi
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/rftui-build-upstream.XXXXXX")
-trap 'rm -rf "$work"' EXIT INT TERM
+trap 'rm -rf "$work"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 echo "== checking out $git8 from $clone"
 git clone -q --shared --no-checkout "$clone" "$work/rf" || exit 1
@@ -83,15 +92,20 @@ if [ -n "$toolchain" ]; then PATH="$toolchain:$PATH"; export PATH; fi
 make BOARD=dm32 BUILD_SOURCE=local BUILD_SOURCE_REPO=RadioFoundry/RadioFoundry -j"$jobs" || exit 1
 
 echo "== packaging dev-$git8"
-py=$(sh tools/rfoundry_python.sh 2>/dev/null || echo python3)
-# shellcheck disable=SC2086 # the interpreter is one word, or "python3"
-$py tools/release.py --board dm32 --version "dev-$git8" --out "$out" || exit 1
+py=$(sh tools/rfoundry_python.sh 2>/dev/null) || py=python3
+[ -n "$py" ] || py=python3
+mkdir "$work/out"
+"$py" tools/release.py --board dm32 --version "dev-$git8" --out "$work/out" || exit 1
 
 echo "== verifying"
 bin="rfoundry-dm32-dev-$git8.bin"
 json="rfoundry-dm32-dev-$git8.json"
-(cd "$out" && shasum -a 256 -c SHA256SUMS) || exit 1
-"$rftui" flash check "$out/$bin" --manifest "$out/$json" || exit 1
+(cd "$work/out" && shasum -a 256 -c SHA256SUMS) || exit 1
+"$rftui" flash check "$work/out/$bin" --manifest "$work/out/$json" || exit 1
+
+# only a verified build reaches OUT
+mkdir -p "$out"
+mv "$work/out/$bin" "$work/out/$json" "$work/out/SHA256SUMS" "$out/" || exit 1
 
 echo "image: $out/$bin"
 echo "sha256: $(shasum -a 256 "$out/$bin" | cut -d' ' -f1)"

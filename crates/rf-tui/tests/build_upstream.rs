@@ -104,6 +104,150 @@ fn build_upstream_script() {
         .output()
         .unwrap();
     assert_eq!(again.status.code(), Some(1));
+    let line = stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("sha256: "))
+        .expect("a sha256: line");
+    let image = std::fs::read(&bin_path).unwrap();
+    assert_eq!(line, sha256_hex(&image));
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    use std::io::Write;
+    let mut child = Command::new("shasum")
+        .args(["-a", "256"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("shasum");
+    child.stdin.take().unwrap().write_all(data).unwrap();
+    let out = child.wait_with_output().unwrap();
+    String::from_utf8(out.stdout)
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .to_string()
+}
+
+fn exe(path: &std::path::Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(path, body).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+fn build_upstream_clone_without_the_pin_exits_3() {
+    let t = tempfile::tempdir().unwrap();
+    let repo = t.path().join("repo");
+    let init = Command::new("git")
+        .arg("init")
+        .arg("-q")
+        .arg(&repo)
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+    let tc = t.path().join("tc");
+    std::fs::create_dir(&tc).unwrap();
+    exe(&tc.join("csky-elf-gcc"), "#!/bin/sh\nexit 0\n");
+    let res = Command::new("sh")
+        .arg(script())
+        .arg("--clone")
+        .arg(&repo)
+        .arg("--toolchain")
+        .arg(&tc)
+        .arg("--out")
+        .arg(t.path().join("o"))
+        .output()
+        .unwrap();
+    assert_eq!(res.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&res.stderr).contains("does not hold commit"));
+    assert!(!t.path().join("o").exists());
+}
+
+#[test]
+fn build_upstream_old_data_dir_refuses_the_default_out() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(home.path().join(".local/share/dm32-tui")).unwrap();
+    let res = Command::new("sh")
+        .arg(script())
+        .env("HOME", home.path())
+        .output()
+        .unwrap();
+    assert_eq!(res.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&res.stderr).contains("run rf-tui once"));
+    assert!(!home.path().join(".local/share/rf-tui").exists());
+}
+
+/// A build that fails (git submodule stubbed to fail, so no network) leaves the clone, OUT and the temp dir as they were.
+#[test]
+fn build_upstream_failure_leaves_nothing_behind() {
+    let Ok(clone) = std::env::var("RFTUI_UPSTREAM_CLONE") else {
+        eprintln!("skipped: set RFTUI_UPSTREAM_CLONE (a RadioFoundry clone holding the pin)");
+        return;
+    };
+    let git = |args: &[&str]| {
+        let o = Command::new("git")
+            .arg("-C")
+            .arg(&clone)
+            .args(args)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&o.stdout).into_owned()
+    };
+    let before = (git(&["rev-parse", "HEAD"]), git(&["status", "--porcelain"]));
+    let t = tempfile::tempdir().unwrap();
+    let tmp = t.path().join("tmp");
+    std::fs::create_dir(&tmp).unwrap();
+    let shim = t.path().join("shim");
+    std::fs::create_dir(&shim).unwrap();
+    let real_git = String::from_utf8(
+        Command::new("sh")
+            .args(["-c", "command -v git"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    exe(
+        &shim.join("git"),
+        &format!(
+            "#!/bin/sh\n[ \"$1\" = submodule ] && exit 1\nexec {} \"$@\"\n",
+            real_git.trim()
+        ),
+    );
+    let tc = t.path().join("tc");
+    std::fs::create_dir(&tc).unwrap();
+    exe(&tc.join("csky-elf-gcc"), "#!/bin/sh\nexit 0\n");
+    let path = format!("{}:{}", shim.display(), std::env::var("PATH").unwrap());
+    let out = t.path().join("out");
+    let res = Command::new("sh")
+        .arg(script())
+        .args(["--clone", &clone, "--out"])
+        .arg(&out)
+        .arg("--toolchain")
+        .arg(&tc)
+        .env("PATH", path)
+        .env("TMPDIR", &tmp)
+        .env("RFTUI_BIN", "sh")
+        .output()
+        .unwrap();
+    assert_eq!(
+        res.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    assert!(!out.exists());
+    assert_eq!(
+        std::fs::read_dir(&tmp).unwrap().count(),
+        0,
+        "temp dir left behind"
+    );
+    assert_eq!(
+        before,
+        (git(&["rev-parse", "HEAD"]), git(&["status", "--porcelain"]))
+    );
 }
 
 #[test]
