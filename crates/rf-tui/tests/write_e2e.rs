@@ -245,20 +245,13 @@ fn read_to(radio: &Shared, path: &Path) {
     assert_eq!(code, 0, "{}", String::from_utf8_lossy(&e));
 }
 
-/// `export-csv` of `img` to `dir/csv`, `edit` of the files (`name`, contents), `import-csv` into `out`, as the fork's
-/// (the fixtures without channel modes show no family's sign).
+/// `export-csv` of `img` to `dir/csv`, `edit` of the files (`name`, contents), `import-csv` into `out`.
 fn csv_round_trip(img: &Path, dir: &Path, out: &Path, edit: impl FnOnce(&Path)) {
     use rf_tui::codeplug_cmd::{Source, run_export_csv_with, run_import_csv_with};
     let (mut o, mut e) = (Vec::new(), Vec::new());
     let csv = dir.join("csv");
     assert_eq!(
-        run_export_csv_with(
-            Source::File(img.to_path_buf()),
-            &csv,
-            Some(Family::Fork),
-            &mut o,
-            &mut e
-        ),
+        run_export_csv_with(Source::File(img.to_path_buf()), &csv, None, &mut o, &mut e),
         0
     );
     edit(&csv);
@@ -268,7 +261,7 @@ fn csv_round_trip(img: &Path, dir: &Path, out: &Path, edit: impl FnOnce(&Path)) 
         out,
         false,
         false,
-        Some(Family::Fork),
+        None,
         &CommitOps::real(),
         &mut o,
         &mut e,

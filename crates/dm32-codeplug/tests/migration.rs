@@ -306,7 +306,7 @@ fn corpora_families() {
         )),
         ImageFamily::Mixed {
             fork: 2,
-            upstream: 14
+            upstream: 16
         }
     );
 }
@@ -402,6 +402,52 @@ fn hit_a4_p25t_rx_key_tx() {
     fork_hit(&b, "A4", HitClass::A, SIMPLEX);
 }
 
+/// A4 reads the model: a channel made receive only, or with its rx key removed, no longer counts; a moved channel's
+/// hit follows it and its old number's new occupant has none.
+#[test]
+fn a4_follows_the_model() {
+    use dm32_codeplug::model::Table;
+    use dm32_codeplug::modes::Params;
+    let mut b = plain();
+    b.tag(1, 3, 0x01, &[0x02, 5, 0]);
+    let img = b.image();
+    let a4 = |cp: &dm32_codeplug::model::Codeplug| {
+        migration_check(cp, Family::Upstream)
+            .into_iter()
+            .filter(|h| h.id == "A4")
+            .map(|h| h.item)
+            .collect::<Vec<_>>()
+    };
+    // receive only
+    let mut cp = decode(&img, Family::Fork);
+    dm32_codeplug::raw::set_tag_tx(&mut cp, 1, false);
+    assert!(a4(&cp).is_empty());
+    // rx key removed
+    let mut cp = decode(&img, Family::Fork);
+    let Some(Params::P25t { follow_all, .. }) = cp.params(1).cloned() else {
+        panic!("a P25T channel")
+    };
+    cp.set_params(
+        1,
+        Params::P25t {
+            follow_all,
+            aes: false,
+            des: false,
+            key_id: 0,
+        },
+    )
+    .unwrap();
+    assert!(a4(&cp).is_empty());
+    // moved to 5, and a new channel at 1
+    let mut cp = decode(&img, Family::Fork);
+    cp.renumber(Table::Channels, 1, 5).unwrap();
+    let mut c = dm32_codeplug::records::Channel::new_js();
+    c.name = "New".into();
+    let n = cp.add_channel(c).unwrap();
+    assert_eq!(n, 1);
+    assert_eq!(a4(&cp), ["channel 5 \"Simplex\""]);
+}
+
 #[test]
 fn hit_b1_nxdn_aes() {
     let mut b = plain();
@@ -447,14 +493,29 @@ fn hit_b6_aes128() {
 fn hit_b7_power() {
     let mut b = plain();
     b.patch(1, 0x19, &[5]);
-    fork_hit(&b, "B7", HitClass::B, SIMPLEX);
+    fork_hit(&b, "B7", HitClass::B, "channel 1");
 }
 
 #[test]
 fn hit_b8_squelch() {
     let mut b = plain();
     b.patch(1, 0x37, &[22]);
-    fork_hit(&b, "B8", HitClass::B, SIMPLEX);
+    fork_hit(&b, "B8", HitClass::B, "channel 1");
+}
+
+/// Ruling R14: power and squelch are one hit each, the channels by number.
+#[test]
+fn b7_b8_one_hit_for_all_channels() {
+    let mut b = plain();
+    b.patch(1, 0x19, &[5])
+        .patch(1, 0x37, &[3])
+        .chan(4, "Four", false, 446 * MHZ)
+        .chan(9, "Nine", false, 446 * MHZ)
+        .patch(4, 0x19, &[2])
+        .patch(9, 0x19, &[1])
+        .patch(9, 0x37, &[22]);
+    fork_hit(&b, "B7", HitClass::B, "channels 1, 4, 9");
+    fork_hit(&b, "B8", HitClass::B, "channels 1, 9");
 }
 
 #[test]
@@ -565,6 +626,20 @@ fn hit_u2_nxdn_scrambler_class_a() {
     let n = b.kv.len() - 1;
     b.kv[n].1[1] = 0;
     up_hit(&b, "U2", HitClass::A, SIMPLEX);
+    // any odd cipher byte is AES on the fork (its bit 0)
+    let mut b = plain();
+    b.tag(1, 4, 0x01, &[0, 1, 1, 3, 3]);
+    up_hit(&b, "U2", HitClass::A, SIMPLEX);
+}
+
+#[test]
+fn hit_u8_nxdn_unknown_cipher() {
+    // an even cipher upstream does not know: upstream refuses PTT, the fork reads no AES (clear)
+    let mut b = plain();
+    b.tag(1, 4, 0x01, &[0, 1, 1, 2, 3]);
+    up_hit(&b, "U8", HitClass::B, SIMPLEX);
+    let hits = migration_check(&decode(&b.image(), Family::Upstream), Family::Fork);
+    assert!(hits.iter().all(|h| h.id != "U2"), "{hits:#?}");
 }
 
 #[test]
@@ -652,6 +727,7 @@ fn edits_are_checked() {
     let ids: Vec<&str> = hits.iter().map(|h| h.id).collect();
     assert_eq!(ids, ["B7"], "{hits:#?}");
     // a renamed channel's hit names it as it is now
+    let mut cp = decode(&dmr(AES256).image(), Family::Fork);
     cp.edit_channel(3, |c| c.name = "Renamed".into()).unwrap();
     let hits = migration_check(&cp, Family::Upstream);
     assert_eq!(hits.len(), 1, "{hits:#?}");
@@ -676,4 +752,42 @@ fn rows_in_order_within_a_class() {
     let hits = migration_check(&decode(&b.image(), Family::Fork), Family::Upstream);
     let ids: Vec<&str> = hits.iter().map(|h| h.id).collect();
     assert_eq!(ids, ["A1", "A2", "B7", "B8"], "{hits:#?}");
+}
+
+/// A mixed image read as its target family still holds the other family's records: they are checked as going from
+/// that family (finding 3), and an unmixed image read as its target has nothing to check.
+#[test]
+fn mixed_image_is_always_checked() {
+    use dm32_codeplug::family::migration_source;
+    let up = Image::from_bytes(include_bytes!(
+        "../../../conformance/codeplug-upstream/corpus.bin"
+    ));
+    let cp = decode(&up, Family::Fork);
+    assert_eq!(migration_source(&cp, Family::Fork), Some(Family::Upstream));
+    let hits = migration_check(&cp, Family::Fork);
+    assert!(
+        hits.iter().any(|h| h.id == "U2" && h.class == HitClass::A),
+        "{hits:#?}"
+    );
+    let cp = decode(&up, Family::Upstream);
+    assert_eq!(migration_source(&cp, Family::Upstream), Some(Family::Fork));
+    let hits = migration_check(&cp, Family::Upstream);
+    assert!(hits.iter().all(|h| !h.id.starts_with('U')), "{hits:#?}");
+    assert!(hits.iter().any(|h| h.id == "C1"), "{hits:#?}");
+    // not mixed: the same family has nothing to check
+    let fork = decode(&dmr(AES256).image(), Family::Fork);
+    assert_eq!(migration_source(&fork, Family::Fork), None);
+    assert!(migration_check(&fork, Family::Fork).is_empty());
+}
+
+/// A record with several of a family's markers counts once; a UTF-8 zone or contact name is a marker too.
+#[test]
+fn markers_once_per_record() {
+    let mut b = plain();
+    b.patch(1, 0x37, &[22]).patch(1, 0x26, &[0x80, 0x81]);
+    fork_only(&b, 1);
+    let mut b = plain();
+    b.zone("x");
+    b.img.bytes_mut()[ZONE_DATA..ZONE_DATA + 6].copy_from_slice(&[0xE4, 0xB8, 0xAD, 0, 0, 0]);
+    upstream_only(&b, 1);
 }

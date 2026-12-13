@@ -135,13 +135,13 @@ arrows move, Enter picks or runs, Esc goes back, `r` refreshes, PgUp/PgDn scroll
 | code | meaning |
 |------|---------|
 | 0 | ok (`validate`: no errors; warnings do not count) |
-| 2 | `identify` and `info`: the radio gave no answer (also clap usage errors, such as bad flags) |
+| 2 | `identify` and `info`: the radio gave no answer (also clap usage errors, such as bad flags); `codeplug`: no `--family` where the firmware family cannot be told (a file with signs of both families, a radio of a family this build cannot tell; `migrate-check` also a file with signs of neither) |
 | 3 | the port could not be opened, or an I/O, debug-link or dump error occurred; `validate` and `import-csv`: the codeplug has error-level problems; a refusal to overwrite |
-| 4 | `import-csv` only: validation passed but a safety check or the encoder refused the codeplug: an integrity problem (a reference to a record that is not there, two records with one number, a key slot out of range or shared), a redacted model, settings area full, or fields of another type |
+| 4 | `migrate-check`: a class (a) hit (a channel that may transmit in the clear on the other family); `import-csv`: validation passed but a safety check or the encoder refused the codeplug: an integrity problem (a reference to a record that is not there, two records with one number, a key slot out of range or shared), a redacted model, settings area full, or fields of another type |
 
 `codeplug write` has its own codes (0 and 2-7): see [`codeplug write`](#codeplug-write).
 
-`dump` only ever exits 0 or 3; `codeplug` exits 0, 3 or (`import-csv`) 4: a radio that does not answer is a
+`dump` only ever exits 0 or 3; `codeplug` exits 0, 2 (`--family` needed), 3 or (`import-csv`, `migrate-check`) 4: a radio that does not answer is a
 failed read there (3), and `validate --port`, which identifies the radio first, exits 3 on no answer too, as `read`
 does. The same table is in
 `rf-tui codeplug --help`.
@@ -186,6 +186,13 @@ stderr. `--range` is `eeprom` (default, `0x700000:0x10000`), `openfw` (`0x700000
 
 Codeplug access (exit codes: see the table above).
 
+Two firmware families read some codeplug bytes differently: the DM32-nxdn-p25 fork and upstream RadioFoundry.
+`show`, `export-csv`, `validate` and `import-csv` take `--family fork|upstream`. Without it, over `--port` the
+radio's family is used (identify first; a radio whose family this build cannot tell needs `--family`), and for
+`--file` the family the image's contents show. A file that shows neither (a plain FM/DMR codeplug) is read as the
+fork's, with a note on stderr naming `--family upstream`. A file that shows both is refused (exit 2) until
+`--family` says which.
+
 - `codeplug read` reads the editor's regions (about 176 KB, roughly 17 s) at physical
   `0x700000` plus offset, one request chain per region, and writes a 0x120000-byte image with
   everything else `0xFF`. It uses the same writer as `dump`: never overwrites, writes
@@ -226,6 +233,14 @@ Codeplug access (exit codes: see the table above).
   shim reports no features, so every channel of a mode warns. A radio on the stock firmware exits 3
   at identify (`the radio runs the stock firmware: the codeplug cannot be read here`), as does a radio
   that gives no answer; nothing is read.
+- `codeplug migrate-check --file IMG --to fork|upstream [--family fork|upstream]` lists what reads differently
+  when a codeplug made for one family goes to a radio of the other, by safety class: (a) transmits in the clear
+  where the other family encrypts, (b) changes RF behaviour (power, squelch, mode, ID, transmit allowed,
+  frequency), (c) cosmetic or parsing. Each hit names its row (`A1` ... `C3` fork to upstream, `U1` ... `U8`
+  upstream to fork) and its record (`channel 12 "Name"`; power and squelch are one line each listing the channels).
+  An image with signs of both families is always checked, even read as the family of `--to`. Exit 0 with no class
+  (a) hit, 4 with one, 3 when the file cannot be read; without `--family`, a file that shows neither family or
+  both exits 2. Only record numbers, names and key IDs are printed.
 - `codeplug import-csv --file IMG --csv DIR|FILE... --out NEW.bin` imports CSV files as the web
   app's Import does, then writes a new image. `--csv` takes a directory (its `*.csv`) or
   individual files, matched to tables by their columns; files that match none are listed and

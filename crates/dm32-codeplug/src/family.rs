@@ -22,11 +22,11 @@ use crate::keyring::KEY_RING_SYSTEM;
 use crate::kv::{AreaState, KV_ADDR, KV_SIZE, dedupe, parse_area};
 use crate::model::{Codeplug, decode, encode};
 use crate::records::{
-    CH_SIZE, CONTACT_SIZE, CONTACTS, FM_SQUELCH_OPEN, MAX_CHANNELS, ZONE_DATA, ZONE_LAYOUT,
-    channel_offset, decode_channel, zone_is_80,
+    CH_SIZE, CONTACT_SIZE, CONTACTS, FM_SQUELCH_OPEN, MAX_CHANNELS, MAX_CONTACTS, MAX_ZONES,
+    ZONE_BITMAP, ZONE_DATA, ZONE_LAYOUT, channel_offset, decode_channel, zone_is_80,
 };
 use crate::systems::{MAX_TRAFFIC, SYS_TX, SYSTEM_KEY, TRAFFIC_KEY};
-use crate::tags::{TAG_KEY_BASE, TAG_TX, parse_tag, tag_is_live};
+use crate::tags::{TAG_KEY_BASE, parse_tag, tag_is_live};
 
 /// A firmware family: the fork (`Fork`) or upstream RadioFoundry (`Upstream`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -38,7 +38,7 @@ pub enum Family {
 // --- which family an image was written for (reference §1.3) ---
 
 /// What [`image_family`] makes of an image's markers (reference §1.3). The image itself carries no family: these are
-/// content markers, counted one per record that shows one.
+/// content markers, each record counted once per family whose markers it shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ImageFamily {
     /// Markers of the fork only.
@@ -135,9 +135,9 @@ fn system_type(entries: &[(u16, Vec<u8>)], idx: u8) -> Option<u8> {
         .map(|v| v[0])
 }
 
-/// Every marker of reference §1.3 the image holds, one per record.
+/// Every marker of reference §1.3 the image holds (a record can show several).
 ///
-/// One row of §1.3 is left out: T3 system options 0x0008 / 0x0010 ("upstream, high"). The fork's own web app (c33a716,
+/// T3 system options 0x0008 / 0x0010 are not a marker (§1.3 as corrected): the fork's own web app (c33a716,
 /// `mode_t3.js:19`) writes both bits (follow all, learn the system), though the fork's firmware does not read them,
 /// so the fork's modes corpus would read as mixed. The migration check still lists them (U4).
 pub fn image_markers(img: &Image) -> Vec<Marker> {
@@ -193,6 +193,23 @@ pub fn image_markers(img: &Image) -> Vec<Marker> {
             _ => {}
         }
     }
+    let b = img.bytes();
+    let stride = 16 + 2 * if zone_is_80(b[ZONE_LAYOUT]) { 80 } else { 16 };
+    for slot in 0..MAX_ZONES {
+        let off = ZONE_DATA + slot * stride;
+        if b[ZONE_BITMAP + (slot >> 3)] & (1 << (slot & 7)) != 0
+            && !matches!(b[off], 0x00 | 0xFF)
+            && utf8_3(&b[off..off + 16])
+        {
+            mark(up, "UTF-8 name", format!("zone {slot}"));
+        }
+    }
+    for n in 1..=MAX_CONTACTS {
+        let off = CONTACTS + (n as usize - 1) * CONTACT_SIZE;
+        if b[off] != 0xFF && b[off + 0x14] <= 2 && utf8_3(&b[off..off + 16]) {
+            mark(up, "UTF-8 name", format!("contact {n}"));
+        }
+    }
     for (key, v) in &entries {
         let key = *key;
         if (SYSTEM_KEY..SYSTEM_KEY + 0xFF).contains(&key) && is_system(v) {
@@ -222,11 +239,20 @@ pub fn image_markers(img: &Image) -> Vec<Marker> {
 }
 
 /// Which family the image was written for, from its markers (reference §1.3): one side only → that family; both →
-/// mixed; none → neutral.
+/// mixed; none → neutral. Each record counts once per family, whatever number of that family's markers it shows.
 pub fn image_family(img: &Image) -> ImageFamily {
     let ms = image_markers(img);
-    let fork = ms.iter().filter(|m| m.family == Family::Fork).count();
-    let upstream = ms.len() - fork;
+    let count = |f: Family| {
+        let mut items: Vec<&str> = ms
+            .iter()
+            .filter(|m| m.family == f)
+            .map(|m| m.item.as_str())
+            .collect();
+        items.sort_unstable();
+        items.dedup();
+        items.len()
+    };
+    let (fork, upstream) = (count(Family::Fork), count(Family::Upstream));
     match (fork, upstream) {
         (0, 0) => ImageFamily::Neutral,
         (f, 0) => ImageFamily::Fork { markers: f },
@@ -261,8 +287,9 @@ impl HitClass {
 }
 
 /// One thing that changes meaning when a codeplug written for one family goes to a radio of the other. `id` is the
-/// row of reference §8.3 (`A1`..`A4`, `B1`..`B14`, `C1`..`C3`, fork → upstream) or of spec §8.7 (`U1`..`U7`,
-/// upstream → fork); `item` names the record (`channel 12 "Name"`, `system 3 "Name"`, ...).
+/// row of reference §8.3 (`A1`..`A4`, `B1`..`B14`, `C1`..`C3`, fork → upstream) or of spec §8.7 (`U1`..`U8`,
+/// upstream → fork); `item` names the record (`channel 12 "Name"`, `system 3 "Name"`, ...), or the channels by
+/// number for a row that holds many (`channels 1, 3, 7`: B7, B8).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Hit {
     pub class: HitClass,
@@ -271,102 +298,44 @@ pub struct Hit {
     pub message: String,
 }
 
-/// Every hit of moving `cp` (decoded for `cp.family()`) to a radio of family `to`, class (a) first, then (b), then
-/// (c), each in row order; empty when the families are the same.
-///
-/// The check reads what a write would send, the model encoded (its edits included). The encoder also tidies some
-/// records a hit is about (the fork's clears a P25T tag's transmit bit when it has an rx key, A4), so a hit the image
-/// the model was decoded from holds, and that the encoder alone takes away, counts too while its record is still in
-/// the model; a hit an edit took away does not. A model that does not encode is read from its image (a write of it is
-/// refused anyway). Channels the model cannot hold (the fork's GHz channels, B10) are read from the image.
-pub fn migration_check(cp: &Codeplug, to: Family) -> Vec<Hit> {
+/// The family whose meanings the migration check reads `cp` with, on its way to a radio of family `to`: the model's
+/// family when that is not `to`; and when it is, the other family for an image with markers of both (a mixed image
+/// read as its target family still holds records made for the other one, which the target reads differently).
+/// `None`: the same family and not mixed, so nothing reads differently.
+pub fn migration_source(cp: &Codeplug, to: Family) -> Option<Family> {
     let from = cp.family();
-    if from == to {
-        return Vec::new();
+    if from != to {
+        return Some(from);
     }
-    let base = cp.base();
-    let check = |img: &Image| {
-        let m = decode(img, from);
-        let hits = match from {
-            Family::Fork => fork_to_upstream(img, &m, base),
-            Family::Upstream => upstream_to_fork(img, &m),
-        };
-        (hits, records(img, &m))
+    matches!(image_family(cp.base()), ImageFamily::Mixed { .. }).then_some(match to {
+        Family::Fork => Family::Upstream,
+        Family::Upstream => Family::Fork,
+    })
+}
+
+/// Every hit of moving `cp` to a radio of family `to`, read with [`migration_source`]'s family (empty when that is
+/// `None`): class (a) first, then (b), then (c), each in row order (A1 before A2, B2 before B10), then in record order.
+///
+/// The check reads what a write would send: the model encoded (its edits included, its records at their numbers now),
+/// or the image it was decoded from when it does not encode (a write of it is refused anyway). Two rows read more:
+/// A4 reads the model itself (the fork's encoder clears a P25T tag's transmit bit when the tag has an rx key, so the
+/// encoded image never shows it; the model's own transmit flag is the stored one until the channel is edited), and B10
+/// reads the image (the model cannot hold the fork's GHz channels).
+pub fn migration_check(cp: &Codeplug, to: Family) -> Vec<Hit> {
+    let Some(source) = migration_source(cp, to) else {
+        return Vec::new();
     };
-    let has = |hs: &[Hit], h: &Hit| {
-        hs.iter()
-            .any(|x| x.id == h.id && record_of(&x.item) == record_of(&h.item))
-    };
-    let (in_base, _) = check(base);
-    let mut hits = match encode(cp) {
-        Ok(img) => {
-            let (mut hits, present) = check(&img);
-            // what the encoder alone does to the image as read
-            let tidied = match encode(&decode(base, from)) {
-                Ok(t) => check(&t).0,
-                Err(_) => in_base.clone(),
-            };
-            for h in in_base {
-                let tidy = !has(&tidied, &h) && present.iter().any(|p| p == record_of(&h.item));
-                if tidy && !has(&hits, &h) {
-                    hits.push(h);
-                }
-            }
-            hits
+    let img = encode(cp).unwrap_or_else(|_| cp.base().clone());
+    let m = decode(&img, source);
+    let mut hits = match source {
+        Family::Fork => {
+            let a4 = if cp.family() == Family::Fork { cp } else { &m };
+            fork_to_upstream(&img, &m, a4, cp.base())
         }
-        Err(_) => in_base,
+        Family::Upstream => upstream_to_fork(&img, &m),
     };
-    // class, then row (A1 before A2, B2 before B10), then record order (the sort is stable)
     hits.sort_by_key(|h| (h.class, h.id[1..].parse::<u8>().unwrap_or(u8::MAX)));
     hits
-}
-
-/// The record a hit's item names, without its name or note: `channel 12`, `settings key 0x2000`.
-fn record_of(item: &str) -> &str {
-    let cut = [" \"", " ("]
-        .iter()
-        .filter_map(|p| item.find(p))
-        .min()
-        .unwrap_or(item.len());
-    &item[..cut]
-}
-
-/// Every record of the image a hit can name, as [`record_of`] gives it.
-fn records(img: &Image, m: &Codeplug) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    out.extend(
-        m.channels()
-            .iter()
-            .map(|e| format!("channel {}", e.channel.number())),
-    );
-    out.extend(
-        m.zones()
-            .iter()
-            .filter_map(|z| z.slot())
-            .map(|s| format!("zone {s}")),
-    );
-    out.extend(
-        m.contacts()
-            .iter()
-            .map(|c| format!("contact {}", c.number())),
-    );
-    out.extend(m.aprs().iter().map(|a| format!("APRS {}", a.number())));
-    out.extend(m.systems().iter().map(|s| format!("system {}", s.number())));
-    out.extend(
-        m.keyring()
-            .keys()
-            .iter()
-            .map(|k| format!("keyring key {} {}", k.alg().token(), k.id())),
-    );
-    out.extend(
-        area(img)
-            .iter()
-            .map(|(k, _)| format!("settings key 0x{k:04X}")),
-    );
-    if &img.bytes()[SPLASH..SPLASH + 4] == SPLASH_MAGIC {
-        out.push("EEPROM 0xB000".to_string());
-    }
-    out
 }
 
 struct Hits(Vec<Hit>);
@@ -416,10 +385,35 @@ fn names(img: &Image, m: &Codeplug) -> Vec<(String, Vec<u8>)> {
     out
 }
 
-fn fork_to_upstream(img: &Image, m: &Codeplug, base: &Image) -> Vec<Hit> {
+/// The channel numbers as a hit's item: `channels 1, 3, 7`.
+fn channels_item(ns: &[u16]) -> String {
+    let list: Vec<String> = ns.iter().map(u16::to_string).collect();
+    format!(
+        "channel{} {}",
+        if ns.len() == 1 { "" } else { "s" },
+        list.join(", ")
+    )
+}
+
+/// `a4` is the fork model A4 reads (see [`migration_check`]).
+fn fork_to_upstream(img: &Image, m: &Codeplug, a4: &Codeplug, base: &Image) -> Vec<Hit> {
     use HitClass::{A, B, C};
     let mut h = Hits(Vec::new());
     let entries = area(img);
+    for e in a4.channels() {
+        if let Some(crate::modes::Params::P25t { aes, des, .. }) = e.params()
+            && (*aes || *des)
+            && e.tag_tx()
+        {
+            h.add(
+                A,
+                "A4",
+                &channel_item(e.channel.number(), &e.channel.name),
+                "P25T channel with an rx key and transmit allowed: upstream may transmit in the clear",
+            );
+        }
+    }
+    let (mut power, mut squelch) = (Vec::new(), Vec::new());
     for e in m.channels() {
         let c = &e.channel;
         let n = c.number();
@@ -462,12 +456,6 @@ fn fork_to_upstream(img: &Image, m: &Codeplug, base: &Image) -> Vec<Hit> {
                     &item,
                     "encrypted P25 (AES/DES): upstream reads no encryption fields and transmits in the clear",
                 ),
-                3 if p.first().is_some_and(|b| b & 0x02 != 0) && tag.flags & TAG_TX != 0 => h.add(
-                    A,
-                    "A4",
-                    &item,
-                    "P25T channel with an rx key and transmit allowed: upstream may transmit in the clear",
-                ),
                 4 => {
                     if p.len() > 3 && p[3] & 1 != 0 {
                         h.add(
@@ -502,20 +490,10 @@ fn fork_to_upstream(img: &Image, m: &Codeplug, base: &Image) -> Vec<Hit> {
             }
         }
         if r[0x19] != 0 {
-            h.add(
-                B,
-                "B7",
-                &item,
-                "power level: same level index, different watts upstream (L- .. H become 0.5 W .. 9 W)",
-            );
+            power.push(n);
         }
         if r[0x37] != 0 {
-            h.add(
-                B,
-                "B8",
-                &item,
-                "per-channel squelch (22 is open on the fork): upstream ignores it",
-            );
+            squelch.push(n);
         }
         if r[0x18] == 0 && r[0x26] & 0x80 != 0 && r[0x27] & 0x80 != 0 {
             h.add(
@@ -534,6 +512,23 @@ fn fork_to_upstream(img: &Image, m: &Codeplug, base: &Image) -> Vec<Hit> {
                 "listen band (65-137 MHz) with transmit allowed on the fork: upstream shows it receive only, but the stored record still allows transmit",
             );
         }
+    }
+    // one hit each for power and squelch (most channels of a real codeplug have both)
+    if !power.is_empty() {
+        h.add(
+            B,
+            "B7",
+            &channels_item(&power),
+            "power level: same level index, different watts upstream (L- .. H become 0.5 W .. 9 W)",
+        );
+    }
+    if !squelch.is_empty() {
+        h.add(
+            B,
+            "B8",
+            &channels_item(&squelch),
+            "per-channel squelch (22 is open on the fork): upstream ignores it",
+        );
     }
     // the model cannot hold a GHz channel: the image it was decoded from can
     for n in 1..=MAX_CHANNELS {
@@ -651,12 +646,22 @@ fn upstream_to_fork(img: &Image, m: &Codeplug) -> Vec<Hit> {
                     &item,
                     "DMR AES channel (kind 5): the fork reads it as AM, receive only",
                 ),
-                4 if tag.params.get(3) == Some(&1) => h.add(
-                    A,
-                    "U2",
-                    &item,
-                    "NXDN scrambler (cipher 1): the fork reads NXDN AES with a keyring key ID and may transmit with a wrong or missing key, or in the clear",
-                ),
+                // the fork reads byte 3 bit 0 as AES on (modes/nxdn.rs), upstream the whole byte as the cipher
+                4 => match tag.params.get(3).copied().unwrap_or(0) {
+                    b if b & 1 != 0 => h.add(
+                        A,
+                        "U2",
+                        &item,
+                        "NXDN cipher with bit 0 set (1 is upstream's scrambler): the fork reads NXDN AES with a keyring key ID and may transmit with a wrong or missing key, or in the clear",
+                    ),
+                    0 => {}
+                    _ => h.add(
+                        B,
+                        "U8",
+                        &item,
+                        "NXDN cipher upstream does not know (it refuses to transmit): the fork reads no AES and transmits in the clear",
+                    ),
+                },
                 _ => {}
             }
         }

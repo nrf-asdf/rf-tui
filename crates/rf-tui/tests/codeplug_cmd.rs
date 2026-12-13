@@ -86,13 +86,8 @@ fn corpus_file(name: &str, bytes: &[u8]) -> PathBuf {
 }
 
 fn show(src: Source, what: What, json: bool) -> (i32, String, String) {
-    show_as(src, what, json, None)
-}
-
-/// `show --family`: a file with no sign of either family (an empty one, a blank settings area) needs it.
-fn show_as(src: Source, what: What, json: bool, family: Option<Family>) -> (i32, String, String) {
     let (mut o, mut e) = (Vec::new(), Vec::new());
-    let code = run_show_with(src, what, json, family, &mut o, &mut e);
+    let code = run_show_with(src, what, json, None, &mut o, &mut e);
     (
         code,
         String::from_utf8(o).unwrap(),
@@ -327,8 +322,7 @@ fn show_from_port_reads_in_memory() {
 fn show_reports_rfkv_conditions() {
     let general = |img: &[u8], name: &str| {
         let p = corpus_file(name, img);
-        // without its settings area the corpus shows no family's sign: --family fork
-        let (code, out, _) = show_as(Source::File(p), What::General, false, Some(Family::Fork));
+        let (code, out, _) = show(Source::File(p), What::General, false);
         assert_eq!(code, 0);
         out
     };
@@ -361,7 +355,7 @@ fn show_reports_rfkv_conditions() {
 #[test]
 fn flash_dump_without_codeplug_warns() {
     let p = corpus_file("blankflash", &vec![0xFF; 0x100_0000]);
-    let (code, _, err) = show_as(Source::File(p), What::Channels, false, Some(Family::Fork));
+    let (code, _, err) = show(Source::File(p), What::Channels, false);
     assert_eq!(code, 0);
     assert!(err.contains("window holds no codeplug records"), "{err}");
 }
@@ -423,7 +417,7 @@ fn every_file_is_checked_for_codeplug_evidence_and_never_refused() {
     }
     // and through the command, the exit code is still 0
     let p = corpus_file("blankimage", &vec![0xFF; CODEPLUG_SPAN]);
-    let (code, _, err) = show_as(Source::File(p), What::Channels, false, Some(Family::Fork));
+    let (code, _, err) = show(Source::File(p), What::Channels, false);
     assert_eq!(code, 0, "{err}");
     assert!(err.contains("no codeplug records"), "{err}");
 }

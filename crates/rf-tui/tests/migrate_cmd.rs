@@ -11,7 +11,9 @@ use dm32_codeplug::records::Channel;
 use dm32_proto::cps::CpsTiming;
 use dm32_proto::transport::Transport;
 use dm32_sim::{SimConfig, SimRadio};
-use rf_tui::codeplug_cmd::{EXIT_NEEDS_FAMILY, Source, What, run_show_with};
+use rf_tui::codeplug_cmd::{
+    EXIT_CLASS_A, EXIT_NEEDS_FAMILY, NEUTRAL_NOTE, Source, What, run_show_with,
+};
 
 const CORPUS: &[u8] = include_bytes!("../../../conformance/codeplug/corpus.bin");
 const MODES: &[u8] = include_bytes!("../../../conformance/codeplug/modes-corpus.bin");
@@ -108,7 +110,7 @@ fn migrate_check_lists_by_class() {
 }
 
 #[test]
-fn class_a_exit_3() {
+fn class_a_exit_4() {
     // the fork's modes corpus: per-channel DMR AES and Basic privacy (A1, A2)
     let f = file("modes", MODES);
     let (code, out, err) = run(&[
@@ -119,7 +121,7 @@ fn class_a_exit_3() {
         "--to",
         "upstream",
     ]);
-    assert_eq!(code, 3, "{out}{err}");
+    assert_eq!(code, EXIT_CLASS_A, "{out}{err}");
     let a = section(&out, "class (a)");
     assert!(
         a.iter().any(|l| l.trim_start().starts_with("A1 channel ")),
@@ -148,7 +150,7 @@ fn class_a_exit_3() {
         "--family",
         "upstream",
     ]);
-    assert_eq!(code, 3, "{out}{err}");
+    assert_eq!(code, EXIT_CLASS_A, "{out}{err}");
     assert!(
         section(&out, "class (a)")
             .iter()
@@ -161,30 +163,21 @@ fn class_a_exit_3() {
 
 #[test]
 fn neutral_needs_family_flag() {
+    // migrate-check: a file with no family's sign says nothing of which family it was made for
     let f = file("neutral", &neutral());
-    for args in [
-        vec![
-            "codeplug",
-            "migrate-check",
-            "--file",
-            s(&f),
-            "--to",
-            "upstream",
-        ],
-        vec!["codeplug", "show", "--file", s(&f)],
-        vec!["codeplug", "validate", "--file", s(&f)],
-    ] {
-        let (code, out, err) = run(&args);
-        assert_eq!(code, EXIT_NEEDS_FAMILY, "{args:?}: {out}{err}");
-        assert!(err.contains("no sign of either firmware family"), "{err}");
-        assert!(err.contains("--family fork"), "{err}");
-        assert!(out.is_empty(), "{out}");
-    }
-    let dir = scratch("csv").join("out");
-    let (code, _, err) = run(&["codeplug", "export-csv", "--file", s(&f), "--out", s(&dir)]);
-    assert_eq!(code, EXIT_NEEDS_FAMILY, "{err}");
-    assert!(!dir.exists());
-    // with the flag: read, and the plain channel lists no hit but its own record bytes
+    let (code, out, err) = run(&[
+        "codeplug",
+        "migrate-check",
+        "--file",
+        s(&f),
+        "--to",
+        "upstream",
+    ]);
+    assert_eq!(code, EXIT_NEEDS_FAMILY, "{out}{err}");
+    assert!(err.contains("no sign of either firmware family"), "{err}");
+    assert!(err.contains("--family fork"), "{err}");
+    assert!(out.is_empty(), "{out}");
+    // with the flag: read, and the plain channel lists no hit
     let (code, out, err) = run(&[
         "codeplug",
         "migrate-check",
@@ -200,9 +193,43 @@ fn neutral_needs_family_flag() {
         out.contains("0 class (a), 0 class (b), 0 class (c)"),
         "{out}"
     );
+}
+
+/// Ruling R13: show, validate, export-csv and import-csv read a file with no family's sign as the fork's, with a note.
+#[test]
+fn neutral_reads_as_fork_with_a_note() {
+    let f = file("neutral", &neutral());
+    for args in [
+        vec!["codeplug", "show", "--file", s(&f)],
+        vec!["codeplug", "validate", "--file", s(&f)],
+    ] {
+        let (code, out, err) = run(&args);
+        assert_eq!(code, 0, "{args:?}: {out}{err}");
+        assert!(err.contains(NEUTRAL_NOTE), "{err}");
+        assert!(err.contains("--family upstream"), "{err}");
+    }
+    let dir = scratch("csv").join("out");
+    let (code, _, err) = run(&["codeplug", "export-csv", "--file", s(&f), "--out", s(&dir)]);
+    assert_eq!(code, 0, "{err}");
+    assert!(err.contains(NEUTRAL_NOTE), "{err}");
+    let out = scratch("imp").join("new.bin");
+    let (code, _, err) = run(&[
+        "codeplug",
+        "import-csv",
+        "--file",
+        s(&f),
+        "--csv",
+        s(&dir),
+        "--out",
+        s(&out),
+    ]);
+    assert_eq!(code, 0, "{err}");
+    assert!(err.contains(NEUTRAL_NOTE), "{err}");
+    // --family upstream: read as upstream's, no note
     let (code, out, err) = run(&["codeplug", "show", "--file", s(&f), "--family", "upstream"]);
     assert_eq!(code, 0, "{err}");
     assert!(out.contains("Simplex"), "{out}");
+    assert!(!err.contains(NEUTRAL_NOTE), "{err}");
 }
 
 #[test]
@@ -216,6 +243,57 @@ fn mixed_needs_family_flag() {
     let (code, out, err) = run(&["codeplug", "show", "--file", s(&f), "--family", "upstream"]);
     assert_eq!(code, 0, "{err}");
     assert!(out.contains("AES"), "{out}");
+}
+
+/// Finding 3: a mixed image read as the family of `--to` is still checked: its records made for the other family.
+#[test]
+fn mixed_image_is_checked_as_its_target_family() {
+    let f = file("mixed-fork", UPSTREAM);
+    let (code, out, err) = run(&[
+        "codeplug",
+        "migrate-check",
+        "--file",
+        s(&f),
+        "--to",
+        "fork",
+        "--family",
+        "fork",
+    ]);
+    assert_eq!(code, EXIT_CLASS_A, "{out}{err}");
+    assert!(!out.contains("nothing reads differently"), "{out}");
+    assert!(out.contains("signs of both firmware families"), "{out}");
+    assert!(
+        out.contains("made for upstream RadioFoundry on a radio running the DM32-nxdn-p25 fork"),
+        "{out}"
+    );
+    assert!(
+        section(&out, "class (a)")
+            .iter()
+            .any(|l| l.trim_start().starts_with("U2 channel ")),
+        "{out}"
+    );
+    // and the other way: the fork's records in it, on an upstream radio
+    let (code, out, err) = run(&[
+        "codeplug",
+        "migrate-check",
+        "--file",
+        s(&f),
+        "--to",
+        "upstream",
+        "--family",
+        "upstream",
+    ]);
+    assert!(code == 0 || code == EXIT_CLASS_A, "{out}{err}");
+    assert!(
+        out.contains("made for the DM32-nxdn-p25 fork on a radio running upstream RadioFoundry"),
+        "{out}"
+    );
+    assert!(
+        section(&out, "class (c)")
+            .iter()
+            .any(|l| l.contains("C1 keyring key")),
+        "{out}"
+    );
 }
 
 #[test]

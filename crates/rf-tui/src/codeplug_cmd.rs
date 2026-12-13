@@ -4,7 +4,8 @@
 //!
 //! The family a codeplug is read with (spec §8.2-8.3): `--family` when given; else, over a port, the radio's (from
 //! identify; an Unknown radio needs `--family`); else, for a file, the image's markers ([`image_family`]): a file
-//! with none (a plain FM/DMR codeplug) or with both families' needs `--family`.
+//! with none (a plain FM/DMR codeplug) is read as the fork's with a note (ruling R13; `migrate-check` refuses it), and
+//! one with both families' needs `--family`.
 
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -13,7 +14,9 @@ use clap::{Args, Subcommand, ValueEnum};
 use dm32_codeplug::Family;
 use dm32_codeplug::csv::export_all;
 use dm32_codeplug::csv::{ImportProblem, import_all};
-use dm32_codeplug::family::{HitClass, ImageFamily, image_family, migration_check};
+use dm32_codeplug::family::{
+    HitClass, ImageFamily, image_family, migration_check, migration_source,
+};
 use dm32_codeplug::fields::mhz;
 use dm32_codeplug::image::{CODEPLUG_SPAN, DM32_PHYS_BASE, EDITOR_REGIONS, Image};
 use dm32_codeplug::keyring::redacted;
@@ -34,9 +37,10 @@ use crate::compat::{codeplug_family, radio_family};
 use crate::flash_cmd::{SIM_DIR, SimSession};
 use crate::safe_write::{CommitOps, create_partial, exists_message, finalize, hex, partial_path};
 
-/// Exit code for every failure here (open, I/O, link, bad file, refusal to overwrite); `migrate-check`: a class (a)
-/// hit.
+/// Exit code for every failure here (open, I/O, link, bad file, refusal to overwrite).
 const EXIT_FAIL: i32 = 3;
+/// `migrate-check`: a class (a) hit was found (a channel that may transmit in the clear on the other family).
+pub const EXIT_CLASS_A: i32 = 4;
 /// The firmware family cannot be told without `--family` (a file with no markers or both families', a radio of an
 /// unknown family): a usage error, nothing read further.
 pub const EXIT_NEEDS_FAMILY: i32 = crate::gates::EXIT_USAGE;
@@ -68,7 +72,7 @@ pub enum CodeplugCmd {
     /// Import CSV files into a codeplug image and write a new image (offline; never touches the radio).
     ImportCsv(ImportArgs),
     /// What changes when a codeplug made for one firmware family goes to a radio of the other: every hit by safety
-    /// class; exit 0 with no class (a) hit (transmits in the clear where the other family encrypts), 3 with one.
+    /// class; exit 0 with no class (a) hit (transmits in the clear where the other family encrypts), 4 with one.
     MigrateCheck(MigrateArgs),
     /// Write a codeplug image to the radio: eight gates, a fresh backup, then a typed confirmation (a dry run without one).
     #[command(after_help = WRITE_HELP)]
@@ -172,7 +176,8 @@ pub struct ValidateArgs {
 
 /// `--family` on the commands that read a codeplug.
 const FAMILY_HELP: &str = "Read the codeplug with this firmware family's meanings (default: the radio's, or for a \
-     file the family its contents show; required when they show none, or both)";
+     file the family its contents show, the fork's when they show neither; required when they show both, or the \
+     radio's family cannot be told)";
 
 #[derive(Args)]
 pub struct MigrateArgs {
@@ -578,7 +583,10 @@ fn load_shown(
 ) -> Result<(Codeplug, Vec<bool>), i32> {
     // a port is identified first: its family is the radio's (ruling R4)
     let (img, probe) = load_raw_probed(src, true, err)?;
-    let raw = decode(&img, choose_family(&img, probe.as_ref(), family, err)?);
+    let raw = decode(
+        &img,
+        choose_family(&img, probe.as_ref(), family, Neutral::Fork, err)?,
+    );
     let flags = raw.systems().iter().map(|s| s.has_secret()).collect();
     Ok((redacted(&raw), flags))
 }
@@ -639,14 +647,29 @@ fn family_title(f: Family) -> &'static str {
     }
 }
 
+/// What [`choose_family`] does with a file that shows no sign of either family.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Neutral {
+    /// Read it as the fork's, with [`NEUTRAL_NOTE`].
+    Fork,
+    /// Refuse without `--family`.
+    Refuse,
+}
+
+/// The note when a file with no family's sign is read as the fork's.
+pub const NEUTRAL_NOTE: &str = "note: the file shows no sign of either firmware family (a plain FM/DMR codeplug): \
+     reading it as the DM32-nxdn-p25 fork's; --family upstream reads it as upstream RadioFoundry's";
+
 /// The family the image is read with (spec §8.2-8.3): `flag` (`--family`) when given; over a port (`probe`), the
 /// radio's, which an Unknown radio does not give; for a file, the family the image's markers show. A file with no
-/// marker (Neutral) or both families' (Mixed), or a radio of an unknown family, without `--family` is refused
-/// ([`EXIT_NEEDS_FAMILY`]).
+/// marker (Neutral) is read as the fork's with a note when `neutral` is [`Neutral::Fork`] (ruling R13: show, validate,
+/// export-csv, import-csv), else refused. A file with both families' markers (Mixed), or a radio of an unknown family,
+/// without `--family` is refused ([`EXIT_NEEDS_FAMILY`]).
 fn choose_family(
     img: &Image,
     probe: Option<&Probe>,
     flag: Option<Family>,
+    neutral: Neutral,
     err: &mut dyn Write,
 ) -> Result<Family, i32> {
     let refuse = |err: &mut dyn Write, why: String| {
@@ -683,6 +706,10 @@ fn choose_family(
         (None, None) => match image_family(img) {
             ImageFamily::Fork { .. } => Ok(Family::Fork),
             ImageFamily::Upstream { .. } => Ok(Family::Upstream),
+            ImageFamily::Neutral if neutral == Neutral::Fork => {
+                let _ = writeln!(err, "{NEUTRAL_NOTE}");
+                Ok(Family::Fork)
+            }
             ImageFamily::Neutral => refuse(
                 err,
                 "the file shows no sign of either firmware family (a plain FM/DMR codeplug reads the same in both but \
@@ -1171,7 +1198,7 @@ pub fn run_validate_with(
         Ok(i) => i,
         Err(c) => return c,
     };
-    let family = match choose_family(&image, probe.as_ref(), family, err) {
+    let family = match choose_family(&image, probe.as_ref(), family, Neutral::Fork, err) {
         Ok(f) => f,
         Err(c) => return c,
     };
@@ -1389,7 +1416,7 @@ pub fn run_import_csv_with(
         Ok(i) => i,
         Err(c) => return c,
     };
-    let family = match choose_family(&image, None, family, err) {
+    let family = match choose_family(&image, None, family, Neutral::Fork, err) {
         Ok(f) => f,
         Err(c) => return c,
     };
@@ -1608,7 +1635,8 @@ fn class_heading(c: HitClass) -> &'static str {
 
 /// `codeplug migrate-check`: the file is read with `family` (or the family its markers show; none or both without
 /// `--family` is refused, [`EXIT_NEEDS_FAMILY`]) and every hit of moving it to a radio of family `to` is printed by
-/// class, each with its record. Exit 0 with no class (a) hit, 3 ([`EXIT_FAIL`]) with one. Only record numbers, names
+/// class, each with its record. Exit 0 with no class (a) hit, 4 ([`EXIT_CLASS_A`]) with one, 3 when the file cannot
+/// be read. Only record numbers, names
 /// and key IDs are printed, never key bytes.
 pub fn run_migrate_check_with(
     file: &Path,
@@ -1621,25 +1649,35 @@ pub fn run_migrate_check_with(
         Ok(i) => i,
         Err(c) => return c,
     };
-    let from = match choose_family(&image, None, family, err) {
+    let from = match choose_family(&image, None, family, Neutral::Refuse, err) {
         Ok(f) => f,
         Err(c) => return c,
     };
-    if from == to {
+    let cp = decode(&image, from);
+    // a mixed image read as its target family still holds the other family's records: they are checked
+    let Some(source) = migration_source(&cp, to) else {
         let _ = writeln!(
             out,
             "the codeplug is read as {}'s, the family of the radio it would go to: nothing reads differently",
             family_title(from)
         );
         return 0;
-    }
-    let hits = migration_check(&decode(&image, from), to);
+    };
+    let hits = migration_check(&cp, to);
     let _ = writeln!(
         out,
         "migration check: a codeplug made for {} on a radio running {}",
-        family_title(from),
+        family_title(source),
         family_title(to)
     );
+    if source != from {
+        let _ = writeln!(
+            out,
+            "the file holds signs of both firmware families: read as {}'s, its records made for {} are checked",
+            family_title(from),
+            family_title(source)
+        );
+    }
     let n = |c: HitClass| hits.iter().filter(|h| h.class == c).count();
     for c in [HitClass::A, HitClass::B, HitClass::C] {
         if n(c) == 0 {
@@ -1664,7 +1702,7 @@ pub fn run_migrate_check_with(
             n(HitClass::A),
             family_title(to)
         );
-        return EXIT_FAIL;
+        return EXIT_CLASS_A;
     }
     0
 }
