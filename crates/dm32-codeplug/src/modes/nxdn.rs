@@ -84,6 +84,7 @@ fn validate_nxdn(ch: &Channel, ctx: &KindCtx, out: &mut Vec<Problem>) {
     }
 }
 
+/// The fork's kind 4 (upstream's is `upstream::UpstreamNxdn`).
 pub struct Nxdn;
 
 impl KindCodec for Nxdn {
@@ -148,6 +149,7 @@ impl KindCodec for Nxdn {
     }
 }
 
+/// The fork's kind 8 (upstream has no such kind).
 pub struct NxdnScrambler;
 
 impl KindCodec for NxdnScrambler {

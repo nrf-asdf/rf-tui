@@ -4,6 +4,7 @@
 //! (Task 6). Nothing touches a real port or the network. The corpus keys are FAKE; nothing compares key bytes with
 //! `assert_eq!` (it would print them).
 
+use dm32_codeplug::Family;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -56,7 +57,11 @@ fn app_on(name: &str, image: Image) -> (App, PathBuf) {
     let mut app = App::new(true, Box::new(NoNet));
     app.data_dir = Some(dir.clone());
     app.tab = Tab::Codeplug;
-    app.editor = Some(Editor::open(image, EditorSource::File("corpus.bin".into())));
+    app.editor = Some(Editor::open(
+        image,
+        EditorSource::File("corpus.bin".into()),
+        Family::Fork,
+    ));
     (app, dir)
 }
 
@@ -119,7 +124,7 @@ fn screen(app: &App, w: u16, h: u16) -> Vec<String> {
 }
 
 fn col(t: CsvTable, header: &str) -> usize {
-    columns(t)
+    columns(t, Family::Fork)
         .iter()
         .position(|h| *h == header)
         .unwrap_or_else(|| panic!("no column {header}"))
@@ -476,7 +481,7 @@ fn form_fits_80x24() {
     let (mut app, _) = app("fits");
     let t = CsvTable::Channels;
     open_record(&mut app, t, 0);
-    let last = columns(t).last().unwrap();
+    let last = columns(t, Family::Fork).last().unwrap();
     go_to_field(&mut app, t, last);
     let lines = screen(&app, 80, 24);
     let all = lines.join("\n");
@@ -544,11 +549,16 @@ fn edit_saves_draft() {
     let draft = draft_image(&bin);
     assert_eq!(secret_entries(&draft), 0, "no key bytes in the draft");
     assert!(
-        without_secrets(&draft).bytes() == draft.bytes(),
+        without_secrets(&draft, Family::Fork).bytes() == draft.bytes(),
         "the draft is already stripped"
     );
     assert_eq!(
-        csv::cell(&dm32_codeplug::model::decode(&draft), t, 0, col(t, "Name")),
+        csv::cell(
+            &dm32_codeplug::model::decode(&draft, Family::Fork),
+            t,
+            0,
+            col(t, "Name")
+        ),
         "Drafted"
     );
     // a second edit within the second is saved by the tick after it
@@ -557,7 +567,12 @@ fn edit_saves_draft() {
     assert!(wait_for(&bin, &mut app), "the debounced save happens");
     let draft = draft_image(&bin);
     assert_eq!(
-        csv::cell(&dm32_codeplug::model::decode(&draft), t, 0, col(t, "Name")),
+        csv::cell(
+            &dm32_codeplug::model::decode(&draft, Family::Fork),
+            t,
+            0,
+            col(t, "Name")
+        ),
         "Again"
     );
     assert!(app.codeplug.draft_error.is_none());
@@ -685,7 +700,12 @@ fn draft_image(bin: &Path) -> Image {
 fn drafted_name(bin: &Path) -> String {
     let draft = draft_image(bin);
     let t = CsvTable::Channels;
-    csv::cell(&dm32_codeplug::model::decode(&draft), t, 0, col(t, "Name"))
+    csv::cell(
+        &dm32_codeplug::model::decode(&draft, Family::Fork),
+        t,
+        0,
+        col(t, "Name"),
+    )
 }
 
 /// Two edits within the debounce, then `quit` on `tab` through the app's key path: the draft holds the second as soon
@@ -833,7 +853,7 @@ fn sim_app_open(name: &str, image: &[u8]) -> (App, PathBuf) {
     let (mut app, dir) = sim_app(name);
     let f = dir.join("source.bin");
     std::fs::write(&f, image).unwrap();
-    let (e, _) = Editor::open_path(EditorSource::File(f)).unwrap();
+    let (e, _) = Editor::open_path(EditorSource::File(f), Family::Fork).unwrap();
     app.editor = Some(e);
     (app, dir)
 }
@@ -939,7 +959,7 @@ fn start_write(app: &mut App) {
 /// The channel 1 name the simulated radio holds.
 fn radio_channel_name(app: &App) -> String {
     let s = app.session.as_ref().expect("a sim session");
-    let held = dm32_codeplug::model::decode(&Image::from_bytes(&s.handle().image()));
+    let held = dm32_codeplug::model::decode(&Image::from_bytes(&s.handle().image()), Family::Fork);
     let t = CsvTable::Channels;
     csv::cell(&held, t, 0, col(t, "Name"))
 }
@@ -991,7 +1011,7 @@ fn open_from_radio() {
         s => panic!("{s:?}"),
     }
     // the sim radio's codeplug, as read
-    let want = dm32_codeplug::model::decode(&Image::from_bytes(CORPUS));
+    let want = dm32_codeplug::model::decode(&Image::from_bytes(CORPUS), Family::Fork);
     for t in [CsvTable::Channels, CsvTable::Zones, CsvTable::Contacts] {
         assert_eq!(rows(ed.cp(), t), rows(&want, t), "{t:?}");
     }
@@ -1061,7 +1081,7 @@ fn open_while_dirty_asks() {
     assert_eq!(
         rows(ed(&app).cp(), CsvTable::Channels),
         rows(
-            &dm32_codeplug::model::decode(&Image::from_bytes(MODES_CORPUS)),
+            &dm32_codeplug::model::decode(&Image::from_bytes(MODES_CORPUS), Family::Fork),
             CsvTable::Channels
         )
     );
@@ -1220,7 +1240,10 @@ fn save_writes_0600_no_overwrite() {
     real_ch(&mut app, 's');
     real_line(&mut app, out.to_str().unwrap());
     real_ch(&mut app, 'y');
-    let saved = dm32_codeplug::model::decode(&Image::from_bytes(&std::fs::read(&out).unwrap()));
+    let saved = dm32_codeplug::model::decode(
+        &Image::from_bytes(&std::fs::read(&out).unwrap()),
+        Family::Fork,
+    );
     let t = CsvTable::Channels;
     assert_eq!(csv::cell(&saved, t, 0, col(t, "Name")), "Second");
     assert_eq!(mode(&out), 0o600);
@@ -1234,6 +1257,7 @@ fn keys_missing_app(name: &str) -> (App, PathBuf) {
     app.editor = Some(Editor::open(
         Image::from_bytes(MODES_CORPUS),
         EditorSource::File(dir.join("gone.bin")),
+        Family::Fork,
     ));
     rename_channel(&mut app, "Restored");
     editor_ui::flush(&mut app);
@@ -1301,6 +1325,7 @@ fn write_refused_with_editable_errors() {
     app.editor = Some(Editor::open(
         corpus_no_name(),
         EditorSource::File("x.bin".into()),
+        Family::Fork,
     ));
     real_ch(&mut app, 'w');
     let m = app.codeplug.message.clone().expect("refused");
@@ -1611,7 +1636,11 @@ fn open_refuses_either_sessions_draft() {
     let sim_draft = dir.join("sim").join("drafts").join("current.bin");
     for p in [&real_draft, &sim_draft] {
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-        std::fs::write(p, without_secrets(&Image::from_bytes(MODES_CORPUS)).bytes()).unwrap();
+        std::fs::write(
+            p,
+            without_secrets(&Image::from_bytes(MODES_CORPUS), Family::Fork).bytes(),
+        )
+        .unwrap();
     }
     let copy = dir.join("copy.bin");
     std::fs::copy(&real_draft, &copy).unwrap();
@@ -1786,4 +1815,442 @@ fn clean_model_keeps_no_draft() {
     // and a quit asks nothing
     real_ch(&mut app, 'q');
     assert!(app.quit);
+}
+
+/// R2 (spec 8.5, review focus 2): the channel list of an upstream codeplug has a Kind column marking its AES, NXDN and
+/// P25 channels.
+#[test]
+fn upstream_kinds_visible_in_the_list() {
+    const UP_CORPUS: &[u8] = include_bytes!("../../../conformance/codeplug-upstream/corpus.bin");
+    let dir = scratch("upstream-list");
+    let mut app = App::new(true, Box::new(NoNet));
+    app.data_dir = Some(dir);
+    app.tab = Tab::Codeplug;
+    app.editor = Some(Editor::open(
+        Image::from_bytes(UP_CORPUS),
+        EditorSource::File("up.bin".into()),
+        Family::Upstream,
+    ));
+    open_item(&mut app, Item::Table(CsvTable::Channels));
+    // the list scrolls to the selection: select channel 48 (AES) and look at its row
+    let row = row_of_number(&app, CsvTable::Channels, "48");
+    for _ in 0..row {
+        key(&mut app, KeyCode::Down);
+    }
+    let lines = screen(&app, 120, 40);
+    let header = lines
+        .iter()
+        .find(|l| l.contains("Mode") && l.contains("RX MHz"))
+        .expect("a header");
+    assert!(header.contains("Kind"), "{header}");
+    for (name, kind) in [
+        ("AES North 255", "AES"),
+        ("NXDN Keyed", "NXDN"),
+        ("P25 Conv", "P25"),
+        ("P25T County", "P25T"),
+    ] {
+        let l = lines
+            .iter()
+            .find(|l| l.contains(name))
+            .unwrap_or_else(|| panic!("{name} not shown:\n{}", lines.join("\n")));
+        let after = &l[l.find(name).unwrap() + name.len()..];
+        assert!(after.split_whitespace().any(|w| w == kind), "{l}");
+    }
+}
+
+// --- R2 (spec 8.3): the editor's family, the migration check at Write, the draft's family ---
+
+const UP_CORPUS: &[u8] = include_bytes!("../../../conformance/codeplug-upstream/corpus.bin");
+
+/// The `clear N` the gate asked for, from the log, if it asked.
+fn asked_clear(app: &App) -> Option<String> {
+    app.log.iter().rev().find_map(|l| {
+        let rest = l.text.split("Type `clear ").nth(1)?;
+        let n = rest.split('`').next()?;
+        n.parse::<usize>().ok().map(|n| format!("clear {n}"))
+    })
+}
+
+/// How many times the log says `needle`.
+fn log_count(app: &App, needle: &str) -> usize {
+    app.log.iter().filter(|l| l.text.contains(needle)).count()
+}
+
+/// Type `text` at an operation's question (the Flasher tab's input line) and press Enter.
+fn answer(app: &mut App, text: &str) {
+    assert!(app.input.open, "a question is asked:\n{}", log_text(app));
+    for c in text.chars() {
+        real_ch(app, c);
+    }
+    real(app, KeyCode::Enter, KeyModifiers::NONE);
+}
+
+/// `w`, `r` (the radio's keys may be replaced), Run: the write starts and asks its first question.
+fn start_write_replacing(app: &mut App) {
+    app.tab = Tab::Codeplug;
+    real_ch(app, 'w');
+    real_ch(app, 'r');
+    assert_eq!(
+        app.codeplug.write,
+        Some(editor_ui::WriteForm {
+            keep_identity: false,
+            replace_keys: true
+        })
+    );
+    real(app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(
+        app.op.is_some(),
+        "Run starts the write: {:?}",
+        app.codeplug.message
+    );
+    wait_until(app, "the write's question", |a| a.input.open);
+}
+
+/// The channel `n` name the simulated radio holds, its codeplug read as the fork's.
+fn radio_channel(app: &App, n: u16) -> Option<String> {
+    let s = app.session.as_ref().expect("a sim session");
+    dm32_codeplug::model::decode(&Image::from_bytes(&s.handle().image()), Family::Fork)
+        .channels()
+        .iter()
+        .find(|e| e.channel.number() == n)
+        .map(|e| e.channel.name.clone())
+}
+
+/// Upstream's corpus opened as upstream's, written to the simulated fork radio: its NXDN scrambler channel 46 (cipher
+/// byte 1) is NXDN AES on the fork, a class (a) hit (U2). The Write lists the hits and asks `clear 1` before
+/// `write N`; anything else stops it with nothing written.
+#[test]
+fn tui_write_asks_clear_n() {
+    let (mut app, dir) = sim_app("write-clear");
+    let f = dir.join("up.bin");
+    std::fs::write(&f, UP_CORPUS).unwrap();
+    let (e, _) = Editor::open_path(EditorSource::File(f), Family::Upstream).unwrap();
+    app.editor = Some(e);
+    assert_ne!(radio_channel(&app, 46).as_deref(), Some("NXDN Keyed"));
+
+    // a wrong answer: not written
+    start_write_replacing(&mut app);
+    let log = log_text(&app);
+    assert!(
+        log.contains("--family upstream"),
+        "the editor's family goes to the write:\n{log}"
+    );
+    assert!(log.contains("U2 channel 46 \"NXDN Keyed\""), "{log}");
+    assert_eq!(asked_clear(&app).as_deref(), Some("clear 1"), "{log}");
+    assert_eq!(
+        log_count(&app, "Type `write "),
+        0,
+        "clear N comes first:\n{log}"
+    );
+    answer(&mut app, "clear 2");
+    wait_idle(&mut app);
+    let r = app.flasher.result.clone().expect("a result");
+    assert!(!r.ok, "{r:?}\n{}", log_text(&app));
+    assert_eq!(log_count(&app, "Type `write "), 0, "{}", log_text(&app));
+    assert_ne!(radio_channel(&app, 46).as_deref(), Some("NXDN Keyed"));
+
+    // `clear 1`, then `write N`: written
+    start_write_replacing(&mut app);
+    assert_eq!(asked_clear(&app).as_deref(), Some("clear 1"));
+    answer(&mut app, "clear 1");
+    wait_until(&mut app, "the write N question", |a| {
+        a.input.open && log_count(a, "Type `write ") == 1
+    });
+    let word = asked_word(&app);
+    answer(&mut app, &word);
+    wait_idle(&mut app);
+    let r = app.flasher.result.clone().expect("a result");
+    assert!(
+        r.ok && r.text.starts_with("written:"),
+        "{r:?}\n{}",
+        log_text(&app)
+    );
+    assert_eq!(radio_channel(&app, 46).as_deref(), Some("NXDN Keyed"));
+}
+
+/// A codeplug file with no sign of either family (plain FM/DMR), opened with no radio of a known family: the tab asks
+/// which family to read it with (f / u), and Esc does not open it. A file with one family's signs opens as that
+/// family's; with a fork radio identified, a plain file opens as the fork's.
+#[test]
+fn tui_open_neutral_asks_family() {
+    let dir = scratch("open-neutral");
+    let mut cp = dm32_codeplug::model::decode(&Image::from_bytes(CORPUS), Family::Fork);
+    for n in 22..=26 {
+        cp.remove_channel(n).unwrap();
+    }
+    let neutral = dir.join("neutral.bin");
+    std::fs::write(&neutral, dm32_codeplug::model::encode(&cp).unwrap().bytes()).unwrap();
+    let up = dir.join("up.bin");
+    std::fs::write(&up, UP_CORPUS).unwrap();
+    let fork = dir.join("fork.bin");
+    std::fs::write(&fork, MODES_CORPUS).unwrap();
+    let open = |app: &mut App, p: &Path| {
+        app.tab = Tab::Codeplug;
+        real_ch(app, 'o');
+        real_line(app, p.to_str().unwrap());
+    };
+
+    let mut app = App::new(true, Box::new(NoNet));
+    app.data_dir = Some(dir.clone());
+    open(&mut app, &neutral);
+    assert!(
+        matches!(app.codeplug.question, Some(Question::OpenFamily { .. })),
+        "{:?}",
+        app.codeplug.question
+    );
+    assert!(app.editor.is_none(), "nothing opened before the answer");
+    for (w, h) in [(80, 24), (120, 40)] {
+        let all = words(&app, w, h);
+        assert!(
+            all.contains("no sign of either firmware family"),
+            "{w}x{h}:\n{all}"
+        );
+        assert!(
+            all.contains("f fork") && all.contains("u upstream"),
+            "{w}x{h}:\n{all}"
+        );
+    }
+    // y is not an answer here
+    real_ch(&mut app, 'y');
+    assert!(app.editor.is_none());
+    assert!(matches!(
+        app.codeplug.question,
+        Some(Question::OpenFamily { .. })
+    ));
+    real_ch(&mut app, 'u');
+    assert_eq!(app.codeplug.question, None);
+    assert_eq!(ed(&app).cp().family(), Family::Upstream);
+    assert!(
+        words(&app, 120, 40).contains("upstream"),
+        "the status line names it"
+    );
+
+    // Esc: not opened, the open codeplug kept
+    open(&mut app, &neutral);
+    assert!(matches!(
+        app.codeplug.question,
+        Some(Question::OpenFamily { .. })
+    ));
+    real(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    assert_eq!(app.codeplug.question, None);
+    assert_eq!(ed(&app).cp().family(), Family::Upstream);
+    assert!(
+        app.codeplug
+            .message
+            .as_deref()
+            .is_some_and(|m| m.contains("not opened")),
+        "{:?}",
+        app.codeplug.message
+    );
+    real_ch(&mut app, 'f');
+    assert_eq!(
+        ed(&app).cp().family(),
+        Family::Upstream,
+        "f outside the question opens nothing"
+    );
+
+    // both families' signs: asked as well
+    open(&mut app, &up);
+    assert!(matches!(
+        app.codeplug.question,
+        Some(Question::OpenFamily { .. })
+    ));
+    assert!(
+        words(&app, 120, 40).contains("signs of both"),
+        "{}",
+        words(&app, 120, 40)
+    );
+    real_ch(&mut app, 'f');
+    assert_eq!(ed(&app).cp().family(), Family::Fork);
+
+    // the fork's signs only: opened as the fork's, nothing asked
+    open(&mut app, &fork);
+    assert_eq!(app.codeplug.question, None);
+    assert_eq!(ed(&app).cp().family(), Family::Fork);
+
+    // a radio whose family cannot be told: a plain file is still asked about
+    let mut c = dm32_sim::SimConfig::firmware_dm32();
+    c.version_text = c.version_text.replace("features=", "features=BT_PTT,");
+    let mut t = dm32_proto::guard::ReadOnlyGuard::new(dm32_sim::SimRadio::new(c));
+    app.firmware = Some(
+        dm32_proto::identify::identify(&mut t, &dm32_proto::identify::Timing::default()).unwrap(),
+    );
+    open(&mut app, &neutral);
+    assert!(matches!(
+        app.codeplug.question,
+        Some(Question::OpenFamily { .. })
+    ));
+    real_ch(&mut app, 'n');
+    assert_eq!(ed(&app).cp().family(), Family::Fork, "n opens nothing");
+
+    // a fork radio: a plain file opens as the radio's family
+    let (mut app, _) = sim_app("open-neutral-fork");
+    open(&mut app, &neutral);
+    assert_eq!(app.codeplug.question, None);
+    assert_eq!(ed(&app).cp().family(), Family::Fork);
+}
+
+/// Review focus 4: a draft made under one family, restored while the radio runs the other: the restored editor keeps
+/// the draft's family (current.json records it), and its Write runs the migration check. A draft from before R2 (no
+/// family recorded) is the fork's.
+#[test]
+fn draft_family_kept() {
+    let (mut app, dir) = sim_app("draft-family");
+    let f = dir.join("up.bin");
+    std::fs::write(&f, UP_CORPUS).unwrap();
+    let (e, _) = Editor::open_path(EditorSource::File(f), Family::Upstream).unwrap();
+    app.editor = Some(e);
+    rename_channel(&mut app, "Drafted");
+    editor_ui::flush(&mut app);
+    drop(app);
+    let json = std::fs::read_to_string(drafts(&dir).join("current.json")).unwrap();
+    let meta: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(meta["family"], "upstream", "{json}");
+
+    // the next start, on the simulated fork radio
+    let start = || {
+        let mut app = App::new(true, Box::new(NoNet));
+        app.data_dir = Some(dir.clone());
+        update(&mut app, Action::Select, &mut sim::connect);
+        editor_ui::offer_draft(&mut app);
+        real_ch(&mut app, 'y');
+        app
+    };
+    let mut app = start();
+    assert_eq!(ed(&app).cp().family(), Family::Upstream);
+    assert!(!ed(&app).keys_missing());
+    assert_eq!(cell(&app, CsvTable::Channels, 0, "Name"), "Drafted");
+    start_write_replacing(&mut app);
+    let log = log_text(&app);
+    assert!(
+        log.contains(
+            "migration check: a codeplug made for upstream RadioFoundry on a radio running the DM32-nxdn-p25 fork"
+        ),
+        "{log}"
+    );
+    assert_eq!(asked_clear(&app).as_deref(), Some("clear 1"), "{log}");
+    real(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    wait_idle(&mut app);
+    drop(app);
+
+    // a draft that records no family (made before R2): the fork's
+    let mut meta = meta;
+    meta.as_object_mut().unwrap().remove("family");
+    std::fs::write(drafts(&dir).join("current.json"), meta.to_string()).unwrap();
+    let app = start();
+    assert_eq!(ed(&app).cp().family(), Family::Fork);
+}
+
+/// Upstream's corpus without its two fork-marked records (channel 52, keyring key 3): upstream's signs only, its NXDN
+/// scrambler channel 46 a class (a) hit (U2) on a fork radio.
+fn upstream_only() -> Vec<u8> {
+    let mut cp = dm32_codeplug::model::decode(&Image::from_bytes(UP_CORPUS), Family::Fork);
+    cp.remove_channel(52).unwrap();
+    while !cp.keyring().keys().is_empty() {
+        cp.remove_key(0).unwrap();
+    }
+    let img = dm32_codeplug::model::encode(&cp).unwrap();
+    assert!(matches!(
+        dm32_codeplug::family::image_family(&img),
+        dm32_codeplug::family::ImageFamily::Upstream { .. }
+    ));
+    img.bytes().to_vec()
+}
+
+/// Ruling R21 in the TUI: a model read as the fork's (as from a fork radio) whose image carries upstream's signs goes
+/// with `--family fork`, and the write still runs the migration check: U2, `clear 1` asked.
+#[test]
+fn tui_write_checks_the_markers_not_the_model_family() {
+    let (mut app, dir) = sim_app("write-markers");
+    let f = dir.join("up-only.bin");
+    std::fs::write(&f, upstream_only()).unwrap();
+    let (e, _) = Editor::open_path(EditorSource::File(f), Family::Fork).unwrap();
+    app.editor = Some(e);
+    start_write_replacing(&mut app);
+    let log = log_text(&app);
+    assert!(log.contains("--family fork"), "{log}");
+    assert!(log.contains("U2 channel 46 \"NXDN Keyed\""), "{log}");
+    assert_eq!(asked_clear(&app).as_deref(), Some("clear 1"), "{log}");
+    real(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    wait_idle(&mut app);
+    assert_ne!(radio_channel(&app, 46).as_deref(), Some("NXDN Keyed"));
+}
+
+/// A sim app whose radio's family cannot be told (both families' feature tokens), identified, its radio holding the
+/// corpus.
+fn unknown_sim_app(name: &str) -> (App, PathBuf) {
+    let dir = scratch(name);
+    let mut app = App::new(true, Box::new(NoNet));
+    app.data_dir = Some(dir.clone());
+    let s = rf_tui::flash_cmd::sim_session_cfg("sim", |c| {
+        let mut c = c.with_codeplug(CORPUS);
+        c.version_text = c.version_text.replace("features=", "features=BT_PTT,");
+        c
+    })
+    .unwrap();
+    let fw = s.identify().unwrap();
+    app.access = Some(rf_tui::compat::access_for(&fw));
+    app.firmware = Some(fw);
+    app.port = Some(sim::SIM_PORT.into());
+    app.session = Some(s);
+    app.tab = Tab::Codeplug;
+    (app, dir)
+}
+
+/// Ruling R20: `o radio` on a radio whose family cannot be told reads the codeplug, then asks which family to read it
+/// with; n and Esc open nothing; f opens it.
+#[test]
+fn tui_open_radio_unknown_family_asks() {
+    let (mut app, _dir) = unknown_sim_app("open-unknown");
+    assert!(matches!(app.access, Some(Access::ReadOnly(_))));
+    for no in [KeyCode::Char('n'), KeyCode::Esc, KeyCode::Char('f')] {
+        real_ch(&mut app, 'o');
+        real_line(&mut app, "radio");
+        wait_idle(&mut app);
+        app.tab = Tab::Codeplug;
+        let Some(Question::OpenFamily { source, why }) = app.codeplug.question.clone() else {
+            panic!(
+                "no family question: {:?}\n{}",
+                app.codeplug.question,
+                log_text(&app)
+            )
+        };
+        assert!(matches!(source, EditorSource::Radio { .. }), "{source:?}");
+        assert!(why.contains("cannot tell which firmware family"), "{why}");
+        real(&mut app, no, KeyModifiers::NONE);
+        assert_eq!(app.codeplug.question, None);
+        if no == KeyCode::Char('f') {
+            assert_eq!(ed(&app).cp().family(), Family::Fork);
+            assert!(matches!(ed(&app).source(), EditorSource::Radio { .. }));
+        } else {
+            assert!(app.editor.is_none(), "{no:?} opens nothing");
+        }
+    }
+}
+
+/// A radio read that ends while a question waits keeps the question: the read is saved, not opened.
+#[test]
+fn radio_read_keeps_a_pending_question() {
+    let (mut app, _dir) = sim_app_open("read-question", CORPUS);
+    real_ch(&mut app, 'o');
+    real_line(&mut app, "radio");
+    assert!(app.op.is_some(), "{:?}", app.codeplug.message);
+    app.codeplug.question = Some(Question::Renumber(CsvTable::Zones));
+    wait_idle(&mut app);
+    assert_eq!(
+        app.codeplug.question,
+        Some(Question::Renumber(CsvTable::Zones))
+    );
+    assert!(
+        matches!(ed(&app).source(), EditorSource::File(_)),
+        "the open codeplug kept"
+    );
+    assert!(
+        app.codeplug
+            .message
+            .as_deref()
+            .is_some_and(|m| m.contains("not opened: answer the question")),
+        "{:?}",
+        app.codeplug.message
+    );
 }

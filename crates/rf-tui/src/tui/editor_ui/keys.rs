@@ -1,6 +1,7 @@
 //! The Codeplug tab's keys: moving, opening and editing records, the y/n questions, undo/redo and Problems; open,
 //! save and write ([`files`]).
 
+use dm32_codeplug::Family;
 use dm32_codeplug::csv::{self, Changed, CsvTable};
 use dm32_codeplug::validate::table_label;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -133,7 +134,9 @@ fn step(app: &mut App, by: isize) {
     let (at, n) = match v.pane {
         Pane::Tables => (&mut v.item, ITEMS.len()),
         Pane::Form => {
-            let n = v.table().map_or(0, |t| csv::columns(t).len());
+            let n = v
+                .table()
+                .map_or(0, |t| csv::columns(t, ed.cp().family()).len());
             (&mut v.field, n)
         }
         Pane::List => {
@@ -162,10 +165,10 @@ fn enter(app: &mut App) {
         }
         (Pane::Form, Item::Table(t)) => {
             let (row, col) = (v.row(), v.field);
-            if csv::is_read_only(t, col) {
+            if csv::is_read_only(t, col, ed.cp().family()) {
                 v.message = Some(format!(
                     "{} cannot be typed; R renumbers the table.",
-                    csv::columns(t)[col]
+                    csv::columns(t, ed.cp().family())[col]
                 ));
             } else if let Some(why) = csv::is_locked(ed.cp(), t, row, col) {
                 v.message = Some(why);
@@ -212,7 +215,7 @@ fn jump(app: &mut App) {
                 .expect("every table is listed");
             v.sel[v.item] = row;
             v.pane = Pane::Form;
-            v.field = column_for(t, p.field.as_deref());
+            v.field = column_for(t, p.field.as_deref(), ed.cp().family());
         }
         None => v.message = Some(format!("{}: {}", table_label(p.table), p.message())),
     }
@@ -263,6 +266,26 @@ fn accept(app: &mut App) {
 }
 
 fn question_key(app: &mut App, k: KeyEvent) {
+    if let Some(Question::OpenFamily { source, .. }) = &app.codeplug.question {
+        let family = match k.code {
+            KeyCode::Char('f') | KeyCode::Char('F') => Family::Fork,
+            KeyCode::Char('u') | KeyCode::Char('U') => Family::Upstream,
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                let what = source.describe();
+                app.codeplug.question = None;
+                app.codeplug.message =
+                    Some(format!("{what} not opened; the codeplug is unchanged"));
+                return;
+            }
+            _ => {
+                app.codeplug.message = Some("f (fork), u (upstream), or n".into());
+                return;
+            }
+        };
+        let source = source.clone();
+        app.codeplug.question = None;
+        return files::open_family_answered(app, source, family);
+    }
     let yes = match k.code {
         KeyCode::Char('y') | KeyCode::Char('Y') => true,
         KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => false,
@@ -294,6 +317,8 @@ fn question_key(app: &mut App, k: KeyEvent) {
             return;
         }
         Question::RestoreDraft(_) => return files::restore_draft(app),
+        // answered above, with its own keys
+        Question::OpenFamily { .. } => return,
         q @ (Question::Delete { .. } | Question::Renumber(_)) => q,
     };
     let Some(ed) = app.editor.as_mut() else {
@@ -364,7 +389,7 @@ fn ask_delete(app: &mut App) {
         return;
     };
     let cp = app.editor.as_ref().expect("a record is selected").cp();
-    let name = csv::columns(t)
+    let name = csv::columns(t, cp.family())
         .iter()
         .position(|h| *h == "Name")
         .map(|c| csv::cell(cp, t, row, c))

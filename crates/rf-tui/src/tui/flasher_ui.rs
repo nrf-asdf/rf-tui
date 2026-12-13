@@ -228,16 +228,18 @@ fn picker_lines(app: &App) -> Vec<Line<'static>> {
         Some(dm32_proto::identify::Firmware::OpenFw { version, .. }) => Some(version.git.as_str()),
         _ => None,
     };
-    let known = crate::compat::known_gits();
+    let known = crate::compat::known_gits(dm32_proto::version::RadioFamily::Fork);
+    let family = picker::family_label(app);
     for (i, r) in p.releases.iter().enumerate() {
         let date: String = r.published.chars().take(10).collect();
         let text = match &r.unusable {
             Some(u) => format!("{}  unusable: {u}", r.tag),
             None => {
-                let labels: Vec<&str> = label(r, radio_git, &known, &p.releases)
+                let mut labels: Vec<&str> = label(r, radio_git, &known, &p.releases)
                     .into_iter()
                     .map(picker::label_text)
                     .collect();
+                labels.extend(family.as_deref());
                 format!(
                     "{}  {date}  {}  {}",
                     r.tag,
@@ -346,17 +348,18 @@ fn form_lines(app: &App) -> Vec<Line<'static>> {
         };
         if field == Field::Run
             && f.step == Step::Install
-            && let Some(w) = forms
-                .install
-                .release
-                .as_ref()
-                .and_then(|p| picker::warning(&p.labels))
+            && let Some(p) = forms.install.release.as_ref()
         {
             // before the Run that would install it
-            lines.push(Line::styled(
-                format!("  {w}"),
-                Style::new().add_modifier(Modifier::BOLD),
-            ));
+            for w in picker::warning(&p.labels)
+                .into_iter()
+                .chain(picker::family_warning(app))
+            {
+                lines.push(Line::styled(
+                    format!("  {w}"),
+                    Style::new().add_modifier(Modifier::BOLD),
+                ));
+            }
         }
         let selected = f.focus == Focus::Form && f.field == i;
         let row = format!("{}{row}", if selected { "> " } else { "  " });

@@ -35,12 +35,13 @@ use std::collections::HashMap;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
-use crate::fields::Tone;
+use crate::family::Family;
+use crate::fields::{Tone, name_bytes};
 use crate::image::Image;
 use crate::integrity::IntegrityProblem;
 use crate::keyring::KeyAlg;
 use crate::kv::{AreaState, get_value};
-use crate::messages::{FIELDS, PROBLEMS};
+use crate::messages::{field_text, problem_text};
 use crate::model::{Codeplug, EncodeError, mode_area_use};
 use crate::modes::{EntryRef, KindCtx, kind_codec, system_type};
 use crate::records::valid_dtmf;
@@ -106,6 +107,9 @@ pub struct Problem {
     /// The record's position in its table; not part of the JS object.
     #[serde(skip)]
     pub index: Option<usize>,
+    /// The family whose editor's words [`message`] uses (the model's); not part of the JS object.
+    #[serde(skip)]
+    pub family: Family,
 }
 
 /// What `validate` is told about the radio (JS `{bands, features}`): the connected radio's bands (inclusive
@@ -255,6 +259,8 @@ const SIG_BASE: usize = 5;
 const SIG_HZ_MAX: i64 = 3400;
 const SIG_MS_MAX: i64 = 900;
 const SIG_REC_LEN: usize = 2 + 3 * SIG_STEPS;
+/// The fork's startup image (kv extras are the fork's: 0x2000 here; 0x1E00 zone priority and the 0xB000 splash are
+/// kept as stored, not modelled). Upstream has none: on an upstream model the key is an unknown key, kept raw.
 const BOOT_IMAGE_KEY: u16 = 0x2000;
 const BOOT_IMAGE_BYTES: usize = 1024;
 
@@ -353,6 +359,7 @@ impl Extras {
             .filter_map(|r| get_record(entries, r).map(|v| (r.name.to_string(), v)))
             .collect();
         let boot_image = get_value(entries, BOOT_IMAGE_KEY)
+            .filter(|_| cp.family == Family::Fork)
             .filter(|v| v.len() == BOOT_IMAGE_BYTES)
             .map(<[u8]>::to_vec);
         Extras {
@@ -376,9 +383,9 @@ fn num(n: u16) -> Option<u16> {
     (n != 0).then_some(n)
 }
 
-#[derive(Default)]
 struct Sink {
     out: Vec<Problem>,
+    family: Family,
 }
 
 impl Sink {
@@ -399,6 +406,7 @@ impl Sink {
             code: code.to_string(),
             params,
             index: item.map(|i| i.index),
+            family: self.family,
         });
     }
 
@@ -431,8 +439,18 @@ fn jslen(s: &str) -> usize {
     s.encode_utf16().count()
 }
 
-/// model.js `listenBand`.
-pub(crate) fn listen_band(hz: u32) -> Option<&'static str> {
+/// model.js `listenBand` for the family: the fork's low FM (66-88 MHz), air (108-137) and broadcast (88-108, ends
+/// open); upstream's (dd35ee19e) air (108-137) and broadcast (65-108), no low FM.
+pub(crate) fn listen_band(hz: u32, f: Family) -> Option<&'static str> {
+    if f == Family::Upstream {
+        return if (108_000_000..137_000_000).contains(&hz) {
+            Some("air")
+        } else if (65_000_000..108_000_000).contains(&hz) {
+            Some("bcast")
+        } else {
+            None
+        };
+    }
     if (66_000_000..=88_000_000).contains(&hz) {
         Some("low_fm")
     } else if (108_000_000..137_000_000).contains(&hz) {
@@ -465,6 +483,7 @@ fn radio_runs(features: &str, kind: Kind) -> bool {
         Kind::M17 => "M17",
         Kind::NxdnS => "NXDN_SCRAMBLER",
         Kind::Dstar => "DSTAR",
+        Kind::Aes => "DMR_AES",
         Kind::Unknown(_) => return false,
     };
     features.split(',').any(|f| f == token)
@@ -483,10 +502,21 @@ pub fn validate(cp: &Codeplug, opts: &ValidateOpts) -> Vec<Problem> {
 }
 
 /// [`validate`] with the general settings keys, startup image, DTMF contacts and APRS configurations given.
+///
+/// The table is the model's family's: the fork's (the web app at c33a716) or upstream's (site/static/js at dd35ee19e:
+/// names measured in bytes, no listen-band TX warnings, a newer settings area only ever a warning, an optional NXDN
+/// system, per-system traffic keys, `crypto_amateur`, `ownIdMax`; no keyring or startup image).
 pub fn validate_with(cp: &Codeplug, opts: &ValidateOpts, x: &Extras) -> Vec<Problem> {
     use ProblemTable as T;
-    let mut s = Sink::default();
+    let mut s = Sink {
+        out: Vec::new(),
+        family: cp.family,
+    };
     let newer = cp.kv.state == AreaState::Newer;
+    let f = cp.family;
+    let up = f == Family::Upstream;
+    // a record name's length: upstream counts the bytes the radio stores (fields.js `nameBytes`), the fork characters
+    let name_len = |t: &str| if up { name_bytes(t) } else { jslen(t) };
 
     // --- model.js validate :312-390 ---
     let g = &cp.general;
@@ -541,7 +571,24 @@ pub fn validate_with(cp: &Codeplug, opts: &ValidateOpts, x: &Extras) -> Vec<Prob
         }
     }
     // an area of a version the editor doesn't know reads as empty and is never written: a value set here is lost
-    if let Some((name, _)) = rec_keys.first()
+    // (upstream: one warning, on the first key set; the fork: an error for a record key, a warning for a scalar)
+    if up {
+        let first = area_keys
+            .first()
+            .map(|(n, _)| n)
+            .or(rec_keys.first().map(|(n, _)| n));
+        if let Some(name) = first
+            && newer
+        {
+            s.warn(
+                T::General,
+                None,
+                Some(name),
+                "settings_area_newer",
+                json!({}),
+            );
+        }
+    } else if let Some((name, _)) = rec_keys.first()
         && newer
     {
         s.err(
@@ -554,6 +601,7 @@ pub fn validate_with(cp: &Codeplug, opts: &ValidateOpts, x: &Extras) -> Vec<Prob
     }
     if let Some((name, _)) = area_keys.first()
         && newer
+        && !up
     {
         s.warn(
             T::General,
@@ -591,22 +639,22 @@ pub fn validate_with(cp: &Codeplug, opts: &ValidateOpts, x: &Extras) -> Vec<Prob
         if c.name.is_empty() {
             ch(&mut s, Level::Error, "name", "no_name", json!({}));
         }
-        if jslen(&c.name) > 16 {
+        if name_len(&c.name) > 16 {
             ch(&mut s, Level::Error, "name", "too_long", json!({"max": 16}));
         }
-        for (f, hz) in [("rxHz", c.rx_hz), ("txHz", c.tx_hz)] {
+        for (fld, hz) in [("rxHz", c.rx_hz), ("txHz", c.tx_hz)] {
             if !(hz > 0 && hz < 1_000_000_000) {
-                ch(&mut s, Level::Error, f, "bad_freq", json!({}));
+                ch(&mut s, Level::Error, fld, "bad_freq", json!({}));
             } else if let Some(bands) = &opts.bands
-                && listen_band(hz) != Some("low_fm")
+                && listen_band(hz, f) != Some("low_fm")
                 && !bands.iter().any(|&(lo, hi)| hz >= lo && hz <= hi)
             {
-                ch(&mut s, Level::Warning, f, "out_of_band", json!({}));
+                ch(&mut s, Level::Warning, fld, "out_of_band", json!({}));
             }
         }
-        for (f, t) in [("rxTone", &c.rx_tone), ("txTone", &c.tx_tone)] {
+        for (fld, t) in [("rxTone", &c.rx_tone), ("txTone", &c.tx_tone)] {
             if !tone_ok(t) {
-                ch(&mut s, Level::Error, f, "bad_tone", json!({}));
+                ch(&mut s, Level::Error, fld, "bad_tone", json!({}));
             }
         }
         if c.color_code > 15 {
@@ -621,11 +669,12 @@ pub fn validate_with(cp: &Codeplug, opts: &ValidateOpts, x: &Extras) -> Vec<Prob
         if c.dmr && kind.is_none() && c.tx_contact == 0 && !c.flags.rx_only {
             ch(&mut s, Level::Warning, "contact", "no_contact", json!({}));
         }
-        let band = listen_band(c.rx_hz);
-        // A channel of a kind keeps a safe stand-in record: only a plain DMR channel warns here.
+        let band = listen_band(c.rx_hz, f);
+        // A channel of a kind keeps a safe stand-in record: only a plain DMR channel warns here (the fork; upstream
+        // warns on any DMR record)
         if let Some(b) = band
             && c.dmr
-            && kind.is_none()
+            && (kind.is_none() || up)
         {
             ch(
                 &mut s,
@@ -635,8 +684,10 @@ pub fn validate_with(cp: &Codeplug, opts: &ValidateOpts, x: &Extras) -> Vec<Prob
                 json!({}),
             );
         }
-        let tx_band = listen_band(c.tx_hz);
-        if (band == Some("low_fm") || tx_band == Some("low_fm")) && !c.flags.rx_only {
+        let tx_band = listen_band(c.tx_hz, f);
+        if up {
+            // upstream warns on no listen-band TX (its decode makes such a channel receive only)
+        } else if (band == Some("low_fm") || tx_band == Some("low_fm")) && !c.flags.rx_only {
             ch(
                 &mut s,
                 Level::Warning,
@@ -714,7 +765,7 @@ pub fn validate_with(cp: &Codeplug, opts: &ValidateOpts, x: &Extras) -> Vec<Prob
         if z.name.is_empty() {
             s.err(T::Zones, it, Some("name"), "no_name", json!({}));
         }
-        if jslen(&z.name) > 16 {
+        if name_len(&z.name) > 16 {
             s.err(T::Zones, it, Some("name"), "too_long", json!({"max": 16}));
         }
         if z.channels.len() > 80 {
@@ -738,7 +789,7 @@ pub fn validate_with(cp: &Codeplug, opts: &ValidateOpts, x: &Extras) -> Vec<Prob
         if c.name.is_empty() {
             s.err(T::Contacts, it, Some("name"), "no_name", json!({}));
         }
-        if jslen(&c.name) > 16 {
+        if name_len(&c.name) > 16 {
             s.err(
                 T::Contacts,
                 it,
@@ -789,10 +840,10 @@ pub fn validate_with(cp: &Codeplug, opts: &ValidateOpts, x: &Extras) -> Vec<Prob
         if a.name.is_empty() {
             s.err(T::Aprs, it, Some("name"), "no_name", json!({}));
         }
-        if jslen(&a.name) > 8 {
+        if name_len(&a.name) > 8 {
             s.err(T::Aprs, it, Some("name"), "too_long", json!({"max": 8}));
         }
-        if jslen(&a.comment) > 23 {
+        if name_len(&a.comment) > 23 {
             s.err(T::Aprs, it, Some("comment"), "too_long", json!({"max": 23}));
         }
     }
@@ -805,6 +856,8 @@ pub fn validate_with(cp: &Codeplug, opts: &ValidateOpts, x: &Extras) -> Vec<Prob
 fn validate_modes(cp: &Codeplug, opts: &ValidateOpts, x: &Extras, newer: bool, s: &mut Sink) {
     use ProblemTable as T;
     let systems = &cp.systems;
+    let f = cp.family;
+    let up = f == Family::Upstream;
     if systems.len() > 255 {
         s.err(
             T::Systems,
@@ -830,7 +883,7 @@ fn validate_modes(cp: &Codeplug, opts: &ValidateOpts, x: &Extras, newer: bool, s
             number: num(u16::from(sy.number)),
             index: i,
         });
-        let Some(t) = system_type(sy.type_id) else {
+        let Some(t) = system_type(sy.type_id, f) else {
             s.warn(
                 T::Systems,
                 it,
@@ -846,7 +899,19 @@ fn validate_modes(cp: &Codeplug, opts: &ValidateOpts, x: &Extras, newer: bool, s
         if jslen(&sy.name) > 16 {
             s.err(T::Systems, it, Some("name"), "too_long", json!({"max": 16}));
         }
-        // `ownId` is an integer of 0..=0xFFFFFFFF in JS; a u32 always is (the `range` check on it cannot fire here)
+        // `ownId` is an integer of 0..=0xFFFFFFFF in JS; a u32 always is. A type with `ownIdMax` (upstream NXDN) is
+        // checked against it
+        if let Some(max) = t.own_id_max()
+            && sy.own_id > max
+        {
+            s.err(
+                T::Systems,
+                it,
+                Some("ownId"),
+                "range",
+                json!({"min": 1, "max": max}),
+            );
+        }
         let entries: Vec<EntryRef> = sy
             .entries
             .iter()
@@ -924,7 +989,7 @@ fn validate_modes(cp: &Codeplug, opts: &ValidateOpts, x: &Extras, newer: bool, s
         let ch = |s: &mut Sink, level: Level, field: &str, code: &str, p: Value| {
             s.add(level, T::Channels, it, Some(field), code, p);
         };
-        let Some(codec) = kind_codec(kind_id) else {
+        let Some(codec) = kind_codec(kind_id, f) else {
             ch(
                 s,
                 Level::Warning,
@@ -934,7 +999,7 @@ fn validate_modes(cp: &Codeplug, opts: &ValidateOpts, x: &Extras, newer: bool, s
             );
             continue;
         };
-        let kind = Kind::from_id(kind_id);
+        let kind = Kind::from_id(kind_id, f);
         if let Some(features) = &opts.features
             && !radio_runs(features, kind)
         {
@@ -948,6 +1013,7 @@ fn validate_modes(cp: &Codeplug, opts: &ValidateOpts, x: &Extras, newer: bool, s
         }
         if let Some(want) = codec.system_type() {
             match e.system() {
+                None if codec.optional_system() => {}
                 None => ch(s, Level::Error, "system", "mode_no_system", json!({})),
                 Some(n) => match systems
                     .iter()
@@ -1010,16 +1076,27 @@ fn validate_modes(cp: &Codeplug, opts: &ValidateOpts, x: &Extras, newer: bool, s
                         .find(|k| k.number == e.channel.tx_contact)
                 })
                 .flatten();
+            let system = e
+                .system()
+                .filter(|_| !e.system_dangling())
+                .and_then(|n| systems.iter().find(|sy| sy.number == n));
             let mut own = Vec::new();
-            codec.validate(&e.channel, p, &KindCtx { contact }, &mut own);
+            codec.validate(&e.channel, p, &KindCtx { contact, system }, &mut own);
             s.modes(T::Channels, it, own);
+            // upstream: a channel that transmits encrypted or scrambled on an amateur allocation
+            let kind_tx = e.tag_tx() && !system.is_some_and(|sy| !sy.tx());
+            if codec.encrypts_tx(p) && kind_tx && amateur_freq(e.channel.tx_hz) {
+                ch(s, Level::Warning, "txHz", "crypto_amateur", json!({}));
+            }
         }
     }
 
     // the kinds' radio-wide settings, in kind order (P25 2, NXDN 4, YSF 6, M17 7; only P25 and M17 check anything)
     let mut own = Vec::new();
     cp.kind_settings.p25.validate(&mut own);
-    cp.kind_settings.m17.validate(&mut own);
+    if !up {
+        cp.kind_settings.m17.validate(&mut own);
+    }
     s.modes(T::General, None, own);
 
     // The keyring validates the size and ID for each algorithm. No two keys share one algorithm and ID.
@@ -1049,9 +1126,10 @@ fn validate_modes(cp: &Codeplug, opts: &ValidateOpts, x: &Extras, newer: bool, s
         if any {
             s.warn(T::Systems, None, None, "mode_area_newer", json!({}));
         }
-        if x.boot_image
-            .as_ref()
-            .is_some_and(|b| b.len() == BOOT_IMAGE_BYTES)
+        if !up
+            && x.boot_image
+                .as_ref()
+                .is_some_and(|b| b.len() == BOOT_IMAGE_BYTES)
         {
             s.err(
                 T::General,
@@ -1063,14 +1141,18 @@ fn validate_modes(cp: &Codeplug, opts: &ValidateOpts, x: &Extras, newer: bool, s
         }
         return;
     }
-    let boot = x
-        .boot_image
-        .as_ref()
-        .is_some_and(|b| b.len() == BOOT_IMAGE_BYTES);
+    let boot = !up
+        && x.boot_image
+            .as_ref()
+            .is_some_and(|b| b.len() == BOOT_IMAGE_BYTES);
     if !any && !boot {
         return;
     }
-    if let Some((used, max)) = mode_area_use(cp, |out| general_entries(x, out))
+    let general = |out: &mut crate::systems::Entries| match f {
+        Family::Fork => general_entries(x, out),
+        Family::Upstream => general_entries_upstream(x, out),
+    };
+    if let Some((used, max)) = mode_area_use(cp, general)
         && used > max
     {
         s.err(
@@ -1134,6 +1216,27 @@ fn general_entries(x: &Extras, out: &mut crate::systems::Entries) {
     }
 }
 
+/// Upstream channelmodes.js `modeAreaUse`'s count of the general keys: each scalar key set that the entries lack counts
+/// as its size (zeros); record keys are not counted.
+fn general_entries_upstream(x: &Extras, out: &mut crate::systems::Entries) {
+    for row in &KEYS {
+        if x.area_keys.iter().any(|(n, _)| n == row.name) && out.get(row.key).is_none() {
+            out.list.push((row.key, vec![0; row.size]));
+        }
+    }
+}
+
+/// Upstream channelmodes.js `AMATEUR_HZ`: the 2 m, 1.25 m and 70 cm allocations, edges included.
+fn amateur_freq(hz: u32) -> bool {
+    [
+        (144_000_000, 148_000_000),
+        (222_000_000, 225_000_000),
+        (420_000_000, 450_000_000),
+    ]
+    .iter()
+    .any(|&(lo, hi)| (lo..=hi).contains(&hz))
+}
+
 // --- encode_checked ---
 
 /// Why [`encode_checked`] gave no image.
@@ -1189,16 +1292,13 @@ pub fn encode_checked(cp: &mut Codeplug, opts: &ValidateOpts) -> Result<Image, E
 /// `{placeholders}` filled from the params and `{field}` from `editor.field.<field>` (empty with no field). A code
 /// with no text shows its key, as the web app does.
 pub fn message(p: &Problem) -> String {
-    let template = PROBLEMS.iter().find(|(c, _)| *c == p.code).map_or_else(
-        || format!("editor.problem.{}", p.code),
-        |(_, t)| (*t).to_string(),
-    );
+    let template = problem_text(p.family, &p.code)
+        .map_or_else(|| format!("editor.problem.{}", p.code), str::to_string);
     let field = match &p.field {
         None => String::new(),
-        Some(f) => FIELDS
-            .iter()
-            .find(|(k, _)| k == f)
-            .map_or_else(|| format!("editor.field.{f}"), |(_, t)| (*t).to_string()),
+        Some(f) => {
+            field_text(p.family, f).map_or_else(|| format!("editor.field.{f}"), str::to_string)
+        }
     };
     let lookup = |k: &str| -> Option<String> {
         if k == "field" {

@@ -167,3 +167,17 @@ pub fn kv_mut(cp: &mut Codeplug) -> &mut KvArea {
 pub fn orphan_entries_mut(cp: &mut Codeplug) -> &mut Vec<Vec<u8>> {
     &mut cp.orphan_entries
 }
+
+/// JS `c.tagTx = tx` on channel `n` of a kind (nothing on a plain one).
+pub fn set_tag_tx(cp: &mut Codeplug, n: u16, tx: bool) {
+    if let Some(e) = cp.channels.iter_mut().find(|e| e.channel.number == n) {
+        e.set_tag_tx(tx);
+    }
+}
+
+/// JS `c.baseOwn = on` on channel `n` of a kind (nothing on a plain one).
+pub fn set_base_own(cp: &mut Codeplug, n: u16, on: bool) {
+    if let Some(e) = cp.channels.iter_mut().find(|e| e.channel.number == n) {
+        e.set_base_own(on);
+    }
+}

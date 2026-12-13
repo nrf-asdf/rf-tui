@@ -18,6 +18,8 @@ use crate::flash_cmd::{CheckArgs, run_check};
 
 /// The release repo, from `UPSTREAM.lock` `[firmware] repo` (build.rs).
 pub const REPO: &str = env!("DM32_FW_REPO");
+/// The family every release of [`REPO`] is for: the fork's releases (ruling R23 compares it with the radio's).
+pub const RELEASE_FAMILY: dm32_proto::version::RadioFamily = dm32_proto::version::RadioFamily::Fork;
 /// Releases per page of the list (GitHub's maximum).
 const PER_PAGE: usize = 100;
 /// Pages one refresh may ask for. The fork publishes several releases a day, so the release this rf-tui knows
@@ -145,7 +147,7 @@ pub fn list_paged(
 
 impl ReleaseSource for GitHub {
     fn list(&self) -> Result<Vec<Release>, String> {
-        let known = crate::compat::known_gits();
+        let known = crate::compat::known_gits(dm32_proto::version::RadioFamily::Fork);
         list_paged(
             &|n| http_get(&page_url(n)?, Some("application/vnd.github+json")),
             &known,
@@ -318,7 +320,7 @@ fn unusable_reason(r: &Release, f: &ReleaseFirmware) -> Option<String> {
 pub enum Known {
     /// Its git is the one the radio reports.
     OnRadio,
-    /// Its git is in `compat::known_gits()`.
+    /// Its git is in the fork list, `compat::known_gits(RadioFamily::Fork)`.
     Known,
     /// Not known, and published after the newest known release.
     Newer,

@@ -1,6 +1,7 @@
 //! `codeplug import-csv` and `codeplug validate`, run as the binary (exit codes, files written).
 #[path = "common/bin.rs"]
 mod isolated;
+use dm32_codeplug::Family;
 use std::path::{Path, PathBuf};
 
 use dm32_codeplug::image::Image;
@@ -51,7 +52,7 @@ fn export(img: &Path) -> PathBuf {
 /// golden cases: a channel naming an APRS record that is not stored, and a channel of a mode the editor does not
 /// know (its Mode cell has no name). Without them the base round-trips.
 fn clean_corpus() -> Vec<u8> {
-    let mut cp = decode(&Image::from_bytes(CORPUS));
+    let mut cp = decode(&Image::from_bytes(CORPUS), Family::Fork);
     let aprs2: Vec<u16> = cp
         .channels()
         .iter()
@@ -79,7 +80,7 @@ fn clean_corpus() -> Vec<u8> {
 
 /// An image whose model has an error-level problem (`key_duplicate`: two keys with one ID).
 fn bad_image(dir: &Path) -> PathBuf {
-    let mut cp = decode(&Image::from_bytes(MODES));
+    let mut cp = decode(&Image::from_bytes(MODES), Family::Fork);
     // the same algorithm, ID, flags and (fake) key, with no slot yet
     let k = &cp.keyring().keys()[0];
     let k = dm32_codeplug::keyring::Key::new(k.alg(), k.id(), k.flags, k.expose_hex());
@@ -483,8 +484,11 @@ fn the_raw_corpus_round_trip_reports_exactly_what_the_csv_cannot_carry() {
         "{e}"
     );
     // nothing removed, no channel lost; the unknown-mode channel comes back plain
-    let before = decode(&Image::from_bytes(CORPUS));
-    let after = decode(&Image::from_bytes(&std::fs::read(&out).unwrap()));
+    let before = decode(&Image::from_bytes(CORPUS), Family::Fork);
+    let after = decode(
+        &Image::from_bytes(&std::fs::read(&out).unwrap()),
+        Family::Fork,
+    );
     assert_eq!(before.channels().len(), after.channels().len());
     let unknown = |cp: &dm32_codeplug::model::Codeplug| {
         cp.channels()

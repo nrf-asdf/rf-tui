@@ -23,13 +23,14 @@ pub use keys::key;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use dm32_codeplug::Family;
 use dm32_codeplug::csv::{self, CsvTable};
 use dm32_codeplug::validate::ProblemTable;
 
 use crate::app::App;
 use crate::flash_cmd::SIM_DIR;
 use crate::gates::flash::default_data_dir;
-use crate::tui::editor::{Draft, DraftInfo};
+use crate::tui::editor::{Draft, DraftInfo, EditorSource};
 
 /// The status line's dirty marker.
 pub const DIRTY: &str = "modified";
@@ -90,6 +91,13 @@ pub enum Question {
     Quit,
     /// The draft found at start.
     RestoreDraft(DraftInfo),
+    /// Which firmware family to read a codeplug being opened as (spec 8.2-8.3): asked when the file shows neither
+    /// family's signs and no radio of a known family is connected, when it shows both, or when a codeplug was read
+    /// from a radio whose family cannot be told. `why` says which; f / u answer, n / Esc open nothing.
+    OpenFamily {
+        source: EditorSource,
+        why: String,
+    },
 }
 
 impl Question {
@@ -120,6 +128,20 @@ impl Question {
                     "Quit with unsaved edits? The draft could not be saved ({e}), so quitting loses them."
                 ),
             },
+            Question::OpenFamily { source, why } => format!(
+                "{why}. Read {} as which firmware family's codeplug? f fork (the DM32-nxdn-p25 fork), u upstream \
+                 (upstream RadioFoundry); n or Esc opens nothing.",
+                source.describe()
+            ),
+            Question::RestoreDraft(DraftInfo {
+                at,
+                source,
+                problem: Some(p),
+                ..
+            }) => format!(
+                "A draft from {at} (of {source}) cannot be restored: {p}. Its files are left on disk; your next edit \
+                 replaces them. Try anyway?"
+            ),
             Question::RestoreDraft(d) => {
                 let keys = if d.keys_ok {
                     "its key bytes come back from the source image"
@@ -250,7 +272,7 @@ fn csv_table(t: ProblemTable) -> Option<CsvTable> {
 }
 
 /// The column a problem's field (the validator's JS name) is shown in; the first column when none matches.
-fn column_for(t: CsvTable, field: Option<&str>) -> usize {
+fn column_for(t: CsvTable, field: Option<&str>, f: Family) -> usize {
     let header = match field.unwrap_or("") {
         "name" => "Name",
         "mode" => "Mode",
@@ -265,6 +287,8 @@ fn column_for(t: CsvTable, field: Option<&str>) -> usize {
         "dmrId" => "DMR ID",
         "rxOnly" => "RX Only",
         "keyId" => "NXDN Scrambler Key ID",
+        // upstream's NXDN transmit key (`nxdn_missing_tx_key`): no CSV column holds it; the Mode cell is the kind's
+        "txKeyId" => "Mode",
         "id" => "ID",
         "channels" => "Channels",
         "contacts" => "Contacts",
@@ -272,7 +296,7 @@ fn column_for(t: CsvTable, field: Option<&str>) -> usize {
         "comment" => "Comment",
         _ => "",
     };
-    csv::columns(t)
+    csv::columns(t, f)
         .iter()
         .position(|h| *h == header)
         .unwrap_or(0)
@@ -349,5 +373,23 @@ fn clamp(app: &mut App) {
         if i == v.item && n == 0 && v.pane == Pane::Form {
             v.pane = Pane::List;
         }
+    }
+}
+
+#[cfg(test)]
+mod column_tests {
+    use super::*;
+
+    /// Upstream's `nxdn_missing_tx_key` (field `txKeyId`) lands on the Mode cell, not on the Number column.
+    #[test]
+    fn upstream_tx_key_problem_lands_on_mode() {
+        let mode = csv::columns(CsvTable::Channels, Family::Upstream)
+            .iter()
+            .position(|h| *h == "Mode")
+            .unwrap();
+        assert_eq!(
+            column_for(CsvTable::Channels, Some("txKeyId"), Family::Upstream),
+            mode
+        );
     }
 }

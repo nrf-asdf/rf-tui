@@ -407,6 +407,7 @@ fn sim_full_flow_at_default_timings() {
         data_dir: d.join("data"),
         rom_countdown: false,
         git: None,
+        radio_family: None,
     };
     let img = d.join("fw.bin");
     std::fs::write(&img, synthetic_app(NEW_GIT, 0x8000, 4)).unwrap();

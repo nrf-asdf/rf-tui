@@ -57,6 +57,8 @@ fn fw(git: &str) -> Firmware {
             git: git.into(),
             board: "DM-32UV".into(),
             codec: Some("dm32-048".into()),
+            // a fork-only token, as every fork build sends
+            features: vec!["FM".into(), "YSF".into()],
             ..VersionInfo::default()
         },
         info: Some(RadioInfo {
@@ -550,4 +552,102 @@ fn identify_after_an_operation_gives_the_last_answer_when_it_never_settles() {
         std::time::Duration::ZERO,
     );
     assert_eq!(never.unwrap_err(), "no answer");
+}
+
+#[test]
+fn status_bar_shows_family() {
+    let mut upstream = |_: &str| {
+        let mut t = dm32_proto::guard::ReadOnlyGuard::new(dm32_sim::SimRadio::new(
+            dm32_sim::SimConfig::upstream(),
+        ));
+        dm32_proto::identify::identify(&mut t, &dm32_proto::identify::Timing::default())
+            .map_err(|e| e.to_string())
+    };
+    let mut app = App::new(true, no_net());
+    update(&mut app, Action::Select, &mut upstream);
+    assert!(matches!(app.screen, Screen::Identity), "{:?}", app.screen);
+    let lines = text(&app);
+    let status = &lines[29];
+    for s in ["fw dd35ee19", "upstream", "read & write"] {
+        assert!(status.contains(s), "missing {s}: {status}");
+    }
+    let all = lines.join("\n");
+    assert!(all.contains("family:   upstream RadioFoundry"), "{all}");
+
+    let mut app = App::new(true, no_net());
+    update(&mut app, Action::Select, &mut sim::connect);
+    let lines = text(&app);
+    assert!(lines[29].contains("fork"), "{}", lines[29]);
+    assert!(
+        lines.join("\n").contains("family:   DM32-nxdn-p25 fork"),
+        "{}",
+        lines.join("\n")
+    );
+}
+
+fn text_at(app: &App, w: u16, h: u16) -> Vec<String> {
+    let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+    term.draw(|f| ui::render(app, f)).unwrap();
+    let buf = term.backend().buffer().clone();
+    (0..buf.area.height)
+        .map(|y| {
+            (0..buf.area.width)
+                .map(|x| buf[(x, y)].symbol().to_string())
+                .collect::<String>()
+        })
+        .collect()
+}
+
+#[test]
+fn status_bar_fits_80_columns_with_family() {
+    let upstream = || {
+        let mut t = dm32_proto::guard::ReadOnlyGuard::new(dm32_sim::SimRadio::new(
+            dm32_sim::SimConfig::upstream(),
+        ));
+        dm32_proto::identify::identify(&mut t, &dm32_proto::identify::Timing::default()).unwrap()
+    };
+    let long = format!("/dev/cu.usbserial-{}", "x".repeat(60));
+    for path in [
+        "/dev/cu.wchusbserial14230",
+        "/dev/cu.usbserial-1420",
+        long.as_str(),
+    ] {
+        let mut app = app_with(vec![port(path, true)]);
+        let up = upstream();
+        update(&mut app, Action::Select, &mut |_| Ok(up.clone()));
+        let status = text_at(&app, 80, 24)[23].clone();
+        assert!(
+            status
+                .trim_end()
+                .ends_with("fw dd35ee19 full · upstream · read & write"),
+            "{path}: {status}"
+        );
+        assert!(status.contains(" port …"), "{path}: {status}");
+        // the wider bar shows the path whole
+        let wide = text_at(&app, 160, 24)[23].clone();
+        assert!(wide.contains(&format!("port {path} ·")), "{wide}");
+    }
+    // the longest family field, and read-only
+    let mut app = app_with(vec![port("/dev/cu.wchusbserial14230", true)]);
+    let unknown = match fw("144fc773") {
+        Firmware::OpenFw {
+            mut version,
+            info,
+            via,
+        } => {
+            version.features = vec!["FM".into()];
+            Firmware::OpenFw { version, info, via }
+        }
+        other => other,
+    };
+    update(&mut app, Action::Select, &mut |_| Ok(unknown.clone()));
+    let status = text_at(&app, 80, 24)[23].clone();
+    assert!(
+        status.trim_end().ends_with("· unknown family · read-only"),
+        "{status}"
+    );
+    assert!(
+        status.contains(" port …") && status.contains("14230 · debug link"),
+        "{status}"
+    );
 }

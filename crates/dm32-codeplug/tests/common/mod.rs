@@ -2,6 +2,8 @@
 #![allow(dead_code)]
 use serde_json::Value;
 
+pub mod upstream;
+
 /// serde_json tells 0 from 0.0; JS does not. Integral floats become integers on both sides.
 pub fn canon(v: Value) -> Value {
     match v {

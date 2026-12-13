@@ -1081,3 +1081,26 @@ fn dual_watch_refused_even_when_scan_is_not_built() {
     assert!(o.err.contains("dual watch is on (A "), "{}", o.err);
     assert!(frames(&h)[n..].iter().all(|x| !is_control(x)));
 }
+
+/// Spec 8.2: a radio whose family cannot be told (here both families' feature tokens) gets no live control: refused at
+/// identify, nothing but the identify probes sent.
+#[test]
+fn unknown_family_refuses_live_control() {
+    let mut c = SimConfig::firmware_dm32().with_codeplug(CORPUS);
+    c.version_text = c.version_text.replace("features=", "features=BT_PTT,");
+    for args in [&["key", "up"][..], &["status"], &["channel", "1"]] {
+        let r = SimRadio::new(c.clone());
+        let h = r.handle();
+        let o = run(r, args);
+        assert_eq!(o.code, 3, "{args:?}: {}{}", o.out, o.err);
+        assert!(
+            o.err.contains("cannot tell whether the radio's firmware"),
+            "{args:?}: {}",
+            o.err
+        );
+        let f = frames(&h);
+        assert!(f.iter().all(|x| !is_control(x)), "no control frame");
+        assert!(!f.iter().any(is_fence_block), "no fence frame either");
+        assert_eq!(h.channel(), 1);
+    }
+}

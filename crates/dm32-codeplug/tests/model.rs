@@ -1,3 +1,4 @@
+use dm32_codeplug::Family;
 use dm32_codeplug::image::Image;
 use dm32_codeplug::kv::{AreaState, KV_ADDR};
 use dm32_codeplug::model::*;
@@ -88,7 +89,7 @@ fn runs(a: &Image, b: &Image) -> Vec<(usize, String)> {
 /// decode, edit, encode: the runs encode changed against the input image.
 fn run(name: &str, edit: impl FnOnce(&mut Codeplug)) {
     let img = image_of(name);
-    let mut cp = decode(&img);
+    let mut cp = decode(&img, Family::Fork);
     edit(&mut cp);
     let out = enc(&cp);
     assert_eq!(runs(&img, &out), case(name).expect, "{name}");
@@ -97,13 +98,13 @@ fn run(name: &str, edit: impl FnOnce(&mut Codeplug)) {
 #[test]
 fn blank_roundtrip() {
     let img = Image::blank();
-    assert_eq!(enc(&decode(&img)), img);
+    assert_eq!(enc(&decode(&img, Family::Fork)), img);
     run("blank", |_| {});
 }
 
 #[test]
 fn decode_reads_the_records() {
-    let cp = decode(&image_of("settled_unedited"));
+    let cp = decode(&image_of("settled_unedited"), Family::Fork);
     let nums: Vec<u16> = cp.channels().iter().map(|e| e.channel.number()).collect();
     assert_eq!(nums, [1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 130]);
     let kinds: Vec<Option<Kind>> = cp.channels().iter().map(|e| e.kind()).collect();
@@ -162,7 +163,7 @@ fn undecodable_bit_dropped() {
     let img = image_of("rich_unedited");
     let (bm, bit, _) = channel_offset(8);
     assert_ne!(img.bytes()[bm] & (1 << bit), 0);
-    let cp = decode(&img);
+    let cp = decode(&img, Family::Fork);
     assert!(cp.channels().iter().all(|e| e.channel.number() != 8));
     let out = enc(&cp);
     assert_eq!(out.bytes()[bm] & (1 << bit), 0);
@@ -178,7 +179,7 @@ fn rich_unedited_matches_the_web_app() {
 #[test]
 fn settled_is_stable() {
     let img = image_of("settled_unedited");
-    assert_eq!(enc(&decode(&img)), img);
+    assert_eq!(enc(&decode(&img, Family::Fork)), img);
     run("settled_unedited", |_| {});
 }
 
@@ -189,7 +190,7 @@ fn edit_one_channel_changes_record_only() {
     });
     // and by hand: exactly channel 5's 16 name bytes, nothing else
     let img = image_of("rename5");
-    let mut cp = decode(&img);
+    let mut cp = decode(&img, Family::Fork);
     cp.edit_channel(5, |c| c.name = "RENAMED5".into()).unwrap();
     let at = channel_offset(5).2;
     let changed: Vec<usize> = img
@@ -255,11 +256,11 @@ fn deleting_a_channel_clears_its_bit_and_zone_slot_entry() {
 fn sparse_zones_packed() {
     // zones in slots 0 and 3 land in slots 0 and 1; slot 3's old bytes stay, its bit goes
     let img = image_of("rich_unedited");
-    let out = enc(&decode(&img));
+    let out = enc(&decode(&img, Family::Fork));
     let bm = out.bytes()[0x8010];
     assert_eq!(img.bytes()[0x8010], 0x89);
     assert_eq!(bm, 0x03);
-    let again = decode(&out);
+    let again = decode(&out, Family::Fork);
     let slots: Vec<(u8, &str)> = again
         .zones()
         .iter()
@@ -285,7 +286,7 @@ fn zone_table_16_upgrades_to_80() {
 fn kv_untouched_byte_identical() {
     // an unknown key and a duplicate key survive an unedited round trip byte for byte
     let img = image_of("kv_dup_unedited");
-    let cp = decode(&img);
+    let cp = decode(&img, Family::Fork);
     assert_eq!(cp.kv_state(), AreaState::Valid);
     assert_eq!(cp.kv().entries.len(), 4);
     assert_eq!(enc(&cp), img);
@@ -309,7 +310,7 @@ fn kv_written_only_when_an_entry_changed() {
 #[test]
 fn newer_area_is_never_written() {
     let img = image_of("kv_newer_unedited");
-    let cp = decode(&img);
+    let cp = decode(&img, Family::Fork);
     assert_eq!(cp.kv_state(), AreaState::Newer);
     assert_eq!(enc(&cp), img);
     run("kv_newer_unedited", |_| {});
@@ -319,7 +320,7 @@ fn newer_area_is_never_written() {
             .push((1, vec![5, 0, 0, 0]));
         cp.edit_channel(1, |c| c.name = "TWO".into()).unwrap();
     });
-    let out = enc(&decode(&image_of("kv_newer_edit")));
+    let out = enc(&decode(&image_of("kv_newer_edit"), Family::Fork));
     assert_eq!(
         &out.bytes()[KV_ADDR..KV_ADDR + 5],
         &[0x52, 0x46, 0x4B, 0x56, 9]
@@ -328,7 +329,7 @@ fn newer_area_is_never_written() {
 
 #[test]
 fn model_serialises_with_snake_case_names() {
-    let cp = decode(&image_of("settled_unedited"));
+    let cp = decode(&image_of("settled_unedited"), Family::Fork);
     let v = serde_json::to_value(&cp).unwrap();
     for key in ["general", "channels", "zones", "contacts", "rx_lists"] {
         assert!(v.get(key).is_some(), "{key}");
@@ -377,8 +378,8 @@ fn t3_and_p25t_records_follow_their_systems_control_channel() {
         cp.edit_channel(2, |c| c.rx_hz = 99_000_000).unwrap();
     });
     // and the result: ch 1 = entry 0x0201 (0x0200 has no control bit), ch 2 = tx falls back to rx
-    let out = enc(&decode(&image_of("standin_unedited")));
-    let cp = decode(&out);
+    let out = enc(&decode(&image_of("standin_unedited"), Family::Fork));
+    let cp = decode(&out, Family::Fork);
     let c = |n| {
         cp.channels()
             .iter()
@@ -448,10 +449,11 @@ fn a_fallback_whose_target_was_removed_is_dropped() {
 #[test]
 fn a_live_base_own_tag_of_an_unknown_kind_is_kept() {
     let img = image_of("unknown_kind_baseown");
-    let cp = decode(&img);
+    let cp = decode(&img, Family::Fork);
     assert_eq!(cp.channels()[0].kind(), None);
     assert_eq!(cp.channels()[0].kind_id(), Some(0x42));
-    let tag = dm32_codeplug::tags::parse_tag(cp.channels()[0].tag().unwrap()).unwrap();
+    let tag =
+        dm32_codeplug::tags::parse_tag(cp.channels()[0].tag().unwrap(), Family::Fork).unwrap();
     assert_eq!(tag.params, [7, 8]);
     assert_eq!(
         cp.channels()[0].params(),
@@ -463,7 +465,7 @@ fn a_live_base_own_tag_of_an_unknown_kind_is_kept() {
 
 #[test]
 fn channels_in_every_bank_and_1024() {
-    let cp = decode(&image_of("banks_unedited"));
+    let cp = decode(&image_of("banks_unedited"), Family::Fork);
     let nums: Vec<u16> = cp.channels().iter().map(|e| e.channel.number()).collect();
     assert_eq!(nums, [129, 257, 385, 513, 641, 769, 897, 1024]);
     run("banks_unedited", |_| {});
@@ -476,7 +478,7 @@ fn channels_in_every_bank_and_1024() {
 
 #[test]
 fn enum_json_shape_is_snake_case() {
-    let cp = decode(&image_of("settled_unedited"));
+    let cp = decode(&image_of("settled_unedited"), Family::Fork);
     let v = serde_json::to_value(&cp).unwrap();
     assert_eq!(v["channels"][3]["kind"], "p25_t");
     assert_eq!(v["contacts"][0]["call"], "group");

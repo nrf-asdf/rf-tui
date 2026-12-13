@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod csv;
+pub mod family;
 pub mod fields;
 pub mod iddb;
 pub mod image;
@@ -20,3 +21,5 @@ pub mod records;
 pub mod systems;
 pub mod tags;
 pub mod validate;
+
+pub use family::Family;

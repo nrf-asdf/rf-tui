@@ -17,6 +17,7 @@
 //! padding); this file does not repeat them. Synthetic data only: the corpus codeplug and made-up users, never RadioID
 //! data. The sim only; no real port is opened here.
 
+use dm32_codeplug::Family;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -325,6 +326,9 @@ fn req(file: &Path, d: &Path, cps: bool) -> WriteRequest {
         expect_plan: None,
         replace_keys: false,
         cps,
+        family: None,
+        accept_clear_transmit: false,
+        clear_by_typing: false,
     }
 }
 
@@ -397,7 +401,7 @@ fn csv_round_trip(img: &Path, dir: &Path, out: &Path, edit: impl FnOnce(&Path)) 
     let (mut o, mut e) = (Vec::new(), Vec::new());
     let csv = dir.join("csv");
     assert_eq!(
-        run_export_csv_with(Source::File(img.to_path_buf()), &csv, &mut o, &mut e),
+        run_export_csv_with(Source::File(img.to_path_buf()), &csv, None, &mut o, &mut e),
         0
     );
     edit(&csv);
@@ -407,6 +411,7 @@ fn csv_round_trip(img: &Path, dir: &Path, out: &Path, edit: impl FnOnce(&Path)) 
         out,
         false,
         false,
+        None,
         &CommitOps::real(),
         &mut o,
         &mut e,
@@ -1713,7 +1718,7 @@ fn a_mixed_run_fast_for_the_rest_and_x_for_the_unframable_block() {
     let mut cp = hotspot_corpus();
     cp[0x37A1..0x37A4].copy_from_slice(&F432775);
     cp[0x37A5..0x37A8].copy_from_slice(&F432775);
-    let mut m = decode(&Image::from_bytes(&cp));
+    let mut m = decode(&Image::from_bytes(&cp), Family::Fork);
     m.general.boot_line2 = HAZARD_BOOT_TEXT.into();
     m.add_key(Key::new(KeyAlg::Dmr, 33, 0, &"5ee5".repeat(16)))
         .unwrap();

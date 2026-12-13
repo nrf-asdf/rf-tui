@@ -53,6 +53,7 @@ pub fn tg_range(contact: Option<&Contact>, out: &mut Vec<Problem>) {
     }
 }
 
+/// The fork's kind 2 (upstream's is `upstream::UpstreamP25`).
 pub struct P25;
 
 impl KindCodec for P25 {
@@ -133,6 +134,7 @@ impl KindCodec for P25 {
     }
 }
 
+/// The fork's kind 3 (upstream's is `upstream::UpstreamP25Trunk`).
 pub struct P25Trunk;
 
 impl KindCodec for P25Trunk {

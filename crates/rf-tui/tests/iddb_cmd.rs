@@ -1172,3 +1172,101 @@ fn kept_awake_from_the_confirmation_on_only() {
         assert_eq!(h.x_requests(), 0);
     }
 }
+
+// --- R2: the radio's firmware family (spec 8.2, 8.8) ---
+
+const CORPUS: &[u8] = include_bytes!("../../../conformance/codeplug/corpus.bin");
+
+/// The fork radio with an upstream-only switch added to its features: both families' tokens, so its family cannot be
+/// told (spec 8.1 rule 4).
+fn unknown_family() -> SimConfig {
+    let mut c = SimConfig::firmware_dm32().with_codeplug(CORPUS);
+    c.version_text = c.version_text.replace("features=", "features=BT_PTT,");
+    c
+}
+
+#[test]
+fn unknown_family_refuses_codeplug_and_iddb_writes() {
+    use rf_tui::gates::{WriteRequest, WriteWhat, run_write_with};
+    let d = scratch("unknown");
+    // the database
+    let f = db_file(&d, &users(50, 3_100_001));
+    let backup = d.join("b-iddb");
+    let (done, h) = write(unknown_family(), &req(&f, &backup));
+    assert_eq!(done.code, EXIT_REFUSED, "{}", done.text());
+    assert!(
+        done.err
+            .contains("cannot tell whether the radio's firmware"),
+        "{}",
+        done.text()
+    );
+    assert_nothing_sent(&done, &h);
+    assert!(!h.written().iter().any(|w| is_iddb(w)), "{}", done.text());
+    assert!(!backup.exists());
+    // the codeplug
+    let cp = d.join("cp.bin");
+    std::fs::write(&cp, CORPUS).unwrap();
+    let backup = d.join("b-cp");
+    let r = WriteRequest {
+        what: WriteWhat::File(cp),
+        keep_identity: false,
+        backup: Some(backup.clone()),
+        dry_run: false,
+        yes: true,
+        allow_scripted: false,
+        expect_plan: None,
+        replace_keys: true,
+        cps: true,
+        family: Some(dm32_codeplug::Family::Fork),
+        accept_clear_transmit: true,
+        clear_by_typing: false,
+    };
+    let radio = SimRadio::new(unknown_family());
+    let h = radio.handle();
+    let (mut o, mut e) = (Vec::new(), Vec::new());
+    let code = run_write_with(
+        move |_| Ok(ReadOnlyGuard::new(radio)),
+        "sim",
+        &r,
+        &mut env(None).write,
+        &mut Cursor::new(Vec::new()),
+        &mut o,
+        &mut e,
+    );
+    let done = Done {
+        code,
+        out: String::from_utf8(o).unwrap(),
+        err: String::from_utf8(e).unwrap(),
+    };
+    assert_eq!(done.code, EXIT_REFUSED, "{}", done.text());
+    assert!(
+        done.err
+            .contains("cannot tell whether the radio's firmware"),
+        "{}",
+        done.text()
+    );
+    assert_nothing_sent(&done, &h);
+    assert!(!backup.exists());
+}
+
+#[test]
+fn upstream_iddb_write_refused() {
+    let d = scratch("upstream");
+    let f = db_file(&d, &users(50, 3_100_001));
+    let backup = d.join("b");
+    for dry in [false, true] {
+        let mut r = req(&f, &backup);
+        r.dry_run = dry;
+        r.yes = !dry;
+        let (done, h) = write(SimConfig::upstream().with_codeplug(CORPUS), &r);
+        assert_eq!(done.code, EXIT_REFUSED, "{}", done.text());
+        assert!(
+            done.err.contains("upstream RadioFoundry") && done.err.contains("nothing was sent"),
+            "{}",
+            done.text()
+        );
+        assert_nothing_sent(&done, &h);
+        assert!(!h.written().iter().any(|w| is_iddb(w)), "{}", done.text());
+        assert!(!backup.exists());
+    }
+}

@@ -1,5 +1,6 @@
 # Shared by regen.sh and codeplug/decode-local.sh: the pinned web app checkout, staged for Node.
-# Source it; it sets $here (conformance/), $root (repo root), $user_home, $webapp, $firmware (and $want, $fw_want).
+# Source it; it sets $here (conformance/), $root (repo root), $user_home, $webapp, $firmware, $upstream_site (and $want,
+# $fw_want, $up_want).
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 root="$(dirname "$here")"
@@ -54,6 +55,35 @@ stage_firmware_js() {
 	git -C "$firmware" archive "$fw_want" site/static/js | tar -x -C "$1"
 	mv "$1/site/static/js" "$1/js"
 	rm -rf "$1/site"
+	find "$1/js" -name '*.js' -exec sed -i.bak -E 's/(\.js)\?v=[0-9a-f]+"/\1"/g' {} +
+	find "$1/js" -name '*.bak' -delete
+}
+
+# The upstream RadioFoundry clone (UPSTREAM.lock [radiofoundry_site]): its editor, site/static/js at the pinned commit,
+# is the upstream codeplug oracle (upstream/regen.sh). Read with git archive only: the clone's working tree may move.
+upstream_site="${DM32_UPSTREAM_DIR:-$user_home/Projects/github.com/RadioFoundry/RadioFoundry}"
+
+# Fails unless the clone holds the pinned commit (its HEAD may be anywhere): 2 when the lock's commit is not a full
+# 40-hex hash (a broken pin, never a missing clone), 1 otherwise. Sets $up_want.
+require_pinned_upstream_site() {
+	up_want="$(awk -F'"' '/^\[/{s=($0=="[radiofoundry_site]")} s && /^commit *=/{print $2}' "$root/UPSTREAM.lock")"
+	[[ "$up_want" =~ ^[0-9a-f]{40}$ ]] || { echo "UPSTREAM.lock [radiofoundry_site] commit is not 40 hex characters: '${up_want}'" >&2; return 2; }
+	git -C "$upstream_site" rev-parse --git-dir >/dev/null 2>&1 || { echo "no upstream RadioFoundry clone at $upstream_site" >&2; return 1; }
+	if ! git -C "$upstream_site" cat-file -e "$up_want^{commit}" 2>/dev/null; then
+		echo "upstream clone at $upstream_site lacks the pinned commit $up_want" >&2
+		return 1
+	fi
+}
+
+# stage_upstream_site DIR: the pinned commit's site/static/js into DIR/js and its English catalog to DIR/en.json (the
+# strings the editor's Problems tab shows). Needs require_pinned_upstream_site.
+stage_upstream_site() {
+	mkdir -p "$1"
+	git -C "$upstream_site" archive "$up_want" site/static/js site/i18n/en.json | tar -x -C "$1"
+	mv "$1/site/static/js" "$1/js"
+	mv "$1/site/i18n/en.json" "$1/en.json"
+	rm -rf "$1/site"
+	# the editor imports without the cache-busting ?v= at this commit; strip it anyway, as stage_js does
 	find "$1/js" -name '*.js' -exec sed -i.bak -E 's/(\.js)\?v=[0-9a-f]+"/\1"/g' {} +
 	find "$1/js" -name '*.bak' -delete
 }

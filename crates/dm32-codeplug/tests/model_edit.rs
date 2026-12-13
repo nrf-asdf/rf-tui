@@ -6,6 +6,7 @@
 //! each case is decode, the named edit through the web app's own API, encode. Never edit a golden.
 //!
 //! The modes corpus holds FAKE secrets: nothing here prints one (its comparisons report offsets only).
+use dm32_codeplug::Family;
 use std::collections::BTreeMap;
 
 use dm32_codeplug::image::Image;
@@ -87,7 +88,7 @@ fn runs(a: &Image, b: &Image) -> Runs {
 /// hold no secret, so a diff may be shown.
 fn run(name: &str, edit: impl FnOnce(&mut Codeplug)) {
     let img = image_of(name);
-    let mut cp = decode(&img);
+    let mut cp = decode(&img, Family::Fork);
     edit(&mut cp);
     common::assert_integrity_silent(&cp, name);
     let out = encode(&cp).unwrap();
@@ -110,7 +111,7 @@ fn set_kind_on_a_plain_channel_matches_js() {
     run("kind_set_plain", |cp| {
         cp.set_kind(5, Some(Kind::Nxdn)).unwrap()
     });
-    let mut cp = decode(&image_of("kind_set_plain"));
+    let mut cp = decode(&image_of("kind_set_plain"), Family::Fork);
     cp.set_kind(5, Some(Kind::Nxdn)).unwrap();
     let e = ch(&cp, 5);
     assert_eq!(e.kind(), Some(Kind::Nxdn));
@@ -128,7 +129,7 @@ fn set_kind_then_clear_restores_rx_only_from_the_tag_tx_bit() {
         cp.set_kind(5, Some(Kind::Nxdn)).unwrap();
         cp.set_kind(5, None).unwrap();
     });
-    let mut cp = decode(&image_of("kind_set_then_clear"));
+    let mut cp = decode(&image_of("kind_set_then_clear"), Family::Fork);
     cp.set_kind(5, Some(Kind::Nxdn)).unwrap();
     cp.set_kind(5, None).unwrap();
     let e = ch(&cp, 5);
@@ -160,10 +161,13 @@ fn set_each_kind_matches_js() {
         "kind_each_9",
     ];
     for (id, name) in (1..=9u8).zip(names) {
-        run(name, |cp| cp.set_kind(5, Some(Kind::from_id(id))).unwrap());
+        run(name, |cp| {
+            cp.set_kind(5, Some(Kind::from_id(id, Family::Fork)))
+                .unwrap()
+        });
     }
     // T3 and P25T link the first system of their type and take its control channel
-    let mut cp = decode(&image_of("kind_each_1"));
+    let mut cp = decode(&image_of("kind_each_1"), Family::Fork);
     cp.set_kind(5, Some(Kind::T3)).unwrap();
     assert_eq!(ch(&cp, 5).system(), Some(1));
     assert_eq!(
@@ -185,7 +189,7 @@ fn a_receive_only_channel_gets_a_kind_that_does_not_transmit() {
 #[test]
 fn clearing_a_kind_without_frequencies_of_its_own_is_receive_only() {
     run("kind_clear_t3", |cp| cp.set_kind(1, None).unwrap());
-    let mut cp = decode(&image_of("kind_clear_t3"));
+    let mut cp = decode(&image_of("kind_clear_t3"), Family::Fork);
     assert!(ch(&cp, 1).tag_tx());
     cp.set_kind(1, None).unwrap();
     assert!(ch(&cp, 1).channel.flags.rx_only);
@@ -218,7 +222,7 @@ fn a_keyed_p25t_channel_never_transmits() {
 
 #[test]
 fn set_kind_and_set_params_refuse_what_js_cannot_do() {
-    let mut cp = decode(&image_of("kind_each_1"));
+    let mut cp = decode(&image_of("kind_each_1"), Family::Fork);
     assert_eq!(
         cp.set_kind(5, Some(Kind::Unknown(0x42))),
         Err(EditError::UnknownKind(0x42))
@@ -267,12 +271,12 @@ fn removals_match_js() {
 
 #[test]
 fn removal_clears_every_reference() {
-    let mut cp = decode(&image_of("remove_contact_used"));
+    let mut cp = decode(&image_of("remove_contact_used"), Family::Fork);
     cp.remove_contact(1).unwrap();
     assert_eq!(ch(&cp, 2).channel.tx_contact(), 0);
     assert!(cp.rx_lists().iter().all(|l| !l.members().contains(&1)));
 
-    let mut cp = decode(&image_of("remove_system"));
+    let mut cp = decode(&image_of("remove_system"), Family::Fork);
     cp.remove_system(1).unwrap();
     for n in [1, 3] {
         let e = ch(&cp, n);
@@ -281,7 +285,7 @@ fn removal_clears_every_reference() {
     }
     assert_eq!(ch(&cp, 4).kind(), Some(Kind::T3), "channel 4 had no system");
 
-    let mut cp = decode(&image_of("fallback_target_removed"));
+    let mut cp = decode(&image_of("fallback_target_removed"), Family::Fork);
     assert_eq!(ch(&cp, 4).fallback(), Some(FallbackRef::Channel(1)));
     cp.remove_channel(1).unwrap();
     assert_eq!(ch(&cp, 4).fallback(), None);
@@ -346,7 +350,7 @@ fn the_vfos_references_follow_and_are_cleared() {
 #[test]
 fn renumbering_onto_a_taken_or_dangling_number_is_refused() {
     let img = image_of("renumber_fallback_target");
-    let mut cp = decode(&img);
+    let mut cp = decode(&img, Family::Fork);
     let before = format!("{cp:?}");
     let refused = [
         (Table::Channels, 1, 2, "occupied"),
@@ -385,10 +389,10 @@ fn renumbering_onto_a_taken_or_dangling_number_is_refused() {
         assert!(ok, "{t:?} {from} -> {to}: {r:?}");
     }
     // channel 4's tag names system 2, which the image does not hold: a system renumbered onto 2 would alias it
-    let mut sys = decode(&image_of("renumber_system"));
+    let mut sys = decode(&image_of("renumber_system"), Family::Fork);
     sys.renumber(Table::Systems, 2, 9).unwrap();
     assert_eq!(ch(&sys, 2).system(), Some(9));
-    let mut cp2 = decode(&image_of("renumber_fallback_target"));
+    let mut cp2 = decode(&image_of("renumber_fallback_target"), Family::Fork);
     assert_eq!(ch(&cp2, 4).system(), Some(2));
     assert_eq!(cp2.systems().len(), 0);
     // no system at all to renumber: refused as missing
@@ -403,7 +407,7 @@ fn renumbering_onto_a_taken_or_dangling_number_is_refused() {
 #[test]
 fn a_dangling_reference_is_never_aliased_by_renumber() {
     // rich: channel 4's tag names system 2 (none stored); a stale contact reference would be the same
-    let mut cp = decode(&image_of("standin_unedited"));
+    let mut cp = decode(&image_of("standin_unedited"), Family::Fork);
     // channel 4 (NOSYS) has no system; give channel 1 a dangling system number instead
     // only `decode` makes a dangling link (set_system refuses one): `raw`, tests only
     assert!(cp.set_system(1, Some(9)).is_err());
@@ -435,7 +439,7 @@ type Step = Box<dyn Fn(&mut Codeplug)>;
 /// the web app's (`model_after`, the corpus normaliser's serde shape).
 fn run_in_place(name: &str, steps: Vec<Step>) {
     let img = image_of(name);
-    let mut cp = decode(&img);
+    let mut cp = decode(&img, Family::Fork);
     let mut out = None;
     for step in &steps {
         step(&mut cp);
@@ -472,7 +476,7 @@ fn encode_in_place_syncs_the_stand_in_into_the_model() {
     );
     // the pure encode leaves the model as it was: the same two steps then write the perturbed frequency
     let img = image_of("encode_syncs_standin");
-    let mut cp = decode(&img);
+    let mut cp = decode(&img, Family::Fork);
     cp.edit_channel(1, |c| c.rx_hz = 145_500_000).unwrap();
     encode(&cp).unwrap();
     assert_eq!(ch(&cp, 1).channel.rx_hz, 145_500_000);
@@ -514,7 +518,7 @@ fn encode_in_place_writes_the_zone_and_key_slots_back() {
     );
     // explicitly: after the first encode the new key holds the slot it was written at (channelmodes.js:314-319,
     // `if (k.slot == null) { ...; k.slot = n; }`), and the zones their written slots
-    let mut cp = decode(&image_of("encode_slots_model"));
+    let mut cp = decode(&image_of("encode_slots_model"), Family::Fork);
     let alg = dm32_codeplug::keyring::KeyAlg::from_token("dmr").unwrap();
     cp.add_key(dm32_codeplug::keyring::Key::new(
         alg,
@@ -548,7 +552,7 @@ fn a_record_with_a_blank_number_takes_the_lowest_free_one_and_its_references_fol
     run("assign_blank_number", |cp| {
         cp.unnumber(Table::Channels, 130).unwrap()
     });
-    let mut cp = decode(&image_of("assign_blank_number"));
+    let mut cp = decode(&image_of("assign_blank_number"), Family::Fork);
     cp.unnumber(Table::Channels, 130).unwrap();
     assert!(!cp.is_numbered(Table::Channels, ch_named(&cp, "BANK1")));
     let zb = cp.zones()[1].channels().to_vec();
@@ -777,7 +781,7 @@ fn every_reference_follows_its_record_through_any_renumbering() {
     ];
     for (name, img) in corpora {
         for seed in [1u32, 7, 0x1234_5678] {
-            let mut cp = with_identities(decode(&img));
+            let mut cp = with_identities(decode(&img, Family::Fork));
             let want = resolve(&cp);
             let mut rng = Rng(seed);
             let mut done = 0;
@@ -816,7 +820,7 @@ fn every_reference_follows_its_record_through_any_renumbering() {
                 "{name} seed {seed}: after assign_numbers"
             );
             // and the bytes: encode, decode, and every reference still names the same record
-            let back = decode(&encode(&cp).unwrap());
+            let back = decode(&encode(&cp).unwrap(), Family::Fork);
             assert_eq!(
                 resolve(&back),
                 want,
@@ -830,9 +834,9 @@ fn every_reference_follows_its_record_through_any_renumbering() {
 fn a_tag_follows_its_channel_and_a_stale_tag_is_kept() {
     // the settled rich image: channel 4's tag moves with it; the tag at 20 (no channel) went at settle
     let img = image_of("renumber_tagged");
-    let mut cp = decode(&img);
+    let mut cp = decode(&img, Family::Fork);
     cp.renumber(Table::Channels, 4, 14).unwrap();
-    let back = decode(&encode(&cp).unwrap());
+    let back = decode(&encode(&cp).unwrap(), Family::Fork);
     assert_eq!(ch(&back, 14).kind(), Some(Kind::P25T));
     assert!(back.kv().entries.iter().all(|(k, _)| *k != 0x0403));
     // a tag whose check is the image's name at its number goes; any other (stale) tag stays
@@ -840,10 +844,10 @@ fn a_tag_follows_its_channel_and_a_stale_tag_is_kept() {
         let n = cp.channels()[1].channel.number();
         cp.edit_channel(n, |c| c.name = "NEWNAME".into()).unwrap();
     });
-    let mut cp = decode(&image_of("stale_tags"));
+    let mut cp = decode(&image_of("stale_tags"), Family::Fork);
     let n = cp.channels()[1].channel.number();
     cp.edit_channel(n, |c| c.name = "NEWNAME".into()).unwrap();
-    let out = decode(&encode(&cp).unwrap());
+    let out = decode(&encode(&cp).unwrap(), Family::Fork);
     let tag1 = out
         .kv()
         .entries
@@ -851,7 +855,9 @@ fn a_tag_follows_its_channel_and_a_stale_tag_is_kept() {
         .find(|(k, _)| *k == 0x0400)
         .map(|(_, v)| v.clone());
     assert!(
-        tag1.as_deref().and_then(parse_tag).is_some(),
+        tag1.as_deref()
+            .and_then(|t| parse_tag(t, Family::Fork))
+            .is_some(),
         "the stale tag at 1 is kept"
     );
     assert!(out.kv().entries.iter().all(|(k, _)| *k != 0x0401));

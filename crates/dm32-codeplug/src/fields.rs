@@ -4,6 +4,8 @@ use std::fmt;
 
 use serde::Serialize;
 
+use crate::family::Family;
+
 /// Packed BCD, most significant digit first in the word; `None` if a nibble is not 0-9.
 fn bcd(word: u32, digits: u32) -> Option<u32> {
     let mut v = 0u32;
@@ -121,26 +123,122 @@ impl fmt::Display for Tone {
     }
 }
 
-/// getName: Latin-1 up to the first 0x00 or 0xFF.
-pub fn name_decode(b: &[u8]) -> String {
-    b.iter()
-        .take_while(|&&c| c != 0x00 && c != 0xFF)
-        .map(|&c| c as char)
-        .collect()
+/// getName for the family `f`. The fork: Latin-1 up to the first 0x00 or 0xFF. Upstream (fields.js at dd35ee19e):
+/// font.h's glyph bytes 0x80, 0x82, 0x84, 0x85 as their characters, a three-byte UTF-8 sequence (U+0800 and up) as one
+/// character, any other byte Latin-1. A UTF-8 sequence for a UTF-16 surrogate (which JS keeps as a lone surrogate and
+/// Rust cannot hold) reads as its three Latin-1 bytes.
+pub fn name_decode(b: &[u8], f: Family) -> String {
+    match f {
+        Family::Fork => b
+            .iter()
+            .take_while(|&&c| c != 0x00 && c != 0xFF)
+            .map(|&c| c as char)
+            .collect(),
+        Family::Upstream => {
+            let mut s = String::new();
+            let mut i = 0;
+            while i < b.len() {
+                let c = b[i];
+                if c == 0x00 || c == 0xFF {
+                    break;
+                }
+                if let Some(&(t, _)) = GLYPHS.iter().find(|(_, g)| *g == c) {
+                    s.push(t);
+                    i += 1;
+                    continue;
+                }
+                if c & 0xF0 == 0xE0 && i + 2 < b.len() {
+                    let (c1, c2) = (b[i + 1], b[i + 2]);
+                    if c1 & 0xC0 == 0x80 && c2 & 0xC0 == 0x80 {
+                        let cp = (u32::from(c & 0x0F) << 12)
+                            | (u32::from(c1 & 0x3F) << 6)
+                            | u32::from(c2 & 0x3F);
+                        if let Some(ch) = char::from_u32(cp).filter(|_| cp >= 0x800) {
+                            s.push(ch);
+                            i += 3;
+                            continue;
+                        }
+                    }
+                }
+                s.push(c as char);
+                i += 1;
+            }
+            s
+        }
+    }
 }
 
-/// putName: the text then 0xFF padding. Works on UTF-16 code units like JS `charCodeAt`;
-/// anything outside Latin-1, and 0xFF itself, becomes '?'.
-pub fn name_encode(s: &str, len: usize) -> Vec<u8> {
+/// font.h's extra glyphs (upstream fields.js `TEXT_TO_BYTE`): the character and the byte the radio draws it as.
+const GLYPHS: [(char, u8); 4] = [
+    ('\u{2026}', 0x80),
+    ('\u{2192}', 0x82),
+    ('\u{2912}', 0x84),
+    ('\u{2913}', 0x85),
+];
+
+/// The bytes upstream's putName gives one character (fields.js `putName`): a glyph its byte, ASCII and Latin-1
+/// (U+00A0-U+00FE) and the glyph bytes 0x81/0x83 one byte, the rest of the BMP from U+0800 three UTF-8 bytes, anything
+/// else '?'.
+fn upstream_char_bytes(ch: char) -> Vec<u8> {
+    if let Some(&(_, b)) = GLYPHS.iter().find(|(t, _)| *t == ch) {
+        return vec![b];
+    }
+    let cp = ch as u32;
+    match cp {
+        0x81 | 0x83 | 0x20..=0x7E | 0xA0..=0xFE => vec![cp as u8],
+        0x800..=0xFFFF => vec![
+            0xE0 | (cp >> 12) as u8,
+            0x80 | ((cp >> 6) & 0x3F) as u8,
+            0x80 | (cp & 0x3F) as u8,
+        ],
+        _ => vec![0x3F],
+    }
+}
+
+/// putName for the family `f`: the text then 0xFF padding. The fork works on UTF-16 code units like JS `charCodeAt`;
+/// anything outside Latin-1, and 0xFF itself, becomes '?'. Upstream writes [`upstream_char_bytes`] per character and
+/// never cuts a character in half.
+pub fn name_encode(s: &str, len: usize, f: Family) -> Vec<u8> {
     let mut out = vec![0xFF; len];
-    for (slot, c) in out.iter_mut().zip(s.encode_utf16()) {
-        *slot = if c < 0x100 && c != 0xFF {
-            c as u8
-        } else {
-            0x3F
-        };
+    match f {
+        Family::Fork => {
+            for (slot, c) in out.iter_mut().zip(s.encode_utf16()) {
+                *slot = if c < 0x100 && c != 0xFF {
+                    c as u8
+                } else {
+                    0x3F
+                };
+            }
+        }
+        Family::Upstream => {
+            let mut i = 0;
+            for ch in s.chars() {
+                let bytes = upstream_char_bytes(ch);
+                if i + bytes.len() > len {
+                    break;
+                }
+                out[i..i + bytes.len()].copy_from_slice(&bytes);
+                i += bytes.len();
+            }
+        }
     }
     out
+}
+
+/// Upstream fields.js `nameBytes`: the bytes a name takes (a glyph or a Latin-1 character one, a BMP character from
+/// U+0800 three, anything else one).
+pub fn name_bytes(s: &str) -> usize {
+    s.chars()
+        .map(|ch| {
+            // a glyph (U+2026 and up) is one byte; every other BMP character from U+0800 three; the rest one
+            let three = (0x800..=0xFFFF).contains(&(ch as u32));
+            if three && !GLYPHS.iter().any(|(t, _)| *t == ch) {
+                3
+            } else {
+                1
+            }
+        })
+        .sum()
 }
 
 /// csv.js `mhz`: `toFixed(5)` then strip up to two trailing zeros.

@@ -12,7 +12,16 @@
 //! 1. **`encode_checked`** on the file's model with [`ValidateOpts::connected`] and the radio's features (gate 1 runs
 //!    second because it needs the features identify reports; nothing has been sent but the identify probes). The
 //!    image it returns is *want*; a redacted model cannot get here (`encode_checked` refuses one). `--touch` has no
-//!    file: it runs this gate on the model of the fresh read, after gate 4.
+//!    file: it runs this gate on the model of the fresh read, after gate 4. The file is decoded with the **radio's**
+//!    family whatever it was made for: the radio's family's validation and (gate 5) merge policy apply (spec 8.3).
+//!
+//!    Then gate 1b, **the migration check** (spec 8.3, ruling R18), for a file: made for the other family than the
+//!    radio's (the family its signs show, whatever `--family` says, ruling R21), of unknown provenance (no sign of either: checked as if
+//!    made for the other family; only class (a) hits listed, ruling R19), or with signs of both (read as `--family`,
+//!    refused before the port opens without it, and checked whatever it is read as). Its report is printed; a class (a) hit (a channel that may transmit in the clear on
+//!    this radio) refuses unless `--accept-clear-transmit` (or, in the TUI, the typed `clear N`) accepts it. A file
+//!    made for the radio's family runs no check, and its plan and hash are as before R2. The accepted hits go into
+//!    the plan hash ([`plan_hash_accepted`]).
 //! 3. **STORAGE INFO**: the region is ours (a foreign region or no flash map is refused with the web app's words),
 //!    and GET_VIEW `cps.openfw_eeprom` is 0x700000, the base every address here assumes.
 //! 4. **Chip UID, fresh read, chip UID.** The editor regions are read into *have*. If the UID read after differs
@@ -33,9 +42,9 @@
 //!    the plan with what each run touches (channel 1's RX and TX frequency, the settings area, ...), its hash, the
 //!    time, the key changes, the warnings; the user types `write N`, N the number of sectors. Without it
 //!    (`--dry-run`, no answer, stdin not a terminal) the command is a dry run: exit 0, no `X`. `--yes` takes the
-//!    place of the answer, and `--expect-plan HASH` refuses unless the plan's hash ([`plan_hash`]: the runs and the
-//!    chip UID) is HASH. Then the chip UID is read once more (a radio swapped while the prompt waited refuses), and
-//!    every planned sector is read again whole: a byte that differs from *have* (an edit on the keypad, a VFO tune,
+//!    place of the answer, and `--expect-plan HASH` refuses unless the plan's hash ([`plan_hash`]: the runs, the
+//!    chip UID and any class (a) hits accepted at gate 1b) is HASH. Then the chip UID is read once more (a radio
+//!    swapped while the prompt waited refuses), and every planned sector is read again whole: a byte that differs from *have* (an edit on the keypad, a VFO tune,
 //!    while the prompt waited) refuses, without re-planning.
 //!
 //! Only then is the permit minted and the [`WriteGuard`] opened over the same port, with the plan's ranges.
@@ -76,8 +85,9 @@
 //! # Exit codes
 //!
 //! 0 written and verified, or nothing sent (a dry run, no confirmation, or the radio already holds the codeplug);
-//! 2 usage (`--yes` refused); 3 refused before anything was sent (any gate, I/O, the backup, a plan hash that is not
-//! the expected one, the radio changed while the prompt waited); 4 the encoder refused;
+//! 2 usage (`--yes` refused, a file with both families' signs without `--family`); 3 refused before anything was sent
+//! (any gate, class (a) hits not accepted, I/O, the backup, a plan hash that is not the expected one, the radio
+//! changed while the prompt waited); 4 the encoder refused;
 //! 5 the typed answer was not the sector count, nothing sent; 6 the write or its verify failed after sending (write it
 //! again); 7 written and verified, but `C 5` failed.
 
@@ -85,6 +95,10 @@ use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use dm32_codeplug::Family;
+use dm32_codeplug::family::{
+    Hit, HitClass, ImageFamily, image_family, migration_check, migration_source,
+};
 use dm32_codeplug::image::{EDITOR_REGIONS, Image};
 use dm32_codeplug::keyring::KeyAlg;
 use dm32_codeplug::kv::{AreaState, KV_ADDR, KV_SIZE};
@@ -105,10 +119,14 @@ use dm32_proto::serial::{OpenError, SerialTransport};
 use dm32_proto::session::{DebugLink, LinkError};
 use dm32_proto::storage::Region;
 use dm32_proto::transport::Transport;
+use dm32_proto::version::family;
 use sha2::{Digest, Sha256};
 
-use crate::codeplug_cmd::{EXIT_ENCODE_REFUSED, classify_file, read_regions, refusal_exit};
-use crate::compat::{Access, access_for, describe};
+use crate::codeplug_cmd::{
+    EXIT_ENCODE_REFUSED, EXIT_NEEDS_FAMILY, classify_file, family_title, print_migration,
+    read_regions, refusal_exit,
+};
+use crate::compat::{Access, ReadOnlyReason, access_for, codeplug_family, describe};
 use crate::safe_write::{CommitOps, create_partial, exists_message, finalize, hex, partial_path};
 use crate::write::{
     Pacing, WriteFailure, close, verify_with, write_verify_close_noted, x_write_secs,
@@ -234,6 +252,16 @@ pub struct WriteRequest {
     pub replace_keys: bool,
     /// `--cps`: the stage 4 X path even when the radio offers the fast protocol ([`crate::fast_path`]).
     pub cps: bool,
+    /// `--family`: the firmware family a file with signs of both families (Mixed) was made for; without it such a file
+    /// is refused. A file with one family's signs is checked as made for that family whatever this says (ruling R21,
+    /// with a notice when it contradicts them); a file with neither (Neutral) as if made for the other family (R18).
+    pub family: Option<Family>,
+    /// `--accept-clear-transmit`: the migration check's class (a) hits (channels that would transmit in the clear) are
+    /// accepted; without it, or `clear_by_typing`, a write with any refuses.
+    pub accept_clear_transmit: bool,
+    /// The class (a) hits may be accepted by typing `clear N` (N the number of them) at a prompt instead: the TUI,
+    /// whose answers come from its input line. The CLI takes only `accept_clear_transmit`.
+    pub clear_by_typing: bool,
 }
 
 /// What [`WriteEnv::keep_awake`] returns: held until the command returns, then dropped (which ends the assertion).
@@ -280,19 +308,28 @@ pub fn default_backup_path(dir: &Path, now: std::time::SystemTime) -> PathBuf {
     stamped_path(dir, "codeplug-before-write", now)
 }
 
-/// `DIR/STEM-YYYYMMDDTHHMMSSZ.bin`, UTC.
+/// `DIR/STEM-YYYYMMDDTHHMMSSZ.bin`, UTC, or `DIR/STEM-YYYYMMDDTHHMMSSZ-2.bin` (and on) when that or its `.partial` is
+/// taken (ruling R9): two backups in one second each get a file. Never an existing name; [`backup_free`] still checks
+/// the one returned.
 fn stamped_path(dir: &Path, stem: &str, now: std::time::SystemTime) -> PathBuf {
     let secs = now
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let (days, rem) = (secs / 86_400, secs % 86_400);
     let (y, m, d) = civil_from_days(days as i64);
-    dir.join(format!(
-        "{stem}-{y:04}{m:02}{d:02}T{:02}{:02}{:02}Z.bin",
+    let base = format!(
+        "{stem}-{y:04}{m:02}{d:02}T{:02}{:02}{:02}Z",
         rem / 3600,
         rem / 60 % 60,
         rem % 60
-    ))
+    );
+    (1u32..)
+        .map(|n| match n {
+            1 => dir.join(format!("{base}.bin")),
+            n => dir.join(format!("{base}-{n}.bin")),
+        })
+        .find(|p| p.symlink_metadata().is_err() && partial_path(p).symlink_metadata().is_err())
+        .expect("an unused name")
 }
 
 /// Days since 1970-01-01 to (year, month, day), proleptic Gregorian (H. Hinnant's `civil_from_days`).
@@ -320,6 +357,8 @@ struct Checked {
 struct Identified {
     features: String,
     board: String,
+    /// The radio's codeplug family (an Unknown radio never gets here: its writes are blocked by `access_for`).
+    family: Family,
 }
 /// Gate 3.
 struct StorageOk;
@@ -692,13 +731,27 @@ fn run_write_gates<T: Transport + Simulated>(
         Ok(at) => at,
         Err(c) => return c,
     };
-    let file_model = match &req.what {
+    // the file is read and classified now (a bad file refuses before the port is opened) and decoded once the
+    // radio's family is known
+    let file_image = match &req.what {
         WriteWhat::File(p) => match load_file(p, err) {
-            Ok(m) => Some(m),
+            Ok(img) => Some(img),
             Err(c) => return c,
         },
         WriteWhat::Touch(_) => None,
     };
+    // a file with both families' signs says nothing of what it was made for: --family must (spec 8.3)
+    if let (Some(img), None) = (&file_image, req.family)
+        && let ImageFamily::Mixed { fork, upstream } = image_family(img)
+    {
+        let _ = writeln!(
+            err,
+            "the file holds signs of both firmware families ({fork} of the fork's, {upstream} of upstream's): say \
+             which it was made for, --family fork (the DM32-nxdn-p25 fork) or --family upstream (upstream \
+             RadioFoundry); codeplug migrate-check lists what reads differently. Nothing was sent"
+        );
+        return EXIT_NEEDS_FAMILY;
+    }
 
     let mut ro = match open(port) {
         Ok(t) => t,
@@ -714,8 +767,18 @@ fn run_write_gates<T: Transport + Simulated>(
         Ok(i) => i,
         Err(c) => return c,
     };
-    // --- gate 1: encode_checked, with the radio's features ---
-    let mut checked = match file_model {
+    // --- gate 1: encode_checked, with the radio's features (the radio's family's validation, whatever the file was
+    // made for) ---
+    if let Some(n) = file_image
+        .as_ref()
+        .and_then(|img| family_notice(img, req.family, identified.family))
+    {
+        let _ = writeln!(err, "{n}");
+    }
+    let cross = file_image
+        .as_ref()
+        .and_then(|img| cross_check(img, req.family, identified.family));
+    let mut checked = match file_image.map(|img| decode(&img, identified.family)) {
         Some(mut m) => match gate_encode(&mut m, &identified, out, err) {
             Ok(want) => Some(Checked {
                 want,
@@ -724,6 +787,14 @@ fn run_write_gates<T: Transport + Simulated>(
             Err(c) => return c,
         },
         None => None,
+    };
+    // --- gate 1b: a file made for the other family: the migration check, class (a) accepted or refused ---
+    let accepted = match &cross {
+        Some(c) => match gate_cross(c, req, confirm, out, err) {
+            Ok(a) => a,
+            Err(code) => return code,
+        },
+        None => Accepted::default(),
     };
     // --- gate 3: storage ---
     let storage = match gate_storage(t, env.link_timeout, err) {
@@ -744,7 +815,7 @@ fn run_write_gates<T: Transport + Simulated>(
     let checked = match checked.take() {
         Some(c) => c,
         None => {
-            let mut m = decode(&fresh.have);
+            let mut m = decode(&fresh.have, identified.family);
             match gate_encode(&mut m, &identified, out, err) {
                 Ok(_) => Checked {
                     want: fresh.have.clone(),
@@ -799,7 +870,7 @@ fn run_write_gates<T: Transport + Simulated>(
     };
     // --- gate 8: the typed confirmation ---
     let n_sectors = sectors_of(&planned);
-    let hash = plan_hash(&fresh.uid, &planned);
+    let hash = plan_hash(&fresh.uid, &planned, &accepted.hits);
     let shown = Shown {
         board: &identified.board,
         uid: &fresh.uid,
@@ -807,6 +878,7 @@ fn run_write_gates<T: Transport + Simulated>(
         keep_identity: req.keep_identity,
         replace_keys: req.replace_keys,
         hash: &hash,
+        cross: cross.as_ref().map(|c| (c, &accepted)),
     };
     print_plan(&planned, &merged, &shown, out);
     if !req.yes && !req.dry_run {
@@ -1085,8 +1157,8 @@ fn run_touch<T: Transport>(
     0
 }
 
-/// The file: a full codeplug image (as `import-csv`'s base), decoded.
-fn load_file(p: &Path, err: &mut dyn Write) -> Result<Codeplug, i32> {
+/// The file: a full codeplug image (as `import-csv`'s base).
+fn load_file(p: &Path, err: &mut dyn Write) -> Result<Image, i32> {
     let bytes = std::fs::read(p).map_err(|e| {
         let _ = writeln!(err, "cannot read {}: {e}", p.display());
         EXIT_REFUSED
@@ -1106,7 +1178,162 @@ fn load_file(p: &Path, err: &mut dyn Write) -> Result<Codeplug, i32> {
     if let Some(w) = warn {
         let _ = writeln!(err, "warning: {w}");
     }
-    Ok(decode(&img))
+    Ok(img)
+}
+
+/// A file on its way to a radio of the other family (or of unknown provenance, or with both families' signs): what
+/// the migration check made of it.
+struct CrossCheck {
+    /// The family the hits are read from (`migration_source`).
+    source: Family,
+    /// The radio's family.
+    to: Family,
+    /// The line under the heading: why the file is checked as made for `source`.
+    note: Option<String>,
+    /// A file of unknown provenance (no sign of either family, ruling R18): only its class (a) hits are listed
+    /// (ruling R19); the rest would be guesses about a family it may never have been made for.
+    neutral: bool,
+    hits: Vec<Hit>,
+}
+
+/// The class (a) hits a write goes ahead with, and how they were accepted (none: there were none).
+#[derive(Default)]
+struct Accepted {
+    hits: Vec<Hit>,
+    how: &'static str,
+}
+
+/// The migration check of writing `img` to a radio of family `to` (spec 8.3, rulings R18, R21). The family the hits
+/// are read from:
+///
+/// - a file with one family's signs (Fork or Upstream): that family, whatever `--family` says (ruling R21: the
+///   markers are evidence, the flag an assertion; a fork-marked image said to be upstream's must still be checked on
+///   an upstream radio);
+/// - a file with neither family's signs (Neutral): no known provenance, so checked as if made for the other family
+///   (ruling R18; a plain FM/DMR image has no class (a) hit then, and writes as before R2);
+/// - a file with both (Mixed): read as `--family` (required before the port opens), and checked whatever that is
+///   (`migration_source`).
+///
+/// `None`: made for `to` and not mixed, so nothing reads differently and nothing is checked (the plan and its hash
+/// are as before R2).
+fn cross_check(img: &Image, flag: Option<Family>, to: Family) -> Option<CrossCheck> {
+    let (from, neutral) = match image_family(img) {
+        ImageFamily::Fork { .. } => (Family::Fork, false),
+        ImageFamily::Upstream { .. } => (Family::Upstream, false),
+        ImageFamily::Neutral => (to.other(), true),
+        ImageFamily::Mixed { .. } => (flag.unwrap_or_else(|| to.other()), false),
+    };
+    let cp = decode(img, from);
+    let source = migration_source(&cp, to)?;
+    let note = if neutral {
+        Some(format!(
+            "the file shows no sign of either firmware family (a plain FM/DMR codeplug, or one that does not say): \
+             it is checked as if made for {}; only class (a) hits are listed here, `codeplug migrate-check --file \
+             FILE --family {} --to {}` lists the rest",
+            family_title(from),
+            from.name(),
+            to.name()
+        ))
+    } else if from != source {
+        Some(format!(
+            "the file holds signs of both firmware families: read as {}'s, its records made for {} are checked",
+            family_title(from),
+            family_title(source)
+        ))
+    } else {
+        None
+    };
+    Some(CrossCheck {
+        source,
+        to,
+        note,
+        neutral,
+        hits: migration_check(&cp, to),
+    })
+}
+
+/// A `--family` the write does not follow, in one line: one that contradicts the file's signs (ruling R21: the signs
+/// decide what the migration check reads), or any given with a file that shows neither family's signs (it is read as
+/// the radio's family `to` and checked as if made for the other, ruling R18, whatever `--family` says).
+fn family_notice(img: &Image, flag: Option<Family>, to: Family) -> Option<String> {
+    let f = flag?;
+    let shown = match image_family(img) {
+        ImageFamily::Fork { .. } => Family::Fork,
+        ImageFamily::Upstream { .. } => Family::Upstream,
+        ImageFamily::Neutral => {
+            return Some(format!(
+                "note: the file shows neither firmware family's signs, so --family {} is not used: it is read as the \
+                 radio's ({}) and the migration check reads it as if made for {}",
+                f.name(),
+                family_title(to),
+                family_title(to.other())
+            ));
+        }
+        ImageFamily::Mixed { .. } => return None,
+    };
+    (f != shown).then(|| {
+        format!(
+            "note: the file shows {}'s signs: the migration check reads it as made for that family, not --family {}",
+            family_title(shown),
+            f.name()
+        )
+    })
+}
+
+/// Gate 1b: the migration check's report (stdout), then its class (a) hits (channels that may transmit in the clear
+/// on this radio) accepted by `--accept-clear-transmit` or, where the request allows it (the TUI), by the typed
+/// `clear N`, N the number of them; otherwise refused (exit 3, nothing sent). No class (a) hit: nothing to accept.
+fn gate_cross(
+    c: &CrossCheck,
+    req: &WriteRequest,
+    confirm: &mut dyn BufRead,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<Accepted, i32> {
+    print_migration(c.source, c.to, c.note.as_deref(), &c.hits, c.neutral, out);
+    let class_a: Vec<Hit> = c
+        .hits
+        .iter()
+        .filter(|h| h.class == HitClass::A)
+        .cloned()
+        .collect();
+    let n = class_a.len();
+    if n == 0 {
+        return Ok(Accepted::default());
+    }
+    let risk = format!(
+        "the migration check found {}: on this radio ({}) those channels may transmit in the clear",
+        plural(n, "class (a) hit", "class (a) hits"),
+        family_title(c.to)
+    );
+    if req.accept_clear_transmit {
+        return Ok(Accepted {
+            hits: class_a,
+            how: "--accept-clear-transmit",
+        });
+    }
+    if !req.clear_by_typing || req.yes || req.dry_run {
+        return Err(refuse(
+            err,
+            &format!("{risk}; give --accept-clear-transmit to write anyway"),
+        ));
+    }
+    let _ = write!(
+        err,
+        "{risk}. Type `clear {n}` ({n} = the number of class (a) hits) to write anyway, anything else to stop: "
+    );
+    let _ = err.flush();
+    let mut answer = String::new();
+    if !matches!(confirm.read_line(&mut answer), Ok(g) if g > 0) {
+        let _ = writeln!(err);
+    }
+    if answer.trim() != format!("clear {n}") {
+        return Err(refuse(err, "the class (a) hits were not accepted"));
+    }
+    Ok(Accepted {
+        hits: class_a,
+        how: "typed `clear N`",
+    })
 }
 
 fn gate_identify(
@@ -1154,10 +1381,20 @@ fn gate_identify(
             ),
         ));
     }
+    // `access_for` passed, so the family is known; an Unknown one is refused here too, should that ever change
+    let Some(cp_family) = codeplug_family(Some(family(&version))) else {
+        return Err(refuse(
+            err,
+            &describe(&Access::ReadOnly(ReadOnlyReason::UnknownFamily {
+                radio_git: version.git.clone(),
+            })),
+        ));
+    };
     let _ = writeln!(err, "radio: {}, firmware {}", version.board, version.git);
     Ok(Identified {
         features: version.features.join(","),
         board: version.board.clone(),
+        family: cp_family,
     })
 }
 
@@ -1283,7 +1520,7 @@ fn gate_merge(
     let model = c.model.as_ref().expect("a file's gate 1 keeps its model");
     let mut want = c.want.clone();
     // a file sent as it is: no base (Task 4), and its channel-mode tags travel with it (app.js :1155)
-    let choice = match area_for_write(&want, &f.have, None, &forced_tags(model)) {
+    let choice = match area_for_write(&want, &f.have, None, &forced_tags(model), model.family()) {
         Ok(ch) => ch,
         Err(e) => {
             let what = match e {
@@ -1304,11 +1541,11 @@ fn gate_merge(
     }
     let sector = &want.bytes()[KV_ADDR..KV_ADDR + KV_SIZE];
     let replaced = sector != &f.have.bytes()[KV_ADDR..KV_ADDR + KV_SIZE];
-    let bad_area = replaced && decode(&f.have).kv_state() == AreaState::Bad;
+    let bad_area = replaced && decode(&f.have, model.family()).kv_state() == AreaState::Bad;
     let keys = if matches!(choice, AreaChoice::Radio) {
         Vec::new()
     } else {
-        key_changes(&f.have, sector)
+        key_changes(&f.have, sector, model.family())
     };
     let lost: Vec<String> = keys
         .iter()
@@ -1457,6 +1694,8 @@ struct Shown<'a> {
     keep_identity: bool,
     replace_keys: bool,
     hash: &'a str,
+    /// The migration check, when the file was checked, and the class (a) hits accepted.
+    cross: Option<(&'a CrossCheck, &'a Accepted)>,
 }
 
 fn sectors_of(p: &Planned) -> usize {
@@ -1497,8 +1736,35 @@ fn hash_runs(domain: &[u8], uid: &[u32; 3], runs: &[Run], touch: Option<u32>) ->
     hex(&h.finalize())
 }
 
-fn plan_hash(uid: &[u32; 3], p: &Planned) -> String {
-    plan_hash_of(uid, &p.runs, p.touch)
+/// The plan's hash with the class (a) hits a write across the families goes ahead with: with none, exactly
+/// [`plan_hash_of`] (every plan without an accepted hit keeps its hash); with some, SHA-256 over `dm32-tui plan v1
+/// accepted\n`, [`plan_hash_of`]'s hex, then for each hit in order `A`, its id, a NUL, its item and a newline. So
+/// `--expect-plan` binds the accepted set: another set of hits, or none, gives another hash.
+pub fn plan_hash_accepted(
+    uid: &[u32; 3],
+    runs: &[Run],
+    touch: Option<u32>,
+    accepted: &[Hit],
+) -> String {
+    let plain = plan_hash_of(uid, runs, touch);
+    if accepted.is_empty() {
+        return plain;
+    }
+    let mut h = Sha256::new();
+    h.update(b"dm32-tui plan v1 accepted\n");
+    h.update(plain.as_bytes());
+    for a in accepted {
+        h.update(b"A");
+        h.update(a.id.as_bytes());
+        h.update([0]);
+        h.update(a.item.as_bytes());
+        h.update(b"\n");
+    }
+    hex(&h.finalize())
+}
+
+fn plan_hash(uid: &[u32; 3], p: &Planned, accepted: &[Hit]) -> String {
+    plan_hash_accepted(uid, &p.runs, p.touch, accepted)
 }
 
 /// Gate 8's second half: every planned sector read again whole (`R 1`, as verify reads it: the radio overlays the live
@@ -1739,6 +2005,28 @@ fn print_plan(p: &Planned, m: &Merged, sh: &Shown<'_>, out: &mut dyn Write) {
         }
     }
     let _ = writeln!(out, "plan hash: {}", sh.hash);
+    if let Some((c, a)) = sh.cross {
+        let n = |k: HitClass| c.hits.iter().filter(|h| h.class == k).count();
+        let class_a = if a.hits.is_empty() {
+            "0 class (a)".to_string()
+        } else {
+            format!(
+                "{} class (a) accepted ({}): these channels may transmit in the clear",
+                a.hits.len(),
+                a.how
+            )
+        };
+        let rest = if c.neutral {
+            "class (b) and (c) not listed".to_string()
+        } else {
+            format!("{} class (b), {} class (c)", n(HitClass::B), n(HitClass::C))
+        };
+        let _ = writeln!(
+            out,
+            "migration check (above), the file read as made for {}: {class_a}, {rest}",
+            family_title(c.source),
+        );
+    }
     if m.keys.is_empty() {
         let _ = writeln!(out, "key changes: none");
     } else {
@@ -1776,6 +2064,37 @@ mod tests {
         );
         assert_eq!(civil_from_days(0), (1970, 1, 1));
         assert_eq!(civil_from_days(11_016), (2000, 2, 29));
+    }
+
+    /// Ruling R9: two backups in the same second get two names (`-2`, then `-3`), a `.partial` counts as taken, and
+    /// nothing is overwritten.
+    #[test]
+    fn same_second_backups_get_a_suffix() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = std::time::UNIX_EPOCH + Duration::from_secs(1_796_083_200 + 3 * 3600 + 4 * 60 + 5);
+        let first = default_backup_path(dir.path(), t);
+        assert_eq!(
+            first,
+            dir.path()
+                .join("codeplug-before-write-20261201T030405Z.bin")
+        );
+        std::fs::write(&first, b"one").unwrap();
+        let second = default_backup_path(dir.path(), t);
+        assert_eq!(
+            second,
+            dir.path()
+                .join("codeplug-before-write-20261201T030405Z-2.bin")
+        );
+        std::fs::write(partial_path(&second), b"in flight").unwrap();
+        let third = default_backup_path(dir.path(), t);
+        assert_eq!(
+            third,
+            dir.path()
+                .join("codeplug-before-write-20261201T030405Z-3.bin")
+        );
+        let mut sink = Vec::new();
+        assert!(backup_free(&third, &mut sink).is_ok());
+        assert_eq!(std::fs::read(&first).unwrap(), b"one");
     }
 
     #[test]

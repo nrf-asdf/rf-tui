@@ -6,6 +6,7 @@
 //!
 //! Every key here is FAKE. No test compares an image, an area or key bytes with `assert_eq!` (it would print them):
 //! `assert!(a == b, ..)` with offsets only.
+use dm32_codeplug::Family;
 use std::collections::BTreeSet;
 
 use dm32_codeplug::fields::Tone;
@@ -88,7 +89,7 @@ fn new_channel(f: &Value) -> dm32_codeplug::records::Channel {
     let hz = dm32_codeplug::fields::freq_encode(446_006_250);
     rec[0x10..0x14].copy_from_slice(&hz);
     rec[0x14..0x18].copy_from_slice(&hz);
-    let mut c = decode_channel(1, &rec).expect("a blank channel decodes");
+    let mut c = decode_channel(1, &rec, Family::Fork).expect("a blank channel decodes");
     let n = f["number"].as_u64().unwrap() as u16;
     c.set_number(n);
     c.name = format!("CH{n}");
@@ -173,7 +174,7 @@ fn dtmf(number: u64, name: &str, code: &str) -> DtmfContact {
 
 fn entry(sys: &System, f: &Value) -> Entry {
     let cls = f["cls"].as_u64().unwrap() as u8;
-    let t = system_type(sys.type_id).unwrap();
+    let t = system_type(sys.type_id, Family::Fork).unwrap();
     Entry {
         cls,
         group: f["group"].as_u64().unwrap() as u8,
@@ -224,7 +225,7 @@ fn set_extra<T>(list: &mut Vec<(String, T)>, name: &str, v: T) {
 
 /// A model built from a case: its base, then its ops. `Extras` start as what the base image holds.
 fn build(case: &Value) -> (Codeplug, Extras) {
-    let mut cp = decode(&base_image(&case["base"]));
+    let mut cp = decode(&base_image(&case["base"]), Family::Fork);
     let mut x = Extras::of(&cp);
     for op in case["ops"].as_array().unwrap() {
         let a = &op.as_array().unwrap()[1..];
@@ -296,6 +297,7 @@ fn build(case: &Value) -> (Codeplug, Extras) {
                 let mut s = System::new(
                     f["type"].as_u64().unwrap() as u8,
                     f["name"].as_str().unwrap(),
+                    Family::Fork,
                 )
                 .expect("a known type");
                 s.set_number(f["number"].as_u64().unwrap_or(0) as u16);
@@ -316,6 +318,7 @@ fn build(case: &Value) -> (Codeplug, Extras) {
                                 *wacn = Some(v as u32);
                             }
                         }
+                        other => panic!("no fork system has {other:?}"),
                     }
                 }
                 raw::tables(&mut cp).systems.push(s);
@@ -345,7 +348,7 @@ fn build(case: &Value) -> (Codeplug, Extras) {
             "setk" => cp
                 .set_kind(
                     a[0].as_u64().unwrap() as u16,
-                    Some(Kind::from_id(a[1].as_u64().unwrap() as u8)),
+                    Some(Kind::from_id(a[1].as_u64().unwrap() as u8, Family::Fork)),
                 )
                 .unwrap(),
             "params" => {
@@ -829,7 +832,7 @@ fn encode_checked_writes_the_web_apps_image() {
 #[test]
 fn extras_of_reads_what_decode_reads() {
     // the corpus holds no startup image or area keys of its own; its APRS configurations are the model's
-    let cp = decode(&Image::from_bytes(CORPUS));
+    let cp = decode(&Image::from_bytes(CORPUS), Family::Fork);
     let x = Extras::of(&cp);
     assert_eq!(cp.aprs().len(), 3);
     assert!(x.boot_image.is_none());

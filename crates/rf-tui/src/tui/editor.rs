@@ -19,6 +19,10 @@
 //! **The draft file is marked** ([`DRAFT_MAGIC`] first): `classify_file` refuses it, so a copy of it elsewhere is
 //! never opened, shown or written as a codeplug (ruling R27).
 //!
+//! **The draft records its family** (`current.json` `family`, spec 8.3): restored, the model is read as the family it
+//! was edited as, whatever the radio connected then runs, so a Write of it to a radio of the other family runs the
+//! migration check. A draft from before R2 records none and is the fork's.
+//!
 //! **Every source is opened from its file** ([`Editor::open_path`]): the SHA-256 the draft records is of exactly the
 //! image `classify_file` makes of that file's bytes, which is what the restore checks it against.
 
@@ -26,6 +30,7 @@ use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use dm32_codeplug::Family;
 use dm32_codeplug::csv::{self, CellError, Changed, CsvTable};
 use dm32_codeplug::image::{CODEPLUG_SPAN, Image};
 use dm32_codeplug::keyring::{restore_secrets, same_secrets, without_secrets};
@@ -147,22 +152,32 @@ fn load_image(path: &Path) -> Result<(Image, Option<String>), String> {
 }
 
 impl Editor {
-    /// An editor on `image` (the source's image as loaded), clean.
-    pub fn open(image: Image, source: EditorSource) -> Editor {
+    /// An editor on `image` (the source's image as loaded), clean, reading it as firmware family `family`.
+    pub fn open(image: Image, source: EditorSource, family: Family) -> Editor {
         let sha = sha256_hex(image.bytes());
-        Editor::with(decode(&image), source, sha, Some(image), Some(0), false)
+        Editor::with(
+            decode(&image, family),
+            source,
+            sha,
+            Some(image),
+            Some(0),
+            false,
+        )
     }
 
     /// An editor on the image file `source` names ([`EditorSource::image_path`]), loaded as `codeplug --file` loads
     /// it: the one way the Codeplug tab opens a codeplug (ruling R19), so the source's SHA-256 is of exactly the image
     /// a draft restore checks. With the loader's warning, if any. `Err`: the loader's message (a draft is not a
     /// source to open).
-    pub fn open_path(source: EditorSource) -> Result<(Editor, Option<String>), String> {
+    pub fn open_path(
+        source: EditorSource,
+        family: Family,
+    ) -> Result<(Editor, Option<String>), String> {
         if matches!(source, EditorSource::Draft { .. }) {
             return Err("a draft is restored, not opened".into());
         }
         let (image, warning) = load_image(source.image_path())?;
-        Ok((Editor::open(image, source), warning))
+        Ok((Editor::open(image, source, family), warning))
     }
 
     fn with(
@@ -388,6 +403,9 @@ pub struct DraftInfo {
     /// A restore gets its key bytes back (the source image is there, with its SHA-256); otherwise it is
     /// [`Editor::keys_missing`].
     pub keys_ok: bool,
+    /// Why it cannot be restored, when `current.json` says something this build cannot read (a family it does not
+    /// know): the offer says so and the files are left on disk.
+    pub problem: Option<String>,
 }
 
 /// `current.json`.
@@ -405,6 +423,10 @@ struct Meta {
     /// this build writes): false, so the draft restores keys-missing.
     #[serde(default)]
     keys_restorable: bool,
+    /// The firmware family the model was read as: `fork` or `upstream` (spec 8.3: drafts record their family). Absent
+    /// (a draft from before R2, when every model was the fork's): the fork's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    family: Option<String>,
 }
 
 impl Meta {
@@ -417,6 +439,15 @@ impl Meta {
                 image: path,
             }),
             (k, _) => Err(format!("unknown source {k:?}")),
+        }
+    }
+
+    /// The family the draft's model was read as.
+    fn family(&self) -> Result<Family, String> {
+        match self.family.as_deref() {
+            None | Some("fork") => Ok(Family::Fork),
+            Some("upstream") => Ok(Family::Upstream),
+            Some(f) => Err(format!("current.json: unknown family {f:?}")),
         }
     }
 }
@@ -443,12 +474,13 @@ impl Draft {
     /// model's secrets exactly; a keys-missing editor's never would.
     pub fn save(&self, ed: &Editor) -> io::Result<()> {
         let image = ed.encode().map_err(io::Error::other)?;
-        let stripped = without_secrets(&image);
+        let family = ed.cp().family();
+        let stripped = without_secrets(&image, family);
         let keys_restorable = !ed.keys_missing
             && ed
                 .source_image
                 .as_ref()
-                .is_some_and(|src| restores_exactly(&stripped, src, &image));
+                .is_some_and(|src| restores_exactly(&stripped, src, &image, family));
         let (kind, path, source_at) = match ed.source.origin() {
             EditorSource::Radio { at, image } => ("radio", image, Some(at.clone())),
             EditorSource::File(p) => ("file", p, None),
@@ -461,6 +493,7 @@ impl Draft {
             source_sha256: ed.source_sha256.clone(),
             source_at,
             keys_restorable,
+            family: Some(family.name().into()),
         };
         let json = serde_json::to_vec_pretty(&meta).map_err(io::Error::other)?;
 
@@ -488,15 +521,20 @@ impl Draft {
         })
     }
 
-    /// The draft on disk, if it reads as one; a broken one is ignored (and left where it is).
+    /// The draft on disk, if it reads as one; a broken one is ignored (and left where it is). One whose family this
+    /// build does not know is offered with that [`DraftInfo::problem`], so the user hears of it.
     pub fn offer(&self) -> Option<DraftInfo> {
         let (meta, image) = self.load().ok()?;
         let source = meta.source().ok()?;
-        let keys_ok = secrets_back(&meta, &image).is_some();
+        let (keys_ok, problem) = match meta.family() {
+            Ok(family) => (secrets_back(&meta, &image, family).is_some(), None),
+            Err(e) => (false, Some(e)),
+        };
         Some(DraftInfo {
             at: meta.at,
             source: source.describe(),
             keys_ok,
+            problem,
         })
     }
 
@@ -521,9 +559,10 @@ impl Draft {
     pub fn restore(&self) -> Result<Editor, String> {
         let (meta, image) = self.load()?;
         let from = meta.source()?;
-        let (cp, keys_missing) = match secrets_back(&meta, &image) {
+        let family = meta.family()?;
+        let (cp, keys_missing) = match secrets_back(&meta, &image, family) {
             Some(cp) => (cp, false),
-            None => (decode(&image), true),
+            None => (decode(&image, family), true),
         };
         let source_image = source_image(&meta);
         Ok(Editor::with(
@@ -547,22 +586,23 @@ impl Draft {
     }
 }
 
-/// The draft's model with its secrets put back from its source image, when they can be: the draft was saved as
-/// restorable (`keys_restorable`), and the source image is there with its SHA-256.
-fn secrets_back(meta: &Meta, draft: &Image) -> Option<Codeplug> {
+/// The draft's model, read as `family`, with its secrets put back from its source image, when they can be: the draft
+/// was saved as restorable (`keys_restorable`), and the source image is there with its SHA-256.
+fn secrets_back(meta: &Meta, draft: &Image, family: Family) -> Option<Codeplug> {
     if !meta.keys_restorable {
         return None;
     }
     let src = source_image(meta)?;
-    let mut cp = decode(draft);
+    let mut cp = decode(draft, family);
     restore_secrets(&mut cp, &src).ok()?;
     Some(cp)
 }
 
 /// `stripped` (the draft's image) with its secrets restored from `src` encodes to an image with exactly the secrets of
-/// `model` (the model's own image): a restore would not put a key where the model has another, or none.
-fn restores_exactly(stripped: &Image, src: &Image, model: &Image) -> bool {
-    let mut cp = decode(stripped);
+/// `model` (the model's own image), all read as `family`: a restore would not put a key where the model has another,
+/// or none.
+fn restores_exactly(stripped: &Image, src: &Image, model: &Image, family: Family) -> bool {
+    let mut cp = decode(stripped, family);
     restore_secrets(&mut cp, src).is_ok()
         && cp
             .encode_in_place()

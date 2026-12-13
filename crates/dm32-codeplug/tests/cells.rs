@@ -1,5 +1,6 @@
 //! The cell-level CSV API (`columns`, `cell`, `set_cell`, the row actions) against the exporter and importer it is
 //! built from, on the CSV conformance corpora.
+use dm32_codeplug::Family;
 use dm32_codeplug::csv::{
     CellError, Changed, CsvTable, ORDER, add_row, cell, columns, duplicate_row, export_all,
     import_all, import_table, is_locked, is_read_only, references, remove_row, renumber_table,
@@ -16,8 +17,11 @@ const MODES_CORPUS: &[u8] = include_bytes!("../../../conformance/codeplug/modes-
 
 fn corpora() -> [(&'static str, Codeplug); 2] {
     [
-        ("corpus", decode(&Image::from_bytes(CORPUS))),
-        ("modes-corpus", decode(&Image::from_bytes(MODES_CORPUS))),
+        ("corpus", decode(&Image::from_bytes(CORPUS), Family::Fork)),
+        (
+            "modes-corpus",
+            decode(&Image::from_bytes(MODES_CORPUS), Family::Fork),
+        ),
     ]
 }
 
@@ -32,7 +36,7 @@ fn table_rows(cp: &Codeplug, t: CsvTable) -> Vec<Vec<String>> {
 }
 
 fn idx(t: CsvTable, header: &str) -> usize {
-    columns(t)
+    columns(t, Family::Fork)
         .iter()
         .position(|h| *h == header)
         .unwrap_or_else(|| panic!("no column {header}"))
@@ -72,7 +76,11 @@ fn cell_matches_export() {
     for (name, cp) in corpora() {
         for t in ORDER {
             let want = table_rows(&cp, t);
-            assert_eq!(columns(t), want[0].as_slice(), "{name} {t:?} headers");
+            assert_eq!(
+                columns(t, Family::Fork),
+                want[0].as_slice(),
+                "{name} {t:?} headers"
+            );
             assert_eq!(rows(&cp, t), want.len() - 1, "{name} {t:?} rows");
             for (r, row) in want[1..].iter().enumerate() {
                 for (c, text) in row.iter().enumerate() {
@@ -80,7 +88,7 @@ fn cell_matches_export() {
                         &cell(&cp, t, r, c),
                         text,
                         "{name} {t:?} row {r} {}",
-                        columns(t)[c]
+                        columns(t, Family::Fork)[c]
                     );
                 }
             }
@@ -95,8 +103,8 @@ fn unchanged_cell_is_no_op() {
         let mut dangling = 0;
         for t in ORDER {
             for r in 0..rows(&cp, t) {
-                for c in 0..columns(t).len() {
-                    if is_read_only(t, c) {
+                for c in 0..columns(t, Family::Fork).len() {
+                    if is_read_only(t, c, Family::Fork) {
                         continue;
                     }
                     let text = cell(&cp, t, r, c);
@@ -107,7 +115,7 @@ fn unchanged_cell_is_no_op() {
                         set_cell(&mut cp, t, r, c, &text),
                         Ok(Changed::No),
                         "{name} {t:?} row {r} {}",
-                        columns(t)[c]
+                        columns(t, Family::Fork)[c]
                     );
                 }
             }
@@ -224,7 +232,7 @@ fn low_fm_rule_applies() {
         idx(t, "Mode"),
         idx(t, "RX Only"),
     );
-    let mut cp = decode(&Image::blank());
+    let mut cp = decode(&Image::blank(), Family::Fork);
     let r = add_row(&mut cp, t).unwrap();
     set_cell(&mut cp, t, r, mode, "DMR").unwrap();
     set_cell(&mut cp, t, r, tx, "440").unwrap();
@@ -264,14 +272,18 @@ fn low_fm_rule_applies() {
 #[test]
 fn number_is_read_only() {
     for t in ORDER {
-        for c in 0..columns(t).len() {
-            assert_eq!(is_read_only(t, c), columns(t)[c] == "Number", "{t:?} {c}");
+        for c in 0..columns(t, Family::Fork).len() {
+            assert_eq!(
+                is_read_only(t, c, Family::Fork),
+                columns(t, Family::Fork)[c] == "Number",
+                "{t:?} {c}"
+            );
         }
     }
     let (_, mut cp) = corpora().into_iter().next().unwrap();
     let t = CsvTable::Channels;
     let n = idx(t, "Number");
-    assert!(is_read_only(t, n));
+    assert!(is_read_only(t, n, Family::Fork));
     let before = exported(&cp);
     let err = set_cell(&mut cp, t, 0, n, "999").unwrap_err();
     assert_eq!(err.key, "read_only");
@@ -328,7 +340,7 @@ fn remove_row_cascades() {
 fn renumber_table_compacts() {
     let t = CsvTable::Channels;
     let num = idx(t, "Number");
-    let mut cp = decode(&Image::blank());
+    let mut cp = decode(&Image::blank(), Family::Fork);
     for _ in 0..3 {
         add_row(&mut cp, t).unwrap();
     }
@@ -379,7 +391,7 @@ fn renumber_table_compacts() {
 
 #[test]
 fn add_and_duplicate() {
-    let mut cp = decode(&Image::blank());
+    let mut cp = decode(&Image::blank(), Family::Fork);
     for (t, first, second) in [
         (CsvTable::Channels, "Channel 1", "Channel 2"),
         (CsvTable::Contacts, "Contact 1", "Contact 2"),
@@ -413,8 +425,12 @@ fn add_and_duplicate() {
             for r in 0..rows(&cp, t).min(4) {
                 let d = duplicate_row(&mut cp, t, r).unwrap();
                 assert_eq!(d, rows(&cp, t) - 1);
-                for c in 0..columns(t).len() {
-                    let (h, want, got) = (columns(t)[c], cell(&cp, t, r, c), cell(&cp, t, d, c));
+                for c in 0..columns(t, Family::Fork).len() {
+                    let (h, want, got) = (
+                        columns(t, Family::Fork)[c],
+                        cell(&cp, t, r, c),
+                        cell(&cp, t, d, c),
+                    );
                     match h {
                         "Number" => assert_ne!(got, want, "{name} {t:?} {r}"),
                         "Name" => {
@@ -438,7 +454,7 @@ fn add_and_duplicate() {
 fn simplex_tx_follows_rx() {
     let t = CsvTable::Channels;
     let (rx, tx) = (idx(t, "RX Frequency (MHz)"), idx(t, "TX Frequency (MHz)"));
-    let mut cp = decode(&Image::blank());
+    let mut cp = decode(&Image::blank(), Family::Fork);
     let r = add_row(&mut cp, t).unwrap();
     assert_eq!(cell(&cp, t, r, tx), cell(&cp, t, r, rx));
     set_cell(&mut cp, t, r, rx, "430").unwrap();
@@ -478,10 +494,15 @@ fn assert_locked(cp: &mut Codeplug, r: usize, header: &str, other: &str, why: &s
 #[test]
 fn low_fm_channel_locks() {
     let t = CsvTable::Channels;
-    let mut cp = decode(&Image::blank());
+    let mut cp = decode(&Image::blank(), Family::Fork);
     let r = add_row(&mut cp, t).unwrap();
-    for c in 0..columns(t).len() {
-        assert_eq!(is_locked(&cp, t, r, c), None, "{}", columns(t)[c]);
+    for c in 0..columns(t, Family::Fork).len() {
+        assert_eq!(
+            is_locked(&cp, t, r, c),
+            None,
+            "{}",
+            columns(t, Family::Fork)[c]
+        );
     }
     set_cell(&mut cp, t, r, idx(t, "RX Frequency (MHz)"), "70.5").unwrap();
     assert_locked(
@@ -503,8 +524,13 @@ fn low_fm_channel_locks() {
     assert_eq!(is_locked(&cp, t, r, rx), None);
     // out of the band, unlocked again
     set_cell(&mut cp, t, r, rx, "430").unwrap();
-    for c in 0..columns(t).len() {
-        assert_eq!(is_locked(&cp, t, r, c), None, "{}", columns(t)[c]);
+    for c in 0..columns(t, Family::Fork).len() {
+        assert_eq!(
+            is_locked(&cp, t, r, c),
+            None,
+            "{}",
+            columns(t, Family::Fork)[c]
+        );
     }
     // only channels lock
     for tt in ORDER {
@@ -518,7 +544,7 @@ fn low_fm_channel_locks() {
 #[test]
 fn trunked_channel_locks_frequencies() {
     let t = CsvTable::Channels;
-    let mut cp = decode(&Image::blank());
+    let mut cp = decode(&Image::blank(), Family::Fork);
     let r = add_row(&mut cp, t).unwrap();
     set_cell(&mut cp, t, r, idx(t, "Mode"), "T3").unwrap();
     assert_eq!(cell(&cp, t, r, idx(t, "Mode")), "T3");
@@ -548,7 +574,7 @@ fn renumber_table_refusals() {
     assert!(exported(&cp) == before);
 
     // nine APRS configurations, eight numbers
-    let mut cp = decode(&Image::blank());
+    let mut cp = decode(&Image::blank(), Family::Fork);
     for _ in 0..8 {
         add_row(&mut cp, a).unwrap();
     }

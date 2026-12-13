@@ -8,7 +8,9 @@ use ratatui::text::Line;
 use ratatui::widgets::{Block, List, ListItem, ListState, Paragraph, Tabs, Wrap};
 
 use crate::app::{App, Screen, Tab};
-use crate::compat::{Access, describe, known_gits};
+use dm32_proto::version::RadioFamily;
+
+use crate::compat::{Access, describe, known_gits, radio_family};
 use crate::gates::flash::default_data_dir;
 
 /// The smallest terminal the layout is drawn for.
@@ -49,7 +51,7 @@ pub fn render(app: &App, frame: &mut Frame) {
     frame.render_widget(
         Paragraph::new(match &app.message {
             Some(m) => format!(" {m}"),
-            None => status_text(app),
+            None => status_text_fit(app, status.width),
         })
         .style(Style::new().add_modifier(Modifier::REVERSED)),
         status,
@@ -83,7 +85,11 @@ fn about(frame: &mut Frame, body: Rect) {
         .unwrap_or_else(|| "unknown (no home directory)".into());
     let lines = vec![
         Line::from(format!("rf-tui {}", env!("CARGO_PKG_VERSION"))),
-        Line::from(format!("firmware it knows: {}", known_gits().join(", "))),
+        Line::from(format!(
+            "firmware it knows: {} (fork), {} (upstream)",
+            known_gits(RadioFamily::Fork).join(", "),
+            known_gits(RadioFamily::Upstream).join(", ")
+        )),
         Line::from(format!("release repo: {}", env!("DM32_FW_REPO"))),
         Line::from(format!("data dir: {data}")),
     ];
@@ -136,6 +142,9 @@ fn identity(app: &App, frame: &mut Frame, area: Rect) {
             lines.push(Line::from("firmware: open"));
             lines.push(Line::from(format!("board:    {}", version.board)));
             lines.push(Line::from(format!("git:      {}", version.git)));
+            if let Some(f) = app.firmware.as_ref().and_then(radio_family) {
+                lines.push(Line::from(format!("family:   {}", f.title())));
+            }
             if let Some(i) = info {
                 lines.push(Line::from(format!("build:    {}", i.build)));
             }
@@ -166,7 +175,26 @@ fn identity(app: &App, frame: &mut Frame, area: Rect) {
     );
 }
 
-/// `port <path|none> · <link> · fw <git> <preset> · <read & write|read-only> · sim`; unknown fields are left out.
+/// [`status_text`] for a bar `width` cells wide. When it is longer, the port path gives up its front first (`…` and
+/// its tail, at least 6 characters), so the firmware, family and access fields stay visible; anything still too long
+/// is cut at the end by the bar.
+pub fn status_text_fit(app: &App, width: u16) -> String {
+    let full = status_text(app);
+    let over = full.chars().count().saturating_sub(usize::from(width));
+    let Some(port) = app.port.as_deref().filter(|_| over > 0) else {
+        return full;
+    };
+    let n = port.chars().count();
+    let keep = n.saturating_sub(over + 1).max(6);
+    if keep + 1 >= n {
+        return full;
+    }
+    let tail: String = port.chars().skip(n - keep).collect();
+    full.replacen(&format!("port {port}"), &format!("port …{tail}"), 1)
+}
+
+/// `port <path|none> · <link> · fw <git> <preset> · <fork|upstream|unknown family> · <read & write|read-only> · sim`;
+/// unknown fields are left out.
 pub fn status_text(app: &App) -> String {
     let mut f = vec![format!("port {}", app.port.as_deref().unwrap_or("none"))];
     match &app.firmware {
@@ -184,6 +212,12 @@ pub fn status_text(app: &App) -> String {
                 version.preset.as_deref().unwrap_or("")
             );
             f.push(format!("fw {}", fw.trim()));
+            if let Some(fam) = app.firmware.as_ref().and_then(radio_family) {
+                f.push(match fam {
+                    RadioFamily::Unknown => "unknown family".into(),
+                    known => known.name().into(),
+                });
+            }
         }
         Some(Firmware::Stock { .. }) => f.push("stock".into()),
         None => {}

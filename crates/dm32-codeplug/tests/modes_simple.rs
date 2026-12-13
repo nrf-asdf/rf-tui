@@ -1,5 +1,6 @@
 //! Replays conformance/codeplug/mode-vectors.json (mode-vectors.mjs, the web app's own mode modules): every kind's
 //! decode, re-encode over the same prev, and encode of hand-picked params over a null / short / dirty prev.
+use dm32_codeplug::Family;
 use dm32_codeplug::modes::{
     KindCodec, M17Settings, NxdnSettings, Params, YsfSettings, bytes, kind_codec,
 };
@@ -64,7 +65,8 @@ settings_side!(M17S, M17Settings);
 settings_side!(YsfS, YsfSettings);
 
 fn side(kind: &str) -> Box<dyn Side> {
-    let mode = |id: u8| -> Box<dyn Side> { Box::new(Mode(kind_codec(id).expect("kind"))) };
+    let mode =
+        |id: u8| -> Box<dyn Side> { Box::new(Mode(kind_codec(id, Family::Fork).expect("kind"))) };
     match kind {
         "am" => mode(5),
         "m17" => mode(7),
@@ -141,7 +143,7 @@ fn registry_matches_the_web_app() {
             continue; // modes_p25.rs / modes_t3.rs
         }
         let id = row["id"].as_u64().unwrap() as u8;
-        let c = kind_codec(id).unwrap_or_else(|| panic!("no codec for {name}"));
+        let c = kind_codec(id, Family::Fork).unwrap_or_else(|| panic!("no codec for {name}"));
         assert_eq!(c.id(), id, "{name}");
         assert_eq!(c.own_freqs(), row["own_freqs"].as_bool().unwrap(), "{name}");
         assert_eq!(
@@ -162,7 +164,7 @@ fn registry_matches_the_web_app() {
     }
     // kinds not ported here have no codec yet
     for id in [0u8, 10, 255] {
-        assert!(kind_codec(id).is_none(), "{id}");
+        assert!(kind_codec(id, Family::Fork).is_none(), "{id}");
     }
 }
 
@@ -191,11 +193,12 @@ fn validate_ports_the_kind_checks() {
     let f = dm32_codeplug::fields::freq_encode(146_520_000); // a valid frequency, so the record decodes
     rec[0x10..0x14].copy_from_slice(&f);
     rec[0x14..0x18].copy_from_slice(&f);
-    let ch = dm32_codeplug::records::decode_channel(1, &rec).expect("channel decodes");
+    let ch =
+        dm32_codeplug::records::decode_channel(1, &rec, Family::Fork).expect("channel decodes");
     let run = |id: u8, v: Value| {
         let p: Params = serde_json::from_value(v).unwrap();
         let mut out: Vec<Problem> = Vec::new();
-        kind_codec(id)
+        kind_codec(id, Family::Fork)
             .unwrap()
             .validate(&ch, &p, &KindCtx::default(), &mut out);
         out.iter()
@@ -208,11 +211,11 @@ fn validate_ports_the_kind_checks() {
         let f = dm32_codeplug::fields::freq_encode(146_520_000);
         rec[0x10..0x14].copy_from_slice(&f);
         rec[0x14..0x18].copy_from_slice(&f);
-        let mut c = dm32_codeplug::records::decode_channel(1, &rec).unwrap();
+        let mut c = dm32_codeplug::records::decode_channel(1, &rec, Family::Fork).unwrap();
         c.dmr_id_override = Some(id);
         let p: Params = serde_json::from_value(v).unwrap();
         let mut out = Vec::new();
-        kind_codec(kind)
+        kind_codec(kind, Family::Fork)
             .unwrap()
             .validate(&c, &p, &KindCtx::default(), &mut out);
         out
@@ -271,10 +274,10 @@ fn validate_ports_the_kind_checks() {
 fn mismatched_params_are_an_error_never_bytes() {
     let all: Vec<Params> = [4u8, 5, 6, 7, 8, 9]
         .iter()
-        .map(|&id| kind_codec(id).unwrap().new_params())
+        .map(|&id| kind_codec(id, Family::Fork).unwrap().new_params())
         .collect();
     for id in [4u8, 5, 6, 7, 8, 9] {
-        let c = kind_codec(id).unwrap();
+        let c = kind_codec(id, Family::Fork).unwrap();
         for p in &all {
             // with and without a prev: a mismatch is an Err either way, never bytes
             assert_eq!(

@@ -15,10 +15,11 @@ use dm32_proto::transport::Transport;
 use serde::Serialize;
 
 use crate::codeplug_cmd::{self, CodeplugCmd};
-use crate::compat::{Access, access_for, describe};
+use crate::compat::{Access, access_for, describe, radio_family};
 use crate::dump::{DumpRange, run_dump_with};
 use crate::live_cmd::LiveCmd;
 use crate::test_cmd::TestCmd;
+use dm32_proto::version::RadioFamily;
 
 #[derive(Subcommand)]
 pub enum Command {
@@ -55,14 +56,17 @@ pub enum Command {
 
 const CODEPLUG_EXIT_CODES: &str = "\
 Exit codes:
-  0  ok (validate: no errors; warnings do not count)
-  2  usage error (bad flags)
-  3  failure: port or file could not be opened or read (a radio that gives no answer, or validate --port on
-     stock firmware, included), I/O error, refusal to overwrite, or (validate and
+  0  ok (validate: no errors; warnings do not count; migrate-check: no class (a) hit)
+  2  usage error (bad flags), or no --family where the firmware family cannot be told: a file that shows signs of
+     both families, or a radio of a family this build cannot tell (a file that shows neither is read as the
+     fork's, with a note; migrate-check refuses it too)
+  3  failure: port or file could not be opened or read (a radio that gives no answer, or show, export-csv or
+     validate --port on stock firmware, included), I/O error, refusal to overwrite, or (validate and
      import-csv) the codeplug has error-level problems, or import-csv matched no table, or --strict met an
      import problem, or the base is not a full codeplug image or a CSV is not UTF-8; import-csv then writes nothing
-  4  import-csv only: the codeplug passed validation but a safety check or the encoder refused it (an integrity
-     problem, a redacted model, settings area full, or fields of another type); nothing is written
+  4  import-csv: the codeplug passed validation but a safety check or the encoder refused it (an integrity
+     problem, a redacted model, settings area full, or fields of another type); nothing is written.
+     migrate-check: a class (a) hit (a channel that may transmit in the clear on the other family)
 write has its own codes, 0 and 2-7: see `rf-tui codeplug write --help`";
 
 #[derive(Args)]
@@ -190,6 +194,9 @@ struct IdentifyJson {
     preset: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     model: Option<String>,
+    /// `fork`, `upstream` or `unknown`; absent on stock firmware.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    family: Option<&'static str>,
     access: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<String>,
@@ -229,6 +236,7 @@ pub fn run_identify_with(
     };
     let access = access_for(&fw);
     let desc = describe(&access);
+    let fam = radio_family(&fw);
 
     if json {
         let mut j = match &fw {
@@ -239,6 +247,7 @@ pub fn run_identify_with(
                 build: info.as_ref().and_then(|i| nonempty(&i.build)),
                 codec: version.codec.clone(),
                 preset: version.preset.clone(),
+                family: fam.map(RadioFamily::name),
                 ..Default::default()
             },
             Firmware::Stock { model } => IdentifyJson {
@@ -265,6 +274,9 @@ pub fn run_identify_with(
                 let _ = writeln!(out, "firmware: open");
                 let _ = writeln!(out, "board:    {}", version.board);
                 let _ = writeln!(out, "git:      {}", version.git);
+                if let Some(f) = fam {
+                    let _ = writeln!(out, "family:   {}", f.title());
+                }
                 if let Some(i) = info {
                     let _ = writeln!(out, "build:    {}", i.build);
                 }

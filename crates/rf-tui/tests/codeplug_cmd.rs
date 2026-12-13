@@ -1,3 +1,4 @@
+use dm32_codeplug::Family;
 use std::path::{Path, PathBuf};
 
 use dm32_codeplug::csv::export_all;
@@ -86,7 +87,7 @@ fn corpus_file(name: &str, bytes: &[u8]) -> PathBuf {
 
 fn show(src: Source, what: What, json: bool) -> (i32, String, String) {
     let (mut o, mut e) = (Vec::new(), Vec::new());
-    let code = run_show_with(src, what, json, &mut o, &mut e);
+    let code = run_show_with(src, what, json, None, &mut o, &mut e);
     (
         code,
         String::from_utf8(o).unwrap(),
@@ -189,7 +190,7 @@ fn show_file_lists_channels() {
     let p = corpus_file("showch", CORPUS);
     let (code, out, err) = show(Source::File(p), What::Channels, false);
     assert_eq!(code, 0, "{err}");
-    let cp = decode(&Image::from_bytes(CORPUS));
+    let cp = decode(&Image::from_bytes(CORPUS), Family::Fork);
     let header = out.lines().find(|l| l.starts_with("Number")).expect(&out);
     for col in [
         "Name", "Mode", "RX MHz", "TX MHz", "Power", "Tones/CC", "TS", "Contact",
@@ -213,7 +214,7 @@ fn show_file_lists_channels() {
 #[test]
 fn channels_table_shows_power_words() {
     use dm32_codeplug::records::channel_offset;
-    let cp = decode(&Image::from_bytes(CORPUS));
+    let cp = decode(&Image::from_bytes(CORPUS), Family::Fork);
     let nums: Vec<u16> = cp
         .channels()
         .iter()
@@ -238,7 +239,8 @@ fn channels_table_shows_power_words() {
     assert_eq!(
         names,
         [
-            "Number", "Name", "Mode", "RX MHz", "TX MHz", "Power", "Tones/CC", "TS", "Contact"
+            "Number", "Name", "Mode", "Kind", "RX MHz", "TX MHz", "Power", "Tones/CC", "TS",
+            "Contact"
         ]
     );
     let col = header.find("Power").unwrap();
@@ -258,7 +260,7 @@ fn channels_table_shows_power_words() {
 #[test]
 fn show_other_tables() {
     let p = corpus_file("showother", CORPUS);
-    let cp = decode(&Image::from_bytes(CORPUS));
+    let cp = decode(&Image::from_bytes(CORPUS), Family::Fork);
     for (what, names) in [
         (
             What::Zones,
@@ -333,7 +335,10 @@ fn show_reports_rfkv_conditions() {
     let mut img = CORPUS.to_vec();
     let hdr = img[0xE005] as usize;
     img[0xE000 + hdr] ^= 0xFF;
-    assert_eq!(decode(&Image::from_bytes(&img)).kv_state(), AreaState::Bad);
+    assert_eq!(
+        decode(&Image::from_bytes(&img), Family::Fork).kv_state(),
+        AreaState::Bad
+    );
     assert!(
         general(&img, "kvbad").contains("settings area: bad (not a valid RFKV area; not decoded)")
     );
@@ -341,7 +346,7 @@ fn show_reports_rfkv_conditions() {
     let mut img = CORPUS.to_vec();
     img[0xE004] = 2;
     assert_eq!(
-        decode(&Image::from_bytes(&img)).kv_state(),
+        decode(&Image::from_bytes(&img), Family::Fork).kv_state(),
         AreaState::Newer
     );
     assert!(general(&img, "kvnewer").contains("settings area: newer (not decoded)"));
@@ -437,7 +442,7 @@ fn read_and_show_port_warn_when_the_image_has_no_codeplug() {
         port: "fake".into(),
         timing: CpsTiming::fast(),
     };
-    assert_eq!(run_show_with(src, What::General, false, o, &mut e), 0);
+    assert_eq!(run_show_with(src, What::General, false, None, o, &mut e), 0);
     assert!(String::from_utf8(e).unwrap().contains("stock firmware"));
     // with a codeplug: no warning
     let f = scratch("readfull").join("cp.bin");
@@ -459,9 +464,9 @@ fn export_csv_writes_six_files() {
     let p = corpus_file("csvok", CORPUS);
     let dir = scratch("csvout").join("new/sub");
     let (mut o, mut e) = (Vec::new(), Vec::new());
-    let code = run_export_csv_with(Source::File(p), &dir, &mut o, &mut e);
+    let code = run_export_csv_with(Source::File(p), &dir, None, &mut o, &mut e);
     assert_eq!(code, 0, "{}", String::from_utf8_lossy(&e));
-    let cp = decode(&Image::from_bytes(CORPUS));
+    let cp = decode(&Image::from_bytes(CORPUS), Family::Fork);
     assert_eq!(export_all(&cp).len(), 6);
     for f in export_all(&cp) {
         assert_eq!(
@@ -479,7 +484,7 @@ fn export_csv_refuses_existing() {
     let dir = scratch("csvrefout");
     std::fs::write(dir.join("zones.csv"), b"keep").unwrap();
     let (mut o, mut e) = (Vec::new(), Vec::new());
-    let code = run_export_csv_with(Source::File(p), &dir, &mut o, &mut e);
+    let code = run_export_csv_with(Source::File(p), &dir, None, &mut o, &mut e);
     assert_eq!(code, 3);
     assert!(String::from_utf8_lossy(&e).contains("zones.csv"));
     assert_eq!(std::fs::read(dir.join("zones.csv")).unwrap(), b"keep");
@@ -686,8 +691,13 @@ fn partial_is_created_only_after_the_read_succeeded() {
 }
 
 fn validate(src: Source) -> (i32, String, String) {
+    validate_as(src, None)
+}
+
+/// `validate --family`: a radio whose VERSION names no family's switches needs it.
+fn validate_as(src: Source, family: Option<Family>) -> (i32, String, String) {
     let (mut o, mut e) = (Vec::new(), Vec::new());
-    let code = run_validate_with(src, true, &mut o, &mut e);
+    let code = run_validate_with(src, true, family, &mut o, &mut e);
     (
         code,
         String::from_utf8(o).unwrap(),
@@ -721,8 +731,9 @@ fn validate_port_checks_the_modes_against_the_radios_features() {
         timing: CpsTiming::fast(),
     };
     // a radio that runs FM and DMR only: every channel of a kind is one it cannot run
-    let (_, out, err) = validate(port("FM,DMR"));
-    let tagged = decode(&Image::from_bytes(MODES))
+    // (its VERSION names no family's switches: --family fork)
+    let (_, out, err) = validate_as(port("FM,DMR"), Some(Family::Fork));
+    let tagged = decode(&Image::from_bytes(MODES), Family::Fork)
         .channels()
         .iter()
         .filter(|e| e.kind().is_some())
@@ -731,7 +742,7 @@ fn validate_port_checks_the_modes_against_the_radios_features() {
     assert_eq!(codes(&out, "mode_not_in_radio"), tagged, "{out}\n{err}");
     // a radio that runs every kind of the corpus: none
     let all = "FM,DMR,DMR_TRUNK,P25,P25_TRUNK,NXDN,AM_RX,YSF,M17,NXDN_SCRAMBLER,DSTAR";
-    let (_, out_all, err) = validate(port(all));
+    let (_, out_all, err) = validate_as(port(all), Some(Family::Fork));
     assert_eq!(codes(&out_all, "mode_not_in_radio"), 0, "{out_all}\n{err}");
     // a file is validated as the editor does with no radio connected: no features, no such warning
     let p = corpus_file("valfile", MODES);
@@ -751,7 +762,7 @@ fn validate_port_through_the_cps_shim_has_no_features() {
         timing: CpsTiming::fast(),
     };
     let (_, out, err) = validate(src);
-    let tagged = decode(&Image::from_bytes(MODES))
+    let tagged = decode(&Image::from_bytes(MODES), Family::Fork)
         .channels()
         .iter()
         .filter(|e| e.kind().is_some())
@@ -785,4 +796,72 @@ fn validate_port_on_stock_firmware_or_a_silent_radio_exits_3_reading_nothing() {
     assert_eq!(code, 3, "{out}\n{err}");
     assert!(err.contains("no answer"), "{err}");
     assert!(out.is_empty(), "{out}");
+}
+
+/// R2 (spec 8.5, review focus 2): `codeplug show --family upstream` on the upstream corpus marks its AES, NXDN and
+/// P25 channels in the Kind column, so none of them looks like plain DMR or FM. Mode is the base record's (FM or DMR,
+/// as upstream's CSV), and a live tag of a kind upstream does not know shows its id.
+#[test]
+fn upstream_kinds_visible() {
+    const UP_CORPUS: &[u8] = include_bytes!("../../../conformance/codeplug-upstream/corpus.bin");
+    let p = scratch("upstream-kinds").join("up.bin");
+    std::fs::write(&p, UP_CORPUS).unwrap();
+    let (mut o, mut e) = (Vec::new(), Vec::new());
+    let code = run_show_with(
+        Source::File(p),
+        What::Channels,
+        false,
+        Some(Family::Upstream),
+        &mut o,
+        &mut e,
+    );
+    let out = String::from_utf8(o).unwrap();
+    assert_eq!(code, 0, "{}", String::from_utf8_lossy(&e));
+    let header = out.lines().find(|l| l.starts_with("Number")).expect(&out);
+    let (kind_at, mode_at) = (header.find("Kind").unwrap(), header.find("Mode").unwrap());
+    let field = |n: u16, at: usize| -> String {
+        let line = out
+            .lines()
+            .find(|l| l.split_whitespace().next() == Some(&n.to_string()))
+            .unwrap_or_else(|| panic!("no row {n}: {out}"));
+        line.chars()
+            .skip(at)
+            .take(6)
+            .collect::<String>()
+            .trim()
+            .to_string()
+    };
+    for (n, kind) in [
+        (40, "T3"),
+        (42, "P25"),
+        (43, "P25T"),
+        (45, "NXDN"),
+        (46, "NXDN"),
+        (48, "AES"),
+        (49, "AES"),
+        (50, "AES"),
+        (52, "kind 6"),
+    ] {
+        assert_eq!(field(n, kind_at), kind, "channel {n}");
+    }
+    assert_eq!(field(48, mode_at), "DMR", "an AES channel's record is DMR");
+    assert_eq!(field(1, kind_at), "", "a plain channel has no kind");
+    // the fork's reading of the same image: kind 5 is AM there, and is marked so
+    let (mut o, mut e) = (Vec::new(), Vec::new());
+    let p = scratch("upstream-kinds-fork").join("up.bin");
+    std::fs::write(&p, UP_CORPUS).unwrap();
+    run_show_with(
+        Source::File(p),
+        What::Channels,
+        false,
+        Some(Family::Fork),
+        &mut o,
+        &mut e,
+    );
+    let out = String::from_utf8(o).unwrap();
+    let line = out
+        .lines()
+        .find(|l| l.split_whitespace().next() == Some("48"))
+        .unwrap();
+    assert!(line.contains("AM"), "{line}");
 }

@@ -23,6 +23,7 @@
 //! every debug command but PING, VERSION and CODEPLUG (debuglink.c:819-822), not modelled; RADIO op 44 (YSF
 //! settings, debuglink_view_radio.c:478-503) answers BAD_ARG here.
 
+use dm32_codeplug::Family;
 use dm32_codeplug::image::Image;
 use dm32_codeplug::model;
 use dm32_codeplug::records::CallType;
@@ -462,7 +463,8 @@ fn line(t: &mut String, k: &str, v: impl std::fmt::Display) {
 impl Live {
     /// The live state of a radio whose codeplug is `image` (the bytes at physical 0x700000).
     pub(crate) fn new(image: &[u8], reloads: u32) -> Self {
-        let cp = model::decode(&Image::from_bytes(image));
+        // R2g: the simulated radio's family
+        let cp = model::decode(&Image::from_bytes(image), Family::Fork);
         let contacts: Vec<(u16, u32, bool)> = cp
             .contacts()
             .iter()

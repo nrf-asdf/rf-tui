@@ -1,0 +1,5 @@
+﻿Name,Channels
+Local FM,Simplex 1|CTCSS Rpt|DCS Normal|DCS Inverted|Wide 25k|RX Only
+Digital,DMR TS1|DMR TS2|T3 Alpha Ch|T3 Ham Ch|P25 Conv|P25T County|P25T NoTx|NXDN Plain|NXDN Keyed|NXDN Sys NoKey|AES North 255|AES South RX|AES No Key
+全部,Simplex 1|CTCSS Rpt|DCS Normal|DCS Inverted|Wide 25k|RX Only|DMR TS1|DMR TS2|Café 1|SIXTEENCHARNAME!|Pos Skip|中继台一号|A…B→C⤒⤓|Air 120|Bcast 100|Tx In Air|Bank One|NXDN Own Base|Fork YSF|Stale New
+Dangling,Simplex 1|#77

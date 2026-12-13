@@ -6,6 +6,7 @@
 //!
 //! The session's radio holds the conformance corpus (`sim_session_with_codeplug`).
 
+use dm32_codeplug::Family;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
@@ -110,6 +111,8 @@ fn write_args(file: &Path) -> WriteArgs {
         replace_keys: false,
         touch: None,
         cps: false,
+        family: None,
+        accept_clear_transmit: false,
     }
 }
 
@@ -135,6 +138,8 @@ fn planned(a: &WriteArgs, d: &Path, s: &SimSession) -> usize {
         replace_keys: a.replace_keys,
         touch: a.touch,
         cps: a.cps,
+        family: a.family,
+        accept_clear_transmit: a.accept_clear_transmit,
     };
     let r = go(CodeplugCmd::Write(dry), "", s);
     assert_eq!(r.done.outcome, Some(WriteOutcome::DryRun), "{r:?}");
@@ -169,7 +174,7 @@ fn seeded() -> SimSession {
 }
 
 fn name_col() -> usize {
-    columns(CsvTable::Channels)
+    columns(CsvTable::Channels, Family::Fork)
         .iter()
         .position(|c| *c == "Name")
         .unwrap()
@@ -178,7 +183,7 @@ fn name_col() -> usize {
 /// The radio's channel 1 name, from what it stores.
 fn radio_name(s: &SimSession) -> String {
     cell(
-        &decode(&Image::from_bytes(&s.handle().image())),
+        &decode(&Image::from_bytes(&s.handle().image()), Family::Fork),
         CsvTable::Channels,
         0,
         name_col(),
@@ -187,7 +192,7 @@ fn radio_name(s: &SimSession) -> String {
 
 /// The corpus with channel 1 renamed to `name`, encoded.
 fn renamed(name: &str) -> Vec<u8> {
-    let mut cp = decode(&Image::from_bytes(CORPUS));
+    let mut cp = decode(&Image::from_bytes(CORPUS), Family::Fork);
     set_cell(&mut cp, CsvTable::Channels, 0, name_col(), name).unwrap();
     encode(&cp).unwrap().bytes().to_vec()
 }
@@ -436,6 +441,7 @@ fn other_subcommands_not_available() {
                 file: Some(h.join("x.bin")),
             },
             out: h.join("csv"),
+            family: None,
         })
     };
     let r = go(export(), "", &sim_session("sim").unwrap());

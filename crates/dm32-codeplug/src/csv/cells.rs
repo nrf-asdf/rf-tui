@@ -16,8 +16,8 @@ use super::import::{
 use std::collections::HashSet;
 
 use super::{CsvTable, headers, js_num, problem_text, record_count, row_cells};
+use crate::family::Family;
 use crate::model::{ChannelEntry, Codeplug, EditError, Table};
-use crate::modes::kind_codec;
 use crate::records::{AprsConfig, Channel, DtmfContact, MAX_ZONES, RxList, Zone, member_dangling};
 use crate::systems::FallbackRef;
 use crate::validate::listen_band;
@@ -58,9 +58,9 @@ impl From<Bad> for CellError {
     }
 }
 
-/// The exporter's headers of table `t`, in its order.
-pub fn columns(t: CsvTable) -> &'static [&'static str] {
-    headers(t)
+/// The exporter's headers of table `t` for family `f`, in its order.
+pub fn columns(t: CsvTable, f: Family) -> &'static [&'static str] {
+    headers(t, f)
 }
 
 /// The number of rows (records) of table `t`.
@@ -76,8 +76,8 @@ pub fn cell(cp: &Codeplug, t: CsvTable, row: usize, col: usize) -> String {
 
 /// Whether column `col` of table `t` cannot be typed into: `Number` (views.js: a record's number changes only by
 /// renumbering).
-pub fn is_read_only(t: CsvTable, col: usize) -> bool {
-    columns(t)[col] == "Number"
+pub fn is_read_only(t: CsvTable, col: usize, f: Family) -> bool {
+    columns(t, f)[col] == "Number"
 }
 
 /// Set one cell from `text` with the importer's setter for its column. Text equal to the cell's own changes
@@ -94,10 +94,13 @@ pub fn set_cell(
     col: usize,
     text: &str,
 ) -> Result<Changed, CellError> {
-    if is_read_only(t, col) {
+    if is_read_only(t, col, cp.family) {
         return Err(CellError {
             key: "read_only",
-            text: format!("{} cannot be typed; use Renumber.", columns(t)[col]),
+            text: format!(
+                "{} cannot be typed; use Renumber.",
+                columns(t, cp.family)[col]
+            ),
         });
     }
     if text == cell(cp, t, row, col) {
@@ -109,7 +112,18 @@ pub fn set_cell(
             text: why,
         });
     }
-    let spec = spec(t, columns(t)[col]).expect("every exported column is imported");
+    if cp.family == Family::Upstream
+        && t == CsvTable::Channels
+        && columns(t, cp.family)[col] == "Mode"
+        && names_a_kind(text)
+    {
+        return Err(CellError {
+            key: "read_only",
+            text: UPSTREAM_KINDS_READ_ONLY.to_string(),
+        });
+    }
+    let spec =
+        spec(t, columns(t, cp.family)[col], cp.family).expect("every exported column is imported");
     match t {
         CsvTable::Contacts => {
             let mut c = cp.contacts[row].clone();
@@ -151,7 +165,7 @@ pub fn set_cell(
             let was = e.channel.rx_hz;
             set_channel(&mut e, spec, text, &Cx::of(cp))?;
             if spec.col == Col::RxHz {
-                listen_rule(&mut e);
+                listen_rule(&mut e, cp.family);
                 // a simplex channel stays simplex: TX follows RX when they were the same
                 if e.channel.tx_hz == was {
                     e.channel.tx_hz = e.channel.rx_hz;
@@ -166,14 +180,12 @@ pub fn set_cell(
 /// views.js `ownFreqs`: a channel with frequencies of its own (plain, or a kind whose module does not take them from
 /// its system).
 fn own_freqs(e: &ChannelEntry) -> bool {
-    e.kind_id()
-        .and_then(kind_codec)
-        .is_none_or(|c| c.own_freqs())
+    e.codec().is_none_or(|c| c.own_freqs())
 }
 
 /// views.js `isLowFm`: a channel with its own frequencies receiving in the low FM band.
-fn is_low_fm(e: &ChannelEntry) -> bool {
-    own_freqs(e) && listen_band(e.channel.rx_hz) == Some("low_fm")
+fn is_low_fm(e: &ChannelEntry, f: Family) -> bool {
+    own_freqs(e) && listen_band(e.channel.rx_hz, f) == Some("low_fm")
 }
 
 /// Why cell `col` of row `row` cannot be set now, or `None`: the cells views.js makes read-only for this record
@@ -185,25 +197,50 @@ pub fn is_locked(cp: &Codeplug, t: CsvTable, row: usize, col: usize) -> Option<S
         return None;
     }
     let e = &cp.channels[row];
-    let why = match columns(t)[col] {
+    let why = match columns(t, cp.family)[col] {
         "RX Frequency (MHz)" | "TX Frequency (MHz)" if !own_freqs(e) => {
             "A trunked channel uses its system's frequencies."
         }
-        "TX Frequency (MHz)" if is_low_fm(e) => "TX follows RX on a low-FM channel.",
-        "Mode" if is_low_fm(e) => "A low-FM channel is always FM.",
-        "RX Only" if is_low_fm(e) => "A low-FM channel is always receive only.",
+        "TX Frequency (MHz)" if is_low_fm(e, cp.family) => "TX follows RX on a low-FM channel.",
+        "Mode" if is_low_fm(e, cp.family) => "A low-FM channel is always FM.",
+        // upstream (R2): a channel's kind is shown, never edited; its record is the kind's stand-in
+        "Mode" | "RX Only"
+            if cp.family == Family::Upstream && e.kind_id().is_some() && !e.base_own() =>
+        {
+            return Some(format!(
+                "This is a {} channel: its record is the kind's stand-in. {UPSTREAM_KINDS_READ_ONLY}",
+                e.kind_label()
+            ));
+        }
+        "RX Only" if is_low_fm(e, cp.family) => "A low-FM channel is always receive only.",
         _ => return None,
     };
     Some(why.to_string())
 }
 
+/// Why a kind edit is refused on an upstream model.
+pub const UPSTREAM_KINDS_READ_ONLY: &str = "Channel kinds (T3, P25, P25T, NXDN, AES) are not editable on upstream RadioFoundry in this version.";
+
+/// A Mode cell's text that names a channel kind (the fork's words, upstream's kind names): upstream's Mode column is
+/// FM or DMR only, and a kind is never set through it.
+fn names_a_kind(text: &str) -> bool {
+    let v = text.trim().to_lowercase();
+    !v.is_empty()
+        && v != "fm"
+        && v != "dmr"
+        && (["t3", "p25", "p25t", "nxdn", "aes", "dmr aes", "dmr_aes"].contains(&v.as_str())
+            || v.starts_with("nxdn"))
+}
+
 /// views.js `rxFreq`: a channel with frequencies of its own receiving in a receive-only band (model.js
 /// `listenBand`) is receive only, TX on RX; in the low FM band it is plain FM too (model.js `applyLowFm`).
-fn listen_rule(e: &mut ChannelEntry) {
-    if own_freqs(e) && listen_band(e.channel.rx_hz).is_some() {
+fn listen_rule(e: &mut ChannelEntry, f: Family) {
+    if own_freqs(e) && listen_band(e.channel.rx_hz, f).is_some() {
         e.channel.flags.rx_only = true;
         e.channel.tx_hz = e.channel.rx_hz;
-        apply_low_fm(e);
+        if f == Family::Fork {
+            apply_low_fm(e);
+        }
     }
 }
 

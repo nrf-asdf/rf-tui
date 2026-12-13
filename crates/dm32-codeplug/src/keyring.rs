@@ -24,11 +24,12 @@
 
 use serde::Serialize;
 
+use crate::family::Family;
 use crate::image::Image;
 use crate::kv::{AreaState, KV_ADDR, KV_SIZE, KvArea, dedupe, encode_area, parse_area};
 use crate::model::{Codeplug, EditError, decode};
 use crate::records::{CH_SIZE, MAX_CHANNELS, PrivacyKind, channel_offset, privacy_kind};
-use crate::systems::{Entries, SECRET_KEY};
+use crate::systems::{Entries, SECRET_KEY, TrafficSecret};
 
 /// `KEY_BASE` and `KEY_MAX`: the keyring is the keys `0x1900 .. 0x1900 + 0x400`.
 pub const KEY_BASE: u16 = 0x1900;
@@ -287,7 +288,8 @@ fn in_ring(key: u16) -> bool {
     in_family(key, KEY_BASE, KEY_MAX)
 }
 
-/// `isSecret`: a system secret or a traffic key.
+/// `isSecret`: a system secret or a traffic key. The families are the same in both editors (0x0300 + 256 and
+/// 0x1900 + 1024: the fork's keyring, upstream's per-system traffic keys).
 pub fn is_secret_key(key: u16) -> bool {
     in_family(key, SECRET_KEY, SECRET_COUNT) || in_ring(key)
 }
@@ -310,7 +312,8 @@ fn decode_key(key: u16, v: &[u8]) -> Option<Key> {
     })
 }
 
-/// The model's keyring from the settings area's (deduped) entries, in their order (`decodeModes`).
+/// The fork's keyring from the settings area's (deduped) entries, in their order (`decodeModes`). Upstream has none:
+/// its keys are its systems' own (`System::traffic_keys`).
 pub(crate) fn decode_ring(entries: &[(u16, Vec<u8>)]) -> Keyring {
     Keyring {
         keys: entries
@@ -413,7 +416,12 @@ fn redact_dmr_basic_keys(b: &mut [u8]) {
 /// channelmodes.js `withoutSecrets`: a copy of the image with every secret taken out: the DMR Basic Privacy keys
 /// zeroed, and every system secret and traffic key removed from a valid settings area (the rest of the area
 /// deduped, the first of each key). An area that is not valid, or is of a newer version, is left alone.
-pub fn without_secrets(img: &Image) -> Image {
+///
+/// `_family` is the family whose secrets these are; the settings-area families are the same in both. Upstream has no
+/// DMR Basic Privacy marker (its own `withoutSecrets` zeroes no record byte), but the key byte behind a fork marker is
+/// zeroed for it too, so a fork image read as upstream never exports a fork key number (an upstream image holds no
+/// such marker, so its export is upstream's).
+pub fn without_secrets(img: &Image, _family: Family) -> Image {
     let mut out = img.clone();
     redact_dmr_basic_keys(out.bytes_mut());
     let Some(sector) = out.bytes().get(KV_ADDR..KV_ADDR + KV_SIZE) else {
@@ -525,9 +533,52 @@ impl std::error::Error for NotRestored {}
 ///
 /// All or nothing: on `Err` the model is as it was.
 pub fn restore_secrets(cp: &mut Codeplug, from: &Image) -> Result<Restored, NotRestored> {
-    let src = decode(from);
+    let src = decode(from, cp.family);
     let mut w = cp.clone();
     let mut done = Restored::default();
+
+    // upstream's traffic keys, per system: matched by system number, type and key ID
+    for s in &mut w.systems {
+        let Some(m) = src.systems.iter().find(|m| m.number == s.number) else {
+            continue;
+        };
+        let theirs = m.traffic_keys();
+        if theirs.is_empty() {
+            continue;
+        }
+        if m.type_id != s.type_id {
+            return Err(NotRestored::Mismatch(format!(
+                "system {} traffic keys (the source's system of that number is another type)",
+                s.number
+            )));
+        }
+        let number = s.number;
+        for k in s.traffic_keys_mut().iter_mut().filter(|k| !k.has_secret()) {
+            let Some(t) = theirs.iter().find(|t| t.id == k.id) else {
+                return Err(NotRestored::Mismatch(format!(
+                    "system {number} traffic key id {}",
+                    k.id
+                )));
+            };
+            k.set_secret(t.secret().clone());
+            done.traffic_keys += 1;
+        }
+        for t in theirs {
+            if s.traffic_keys().iter().any(|k| k.id == t.id) {
+                continue;
+            }
+            let held = s
+                .traffic_keys()
+                .iter()
+                .any(|k| k.slot.is_some() && k.slot == t.slot);
+            let mut add = t.clone();
+            if held {
+                add.slot = None;
+            }
+            s.traffic_keys_mut().push(add);
+            done.traffic_keys += 1;
+        }
+    }
 
     // traffic keys
     for k in &mut w.keyring.keys {
@@ -648,7 +699,7 @@ pub fn restore_secrets(cp: &mut Codeplug, from: &Image) -> Result<Restored, NotR
 /// secret cleared, every DMR Basic Privacy key zeroed, and the image and settings area it was decoded from stripped
 /// as [`without_secrets`] strips them. It is **never encoded** (`encode`, `encode_in_place` and `encode_checked` refuse
 /// it with `EncodeError::Redacted`): its image would lack the secrets. The export of a live model is
-/// `without_secrets(&encode(&live))`, which the in-crate test `redacted_model_equals_without_secrets_of_the_live_encode`
+/// `without_secrets(&encode(&live), family)`, which the in-crate test `redacted_model_equals_without_secrets_of_the_live_encode`
 /// proves equal to what the redacted model would encode to.
 ///
 /// `show --json` and every export go through this.
@@ -659,6 +710,9 @@ pub fn redacted(cp: &Codeplug) -> Codeplug {
     }
     for s in &mut r.systems {
         s.clear_secret();
+        for k in s.traffic_keys_mut() {
+            k.set_secret(TrafficSecret::None);
+        }
     }
     for e in &mut r.channels {
         if let Some(p) = e.channel.privacy.as_mut()
@@ -667,7 +721,7 @@ pub fn redacted(cp: &Codeplug) -> Codeplug {
             p.key = 0;
         }
     }
-    r.base = without_secrets(&cp.base);
+    r.base = without_secrets(&cp.base, cp.family);
     r.redacted = true;
     if r.kv.state == AreaState::Valid {
         r.kv.entries.retain(|(k, _)| !is_secret_key(*k));
@@ -709,8 +763,8 @@ mod tests {
     #[test]
     fn redacted_model_equals_without_secrets_of_the_live_encode() {
         for (name, bytes) in [("corpus", CORPUS), ("modes-corpus", MODES_CORPUS)] {
-            let live = decode(&Image::from_bytes(bytes));
-            let want = without_secrets(&encode(&live).expect("live encodes"));
+            let live = decode(&Image::from_bytes(bytes), Family::Fork);
+            let want = without_secrets(&encode(&live).expect("live encodes"), Family::Fork);
             let mut clone = redacted(&live);
             assert!(clone.redacted && encode(&clone).is_err());
             clone.redacted = false;

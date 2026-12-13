@@ -1,6 +1,7 @@
 //! The codeplug corpus the web app's own model built (conformance/codeplug, see conformance/regen.sh):
 //! `dm32-codeplug` must decode it to the same JSON, encode it back to the same bytes, and turn each
 //! scripted edit into the same byte patch. Never edit a golden; if Rust disagrees, fix Rust.
+use dm32_codeplug::Family;
 use dm32_codeplug::image::Image;
 use dm32_codeplug::kv::get_value;
 use dm32_codeplug::model::{Codeplug, Table, decode, encode};
@@ -36,20 +37,20 @@ fn corpus_is_the_pinned_image() {
 #[test]
 fn decode_matches_js_json() {
     let golden: Value = serde_json::from_str(CORPUS_JSON).unwrap();
-    let ours = serde_json::to_value(decode(&corpus())).unwrap();
+    let ours = serde_json::to_value(decode(&corpus(), Family::Fork)).unwrap();
     assert_eq!(canon(ours), canon(golden["codeplug"].clone()));
 }
 
 #[test]
 fn corpus_keeps_the_unknown_settings_key() {
-    let cp = decode(&corpus());
+    let cp = decode(&corpus(), Family::Fork);
     assert_eq!(get_value(&cp.kv().entries, 0x7777), Some(&[1u8, 2, 3][..]));
 }
 
 #[test]
 fn roundtrip_byte_identical() {
     let img = corpus();
-    let out = encode(&decode(&img)).unwrap();
+    let out = encode(&decode(&img, Family::Fork)).unwrap();
     assert!(out == img, "encode(decode(corpus)) differs from corpus");
 }
 
@@ -95,7 +96,7 @@ fn edits_match_js_patches() {
     let img = corpus();
     for e in &edits {
         let name = e["name"].as_str().unwrap();
-        let mut cp = decode(&img);
+        let mut cp = decode(&img, Family::Fork);
         apply(&mut cp, &e["op"]);
         let out = encode(&cp).unwrap();
         let (a, b) = (img.bytes(), out.bytes());
@@ -124,7 +125,7 @@ fn edits_match_js_patches() {
 
 #[test]
 fn corpus_covers_the_brief() {
-    let cp = decode(&corpus());
+    let cp = decode(&corpus(), Family::Fork);
     let kinds: Vec<_> = cp.channels().iter().filter_map(|c| c.kind()).collect();
     use dm32_codeplug::tags::Kind;
     assert_eq!(

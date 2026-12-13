@@ -552,6 +552,7 @@ mod tests {
     /// new codeplug.
     #[test]
     fn op_codeplug_write_typed_word() {
+        use dm32_codeplug::Family;
         use dm32_codeplug::csv::{CsvTable, cell, columns, set_cell};
         use dm32_codeplug::image::Image;
         use dm32_codeplug::model::{decode, encode};
@@ -561,11 +562,11 @@ mod tests {
 
         const CORPUS: &[u8] = include_bytes!("../../../../conformance/codeplug/corpus.bin");
         let d = scratch("codeplug");
-        let name = columns(CsvTable::Channels)
+        let name = columns(CsvTable::Channels, Family::Fork)
             .iter()
             .position(|c| *c == "Name")
             .unwrap();
-        let mut cp = decode(&Image::from_bytes(CORPUS));
+        let mut cp = decode(&Image::from_bytes(CORPUS), Family::Fork);
         set_cell(&mut cp, CsvTable::Channels, 0, name, "OP RENAMED").unwrap();
         let f = d.0.join("renamed.bin");
         std::fs::write(&f, encode(&cp).unwrap().bytes()).unwrap();
@@ -581,6 +582,8 @@ mod tests {
             replace_keys: false,
             touch: None,
             cps: false,
+            family: None,
+            accept_clear_transmit: false,
         });
         let mut word = None;
         let op = Op::start_in(OpCmd::Codeplug(cmd), Some(s.clone()), Some(d.0.clone()));
@@ -598,7 +601,7 @@ mod tests {
         };
         assert_eq!(c.code, 0, "{r:?}");
         assert_eq!(word, Some(format!("write {sectors}")), "{r:?}");
-        let held = decode(&Image::from_bytes(&s.handle().image()));
+        let held = decode(&Image::from_bytes(&s.handle().image()), Family::Fork);
         assert_eq!(cell(&held, CsvTable::Channels, 0, name), "OP RENAMED");
         // the session's backup, never the real data dir's
         assert!(

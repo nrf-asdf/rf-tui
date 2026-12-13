@@ -1,4 +1,4 @@
-//! The codeplug model: `decode(&Image) -> Codeplug` and `encode(&Codeplug) -> Image` (port of
+//! The codeplug model: `decode(&Image, Family) -> Codeplug` and `encode(&Codeplug) -> Image` (port of
 //! model.js `decode` / `encode`, plus the channel-tag and settings-area parts of channelmodes.js:
 //! tags, and systems with their entries, secrets and the kinds' settings in `systems`).
 //!
@@ -29,6 +29,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::Serialize;
 
+use crate::family::Family;
 use crate::fields::{bcd_id_decode, bcd_id_encode, name_decode, name_encode};
 use crate::image::Image;
 use crate::keyring::{self, Key, KeyAlg, Keyring};
@@ -110,6 +111,8 @@ struct TagState {
     params: Option<Params>,
     /// JS `tagRaw`: the tag as read (`None` for a kind set here).
     raw: Option<Vec<u8>>,
+    /// The family whose kind registry `id` is read with (the model's).
+    family: Family,
 }
 
 impl ChannelEntry {
@@ -135,6 +138,22 @@ impl ChannelEntry {
     /// The tag as stored when the model was decoded (JS `tagRaw`); `None` for a plain channel or a kind set since.
     pub fn tag(&self) -> Option<&[u8]> {
         self.tag.as_ref().and_then(|t| t.raw.as_deref())
+    }
+
+    /// The channel's kind for a read-only Kind column: the kind's short name (modes.js `short`: `T3`, `P25`, `P25T`,
+    /// `NXDN`, `AES`, ...), `kind N` for a live tag of a kind the family does not know, empty for a plain channel.
+    pub fn kind_label(&self) -> String {
+        match (self.kind, self.kind_id()) {
+            (Some(k), _) => k.short_name().to_string(),
+            (None, Some(id)) => format!("kind {id}"),
+            (None, None) => String::new(),
+        }
+    }
+
+    /// The codec of the channel's kind in its model's family (`None` for a plain channel or a kind the family does not
+    /// know).
+    pub fn codec(&self) -> Option<&'static dyn crate::modes::KindCodec> {
+        self.tag.as_ref().and_then(|t| kind_codec(t.id, t.family))
     }
 
     /// The kind's decoded parameters (`None` for a plain channel or an unknown kind).
@@ -177,7 +196,7 @@ impl ChannelEntry {
     /// record's receive-only bit (never for a kind without frequencies of its own, whose record holds its system's).
     fn clear_kind(&mut self, dmr: bool) {
         if let Some(t) = self.tag.take() {
-            let no_own = kind_codec(t.id).is_some_and(|c| !c.own_freqs());
+            let no_own = kind_codec(t.id, t.family).is_some_and(|c| !c.own_freqs());
             self.channel.flags.rx_only = !t.tx || (!t.base_own && no_own);
         }
         self.kind = None;
@@ -193,20 +212,26 @@ impl ChannelEntry {
     /// the channel already has changes nothing; else the old kind's fields go, the module's new parameters come, it
     /// transmits when the module does by default and the channel did, T3 and P25T link the first system of their
     /// type in `systems`, and the record becomes the safe stand-in.
-    pub(crate) fn js_set_kind(&mut self, id: u8, systems: &[System]) -> Result<(), EditError> {
-        let codec = kind_codec(id).ok_or(EditError::UnknownKind(id))?;
+    pub(crate) fn js_set_kind(
+        &mut self,
+        id: u8,
+        systems: &[System],
+        f: Family,
+    ) -> Result<(), EditError> {
+        let codec = kind_codec(id, f).ok_or(EditError::UnknownKind(id))?;
         if self.kind_id() == Some(id) {
             return Ok(());
         }
         let system = codec
             .system_type()
+            .filter(|_| !codec.optional_system())
             .and_then(|ty| systems.iter().find(|s| s.type_id == ty).map(|s| s.number));
         let tx = match self.tag.as_ref() {
             Some(t) => t.tx,
             None => !self.channel.flags.rx_only,
         };
         self.clear_kind(true);
-        self.kind = Some(Kind::from_id(id));
+        self.kind = Some(Kind::from_id(id, f));
         let t = TagState {
             id,
             system,
@@ -217,6 +242,7 @@ impl ChannelEntry {
             fallback: None,
             params: Some(codec.new_params()),
             raw: None,
+            family: f,
         };
         stand_in(&mut self.channel, &t, systems);
         self.tag = Some(t);
@@ -227,6 +253,14 @@ impl ChannelEntry {
     pub(crate) fn set_tag_tx(&mut self, tx: bool) {
         if let Some(t) = self.tag.as_mut() {
             t.tx = tx;
+        }
+    }
+
+    /// JS `c.baseOwn = on` on a channel of a kind (nothing on a plain one).
+    #[cfg_attr(not(feature = "test-util"), allow(dead_code))]
+    pub(crate) fn set_base_own(&mut self, on: bool) {
+        if let Some(t) = self.tag.as_mut() {
+            t.base_own = on;
         }
     }
 
@@ -255,8 +289,8 @@ impl ChannelEntry {
 /// A direct write does not compile:
 ///
 /// ```compile_fail,E0616
-/// # use dm32_codeplug::{image::Image, model::{ChannelEntry, decode}, records::Channel};
-/// let mut cp = decode(&Image::blank());
+/// # use dm32_codeplug::{Family, image::Image, model::{ChannelEntry, decode}, records::Channel};
+/// let mut cp = decode(&Image::blank(), Family::Fork);
 /// cp.channels.push(ChannelEntry::plain(Channel::new_js()));
 /// ```
 ///
@@ -291,22 +325,22 @@ impl ChannelEntry {
 /// ```
 ///
 /// ```compile_fail,E0616
-/// # use dm32_codeplug::{image::Image, model::decode};
-/// let mut cp = decode(&Image::blank());
+/// # use dm32_codeplug::{Family, image::Image, model::decode};
+/// let mut cp = decode(&Image::blank(), Family::Fork);
 /// cp.kv.entries.push((0x1900, vec![0xFF; 37]));
 /// ```
 ///
 /// ```compile_fail,E0616
-/// # use dm32_codeplug::{image::Image, model::decode};
-/// let mut cp = decode(&Image::blank());
+/// # use dm32_codeplug::{Family, image::Image, model::decode};
+/// let mut cp = decode(&Image::blank(), Family::Fork);
 /// cp.orphan_entries.clear();
 /// ```
 ///
 /// while the safe API does:
 ///
 /// ```
-/// # use dm32_codeplug::{image::Image, model::decode, records::Channel};
-/// let mut cp = decode(&Image::blank());
+/// # use dm32_codeplug::{Family, image::Image, model::decode, records::Channel};
+/// let mut cp = decode(&Image::blank(), Family::Fork);
 /// let n = cp.add_channel(Channel::new_js()).unwrap();
 /// cp.edit_channel(n, |ch| ch.name = "Simplex".into()).unwrap();
 /// assert_eq!(cp.channels()[0].channel.number(), n);
@@ -341,12 +375,20 @@ pub struct Codeplug {
     pub(crate) kv: KvArea,
     #[serde(skip)]
     pub(crate) base: Image,
+    /// The firmware family this model was decoded for; encode, validate, CSV and secrets interpret by it.
+    #[serde(skip)]
+    pub(crate) family: Family,
     /// Set only by [`crate::keyring::redacted`]: a model with its secrets taken out. It cannot be encoded.
     #[serde(skip)]
     pub(crate) redacted: bool,
 }
 
 impl Codeplug {
+    /// The firmware family this model was decoded for.
+    pub fn family(&self) -> Family {
+        self.family
+    }
+
     /// The image this model was decoded from.
     pub fn base(&self) -> &Image {
         &self.base
@@ -453,6 +495,8 @@ pub enum EncodeError {
     Params(ParamsMismatch),
     /// The model is redacted (its secrets are taken out): its image would lack them, so it is never written.
     Redacted,
+    /// An upstream traffic key cannot be written (JS throws with this message: a bad key, or no free slot).
+    TrafficKey(&'static str),
 }
 
 impl std::fmt::Display for EncodeError {
@@ -464,6 +508,7 @@ impl std::fmt::Display for EncodeError {
             EncodeError::Redacted => f.write_str(
                 "this model is redacted (its secrets are taken out); encode the live model",
             ),
+            EncodeError::TrafficKey(m) => f.write_str(m),
         }
     }
 }
@@ -501,25 +546,37 @@ fn channel_used(b: &[u8], n: u16) -> bool {
     b[bm] & (1 << bit) != 0
 }
 
-fn decode_general(b: &[u8]) -> General {
+fn decode_general(b: &[u8], f: Family) -> General {
     let g = GENERAL;
     General {
-        callsign: name_decode(&b[g..g + 8]),
+        callsign: name_decode(&b[g..g + 8], f),
         dmr_id: bcd_id_decode(arr(b, g + 8)).filter(|&v| v != 0),
         group_hang: if b[g + 0x18] == 0xFF { 0 } else { b[g + 0x18] },
         private_hang: if b[g + 0x19] == 0xFF { 0 } else { b[g + 0x19] },
-        boot_line1: name_decode(&b[BOOT_TEXT..BOOT_TEXT + 16]),
-        boot_line2: name_decode(&b[BOOT_TEXT + 16..BOOT_TEXT + 32]),
+        boot_line1: name_decode(&b[BOOT_TEXT..BOOT_TEXT + 16], f),
+        boot_line2: name_decode(&b[BOOT_TEXT + 16..BOOT_TEXT + 32], f),
     }
 }
 
-/// model.js `decode`.
-pub fn decode(img: &Image) -> Codeplug {
+/// Upstream model.js `followListen`, which its `decode` applies to every channel: RX in a listen band makes the
+/// channel receive only with TX on RX; a TX frequency in one makes it receive only.
+pub fn follow_listen(c: &mut Channel) {
+    let band = |hz| crate::validate::listen_band(hz, Family::Upstream);
+    if band(c.rx_hz).is_some() {
+        c.flags.rx_only = true;
+        c.tx_hz = c.rx_hz;
+    } else if band(c.tx_hz).is_some() {
+        c.flags.rx_only = true;
+    }
+}
+
+/// model.js `decode`, for the firmware family `f` (required: there is no default).
+pub fn decode(img: &Image, f: Family) -> Codeplug {
     let b = img.bytes();
     let mut contacts = Vec::new();
     for n in 1..=MAX_CONTACTS {
         let off = CONTACTS + (n as usize - 1) * CONTACT_SIZE;
-        if let Some(c) = decode_contact(n, &arr(b, off)) {
+        if let Some(c) = decode_contact(n, &arr(b, off), f) {
             contacts.push(c);
         }
     }
@@ -527,16 +584,16 @@ pub fn decode(img: &Image) -> Codeplug {
     for n in 1..=MAX_RX_LISTS {
         let count = b[LIST_COUNTS + n as usize - 1];
         let off = LISTS + (n as usize - 1) * LIST_SIZE;
-        if let Some(l) = decode_rx_list(n, count, &arr(b, off)) {
+        if let Some(l) = decode_rx_list(n, count, &arr(b, off), f) {
             rx_lists.push(l);
         }
     }
 
     let aprs: Vec<AprsConfig> = (1..=MAX_APRS)
-        .filter_map(|n| decode_aprs(n, &arr(b, APRS_BASE + (n as usize - 1) * APRS_SIZE)))
+        .filter_map(|n| decode_aprs(n, &arr(b, APRS_BASE + (n as usize - 1) * APRS_SIZE), f))
         .collect();
     let dtmf_contacts: Vec<DtmfContact> = (1..=MAX_DTMF)
-        .filter_map(|n| decode_dtmf(n, &arr(b, DTMF_CONTACTS + (n as usize - 1) * DTMF_SIZE)))
+        .filter_map(|n| decode_dtmf(n, &arr(b, DTMF_CONTACTS + (n as usize - 1) * DTMF_SIZE), f))
         .collect();
 
     let kv = parse_area(&kv_sector(b));
@@ -547,17 +604,20 @@ pub fn decode(img: &Image) -> Codeplug {
         }
         let off = channel_offset(n).2;
         let rec: [u8; CH_SIZE] = arr(b, off);
-        let Some(ch) = decode_channel(n, &rec) else {
+        let Some(mut ch) = decode_channel(n, &rec, f) else {
             continue;
         };
+        if f == Family::Upstream {
+            follow_listen(&mut ch);
+        }
         let mut entry = ChannelEntry::plain(ch);
         if kv.state == AreaState::Valid
             && let Some(raw) = get_value(&kv.entries, TAG_KEY_BASE + n - 1)
-            && let Some(tag) = parse_tag(raw)
+            && let Some(tag) = parse_tag(raw, f)
             && tag_is_live(&tag, &entry.channel, &arr(&rec, 0))
         {
             let id = tag.kind.id();
-            let codec = kind_codec(id);
+            let codec = kind_codec(id, f);
             let nf = codec.map_or(0, |c| c.flags().no_fallback);
             entry.kind = match tag.kind {
                 Kind::Unknown(_) => None,
@@ -573,6 +633,7 @@ pub fn decode(img: &Image) -> Codeplug {
                 fallback: None,
                 params: codec.map(|c| c.decode(&tag.params)),
                 raw: Some(raw.to_vec()),
+                family: f,
             });
         }
         channels.push(entry);
@@ -583,8 +644,8 @@ pub fn decode(img: &Image) -> Codeplug {
         channels
             .iter()
             .map(|e| {
-                let (chan, check) = e.tag().and_then(parse_tag)?.fallback?;
-                fallback_ref(chan, check, &all)
+                let (chan, check) = e.tag().and_then(|t| parse_tag(t, f))?.fallback?;
+                fallback_ref(chan, check, &all, f)
             })
             .collect()
     };
@@ -593,7 +654,7 @@ pub fn decode(img: &Image) -> Codeplug {
             t.fallback = fb;
         }
     }
-    let mut vfo = VFO.map(|a| decode_vfo(&arr(b, a)));
+    let mut vfo = VFO.map(|a| decode_vfo(&arr(b, a), f));
     // model.js `linkRefs`: a reference no record answers stays a number
     for c in channels
         .iter_mut()
@@ -615,7 +676,7 @@ pub fn decode(img: &Image) -> Codeplug {
             continue;
         }
         let off = ZONE_DATA + slot * stride;
-        if let Some(z) = decode_zone(slot as u8, &b[off..off + stride], eighty) {
+        if let Some(z) = decode_zone(slot as u8, &b[off..off + stride], eighty, f) {
             zones.push(z);
         }
     }
@@ -628,6 +689,7 @@ pub fn decode(img: &Image) -> Codeplug {
     let modes = systems::decode_modes(
         &area,
         &channels.iter().map(|e| &e.channel).collect::<Vec<_>>(),
+        f,
     );
     // channelmodes.js `decodeModes`: a system no record answers stays a number
     for t in channels.iter_mut().filter_map(|e| e.tag.as_mut()) {
@@ -652,7 +714,7 @@ pub fn decode(img: &Image) -> Codeplug {
     }
 
     Codeplug {
-        general: decode_general(b),
+        general: decode_general(b, f),
         channels,
         zones,
         contacts,
@@ -662,10 +724,15 @@ pub fn decode(img: &Image) -> Codeplug {
         systems: modes.systems,
         orphan_entries: modes.orphan_entries,
         kind_settings: modes.kind_settings,
-        keyring: keyring::decode_ring(&area),
+        // the fork's keyring (system 0xFF); upstream's keys are its systems' own
+        keyring: match f {
+            Family::Fork => keyring::decode_ring(&area),
+            Family::Upstream => Keyring::default(),
+        },
         vfo,
         kv,
         base: img.clone(),
+        family: f,
         redacted: false,
     }
 }
@@ -773,6 +840,7 @@ fn apply_tags(
     channels: &[(&ChannelEntry, u16)],
     base_names: &HashMap<u16, String>,
     names: &HashMap<u16, (u16, &str)>,
+    f: Family,
 ) -> Result<(), ParamsMismatch> {
     let tagged: BTreeMap<u16, &ChannelEntry> = channels
         .iter()
@@ -790,14 +858,14 @@ fn apply_tags(
             continue;
         }
         let n = key - TAG_KEY_BASE + 1;
-        let gone = match (names.get(&n), parse_tag(&value)) {
+        let gone = match (names.get(&n), parse_tag(&value, f)) {
             (None, _) => true,
             (Some(_), None) => false,
             (Some(&(_, cur)), Some(t)) => {
-                t.check == check_of(cur)
+                t.check == check_of(cur, f)
                     || base_names
                         .get(&n)
-                        .is_some_and(|was| t.check == check_of(was))
+                        .is_some_and(|was| t.check == check_of(was, f))
             }
         };
         if gone {
@@ -811,15 +879,15 @@ fn apply_tags(
         if tagged.get(&key).is_none_or(|x| !std::ptr::eq(*x, e)) {
             continue;
         }
-        let here = out.get(key).and_then(parse_tag);
-        let read = t.raw.as_deref().and_then(parse_tag);
+        let here = out.get(key).and_then(|v| parse_tag(v, f));
+        let read = t.raw.as_deref().and_then(|v| parse_tag(v, f));
         // the tag the channel came with: the one at its number, else the one it had where it was read
         let src = match (&here, &read) {
             (Some(h), _) if h.kind.id() == t.id => Some(h),
             (_, Some(r)) if r.kind.id() == t.id => Some(r),
             _ => None,
         };
-        let codec = kind_codec(t.id);
+        let codec = kind_codec(t.id, f);
         let mut params = src.map(|x| x.params.clone()).unwrap_or_default();
         if let (Some(c), Some(p)) = (codec, t.params.as_ref())
             && !src.is_some_and(|x| c.decode(&x.params) == *p)
@@ -838,24 +906,31 @@ fn apply_tags(
                 flags & !nf
             };
         }
-        let fb = fallback_out(t.fallback, src.and_then(|x| x.fallback), names);
+        let fb = fallback_out(t.fallback, src.and_then(|x| x.fallback), names, f);
         if fb.0 != 0 {
             flags |= TAG_FALLBACK;
         }
         let system = t.system.map_or(0xFF, |s| s.wrapping_sub(1));
         out.set(
             key,
-            tag_bytes(t.id, system, check_of(&e.channel.name), flags, fb, &params),
+            tag_bytes(
+                t.id,
+                system,
+                check_of(&e.channel.name, f),
+                flags,
+                fb,
+                &params,
+            ),
         );
     }
     Ok(())
 }
 
 /// The decoded names of the channels an image stores, by number (model.js `channelNames`).
-fn channel_names(b: &[u8]) -> HashMap<u16, String> {
+fn channel_names(b: &[u8], f: Family) -> HashMap<u16, String> {
     (1..=MAX_CHANNELS)
         .filter(|&n| channel_used(b, n))
-        .filter_map(|n| decode_channel(n, &arr(b, channel_offset(n).2)).map(|c| (n, c.name)))
+        .filter_map(|n| decode_channel(n, &arr(b, channel_offset(n).2), f).map(|c| (n, c.name)))
         .collect()
 }
 
@@ -931,7 +1006,7 @@ fn stand_in(c: &mut Channel, t: &TagState, systems: &[System]) {
     c.dmr = true;
     c.flags.rx_only = true;
     // JS `typeof c.system === "object"`: a number as read has no control channel
-    if kind_codec(t.id).is_some_and(|k| !k.own_freqs())
+    if kind_codec(t.id, t.family).is_some_and(|k| !k.own_freqs())
         && !t.system_dangling
         && let Some((rx, tx)) = t.system.and_then(|s| control_channel(systems, s))
     {
@@ -942,6 +1017,8 @@ fn stand_in(c: &mut Channel, t: &TagState, systems: &[System]) {
 
 /// `encode`, and the keyring's slots after it, one per key in order. A model with a record to number
 /// is numbered first, its references following (JS `encode`'s `numberAll`, on a copy here).
+// Encode follows `cp.family()`: the kind and system-type registries, the NXDN/P25 blocks, the key store (the fork's
+// keyring, upstream's per-system traffic keys), the record extras and the name codec.
 fn encode_with_slots(cp: &Codeplug) -> Result<(Image, Vec<Option<u16>>), EncodeError> {
     if cp.redacted {
         return Err(EncodeError::Redacted);
@@ -955,6 +1032,7 @@ fn encode_with_slots(cp: &Codeplug) -> Result<(Image, Vec<Option<u16>>), EncodeE
 }
 
 fn encode_numbered(cp: &Codeplug) -> Result<(Image, Vec<Option<u16>>), EncodeError> {
+    let fam = cp.family;
     let mut slots: Vec<Option<u16>> = cp.keyring.keys.iter().map(|k| k.slot).collect();
     let mut img = cp.base.clone();
     let b = img.bytes_mut();
@@ -1003,8 +1081,16 @@ fn encode_numbered(cp: &Codeplug) -> Result<(Image, Vec<Option<u16>>), EncodeErr
         }
         let off = channel_offset(n).2;
         let stored: [u8; CH_SIZE] = arr(b, off);
-        if !decode_channel(n, &stored).is_some_and(|d| same_channel(&d, &flat)) {
-            b[off..off + CH_SIZE].copy_from_slice(&encode_channel(&flat, &stored));
+        // upstream: the stored record as decode read it (`followListen` applied), so a record nobody edited is never
+        // rewritten (ruling R11: upstream's own encode rewrites such a record; rf-tui keeps its bytes)
+        let read = decode_channel(n, &stored, fam).map(|mut d| {
+            if fam == Family::Upstream {
+                follow_listen(&mut d);
+            }
+            d
+        });
+        if !read.is_some_and(|d| same_channel(&d, &flat)) {
+            b[off..off + CH_SIZE].copy_from_slice(&encode_channel(&flat, &stored, fam));
         }
     }
     for bank in 0..8 {
@@ -1014,8 +1100,8 @@ fn encode_numbered(cp: &Codeplug) -> Result<(Image, Vec<Option<u16>>), EncodeErr
     for (v, &at) in cp.vfo.iter().zip(&VFO) {
         let Some(c) = v else { continue };
         let stored: [u8; CH_SIZE] = arr(b, at);
-        if !decode_vfo(&stored).is_some_and(|d| same_channel(&d, c)) {
-            b[at..at + CH_SIZE].copy_from_slice(&encode_vfo(c, &stored));
+        if !decode_vfo(&stored, fam).is_some_and(|d| same_channel(&d, c)) {
+            b[at..at + CH_SIZE].copy_from_slice(&encode_vfo(c, &stored, fam));
         }
     }
 
@@ -1035,7 +1121,7 @@ fn encode_numbered(cp: &Codeplug) -> Result<(Image, Vec<Option<u16>>), EncodeErr
                 .map(|i| u16::from_le_bytes([stored[16 + 2 * i], stored[17 + 2 * i]]))
                 .take_while(|&n| n != 0)
                 .collect();
-            name_decode(&stored[..16]) == z.name && have == channels
+            name_decode(&stored[..16], fam) == z.name && have == channels
         };
         if !same {
             let want = Zone {
@@ -1044,7 +1130,7 @@ fn encode_numbered(cp: &Codeplug) -> Result<(Image, Vec<Option<u16>>), EncodeErr
                 channels,
                 dangling: Vec::new(),
             };
-            b[off..off + ZONE_RECORD].copy_from_slice(&encode_zone(&want, &stored));
+            b[off..off + ZONE_RECORD].copy_from_slice(&encode_zone(&want, &stored, fam));
         }
     }
     for slot in 0..MAX_ZONES {
@@ -1067,13 +1153,13 @@ fn encode_numbered(cp: &Codeplug) -> Result<(Image, Vec<Option<u16>>), EncodeErr
     for n in 1..=MAX_CONTACTS {
         let off = CONTACTS + (n as usize - 1) * CONTACT_SIZE;
         let stored: [u8; CONTACT_SIZE] = arr(b, off);
-        let have = decode_contact(n, &stored);
+        let have = decode_contact(n, &stored, fam);
         match contacts.get(&(n as u32)) {
             Some(c) => {
                 if !have.as_ref().is_some_and(|h| same_contact(h, c)) {
                     let mut c = (*c).clone();
                     c.number = n;
-                    b[off..off + CONTACT_SIZE].copy_from_slice(&encode_contact(&c, &stored));
+                    b[off..off + CONTACT_SIZE].copy_from_slice(&encode_contact(&c, &stored, fam));
                 }
             }
             None if have.is_some() => b[off..off + CONTACT_SIZE].fill(0xFF),
@@ -1105,7 +1191,7 @@ fn encode_numbered(cp: &Codeplug) -> Result<(Image, Vec<Option<u16>>), EncodeErr
             .take(32)
             .collect();
         let stored: [u8; LIST_SIZE] = arr(b, off);
-        let have = decode_rx_list(n, count, &stored);
+        let have = decode_rx_list(n, count, &stored, fam);
         if !have.is_some_and(|h| h.name == l.name && h.members == members) {
             let want = RxList {
                 number: n,
@@ -1113,7 +1199,7 @@ fn encode_numbered(cp: &Codeplug) -> Result<(Image, Vec<Option<u16>>), EncodeErr
                 members,
                 dangling: Vec::new(),
             };
-            b[off..off + LIST_SIZE].copy_from_slice(&encode_rx_list(&want, &stored));
+            b[off..off + LIST_SIZE].copy_from_slice(&encode_rx_list(&want, &stored, fam));
             b[LIST_COUNTS + n as usize - 1] = want.members.len() as u8 + 1;
         }
     }
@@ -1136,14 +1222,14 @@ fn encode_numbered(cp: &Codeplug) -> Result<(Image, Vec<Option<u16>>), EncodeErr
     for n in 1..=MAX_DTMF {
         let off = DTMF_CONTACTS + (n as usize - 1) * DTMF_SIZE;
         let stored: [u8; DTMF_SIZE] = arr(b, off);
-        let have = decode_dtmf(n, &stored);
+        let have = decode_dtmf(n, &stored, fam);
         match dtmf.get(&(n as u32)) {
             Some(d) => {
                 if !have
                     .as_ref()
                     .is_some_and(|h| h.name == d.name && h.code == d.code)
                 {
-                    b[off..off + DTMF_SIZE].copy_from_slice(&encode_dtmf(d, &stored));
+                    b[off..off + DTMF_SIZE].copy_from_slice(&encode_dtmf(d, &stored, fam));
                 }
             }
             None if have.is_some() => b[off] = 0xFF,
@@ -1163,13 +1249,13 @@ fn encode_numbered(cp: &Codeplug) -> Result<(Image, Vec<Option<u16>>), EncodeErr
     for n in 1..=MAX_APRS {
         let off = APRS_BASE + (n as usize - 1) * APRS_SIZE;
         let stored: [u8; APRS_SIZE] = arr(b, off);
-        let have = decode_aprs(n, &stored);
+        let have = decode_aprs(n, &stored, fam);
         match aprs.get(&(n as u32)) {
             Some(a) => {
                 if !have.as_ref().is_some_and(|h| same_aprs(h, a)) {
                     let mut a = (*a).clone();
                     a.number = n;
-                    b[off..off + APRS_SIZE].copy_from_slice(&encode_aprs(&a, &stored));
+                    b[off..off + APRS_SIZE].copy_from_slice(&encode_aprs(&a, &stored, fam));
                 }
             }
             None if have.is_some() => b[off] = 0xFF,
@@ -1177,14 +1263,14 @@ fn encode_numbered(cp: &Codeplug) -> Result<(Image, Vec<Option<u16>>), EncodeErr
         }
     }
 
-    encode_general(&cp.general, b);
+    encode_general(&cp.general, b, fam);
 
     // The settings area: tags, and any entry the model's `kv` changed. Never over a newer area.
     let sector = kv_sector(b);
     let area = parse_area(&sector);
     if area.state != AreaState::Newer {
         let numbered_systems = systems::numbered(&cp.systems);
-        let (out, new_slots) = mode_entries(cp, &area, &numbered, &numbered_systems)?;
+        let (out, new_slots) = mode_entries(cp, &area, &numbered, &numbered_systems, false)?;
         slots = new_slots;
         if out.changed {
             let next = KvArea {
@@ -1211,21 +1297,34 @@ fn mode_entries(
     area: &KvArea,
     numbered: &[(&ChannelEntry, u16)],
     numbered_systems: &[(&System, u8)],
+    sizing: bool,
 ) -> Result<(Entries, Vec<Option<u16>>), EncodeError> {
     let mut out = Entries {
         list: dedupe(&cp.kv.entries),
         changed: cp.kv != *area,
+        overflow: 0,
     };
-    let base_names = channel_names(cp.base.bytes());
+    let base_names = channel_names(cp.base.bytes(), cp.family);
     let names: HashMap<u16, (u16, &str)> = numbered
         .iter()
         .map(|&(e, n)| (n, (n, e.channel.name.as_str())))
         .collect();
-    systems::apply_systems(&mut out, numbered_systems, &names)?;
-    // the keyring sits between the systems and the entries, as in `modeEntries`
-    let slots = keyring::apply_keyring(&mut out, &cp.keyring);
+    let f = cp.family;
+    systems::apply_systems(&mut out, numbered_systems, &names, f)?;
+    // the keys sit between the systems and the entries, as in `modeEntries`: the fork's keyring, upstream's systems'
+    // traffic keys
+    let mut slots: Vec<Option<u16>> = cp.keyring.keys.iter().map(|k| k.slot).collect();
+    match f {
+        Family::Fork => slots = keyring::apply_keyring(&mut out, &cp.keyring),
+        Family::Upstream => {
+            let stored = dedupe(&cp.kv.entries);
+            // as upstream's editor, a key that takes a free slot does not keep it in the model
+            out.overflow = systems::apply_traffic(&mut out, numbered_systems, &stored, sizing, f)
+                .map_err(|e| EncodeError::TrafficKey(e.0))?;
+        }
+    }
     systems::apply_entries(&mut out, numbered_systems, &cp.orphan_entries)?;
-    apply_tags(&mut out, numbered, &base_names, &names)?;
+    apply_tags(&mut out, numbered, &base_names, &names, f)?;
     systems::apply_kind_settings(&mut out, &cp.kind_settings);
     Ok((out, slots))
 }
@@ -1255,23 +1354,23 @@ pub(crate) fn mode_area_use(
         .cloned()
         .collect();
     let numbered_systems = systems::numbered(&kept);
-    let (mut out, _) = mode_entries(cp, &area, &numbered, &numbered_systems).ok()?;
+    let (mut out, _) = mode_entries(cp, &area, &numbered, &numbered_systems, true).ok()?;
     general(&mut out);
     let hdr = if area.state == AreaState::Valid {
         sector[5] as usize
     } else {
         crate::kv::KV_HDR
     };
-    let used = out.list.iter().map(|(_, v)| 4 + v.len()).sum();
+    let used = out.list.iter().map(|(_, v)| 4 + v.len()).sum::<usize>() + out.overflow;
     Some((used, KV_SIZE - hdr))
 }
 
 /// records.js `encodeGeneral`, the fields modelled: each written only when it differs.
-fn encode_general(s: &General, b: &mut [u8]) {
-    let was = decode_general(b);
+fn encode_general(s: &General, b: &mut [u8], f: Family) {
+    let was = decode_general(b, f);
     let g = GENERAL;
     if was.callsign != s.callsign {
-        b[g..g + 8].copy_from_slice(&name_encode(&s.callsign, 8));
+        b[g..g + 8].copy_from_slice(&name_encode(&s.callsign, 8, f));
     }
     let id = s.dmr_id.filter(|&v| v != 0);
     if was.dmr_id != id {
@@ -1287,10 +1386,10 @@ fn encode_general(s: &General, b: &mut [u8]) {
         b[g + 0x19] = s.private_hang;
     }
     if was.boot_line1 != s.boot_line1 {
-        b[BOOT_TEXT..BOOT_TEXT + 16].copy_from_slice(&name_encode(&s.boot_line1, 16));
+        b[BOOT_TEXT..BOOT_TEXT + 16].copy_from_slice(&name_encode(&s.boot_line1, 16, f));
     }
     if was.boot_line2 != s.boot_line2 {
-        b[BOOT_TEXT + 16..BOOT_TEXT + 32].copy_from_slice(&name_encode(&s.boot_line2, 16));
+        b[BOOT_TEXT + 16..BOOT_TEXT + 32].copy_from_slice(&name_encode(&s.boot_line2, 16, f));
     }
 }
 
@@ -1365,6 +1464,8 @@ pub enum EditError {
     NoFreeNumber { table: Table },
     /// A kind id this crate has no codec for (JS `kindRow` is null).
     UnknownKind(u8),
+    /// A record made for the other firmware family (a `System::new` with the other `Family`).
+    OtherFamily,
     /// The channel is plain: it has no kind, parameters, system or fallback.
     NotAKind { channel: u16 },
     /// Parameters of another kind.
@@ -1405,6 +1506,7 @@ impl std::fmt::Display for EditError {
             ),
             EditError::NoFreeNumber { table } => write!(f, "no free {table:?} number"),
             EditError::UnknownKind(id) => write!(f, "unknown kind {id}"),
+            EditError::OtherFamily => f.write_str("made for the other firmware family"),
             EditError::NotAKind { channel } => write!(f, "channel {channel} has no kind"),
             EditError::Params(e) => e.fmt(f),
             EditError::Unsupported { table } => write!(f, "{table:?} cannot be unnumbered"),
@@ -1540,10 +1642,14 @@ impl Codeplug {
             return self.set_plain(n, true);
         };
         let id = kind.id();
-        kind_codec(id).ok_or(EditError::UnknownKind(id))?;
+        // the kind must be the family's (the fork's `Am` on an upstream model is no kind it knows)
+        if Kind::from_id(id, self.family) != kind {
+            return Err(EditError::UnknownKind(id));
+        }
+        kind_codec(id, self.family).ok_or(EditError::UnknownKind(id))?;
         let i = self.chan_index(n)?;
         let systems = std::mem::take(&mut self.systems);
-        let r = self.channels[i].js_set_kind(id, &systems);
+        let r = self.channels[i].js_set_kind(id, &systems, self.family);
         self.systems = systems;
         r
     }
@@ -1565,7 +1671,7 @@ impl Codeplug {
     /// Set channel `n`'s kind parameters; another kind's are refused.
     pub fn set_params(&mut self, n: u16, p: Params) -> Result<(), EditError> {
         let t = self.tag_mut(n)?;
-        let codec = kind_codec(t.id).ok_or(EditError::UnknownKind(t.id))?;
+        let codec = kind_codec(t.id, t.family).ok_or(EditError::UnknownKind(t.id))?;
         if codec.new_params().name() != p.name() {
             return Err(EditError::Params(ParamsMismatch::new(t.id, &p)));
         }
@@ -1782,6 +1888,18 @@ impl Codeplug {
         self.systems.remove(i);
         for e in &mut self.channels {
             if e.system() == Some(n) && !e.system_dangling() {
+                // a kind whose system is optional (upstream NXDN) keeps its kind, with no system
+                let optional = e
+                    .tag
+                    .as_ref()
+                    .and_then(|t| kind_codec(t.id, t.family))
+                    .is_some_and(|c| c.optional_system());
+                if optional {
+                    if let Some(t) = e.tag.as_mut() {
+                        t.system = None;
+                    }
+                    continue;
+                }
                 e.clear_kind(true);
                 e.channel.flags.rx_only = true;
             }
@@ -2403,6 +2521,10 @@ impl Codeplug {
 
     /// Add a trunking system; its fallback, if a channel, must be one of the model. Returns its number.
     pub fn add_system(&mut self, mut s: System) -> Result<u16, EditError> {
+        // a system made for the other family reads its type with the other registry
+        if s.family != self.family {
+            return Err(EditError::OtherFamily);
+        }
         self.check_fallback(s.fallback, None)?;
         s.number = 0;
         self.number_new(Table::Systems, |cp| cp.systems.push(s))
@@ -2760,7 +2882,7 @@ mod tests {
     /// with no number yet, which `unnumber` leaves holding a provisional one above the table's maximum, adds no tag.
     #[test]
     fn area_use_ignores_a_channel_with_a_provisional_number() {
-        let base = decode(&Image::from_bytes(MODES_CORPUS));
+        let base = decode(&Image::from_bytes(MODES_CORPUS), Family::Fork);
         let n = base
             .channels
             .iter()
