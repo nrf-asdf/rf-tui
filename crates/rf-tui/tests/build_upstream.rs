@@ -250,28 +250,34 @@ fn build_upstream_failure_leaves_nothing_behind() {
     );
 }
 
-/// A read-only parent: the staging dir cannot be made, so nothing is built and OUT does not appear.
+/// A read-only parent: the staging dir cannot be made at publish time, so OUT does not appear. Real build.
 #[test]
 fn build_upstream_unwritable_out_parent_leaves_nothing() {
     use std::os::unix::fs::PermissionsExt;
-    let Ok(clone) = std::env::var("RFTUI_UPSTREAM_CLONE") else {
-        eprintln!("skipped: set RFTUI_UPSTREAM_CLONE (a RadioFoundry clone holding the pin)");
+    let (Ok(clone), Ok("1")) = (
+        std::env::var("RFTUI_UPSTREAM_CLONE"),
+        std::env::var("RFTUI_BUILD_UPSTREAM").as_deref(),
+    ) else {
+        eprintln!("skipped: set RFTUI_BUILD_UPSTREAM=1 and RFTUI_UPSTREAM_CLONE");
         return;
     };
     let t = tempfile::tempdir().unwrap();
     let parent = t.path().join("ro");
     std::fs::create_dir(&parent).unwrap();
     std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o555)).unwrap();
-    let tc = t.path().join("tc");
-    std::fs::create_dir(&tc).unwrap();
-    exe(&tc.join("csky-elf-gcc"), "#!/bin/sh\nexit 0\n");
+    let bin = isolated::bin();
+    let tui = bin.get_program().to_owned();
     let res = Command::new("sh")
         .arg(script())
-        .args(["--clone", &clone, "--toolchain"])
-        .arg(&tc)
+        .args(["--clone", &clone])
+        .args(
+            std::env::var("RFTUI_UPSTREAM_TOOLCHAIN")
+                .iter()
+                .flat_map(|t| ["--toolchain", t.as_str()]),
+        )
         .arg("--out")
         .arg(parent.join("out"))
-        .env("RFTUI_BIN", "sh")
+        .env("RFTUI_BIN", &tui)
         .output()
         .unwrap();
     let left = std::fs::read_dir(&parent).unwrap().count();
@@ -321,6 +327,49 @@ fn build_upstream_failed_publish_leaves_out_as_it_was() {
     let names: Vec<_> = std::fs::read_dir(t.path().join("o")).unwrap().collect();
     assert_eq!(names.len(), 1, "staging dir left behind: {names:?}");
     assert_eq!(std::fs::read_dir(&out).unwrap().count(), 0);
+}
+
+/// A trailing slash on `--out` means the same directory, absent or already empty. Real builds.
+#[test]
+fn build_upstream_trailing_slash_out() {
+    if std::env::var("RFTUI_BUILD_UPSTREAM").as_deref() != Ok("1") {
+        eprintln!("skipped: set RFTUI_BUILD_UPSTREAM=1");
+        return;
+    }
+    let bin = isolated::bin();
+    let tui = bin.get_program().to_owned();
+    let t = tempfile::tempdir().unwrap();
+    for (name, precreate) in [("absent", false), ("empty", true)] {
+        let out = t.path().join(name);
+        if precreate {
+            std::fs::create_dir(&out).unwrap();
+        }
+        let mut cmd = Command::new("sh");
+        cmd.arg(script())
+            .arg("--out")
+            .arg(format!("{}/", out.display()))
+            .env("RFTUI_BIN", &tui);
+        if let Ok(c) = std::env::var("RFTUI_UPSTREAM_CLONE") {
+            cmd.arg("--clone").arg(c);
+        }
+        if let Ok(c) = std::env::var("RFTUI_UPSTREAM_TOOLCHAIN") {
+            cmd.arg("--toolchain").arg(c);
+        }
+        let res = cmd.output().unwrap();
+        assert_eq!(
+            res.status.code(),
+            Some(0),
+            "{name}: {}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+        assert_eq!(std::fs::read_dir(&out).unwrap().count(), 3, "{name}");
+        let siblings = std::fs::read_dir(t.path()).unwrap().count();
+        assert_eq!(
+            siblings,
+            if precreate { 2 } else { 1 },
+            "staging dir left behind"
+        );
+    }
 }
 
 #[test]

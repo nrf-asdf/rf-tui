@@ -50,6 +50,8 @@ if [ -z "$out" ]; then
 	out="$HOME/.local/share/rf-tui/images/upstream-$git8"
 fi
 case "$out" in /*) ;; *) out="$PWD/$out" ;; esac
+# no trailing slashes ("/" itself stays, and is refused below: it is not empty)
+while [ "$out" != "/" ] && [ "${out%/}" != "$out" ]; do out=${out%/}; done
 if [ -e "$out" ] && { [ ! -d "$out" ] || [ -n "$(ls -A "$out")" ]; }; then
 	echo "refusing: $out exists and is not an empty directory" >&2
 	exit 1
@@ -80,11 +82,6 @@ trap 'rm -rf "$work" ${stage:+"$stage"}' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-# staging beside OUT, on OUT's filesystem, so the publish at the end is one rename
-mkdir -p "$(dirname "$out")" || exit 1
-stage="$out.partial.$$"
-mkdir "$stage" || exit 1
-
 echo "== checking out $git8 from $clone"
 git clone -q --shared --no-checkout "$clone" "$work/rf" || exit 1
 cd "$work/rf"
@@ -109,7 +106,12 @@ json="rfoundry-dm32-dev-$git8.json"
 (cd "$work/out" && shasum -a 256 -c SHA256SUMS) || exit 1
 "$rftui" flash check "$work/out/$bin" --manifest "$work/out/$json" || exit 1
 
-# only a verified build reaches OUT, in one rename
+# Only a verified build reaches OUT, in one rename from a staging dir beside it (on OUT's filesystem). Nothing is
+# created before this point, so a failed build leaves no new directories. A signal between the rmdir of an existing
+# empty OUT and the mv can leave OUT absent: accepted, a retry just builds again.
+mkdir -p "$(dirname "$out")" || exit 1
+stage="$out.partial.$$"
+mkdir "$stage" || exit 1
 cp "$work/out/$bin" "$work/out/$json" "$work/out/SHA256SUMS" "$stage/" || exit 1
 preexisting=0
 if [ -d "$out" ]; then preexisting=1; rmdir "$out" || exit 1; fi
