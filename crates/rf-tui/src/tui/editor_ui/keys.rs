@@ -1,6 +1,7 @@
 //! The Codeplug tab's keys: moving, opening and editing records, the y/n questions, undo/redo and Problems; open,
 //! save and write ([`files`]).
 
+use dm32_codeplug::Family;
 use dm32_codeplug::csv::{self, Changed, CsvTable};
 use dm32_codeplug::validate::table_label;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -265,6 +266,26 @@ fn accept(app: &mut App) {
 }
 
 fn question_key(app: &mut App, k: KeyEvent) {
+    if let Some(Question::OpenFamily { source, .. }) = &app.codeplug.question {
+        let family = match k.code {
+            KeyCode::Char('f') | KeyCode::Char('F') => Family::Fork,
+            KeyCode::Char('u') | KeyCode::Char('U') => Family::Upstream,
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                let what = source.describe();
+                app.codeplug.question = None;
+                app.codeplug.message =
+                    Some(format!("{what} not opened; the codeplug is unchanged"));
+                return;
+            }
+            _ => {
+                app.codeplug.message = Some("f (fork), u (upstream), or n".into());
+                return;
+            }
+        };
+        let source = source.clone();
+        app.codeplug.question = None;
+        return files::open_family_answered(app, source, family);
+    }
     let yes = match k.code {
         KeyCode::Char('y') | KeyCode::Char('Y') => true,
         KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => false,
@@ -296,6 +317,8 @@ fn question_key(app: &mut App, k: KeyEvent) {
             return;
         }
         Question::RestoreDraft(_) => return files::restore_draft(app),
+        // answered above, with its own keys
+        Question::OpenFamily { .. } => return,
         q @ (Question::Delete { .. } | Question::Renumber(_)) => q,
     };
     let Some(ed) = app.editor.as_mut() else {

@@ -9,6 +9,10 @@
 //!   picked, or the radio is read-only. The image comes from [`Editor::encode_for_write`] and nothing else (ruling
 //!   R18), is saved to `<codeplugs>/<stamp>-to-radio.bin`, and `codeplug write --port P --file <that>` runs on the
 //!   worker with every gate: its plan and `write N` question arrive in the log and the input line. Never `--yes`.
+//!   `--family` is the model's family (unless the image shows no sign of either, ruling R18), so a codeplug of the
+//!   other family than the radio's runs the migration check, whose class (a) hits ask `clear N` first.
+//! - **The family** a codeplug is opened as: the radio's for a read from it; for a file the family its signs show, the
+//!   radio's when it shows neither; asked ([`Question::OpenFamily`]) when that leaves it open (spec 8.2-8.3).
 //!
 //! `<codeplugs>` is `<data_dir>/codeplugs`, or `<data_dir>/sim/codeplugs` on a simulated session.
 
@@ -16,9 +20,14 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use dm32_codeplug::Family;
+use dm32_codeplug::family::{ImageFamily, image_family};
+use dm32_codeplug::image::Image;
 
 use crate::app::{App, InputLine, Tab};
-use crate::codeplug_cmd::{CodeplugCmd, CodeplugDone, ReadArgs, WriteArgs, WriteOutcome};
+use crate::codeplug_cmd::{
+    CodeplugCmd, CodeplugDone, FamilyArg, ReadArgs, WriteArgs, WriteOutcome, classify_file,
+    family_title,
+};
 use crate::compat::{Access, codeplug_family, describe, radio_family};
 use crate::tui::editor::{
     Draft, Editor, EditorSource, WriteImageError, create_private_dir, file_stamp, save_image,
@@ -155,11 +164,97 @@ pub(super) fn open_entered(app: &mut App) {
     }
 }
 
-/// The family a codeplug is opened as: the connected radio's (from identify).
-// R2f: with no radio, or an Unknown one, the image's family, or ask when it is Neutral/Mixed; until then the fork's
-// reading, as before.
-fn open_family(app: &App) -> Family {
+/// How a codeplug being opened is read: as a family, or the user is asked which (why).
+enum OpenAs {
+    Family(Family),
+    Ask(String),
+}
+
+/// The family a codeplug is opened as (spec 8.2-8.3). Read from the radio (`from_radio`): the radio's family, which
+/// one of an unknown family does not give (asked). A file: the family its signs show; with no sign of either (a plain
+/// FM/DMR codeplug), the connected radio's when it has a known family, else asked; with signs of both, asked. Never
+/// the fork's by default: a codeplug read with the wrong family's meanings shows wrong kinds, keys and power.
+fn open_as(app: &App, image: &Image, from_radio: bool) -> OpenAs {
+    let radio = codeplug_family(app.firmware.as_ref().and_then(radio_family));
+    if from_radio {
+        return match radio {
+            Some(f) => OpenAs::Family(f),
+            None => OpenAs::Ask(
+                "this build cannot tell which firmware family the radio runs (the DM32-nxdn-p25 fork or upstream \
+                 RadioFoundry)"
+                    .into(),
+            ),
+        };
+    }
+    match (image_family(image), radio) {
+        (ImageFamily::Fork { .. }, _) => OpenAs::Family(Family::Fork),
+        (ImageFamily::Upstream { .. }, _) => OpenAs::Family(Family::Upstream),
+        (ImageFamily::Neutral, Some(f)) => OpenAs::Family(f),
+        (ImageFamily::Neutral, None) => OpenAs::Ask(
+            "the file shows no sign of either firmware family (a plain FM/DMR codeplug reads the same in both but for \
+             a few record bytes), and no radio of a known family is connected"
+                .into(),
+        ),
+        (ImageFamily::Mixed { fork, upstream }, _) => OpenAs::Ask(format!(
+            "the file holds signs of both firmware families ({fork} of the fork's, {upstream} of upstream's)"
+        )),
+    }
+}
+
+/// Opens `source` read as `open_as` says, or asks which family ([`Question::OpenFamily`]). `Ok` the message (opened,
+/// or asked), `Err` why it was not opened.
+fn open_source(app: &mut App, source: EditorSource, from_radio: bool) -> Result<String, String> {
+    let (image, _) = load_source(&source)?;
+    match open_as(app, &image, from_radio) {
+        OpenAs::Family(f) => open_with(app, source, f),
+        OpenAs::Ask(why) => {
+            app.codeplug.question = Some(Question::OpenFamily {
+                source: source.clone(),
+                why,
+            });
+            Ok(format!(
+                "{}: which firmware family? (the Codeplug tab asks)",
+                source.describe()
+            ))
+        }
+    }
+}
+
+/// The image `source` names, loaded as `codeplug --file` loads it.
+fn load_source(source: &EditorSource) -> Result<(Image, Option<String>), String> {
+    let p = source.image_path();
+    let bytes = std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?;
+    classify_file(&bytes).map_err(|e| format!("{}: {e}", p.display()))
+}
+
+/// Opens `source` read as `family`, in place of the open codeplug: `Ok` the message, `Err` the loader's.
+fn open_with(app: &mut App, source: EditorSource, family: Family) -> Result<String, String> {
+    let (ed, warning) = Editor::open_path(source.clone(), family)?;
+    let mut m = match &source {
+        EditorSource::Radio { .. } => "opened the codeplug read from the radio".to_string(),
+        _ => format!("opened {}", source.image_path().display()),
+    };
+    if family != open_default(app) {
+        m.push_str(&format!(" as {}'s", family_title(family)));
+    }
+    if let Some(w) = warning {
+        m.push_str(&format!(" (warning: {w})"));
+    }
+    replace_editor(app, ed, m.clone(), Replace::Opened);
+    Ok(m)
+}
+
+/// The family a codeplug opened goes without saying: the connected radio's, else the fork's.
+fn open_default(app: &App) -> Family {
     codeplug_family(app.firmware.as_ref().and_then(radio_family)).unwrap_or(Family::Fork)
+}
+
+/// f or u at [`Question::OpenFamily`]: `source` opened as `family`.
+pub(super) fn open_family_answered(app: &mut App, source: EditorSource, family: Family) {
+    match open_with(app, source, family) {
+        Ok(m) => say(app, m),
+        Err(e) => say(app, format!("not opened: {e}; the codeplug is unchanged")),
+    }
 }
 
 fn open_file(app: &mut App, path: &Path) {
@@ -173,14 +268,8 @@ fn open_file(app: &mut App, path: &Path) {
         );
         return;
     }
-    match Editor::open_path(EditorSource::File(path.clone()), open_family(app)) {
-        Ok((ed, warning)) => {
-            let mut m = format!("opened {}", path.display());
-            if let Some(w) = warning {
-                m.push_str(&format!(" (warning: {w})"));
-            }
-            replace_editor(app, ed, m, Replace::Opened);
-        }
+    match open_source(app, EditorSource::File(path), false) {
+        Ok(m) => say(app, m),
         Err(e) => say(app, format!("not opened: {e}; the codeplug is unchanged")),
     }
 }
@@ -391,6 +480,10 @@ pub(super) fn run_write(app: &mut App) {
         Ok(d) => d,
         Err(e) => return say(app, format!("not written: {e}")),
     };
+    // the family the model is read as goes with it, unless the image shows no sign of either: then its provenance is
+    // unknown and the gate checks it as if made for the other family than the radio's (ruling R18)
+    let family =
+        (image_family(&image) != ImageFamily::Neutral).then(|| FamilyArg::from(ed.cp().family()));
     let file = stamped(&dir, SystemTime::now(), "-to-radio.bin");
     if let Err(e) = save_image(&file, &image, false) {
         return say(app, format!("not written: {e}"));
@@ -406,6 +499,8 @@ pub(super) fn run_write(app: &mut App) {
         replace_keys: form.replace_keys,
         touch: None,
         cps: false,
+        family,
+        accept_clear_transmit: false,
     });
     match app.start_codeplug(cmd, CodeplugJob::Write { image: file, rev }) {
         Ok(()) => say(
@@ -458,15 +553,8 @@ fn read_done(
             true,
         );
     }
-    match Editor::open_path(EditorSource::Radio { at, image: out }, open_family(app)) {
-        Ok((ed, warning)) => {
-            let mut m = "opened the codeplug read from the radio".to_string();
-            if let Some(w) = warning {
-                m.push_str(&format!(" (warning: {w})"));
-            }
-            replace_editor(app, ed, m.clone(), Replace::Opened);
-            (m, true)
-        }
+    match open_source(app, EditorSource::Radio { at, image: out }, true) {
+        Ok(m) => (m, true),
         Err(e) => (format!("read, but not opened: {e}"), false),
     }
 }

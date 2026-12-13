@@ -9,8 +9,12 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::Line;
 use ratatui::widgets::{Block, List, ListItem, ListState, Paragraph, Row, Table, TableState, Wrap};
 
-use super::{DIRTY, ITEMS, Item, LEFT_WIDTH, Pane, Typing, WriteForm, record_word, title};
+use super::{
+    DIRTY, ITEMS, Item, LEFT_WIDTH, Pane, Question, Typing, WriteForm, record_word, title,
+};
 use crate::app::App;
+use crate::codeplug_cmd::{family_title, family_word};
+use crate::compat::{codeplug_family, radio_family};
 
 fn bold() -> Style {
     Style::new().add_modifier(Modifier::BOLD)
@@ -33,7 +37,8 @@ fn wrapped(text: String) -> Paragraph<'static> {
     Paragraph::new(text).wrap(Wrap { trim: false })
 }
 
-/// The tab's status line: source, dirty marker, problem counts, keys missing, a failed draft save.
+/// The tab's status line: source, the family the codeplug is read as, dirty marker, problem counts, keys missing, a
+/// failed draft save.
 fn status_text(app: &App) -> String {
     let Some(ed) = &app.editor else {
         return "no codeplug".into();
@@ -46,6 +51,7 @@ fn status_text(app: &App) -> String {
     let warnings = ed.problems().len() - errors;
     let mut f = vec![
         ed.source().describe(),
+        format!("{} codeplug", family_word(ed.cp().family())),
         if ed.dirty() { DIRTY } else { "unchanged" }.to_string(),
         format!("{errors} errors, {warnings} warnings"),
     ];
@@ -62,6 +68,8 @@ fn help_text(app: &App) -> &'static str {
     let v = &app.codeplug;
     if v.editing() {
         "Enter accept   Esc cancel   Ctrl-U clear"
+    } else if matches!(v.question, Some(Question::OpenFamily { .. })) {
+        "f fork   u upstream   n/Esc open nothing"
     } else if v.question.is_some() {
         "y yes   n no"
     } else if v.write.is_some() {
@@ -86,16 +94,35 @@ fn help_text(app: &App) -> &'static str {
     }
 }
 
-/// The write's options before Run.
-fn write_form_text(f: &WriteForm) -> String {
+/// The write's options before Run; `cross`: the line saying the codeplug is the other family's, when it is.
+fn write_form_text(f: &WriteForm, cross: Option<String>) -> String {
     let mark = |on: bool| if on { "[x]" } else { "[ ]" };
-    format!(
+    let mut text = format!(
         "{} k  keep the radio's own name, DMR ID and boot text (--keep-identity)\n\
          {} r  allow deleting or replacing traffic keys the radio holds (--replace-keys)\n\
          Enter runs codeplug write: a fresh backup, the plan, then you type `write N`. Esc cancels.",
         mark(f.keep_identity),
         mark(f.replace_keys)
-    )
+    );
+    if let Some(c) = cross {
+        text.push('\n');
+        text.push_str(&c);
+    }
+    text
+}
+
+/// When the open codeplug is the other family's than the connected radio's: the write runs the migration check first.
+fn cross_line(app: &App) -> Option<String> {
+    let ed = app.editor.as_ref()?;
+    let radio = codeplug_family(app.firmware.as_ref().and_then(radio_family))?;
+    (ed.cp().family() != radio).then(|| {
+        format!(
+            "This is {}'s codeplug and the radio runs {}: the write lists what reads differently, and channels that \
+             would transmit in the clear (class (a)) ask you to type `clear N` first.",
+            family_title(ed.cp().family()),
+            family_title(radio)
+        )
+    })
 }
 
 pub fn draw(f: &mut Frame, area: Rect, app: &App) {
@@ -118,14 +145,20 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App) {
         };
         Some(wrapped(format!("> {}_", app.input.text)).block(Block::bordered().title(title)))
     } else if let Some(q) = &v.question {
+        let yn = if matches!(q, Question::OpenFamily { .. }) {
+            ""
+        } else {
+            " (y/n)"
+        };
         Some(
-            wrapped(format!("{} (y/n)", q.text(v.draft_error.as_deref())))
+            wrapped(format!("{}{yn}", q.text(v.draft_error.as_deref())))
                 .style(bold())
                 .block(Block::bordered().title("Question")),
         )
     } else {
         v.write.as_ref().map(|f| {
-            wrapped(write_form_text(f)).block(Block::bordered().title("Write to the radio"))
+            wrapped(write_form_text(f, cross_line(app)))
+                .block(Block::bordered().title("Write to the radio"))
         })
     };
     // a paragraph's line count includes its block's borders

@@ -212,6 +212,9 @@ fn req(file: &Path, d: &Path, cps: bool) -> WriteRequest {
         expect_plan: None,
         replace_keys: false,
         cps,
+        family: None,
+        accept_clear_transmit: false,
+        clear_by_typing: false,
     }
 }
 

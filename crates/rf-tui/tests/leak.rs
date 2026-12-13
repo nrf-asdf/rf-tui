@@ -402,6 +402,9 @@ fn write_on_sim_with(
         replace_keys: true,
         // the X path's refusals are driven here (`refuse_xs`)
         cps: true,
+        family: None,
+        accept_clear_transmit: false,
+        clear_by_typing: false,
     };
     let mut cfg = dm32_sim::SimConfig::firmware_dm32().with_codeplug(radio);
     cfg.faults = faults;

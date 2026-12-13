@@ -19,6 +19,10 @@
 //! **The draft file is marked** ([`DRAFT_MAGIC`] first): `classify_file` refuses it, so a copy of it elsewhere is
 //! never opened, shown or written as a codeplug (ruling R27).
 //!
+//! **The draft records its family** (`current.json` `family`, spec 8.3): restored, the model is read as the family it
+//! was edited as, whatever the radio connected then runs, so a Write of it to a radio of the other family runs the
+//! migration check. A draft from before R2 records none and is the fork's.
+//!
 //! **Every source is opened from its file** ([`Editor::open_path`]): the SHA-256 the draft records is of exactly the
 //! image `classify_file` makes of that file's bytes, which is what the restore checks it against.
 
@@ -416,6 +420,10 @@ struct Meta {
     /// this build writes): false, so the draft restores keys-missing.
     #[serde(default)]
     keys_restorable: bool,
+    /// The firmware family the model was read as: `fork` or `upstream` (spec 8.3: drafts record their family). Absent
+    /// (a draft from before R2, when every model was the fork's): the fork's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    family: Option<String>,
 }
 
 impl Meta {
@@ -429,6 +437,23 @@ impl Meta {
             }),
             (k, _) => Err(format!("unknown source {k:?}")),
         }
+    }
+
+    /// The family the draft's model was read as.
+    fn family(&self) -> Result<Family, String> {
+        match self.family.as_deref() {
+            None | Some("fork") => Ok(Family::Fork),
+            Some("upstream") => Ok(Family::Upstream),
+            Some(f) => Err(format!("current.json: unknown family {f:?}")),
+        }
+    }
+}
+
+/// `fork` or `upstream`, as `current.json` records it.
+fn family_name(f: Family) -> &'static str {
+    match f {
+        Family::Fork => "fork",
+        Family::Upstream => "upstream",
     }
 }
 
@@ -454,12 +479,13 @@ impl Draft {
     /// model's secrets exactly; a keys-missing editor's never would.
     pub fn save(&self, ed: &Editor) -> io::Result<()> {
         let image = ed.encode().map_err(io::Error::other)?;
-        let stripped = without_secrets(&image, ed.cp().family());
+        let family = ed.cp().family();
+        let stripped = without_secrets(&image, family);
         let keys_restorable = !ed.keys_missing
             && ed
                 .source_image
                 .as_ref()
-                .is_some_and(|src| restores_exactly(&stripped, src, &image));
+                .is_some_and(|src| restores_exactly(&stripped, src, &image, family));
         let (kind, path, source_at) = match ed.source.origin() {
             EditorSource::Radio { at, image } => ("radio", image, Some(at.clone())),
             EditorSource::File(p) => ("file", p, None),
@@ -472,6 +498,7 @@ impl Draft {
             source_sha256: ed.source_sha256.clone(),
             source_at,
             keys_restorable,
+            family: Some(family_name(family).into()),
         };
         let json = serde_json::to_vec_pretty(&meta).map_err(io::Error::other)?;
 
@@ -503,7 +530,8 @@ impl Draft {
     pub fn offer(&self) -> Option<DraftInfo> {
         let (meta, image) = self.load().ok()?;
         let source = meta.source().ok()?;
-        let keys_ok = secrets_back(&meta, &image).is_some();
+        let family = meta.family().ok()?;
+        let keys_ok = secrets_back(&meta, &image, family).is_some();
         Some(DraftInfo {
             at: meta.at,
             source: source.describe(),
@@ -532,10 +560,10 @@ impl Draft {
     pub fn restore(&self) -> Result<Editor, String> {
         let (meta, image) = self.load()?;
         let from = meta.source()?;
-        let (cp, keys_missing) = match secrets_back(&meta, &image) {
+        let family = meta.family()?;
+        let (cp, keys_missing) = match secrets_back(&meta, &image, family) {
             Some(cp) => (cp, false),
-            // R2f: the draft records its family
-            None => (decode(&image, Family::Fork), true),
+            None => (decode(&image, family), true),
         };
         let source_image = source_image(&meta);
         Ok(Editor::with(
@@ -559,24 +587,23 @@ impl Draft {
     }
 }
 
-/// The draft's model with its secrets put back from its source image, when they can be: the draft was saved as
-/// restorable (`keys_restorable`), and the source image is there with its SHA-256.
-fn secrets_back(meta: &Meta, draft: &Image) -> Option<Codeplug> {
+/// The draft's model, read as `family`, with its secrets put back from its source image, when they can be: the draft
+/// was saved as restorable (`keys_restorable`), and the source image is there with its SHA-256.
+fn secrets_back(meta: &Meta, draft: &Image, family: Family) -> Option<Codeplug> {
     if !meta.keys_restorable {
         return None;
     }
     let src = source_image(meta)?;
-    // R2f: the draft records its family
-    let mut cp = decode(draft, Family::Fork);
+    let mut cp = decode(draft, family);
     restore_secrets(&mut cp, &src).ok()?;
     Some(cp)
 }
 
 /// `stripped` (the draft's image) with its secrets restored from `src` encodes to an image with exactly the secrets of
-/// `model` (the model's own image): a restore would not put a key where the model has another, or none.
-fn restores_exactly(stripped: &Image, src: &Image, model: &Image) -> bool {
-    // R2f: the draft records its family
-    let mut cp = decode(stripped, Family::Fork);
+/// `model` (the model's own image), all read as `family`: a restore would not put a key where the model has another,
+/// or none.
+fn restores_exactly(stripped: &Image, src: &Image, model: &Image, family: Family) -> bool {
+    let mut cp = decode(stripped, family);
     restore_secrets(&mut cp, src).is_ok()
         && cp
             .encode_in_place()

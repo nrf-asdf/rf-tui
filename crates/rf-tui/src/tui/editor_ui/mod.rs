@@ -30,7 +30,7 @@ use dm32_codeplug::validate::ProblemTable;
 use crate::app::App;
 use crate::flash_cmd::SIM_DIR;
 use crate::gates::flash::default_data_dir;
-use crate::tui::editor::{Draft, DraftInfo};
+use crate::tui::editor::{Draft, DraftInfo, EditorSource};
 
 /// The status line's dirty marker.
 pub const DIRTY: &str = "modified";
@@ -91,6 +91,13 @@ pub enum Question {
     Quit,
     /// The draft found at start.
     RestoreDraft(DraftInfo),
+    /// Which firmware family to read a codeplug being opened as (spec 8.2-8.3): asked when the file shows neither
+    /// family's signs and no radio of a known family is connected, when it shows both, or when a codeplug was read
+    /// from a radio whose family cannot be told. `why` says which; f / u answer, n / Esc open nothing.
+    OpenFamily {
+        source: EditorSource,
+        why: String,
+    },
 }
 
 impl Question {
@@ -121,6 +128,11 @@ impl Question {
                     "Quit with unsaved edits? The draft could not be saved ({e}), so quitting loses them."
                 ),
             },
+            Question::OpenFamily { source, why } => format!(
+                "{why}. Read {} as which firmware family's codeplug? f fork (the DM32-nxdn-p25 fork), u upstream \
+                 (upstream RadioFoundry); n or Esc opens nothing.",
+                source.describe()
+            ),
             Question::RestoreDraft(d) => {
                 let keys = if d.keys_ok {
                     "its key bytes come back from the source image"

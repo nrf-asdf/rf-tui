@@ -111,6 +111,8 @@ fn write_args(file: &Path) -> WriteArgs {
         replace_keys: false,
         touch: None,
         cps: false,
+        family: None,
+        accept_clear_transmit: false,
     }
 }
 
@@ -136,6 +138,8 @@ fn planned(a: &WriteArgs, d: &Path, s: &SimSession) -> usize {
         replace_keys: a.replace_keys,
         touch: a.touch,
         cps: a.cps,
+        family: a.family,
+        accept_clear_transmit: a.accept_clear_transmit,
     };
     let r = go(CodeplugCmd::Write(dry), "", s);
     assert_eq!(r.done.outcome, Some(WriteOutcome::DryRun), "{r:?}");

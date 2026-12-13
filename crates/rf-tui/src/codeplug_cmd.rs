@@ -15,7 +15,7 @@ use dm32_codeplug::Family;
 use dm32_codeplug::csv::export_all;
 use dm32_codeplug::csv::{ImportProblem, import_all};
 use dm32_codeplug::family::{
-    HitClass, ImageFamily, image_family, migration_check, migration_source,
+    Hit, HitClass, ImageFamily, image_family, migration_check, migration_source,
 };
 use dm32_codeplug::fields::mhz;
 use dm32_codeplug::image::{CODEPLUG_SPAN, DM32_PHYS_BASE, EDITOR_REGIONS, Image};
@@ -103,17 +103,24 @@ each planned sector is sent as one whole 4 KB block (the radio's own bytes outsi
 CRC-32 before the COMMIT that ends the session. A block whose frame would hold hazard bytes goes over the X path
 after it, in the same run. A radio without it falls back to the X path with a note.
 
+A file made for the other firmware family than the radio's (--family, or the family its contents show; a file that
+shows neither is checked as if made for the other family) runs the migration check first, as migrate-check, and its
+report is printed. A class (a) hit (a channel that may transmit in the clear on this radio) refuses the write, exit
+3, unless --accept-clear-transmit is given; the accepted hits then go into the plan hash. The radio's family's
+validation and settings-area merge apply. A file with signs of both families needs --family (exit 2).
+
 --yes skips the typed answer. It is for the simulated radio; on a real port it is refused unless
 RFTUI_ALLOW_SCRIPTED_WRITE=1 is set in the environment and --expect-plan is given: run with --dry-run, show the
 operator the plan and its hash, then run again with --yes --expect-plan HASH.
 
 Exit codes:
   0  written and verified; or nothing sent: a dry run, no confirmation, or the radio already holds this codeplug
-  2  usage error (bad flags, --yes on a real port without RFTUI_ALLOW_SCRIPTED_WRITE=1 and --expect-plan, or an
-     interactive confirmation with stdout not a terminal); nothing sent
-  3  refused or failed before anything was sent: a gate (identify, validation errors, storage, chip UID, settings
-     area and keys, plan), the file, the port, the read, the backup, a plan hash other than --expect-plan, or the
-     radio changed while the prompt waited; nothing sent
+  2  usage error (bad flags, --yes on a real port without RFTUI_ALLOW_SCRIPTED_WRITE=1 and --expect-plan, an
+     interactive confirmation with stdout not a terminal, or a file with signs of both families without --family);
+     nothing sent
+  3  refused or failed before anything was sent: a gate (identify, validation errors, class (a) migration hits not
+     accepted, storage, chip UID, settings area and keys, plan), the file, the port, the read, the backup, a plan
+     hash other than --expect-plan, or the radio changed while the prompt waited; nothing sent
   4  the codeplug passed validation but a safety check or the encoder refused it (as import-csv); nothing sent
   5  the typed answer was not `write N`; nothing sent
   6  the write or its read-back verify failed after sending: the radio will load what it now holds when its session
@@ -154,6 +161,14 @@ pub struct WriteArgs {
     /// Write over the stage 4 X path (X 1 / X 2 / X 3) even when the radio offers the fast protocol.
     #[arg(long)]
     pub cps: bool,
+    /// The firmware family the file was made for (default: the family its contents show; a file that shows neither
+    /// is checked as if made for the other family than the radio's; required when they show both).
+    #[arg(long, value_enum, conflicts_with = "touch")]
+    pub family: Option<FamilyArg>,
+    /// Write although the migration check (a file made for the other firmware family) found class (a) hits:
+    /// channels that may transmit in the clear on this radio. The accepted hits are part of the plan's hash.
+    #[arg(long, conflicts_with = "touch")]
+    pub accept_clear_transmit: bool,
 }
 
 fn parse_sector(s: &str) -> Result<u32, String> {
@@ -254,6 +269,15 @@ pub struct ShowArgs {
 pub enum FamilyArg {
     Fork,
     Upstream,
+}
+
+impl From<Family> for FamilyArg {
+    fn from(f: Family) -> FamilyArg {
+        match f {
+            Family::Fork => FamilyArg::Fork,
+            Family::Upstream => FamilyArg::Upstream,
+        }
+    }
 }
 
 impl From<FamilyArg> for Family {
@@ -632,7 +656,7 @@ struct Probe {
 }
 
 /// `fork` or `upstream`, as `--family` takes it.
-fn family_word(f: Family) -> &'static str {
+pub(crate) fn family_word(f: Family) -> &'static str {
     match f {
         Family::Fork => "fork",
         Family::Upstream => "upstream",
@@ -640,7 +664,7 @@ fn family_word(f: Family) -> &'static str {
 }
 
 /// For a person: the DM32-nxdn-p25 fork, upstream RadioFoundry.
-fn family_title(f: Family) -> &'static str {
+pub(crate) fn family_title(f: Family) -> &'static str {
     match f {
         Family::Fork => "the DM32-nxdn-p25 fork",
         Family::Upstream => "upstream RadioFoundry",
@@ -1633,6 +1657,44 @@ fn class_heading(c: HitClass) -> &'static str {
     }
 }
 
+/// The migration check's report: the heading (`made for` `source`, `to` the radio's family), `note` if any, each class
+/// that has hits under its heading (`  ID item: message`), then the counts. `codeplug migrate-check` prints it, and so
+/// does `codeplug write` before a write across the families.
+pub(crate) fn print_migration(
+    source: Family,
+    to: Family,
+    note: Option<&str>,
+    hits: &[Hit],
+    out: &mut dyn Write,
+) {
+    let _ = writeln!(
+        out,
+        "migration check: a codeplug made for {} on a radio running {}",
+        family_title(source),
+        family_title(to)
+    );
+    if let Some(note) = note {
+        let _ = writeln!(out, "{note}");
+    }
+    let n = |c: HitClass| hits.iter().filter(|h| h.class == c).count();
+    for c in [HitClass::A, HitClass::B, HitClass::C] {
+        if n(c) == 0 {
+            continue;
+        }
+        let _ = writeln!(out, "{}: {}", class_heading(c), n(c));
+        for h in hits.iter().filter(|h| h.class == c) {
+            let _ = writeln!(out, "  {} {}: {}", h.id, h.item, h.message);
+        }
+    }
+    let _ = writeln!(
+        out,
+        "{} class (a), {} class (b), {} class (c)",
+        n(HitClass::A),
+        n(HitClass::B),
+        n(HitClass::C)
+    );
+}
+
 /// `codeplug migrate-check`: the file is read with `family` (or the family its markers show; none or both without
 /// `--family` is refused, [`EXIT_NEEDS_FAMILY`]) and every hit of moving it to a radio of family `to` is printed by
 /// class, each with its record. Exit 0 with no class (a) hit, 4 ([`EXIT_CLASS_A`]) with one, 3 when the file cannot
@@ -1664,37 +1726,15 @@ pub fn run_migrate_check_with(
         return 0;
     };
     let hits = migration_check(&cp, to);
-    let _ = writeln!(
-        out,
-        "migration check: a codeplug made for {} on a radio running {}",
-        family_title(source),
-        family_title(to)
-    );
-    if source != from {
-        let _ = writeln!(
-            out,
+    let note = (source != from).then(|| {
+        format!(
             "the file holds signs of both firmware families: read as {}'s, its records made for {} are checked",
             family_title(from),
             family_title(source)
-        );
-    }
+        )
+    });
+    print_migration(source, to, note.as_deref(), &hits, out);
     let n = |c: HitClass| hits.iter().filter(|h| h.class == c).count();
-    for c in [HitClass::A, HitClass::B, HitClass::C] {
-        if n(c) == 0 {
-            continue;
-        }
-        let _ = writeln!(out, "{}: {}", class_heading(c), n(c));
-        for h in hits.iter().filter(|h| h.class == c) {
-            let _ = writeln!(out, "  {} {}: {}", h.id, h.item, h.message);
-        }
-    }
-    let _ = writeln!(
-        out,
-        "{} class (a), {} class (b), {} class (c)",
-        n(HitClass::A),
-        n(HitClass::B),
-        n(HitClass::C)
-    );
     if n(HitClass::A) > 0 {
         let _ = writeln!(
             err,
@@ -1773,12 +1813,13 @@ pub fn run(cmd: CodeplugCmd, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     }
 }
 
-/// The [`crate::gates::WriteRequest`] of a `codeplug write`'s flags, with `--yes` and the scripted-write permission
-/// given by the caller, and its port.
+/// The [`crate::gates::WriteRequest`] of a `codeplug write`'s flags, with `--yes`, the scripted-write permission and
+/// whether class (a) hits may be accepted by typing `clear N` (the TUI) given by the caller, and its port.
 fn write_request(
     a: WriteArgs,
     yes: bool,
     allow_scripted: bool,
+    clear_by_typing: bool,
 ) -> (String, crate::gates::WriteRequest) {
     let req = crate::gates::WriteRequest {
         what: match (a.touch, a.file) {
@@ -1794,6 +1835,9 @@ fn write_request(
         expect_plan: a.expect_plan,
         replace_keys: a.replace_keys,
         cps: a.cps,
+        family: a.family.map(Family::from),
+        accept_clear_transmit: a.accept_clear_transmit,
+        clear_by_typing,
     };
     (a.port, req)
 }
@@ -1803,7 +1847,7 @@ fn run_write(a: WriteArgs, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     use std::io::IsTerminal;
     let yes = a.yes;
     let allow_scripted = std::env::var(crate::gates::ALLOW_SCRIPTED_WRITE).is_ok_and(|v| v == "1");
-    let (port, req) = write_request(a, yes, allow_scripted);
+    let (port, req) = write_request(a, yes, allow_scripted, false);
     let interactive = std::io::stdin().is_terminal() && !req.yes && !req.dry_run;
     if interactive && !std::io::stdout().is_terminal() {
         let _ = writeln!(
@@ -1886,6 +1930,7 @@ pub fn command_line(cmd: &CodeplugCmd) -> Option<String> {
                 (a.yes, "--yes"),
                 (a.replace_keys, "--replace-keys"),
                 (a.cps, "--cps"),
+                (a.accept_clear_transmit, "--accept-clear-transmit"),
             ] {
                 if on {
                     w.push(flag.into());
@@ -1899,6 +1944,9 @@ pub fn command_line(cmd: &CodeplugCmd) -> Option<String> {
             }
             if let Some(t) = a.touch {
                 w.extend(["--touch".into(), format!("0x{t:X}")]);
+            }
+            if let Some(f) = a.family {
+                w.extend(["--family".into(), family_word(f.into()).into()]);
             }
         }
         _ => return None,
@@ -1983,7 +2031,7 @@ pub(crate) fn run_with_in(
             io.err,
         )),
         CodeplugCmd::Write(a) => {
-            let (port, req) = write_request(a, false, false);
+            let (port, req) = write_request(a, false, false, true);
             let mut env = crate::gates::WriteEnv::default();
             if let Some(d) = dir {
                 env.data_dir = Some(d);
@@ -2053,7 +2101,7 @@ pub(crate) fn run_with_session_in(
                 );
                 return CodeplugDone::code(crate::gates::EXIT_USAGE);
             };
-            let (port, req) = write_request(a, false, false);
+            let (port, req) = write_request(a, false, false, true);
             let mut env = crate::gates::WriteEnv {
                 data_dir: Some(base.join(SIM_DIR)),
                 // a simulated radio: nothing to keep awake for

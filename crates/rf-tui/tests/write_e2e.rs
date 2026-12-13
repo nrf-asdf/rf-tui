@@ -94,6 +94,9 @@ fn req(file: &Path, backup: &Path) -> WriteRequest {
         replace_keys: false,
         // these are the stage 4 X path's tests: tests/fast_cmd.rs has the fast path's
         cps: true,
+        family: None,
+        accept_clear_transmit: false,
+        clear_by_typing: false,
     }
 }
 

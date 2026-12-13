@@ -1882,3 +1882,26 @@ fn a_boot_rom_recovery_keeps_the_journal_uid() {
     assert_eq!(r.f.code, EXIT_WRITE_FAILED, "{r:?}");
     assert_eq!(store.load().unwrap().unwrap().chip_uid, uid);
 }
+
+/// Spec 8.2: a radio whose family cannot be told (both families' feature tokens) still takes every flash command: the
+/// flasher is the way out of an unknown build. A backup, then a write, verified.
+#[test]
+fn flash_still_works_on_unknown() {
+    let d = scratch("unknown-family");
+    let e = env(&d);
+    let mut c = cfg();
+    c.version_text = c.version_text.replace("features=", "features=BT_PTT,");
+    let sh = Shared::new(c);
+    let r = backup(&sh, &e);
+    assert_eq!(r.f.code, 0, "{r:?}");
+    assert!(r.f.bundle.as_ref().is_some_and(|b| b.exists()), "{r:?}");
+    let old = sh.h.program_flash();
+    let img = synthetic_app(NEW_GIT, 0x2_0000, 5);
+    let r = write(&sh, &write_req(&img, BackupChoice::Fresh), &e, "");
+    assert_eq!(r.f.code, 0, "{r:?}");
+    assert_eq!(sh.h.program_flash(), want_after(&old, &img));
+    assert!(
+        r.out.contains("done: written, verified byte for byte"),
+        "{r:?}"
+    );
+}

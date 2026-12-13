@@ -23,7 +23,7 @@ Upstream revisions are pinned in `UPSTREAM.lock`.
     rf-tui codeplug export-csv (--port PATH | --file FILE) --out DIR
     rf-tui codeplug validate (--port PATH | --file FILE) [--json]
     rf-tui codeplug import-csv --file IMG --csv DIR|FILE... --out NEW.bin [--json] [--strict]
-    rf-tui codeplug write --port PATH --file NEW.bin [--keep-identity] [--backup PATH] [--dry-run] [--replace-keys] [--yes --expect-plan SHA256]
+    rf-tui codeplug write --port PATH --file NEW.bin [--keep-identity] [--backup PATH] [--dry-run] [--replace-keys] [--family fork|upstream] [--accept-clear-transmit] [--yes --expect-plan SHA256]
     rf-tui live status|channel|zone|vfo|mode|power|key|watch|tx-fence ... --port PATH   # see `live` below
     rf-tui test parrot --port PATH --channel N|NAME [--seconds S] [--compare]   # TRANSMITS: see `test` below
     rf-tui iddb build --csv user.csv [--countries LIST] --out DB [--port PATH | --openfw-end ADDR]
@@ -106,7 +106,11 @@ arrows move, Enter picks or runs, Esc goes back, `r` refreshes, PgUp/PgDn scroll
   Problems, and:
   - `o` **open**: type `radio` (runs `codeplug read` on the picked port into
     `<data_dir>/codeplugs/<YYYYMMDDTHHMMSSZ>-from-radio.bin`, then opens it) or a file's path (anything
-    `codeplug --file` takes). Unsaved edits ask y/n first.
+    `codeplug --file` takes). Unsaved edits ask y/n first. The codeplug is read with one firmware family's meanings
+    (the status line says which: `fork codeplug` or `upstream codeplug`): from the radio, the radio's family; a file,
+    the family its contents show, or the radio's when they show neither (a plain FM/DMR codeplug). When that leaves
+    it open (a plain file and no radio of a known family, a file with signs of both families, a read from a radio
+    whose family this build cannot tell), the tab asks: `f` the fork, `u` upstream, `n` or Esc opens nothing.
   - `s` **save** the image (default `<data_dir>/codeplugs/<YYYYMMDDTHHMMSSZ>.bin`; 0600; a file that is there asks
     before it is overwritten). Refused while the tables have errors; errors elsewhere (general settings, systems,
     which this editor cannot fix) ask y/n first.
@@ -115,13 +119,20 @@ arrows move, Enter picks or runs, Esc goes back, `r` refreshes, PgUp/PgDn scroll
     Enter runs `codeplug write --file <data_dir>/codeplugs/<…>-to-radio.bin` with every gate: a fresh backup, then
     the plan and `write N` on the Flasher tab's log and input line, as an install's. Esc there is a dry run:
     nothing is written and the edits stay unsaved. Only a write (or a radio that already held it) clears them.
+    A codeplug of the other family than the radio's goes with `--family`, so the write runs the migration check
+    (see `codeplug write`) and lists its hits in the log; when any is class (a) (a channel that may transmit in the
+    clear on this radio), it asks you to type `clear N` (N the number of them) before the plan, and anything else
+    stops it with nothing written. The write's options say so beforehand.
   - **The draft.** After each edit (at most once a second) the model, with every key byte taken out, is saved to
     `<data_dir>/drafts/current.bin` and `current.json`; a crash or quit loses nothing. At the next start it asks
     whether to restore it, and says whether its key bytes come back (from the image it was opened from, when that is
     unchanged). A draft restored without them can be edited but not saved or written: open from the radio, then redo
     the edits, and so is one whose edits moved a Basic Privacy channel's number (a renumber, a duplicate, a delete
-    then a new channel at that number), whose key could not be put back for certain. A draft declined at start stays
-    on disk until your next edit replaces it; an undo back to the state saved or written removes it. The draft file
+    then a new channel at that number), whose key could not be put back for certain. The draft records the family
+    the codeplug was read as and comes back as that family's whatever the radio runs then, so writing it to a radio
+    of the other family runs the migration check (a draft from before R2 records none and is the fork's). A draft
+    declined at start stays on disk until your next edit replaces it; an undo back to the state saved or written
+    removes it. The draft file
     starts with a `DM32-TUI DRAFT, NO KEY BYTES` line: every `codeplug --file` command (and `o`) refuses a copy of it
     wherever it is. Quitting with unsaved edits asks y/n (the question says whether the draft was saved; when it
     could not be, quitting loses the edits; a second Ctrl-C quits). Edits made in the last second before the TUI is
@@ -192,6 +203,10 @@ radio's family is used (identify first; a radio whose family this build cannot t
 `--file` the family the image's contents show. A file that shows neither (a plain FM/DMR codeplug) is read as the
 fork's, with a note on stderr naming `--family upstream`. A file that shows both is refused (exit 2) until
 `--family` says which.
+
+A fork channel in a listen band (65-137 MHz) that allows transmit, read as upstream's, is shown receive-only (TX
+equal to RX), as upstream's editor shows it; its stored bytes are kept as they are, still allowing transmit on a
+fork radio, unless you edit the channel. `migrate-check --to upstream` lists such channels (B14).
 
 - `codeplug read` reads the editor's regions (about 176 KB, roughly 17 s) at physical
   `0x700000` plus offset, one request chain per region, and writes a 0x120000-byte image with
@@ -314,7 +329,16 @@ and, when `--backup PATH` is given, that path checked free, before the port is o
 1. **identify**: open firmware over the debug link, at a version this build knows (see below), programming not
    locked, a DM-32 board (`DM-32`, `DM-32UV`, `dm32`);
 2. **validate and encode** the file, with the radio's features, as the web app does before a write (error-level
-   problems refuse; warnings do not);
+   problems refuse; warnings do not); the file is read with the radio's firmware family's meanings, and that
+   family's validation (and, at step 5, settings-area merge) applies, whatever family it was made for;
+   - **the migration check**, for a file made for the other family than the radio's: `--family`, else the family
+     its contents show. A file that shows neither family (a plain FM/DMR codeplug) has no known provenance and is
+     checked as if made for the other family; one that shows both needs `--family` (exit 2, before the port is
+     opened) and is checked whatever it is read as. Its report is printed as `migrate-check` prints it. A class (a)
+     hit (a channel that may transmit in the clear on this radio) refuses the write, exit 3, nothing sent, unless
+     `--accept-clear-transmit` is given; class (b) and (c) hits are listed and do not stop it. A file made for the
+     radio's own family runs no check, and its plan and hash are exactly as before. A plain FM/DMR codeplug has no
+     class (a) hit, so it writes as it always did, its (b) lines (power, squelch) listed;
 3. **storage**: the radio's settings region is RadioFoundry's and it has a flash map (a region still holding the
    original firmware's data is refused: prepare it with the web app's Codeplug Editor), and it keeps its codeplug at
    `0x700000`;
@@ -357,9 +381,12 @@ refused the first `X 1` (programming locked, say), it says that nothing was comm
 #### Scripted writes: the plan hash
 
 Every dry run and confirmation prints `plan hash: <sha256>`: SHA-256 over the runs (each address, length and bytes,
-in order) and the radio's chip UID. The hash covers exactly what will be sent (and the radio's UID), not what the
-radio held. A radio change inside a planned run is overwritten with the approved bytes. `--expect-plan SHA256`
-refuses (exit 3, nothing sent) unless the freshly built plan's hash is that one.
+in order) and the radio's chip UID, and, for a write across the families with `--accept-clear-transmit`, the class
+(a) hits it accepted (each hit's row and record): `--expect-plan` then binds the accepted hits too, and a dry run
+needs the same flag to show that hash. A plan with no accepted hit has the hash it always had. The hash covers
+exactly what will be sent (and the radio's UID), not what the radio held. A radio change inside a planned run is
+overwritten with the approved bytes. `--expect-plan SHA256` refuses (exit 3, nothing sent) unless the freshly built
+plan's hash is that one.
 
 `--yes` skips the typed confirmation. It exists for scripted tests against the simulated radio; on a real port it is
 refused (exit 2) unless `RFTUI_ALLOW_SCRIPTED_WRITE=1` is set in the environment **and** `--expect-plan` is given. The
@@ -377,8 +404,8 @@ is caught by the re-read after the answer.
 | code | meaning |
 |------|---------|
 | 0 | written and verified; or nothing sent: a dry run, no confirmation, or the radio already holds the codeplug |
-| 2 | usage error (bad flags, `--yes` on a real port without `RFTUI_ALLOW_SCRIPTED_WRITE=1` and `--expect-plan`, or an interactive confirmation with stdout not a terminal); nothing sent |
-| 3 | refused or failed before anything was sent: a gate (identify, validation errors, storage, chip UID, settings area and keys, plan), the file, the port, the read, the backup, a plan hash other than `--expect-plan`, or the radio changed while the prompt waited |
+| 2 | usage error (bad flags, `--yes` on a real port without `RFTUI_ALLOW_SCRIPTED_WRITE=1` and `--expect-plan`, an interactive confirmation with stdout not a terminal, or a file with signs of both firmware families without `--family`); nothing sent |
+| 3 | refused or failed before anything was sent: a gate (identify, validation errors, class (a) migration hits without `--accept-clear-transmit`, storage, chip UID, settings area and keys, plan), the file, the port, the read, the backup, a plan hash other than `--expect-plan`, or the radio changed while the prompt waited |
 | 4 | the codeplug passed validation but a safety check or the encoder refused it (as `import-csv`); nothing sent |
 | 5 | the typed answer was not `write N`; nothing sent |
 | 6 | the write or its read-back verify failed after sending: the radio will load what it now holds when its session ends; write it again (the backup holds what it held before) |
@@ -411,6 +438,9 @@ text unless asked (`show --samples N`, `lookup`).
 `show --port` asks the radio's own reader (the debug link's IDDB command, ID 0): `format C, N records`, `format N,
 ...` or `no database`, and the room from CODEPLUG INFO. `lookup` asks for IDs (an ID whose bytes could be misread
 by the CPS shim as a write is said so and not sent).
+
+`write` refuses a radio running upstream RadioFoundry (exit 3, nothing sent): its storage claim on the DM-32 differs
+from the fork's and is not verified here, so this release writes the database to the fork only.
 
 `write` runs `codeplug write`'s gates where they apply: identify, storage, then the radio's `openfw_end` from
 CODEPLUG INFO (op 0, the only fast-protocol request rf-tui sends; a radio that does not answer it, or reports one
@@ -690,9 +720,13 @@ are rehearsed end to end against the simulated radio in `crates/rf-tui/tests/liv
 
 `identify` reports `read & write` only when this build knows the firmware well enough to
 write to it (the git hashes in `crates/rf-tui/compat.toml`). Otherwise it reports
-`read-only` with one of four reasons:
+`read-only` with one of five reasons:
 
 - **unknown firmware**: open firmware whose git hash this build was not ported against.
+- **unknown family**: the radio's VERSION reply does not say whether it runs the DM32-nxdn-p25 fork or upstream
+  RadioFoundry. Codeplug writes, database writes and live control are refused; identify, every flash command (the
+  flasher is the way out of an unknown build) and codeplug reads are not (`show`, `validate` and `export-csv` then
+  need `--family`).
 - **stock firmware**: the original Baofeng firmware; install the open firmware first.
 - **programming locked**: the radio's own lock is on (Settings > My radio).
 - **lock state unknown**: the radio answered only through the CPS shim, which cannot

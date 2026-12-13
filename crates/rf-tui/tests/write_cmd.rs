@@ -97,6 +97,9 @@ fn req(what: WriteWhat, backup: &Path) -> WriteRequest {
         replace_keys: false,
         // these are the stage 4 X path's tests: tests/fast_cmd.rs has the fast path's
         cps: true,
+        family: None,
+        accept_clear_transmit: false,
+        clear_by_typing: false,
     }
 }
 
@@ -1535,4 +1538,354 @@ fn the_binary_wants_a_plan_hash_with_yes_on_a_real_port() {
         !err.contains("no such port"),
         "refused before the port: {err}"
     );
+}
+
+// --- R2 (spec 8.3, rulings R18): a file made for the other firmware family runs the migration check ---
+
+const UPSTREAM: &[u8] = include_bytes!("../../../conformance/codeplug-upstream/corpus.bin");
+/// The sim radios' chip UID (`SimConfig::firmware_dm32`, which `SimConfig::upstream` builds on).
+const UID: [u32; 3] = [0x1111_1111, 0x2222_2222, 0x3333_3333];
+/// The plan hash of [`neutral`] dry-run on either radio, taken before R2f (the same radio, the same runs): a Neutral
+/// image's write must keep it (review focus 3).
+const NEUTRAL_HASH: &str = "83753d76a2dbe910bb164ae3b6db90ad4b2e35f6f04c0a816b3d9242dcb2ad85";
+
+/// `b` read as `f`, without the channels `gone`, encoded.
+fn without(b: &[u8], f: Family, gone: &[u16]) -> Vec<u8> {
+    let mut cp = decode(&Image::from_bytes(b), f);
+    for n in gone {
+        cp.remove_channel(*n).unwrap();
+    }
+    dm32_codeplug::model::encode(&cp).unwrap().bytes().to_vec()
+}
+
+/// The fork's modes corpus without its AM channel (upstream reads that one as DMR AES with no system, which its
+/// validation refuses): per-channel DMR AES (A1, channel 14) and Basic privacy (A2, channel 13) on an upstream radio.
+fn fork_class_a() -> Vec<u8> {
+    without(MODES, Family::Fork, &[8])
+}
+
+/// The fork's corpus without its AM channel: on an upstream radio only class (b) hits (B4 channels 23-26, ...).
+fn fork_b_only() -> Vec<u8> {
+    without(CORPUS, Family::Fork, &[22])
+}
+
+/// The fork's corpus without its AM and parked-kind channels: no marker of either family (Neutral), plain FM/DMR.
+fn neutral() -> Vec<u8> {
+    let img = without(CORPUS, Family::Fork, &[22, 23, 24, 25, 26]);
+    assert_eq!(
+        dm32_codeplug::family::image_family(&Image::from_bytes(&img)),
+        dm32_codeplug::family::ImageFamily::Neutral
+    );
+    img
+}
+
+fn fork_radio() -> SimConfig {
+    SimConfig::firmware_dm32().with_codeplug(CORPUS)
+}
+
+fn upstream_radio() -> SimConfig {
+    SimConfig::upstream().with_codeplug(CORPUS)
+}
+
+/// A class (a) case: a file on a radio of the other family.
+struct ClassA {
+    radio: SimConfig,
+    file: Vec<u8>,
+    /// `--family`.
+    family: Option<Family>,
+    /// The class (a) hit ids.
+    ids: Vec<&'static str>,
+    /// The radio's family.
+    to: Family,
+    /// A channel of the file, by number and name.
+    channel: (u16, &'static str),
+}
+
+/// The two class (a) cases, both directions.
+fn class_a_cases() -> Vec<ClassA> {
+    vec![
+        ClassA {
+            radio: upstream_radio(),
+            file: fork_class_a(),
+            family: None,
+            ids: vec!["A1", "A2"],
+            to: Family::Upstream,
+            channel: (14, "DMR AES"),
+        },
+        // upstream's corpus shows both families' signs: --family names what it was made for
+        ClassA {
+            radio: fork_radio(),
+            file: UPSTREAM.to_vec(),
+            family: Some(Family::Upstream),
+            ids: vec!["U2"],
+            to: Family::Fork,
+            channel: (46, "NXDN Keyed"),
+        },
+    ]
+}
+
+/// The plan hash a run printed.
+fn hash_in(d: &Done) -> String {
+    d.out
+        .lines()
+        .find_map(|l| l.strip_prefix("plan hash: "))
+        .unwrap_or_else(|| panic!("no plan hash:\n{}", d.text()))
+        .to_string()
+}
+
+/// The radio's channel `n` name, its codeplug read as `f`.
+fn channel_name(h: &SimHandle, f: Family, n: u16) -> Option<String> {
+    decode(&Image::from_bytes(&fresh(h)), f)
+        .channels()
+        .iter()
+        .find(|e| e.channel.number() == n)
+        .map(|e| e.channel.name.clone())
+}
+
+#[test]
+fn cross_family_class_a_refused() {
+    for ClassA {
+        radio: cfg,
+        file: bytes,
+        family,
+        ids,
+        ..
+    } in class_a_cases()
+    {
+        let d = scratch("class-a");
+        let backup = d.join("backup.bin");
+        let f = file(&d, &bytes);
+        let mut r = req(WriteWhat::File(f), &backup);
+        r.family = family;
+        r.replace_keys = true;
+        // --yes, a dry run, and a typed answer (the CLI never takes `clear N`): each refused, nothing sent
+        for (dry, yes, answer) in [
+            (false, true, ""),
+            (true, false, ""),
+            (false, false, "clear 1\n"),
+        ] {
+            r.dry_run = dry;
+            r.yes = yes;
+            let radio = SimRadio::new(cfg.clone());
+            let h = radio.handle();
+            let done = run_on(radio, &r, answer);
+            assert_eq!(done.code, EXIT_REFUSED, "{}", done.text());
+            assert_nothing_sent(&done, &h);
+            assert!(
+                !backup.exists(),
+                "refused before the backup: {}",
+                done.text()
+            );
+            for id in &ids {
+                assert!(
+                    done.out.contains(&format!("  {id} channel ")),
+                    "{id} listed:\n{}",
+                    done.text()
+                );
+            }
+            assert!(done.out.contains("class (a)"), "{}", done.text());
+            assert!(
+                done.err.contains("--accept-clear-transmit")
+                    && done.err.contains("nothing was sent to the radio"),
+                "{}",
+                done.text()
+            );
+            assert!(!done.err.contains("Type `"), "{}", done.text());
+        }
+    }
+}
+
+#[test]
+fn cross_family_class_a_accepted_writes() {
+    for ClassA {
+        radio: cfg,
+        file: bytes,
+        family,
+        ids,
+        to,
+        channel: (n, name),
+    } in class_a_cases()
+    {
+        let d = scratch("class-a-ok");
+        let mut r = req(WriteWhat::File(file(&d, &bytes)), &d.join("backup.bin"));
+        r.family = family;
+        r.replace_keys = true;
+        r.accept_clear_transmit = true;
+        let radio = SimRadio::new(cfg);
+        let h = radio.handle();
+        assert_ne!(channel_name(&h, to, n).as_deref(), Some(name));
+        let done = run_on(radio, &r, "");
+        assert_eq!(done.code, 0, "{}", done.text());
+        assert!(done.out.contains("written and verified"), "{}", done.text());
+        for id in &ids {
+            assert!(
+                done.out.contains(&format!("  {id} channel ")),
+                "{}",
+                done.text()
+            );
+        }
+        assert!(
+            done.out.contains(&format!(
+                "{} class (a) accepted (--accept-clear-transmit)",
+                ids.len()
+            )),
+            "{}",
+            done.text()
+        );
+        assert_eq!(
+            channel_name(&h, to, n).as_deref(),
+            Some(name),
+            "the radio holds the file's channel"
+        );
+    }
+}
+
+#[test]
+fn cross_family_b_only_listed_writes() {
+    for (cfg, family, hit, made_for) in [
+        (
+            upstream_radio(),
+            None,
+            "  B4 channel 23 ",
+            "the DM32-nxdn-p25 fork",
+        ),
+        // a file said to be upstream's on a fork radio: the mirror rows
+        (
+            fork_radio(),
+            Some(Family::Upstream),
+            "  U6 channel 2",
+            "upstream RadioFoundry",
+        ),
+    ] {
+        let d = scratch("class-b");
+        let mut r = req(
+            WriteWhat::File(file(&d, &fork_b_only())),
+            &d.join("backup.bin"),
+        );
+        r.family = family;
+        r.replace_keys = true;
+        let radio = SimRadio::new(cfg);
+        let done = run_on(radio, &r, "");
+        assert_eq!(done.code, 0, "{}", done.text());
+        assert!(done.out.contains("written and verified"), "{}", done.text());
+        assert!(
+            done.out.contains(&format!(
+                "migration check: a codeplug made for {made_for} on a radio running"
+            )),
+            "{}",
+            done.text()
+        );
+        assert!(done.out.contains(hit), "{hit:?}:\n{}", done.text());
+        assert!(done.out.contains("0 class (a), "), "{}", done.text());
+        assert!(!done.out.contains("accepted"), "{}", done.text());
+    }
+}
+
+#[test]
+fn neutral_image_same_family_unchanged() {
+    for (cfg, listed) in [
+        // R18: no sign of either family, so checked as if made for the other one; plain FM/DMR has no class (a)
+        (fork_radio(), "  U6 channel 2"),
+        (upstream_radio(), "  B7 channel 2"),
+    ] {
+        let d = scratch("neutral");
+        let f = file(&d, &neutral());
+        let mut r = req(WriteWhat::File(f), &d.join("backup.bin"));
+        r.yes = false;
+        r.dry_run = true;
+        let done = run_on(SimRadio::new(cfg.clone()), &r, "");
+        assert_eq!(done.code, 0, "{}", done.text());
+        assert_eq!(hash_in(&done), NEUTRAL_HASH, "{}", done.text());
+        assert!(done.out.contains(listed), "{}", done.text());
+        assert!(done.out.contains("0 class (a), "), "{}", done.text());
+        assert!(
+            done.out.contains("shows no sign of either firmware family"),
+            "{}",
+            done.text()
+        );
+        // and the write itself: no question but `write N`, the same hash
+        r.dry_run = false;
+        r.backup = Some(d.join("backup2.bin"));
+        let radio = SimRadio::new(cfg);
+        let done = run_on(radio, &r, "write 1\n");
+        assert!(!done.err.contains("Type `clear"), "{}", done.text());
+        assert_eq!(hash_in(&done), NEUTRAL_HASH, "{}", done.text());
+    }
+}
+
+/// The runs a plan printed (`    0xADDR +LEN: ...`), their bytes from `img` (the radio's codeplug after the write).
+fn printed_runs(out: &str, img: &[u8]) -> Vec<dm32_codeplug::plan::Run> {
+    out.lines()
+        .filter_map(|l| {
+            let l = l.strip_prefix("    0x")?;
+            let (addr, rest) = l.split_once(" +")?;
+            let len: usize = rest.split(':').next()?.parse().ok()?;
+            let addr = u32::from_str_radix(addr, 16).ok()?;
+            Some(dm32_codeplug::plan::Run {
+                addr,
+                bytes: img[addr as usize..addr as usize + len].to_vec(),
+            })
+        })
+        .collect()
+}
+
+#[test]
+fn accepted_hits_in_plan_hash() {
+    use rf_tui::gates::{plan_hash_accepted, plan_hash_of};
+    let d = scratch("accepted-hash");
+    let bytes = fork_class_a();
+    let f = file(&d, &bytes);
+    let mut r = req(WriteWhat::File(f.clone()), &d.join("b0.bin"));
+    r.replace_keys = true;
+    r.accept_clear_transmit = true;
+    r.yes = false;
+    r.dry_run = true;
+    let dry = run_on(SimRadio::new(upstream_radio()), &r, "");
+    assert_eq!(dry.code, 0, "{}", dry.text());
+    let h1 = hash_in(&dry);
+    // --expect-plan binds the accepted hits: the write with that hash goes through
+    r.dry_run = false;
+    r.yes = true;
+    r.expect_plan = Some(h1.clone());
+    r.backup = Some(d.join("b1.bin"));
+    let radio = SimRadio::new(upstream_radio());
+    let h = radio.handle();
+    let done = run_on(radio, &r, "");
+    assert_eq!(done.code, 0, "{}", done.text());
+    // the hash is the runs' and the accepted hits' (ids and items), not the runs' alone
+    let runs = printed_runs(&done.out, &h.image());
+    assert!(!runs.is_empty(), "{}", done.text());
+    let hits: Vec<_> = dm32_codeplug::family::migration_check(
+        &decode(&Image::from_bytes(&bytes), Family::Fork),
+        Family::Upstream,
+    )
+    .into_iter()
+    .filter(|h| h.class == dm32_codeplug::family::HitClass::A)
+    .collect();
+    assert_eq!(hits.len(), 2);
+    assert_eq!(plan_hash_accepted(&UID, &runs, None, &hits), h1);
+    assert_ne!(plan_hash_of(&UID, &runs, None), h1);
+    // no hits: today's hash
+    assert_eq!(
+        plan_hash_accepted(&UID, &runs, None, &[]),
+        plan_hash_of(&UID, &runs, None)
+    );
+    // another hit set gives another hash: one hit fewer, another item, another id
+    assert_ne!(plan_hash_accepted(&UID, &runs, None, &hits[..1]), h1);
+    let mut other = hits.clone();
+    other[0].item = "channel 99 \"Other\"".into();
+    assert_ne!(plan_hash_accepted(&UID, &runs, None, &other), h1);
+    let mut other = hits.clone();
+    other[1].id = "A3";
+    assert_ne!(plan_hash_accepted(&UID, &runs, None, &other), h1);
+    // a hash of the runs alone does not pass the accepted write
+    let mut r2 = req(WriteWhat::File(f), &d.join("b2.bin"));
+    r2.replace_keys = true;
+    r2.accept_clear_transmit = true;
+    r2.expect_plan = Some(plan_hash_of(&UID, &runs, None));
+    let radio = SimRadio::new(upstream_radio());
+    let h = radio.handle();
+    let done = run_on(radio, &r2, "");
+    assert_eq!(done.code, EXIT_REFUSED, "{}", done.text());
+    assert_nothing_sent(&done, &h);
 }

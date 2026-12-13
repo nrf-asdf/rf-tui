@@ -8,7 +8,8 @@
 //! Before the port is opened: the flags (`--yes` on a real port needs `RFTUI_ALLOW_SCRIPTED_WRITE=1` and
 //! `--expect-plan`), a `--backup` path free, the file a whole number of database pages. Then, over one port:
 //!
-//! 2. **Identify**: stage 4's gate (known firmware, a DM-32 board, programming not locked).
+//! 2. **Identify**: stage 4's gate (known firmware, a DM-32 board, programming not locked, a family this build can
+//!    tell). A radio running upstream RadioFoundry is refused ([`UPSTREAM_REFUSED`], spec 8.8).
 //! 3. **STORAGE INFO**: stage 4's gate (our region, the codeplug at 0x700000). Then gate 3b, **the room**
 //!    ([`Room`]): `openfw_end` from CODEPLUG INFO (op 0, the one fast-protocol frame on the read
 //!    allowlist). Refused when INFO is unavailable or unparseable, says the flash can't be written, reports
@@ -80,6 +81,10 @@ use crate::write::{
     Pacing, VerifyError, VerifyFailure, WriteError, X_READ_PAGE_SECS, close, verify_pages_until,
     write_runs_noted, x_iddb_secs, x_write_secs,
 };
+
+/// Why `iddb write` refuses a radio running upstream RadioFoundry (spec 8.8).
+pub const UPSTREAM_REFUSED: &str = "the radio runs upstream RadioFoundry, whose storage claim on the DM-32 differs \
+     from the fork's and is not verified here: this release writes the DMR ID database to the DM32-nxdn-p25 fork only";
 
 /// Written, verified and closed, but the radio's own lookup does not show the database as written.
 pub const EXIT_LOOKUP_MISMATCH: i32 = 8;
@@ -514,6 +519,10 @@ pub fn run_iddb_write_with<T: Transport + Simulated>(
         Ok(i) => i,
         Err(c) => return c,
     };
+    // spec 8.8: upstream claims the DM-32's storage differently, and that change is unverified here
+    if identified.family == dm32_codeplug::Family::Upstream {
+        return refuse(err, UPSTREAM_REFUSED);
+    }
     let storage = match gate_storage(t, env.write.link_timeout, err) {
         Ok(s) => s,
         Err(c) => return c,
