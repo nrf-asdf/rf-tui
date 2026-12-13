@@ -250,6 +250,79 @@ fn build_upstream_failure_leaves_nothing_behind() {
     );
 }
 
+/// A read-only parent: the staging dir cannot be made, so nothing is built and OUT does not appear.
+#[test]
+fn build_upstream_unwritable_out_parent_leaves_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(clone) = std::env::var("RFTUI_UPSTREAM_CLONE") else {
+        eprintln!("skipped: set RFTUI_UPSTREAM_CLONE (a RadioFoundry clone holding the pin)");
+        return;
+    };
+    let t = tempfile::tempdir().unwrap();
+    let parent = t.path().join("ro");
+    std::fs::create_dir(&parent).unwrap();
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let tc = t.path().join("tc");
+    std::fs::create_dir(&tc).unwrap();
+    exe(&tc.join("csky-elf-gcc"), "#!/bin/sh\nexit 0\n");
+    let res = Command::new("sh")
+        .arg(script())
+        .args(["--clone", &clone, "--toolchain"])
+        .arg(&tc)
+        .arg("--out")
+        .arg(parent.join("out"))
+        .env("RFTUI_BIN", "sh")
+        .output()
+        .unwrap();
+    let left = std::fs::read_dir(&parent).unwrap().count();
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_ne!(res.status.code(), Some(0));
+    assert_eq!(left, 0, "something was left in the read-only parent");
+}
+
+/// The final rename fails (mv shimmed): a pre-existing empty OUT stays, no staging dir is left. Real build.
+#[test]
+fn build_upstream_failed_publish_leaves_out_as_it_was() {
+    if std::env::var("RFTUI_BUILD_UPSTREAM").as_deref() != Ok("1") {
+        eprintln!("skipped: set RFTUI_BUILD_UPSTREAM=1");
+        return;
+    }
+    let bin = isolated::bin();
+    let tui = bin.get_program().to_owned();
+    let t = tempfile::tempdir().unwrap();
+    let shim = t.path().join("shim");
+    std::fs::create_dir(&shim).unwrap();
+    exe(&shim.join("mv"), "#!/bin/sh\nexit 1\n");
+    let out = t.path().join("o").join("up");
+    std::fs::create_dir_all(&out).unwrap();
+    let mut cmd = Command::new("sh");
+    cmd.arg(script())
+        .arg("--out")
+        .arg(&out)
+        .env("RFTUI_BIN", &tui)
+        .env(
+            "PATH",
+            format!("{}:{}", shim.display(), std::env::var("PATH").unwrap()),
+        );
+    if let Ok(c) = std::env::var("RFTUI_UPSTREAM_CLONE") {
+        cmd.arg("--clone").arg(c);
+    }
+    if let Ok(c) = std::env::var("RFTUI_UPSTREAM_TOOLCHAIN") {
+        cmd.arg("--toolchain").arg(c);
+    }
+    let res = cmd.output().unwrap();
+    assert_eq!(
+        res.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    assert!(out.is_dir());
+    let names: Vec<_> = std::fs::read_dir(t.path().join("o")).unwrap().collect();
+    assert_eq!(names.len(), 1, "staging dir left behind: {names:?}");
+    assert_eq!(std::fs::read_dir(&out).unwrap().count(), 0);
+}
+
 #[test]
 fn build_upstream_usage_errors() {
     let bad = Command::new("sh")

@@ -75,9 +75,15 @@ case "$rftui" in */*) rftui="$(cd "$(dirname "$rftui")" && pwd)/$(basename "$rft
 if [ -n "$toolchain" ]; then toolchain=$(cd "$toolchain" && pwd); fi
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/rftui-build-upstream.XXXXXX")
-trap 'rm -rf "$work"' EXIT
+stage=""
+trap 'rm -rf "$work" ${stage:+"$stage"}' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+
+# staging beside OUT, on OUT's filesystem, so the publish at the end is one rename
+mkdir -p "$(dirname "$out")" || exit 1
+stage="$out.partial.$$"
+mkdir "$stage" || exit 1
 
 echo "== checking out $git8 from $clone"
 git clone -q --shared --no-checkout "$clone" "$work/rf" || exit 1
@@ -103,9 +109,15 @@ json="rfoundry-dm32-dev-$git8.json"
 (cd "$work/out" && shasum -a 256 -c SHA256SUMS) || exit 1
 "$rftui" flash check "$work/out/$bin" --manifest "$work/out/$json" || exit 1
 
-# only a verified build reaches OUT
-mkdir -p "$out"
-mv "$work/out/$bin" "$work/out/$json" "$work/out/SHA256SUMS" "$out/" || exit 1
+# only a verified build reaches OUT, in one rename
+cp "$work/out/$bin" "$work/out/$json" "$work/out/SHA256SUMS" "$stage/" || exit 1
+preexisting=0
+if [ -d "$out" ]; then preexisting=1; rmdir "$out" || exit 1; fi
+if ! mv "$stage" "$out"; then
+	if [ "$preexisting" -eq 1 ]; then mkdir "$out" || true; fi
+	exit 1
+fi
+stage=""
 
 echo "image: $out/$bin"
 echo "sha256: $(shasum -a 256 "$out/$bin" | cut -d' ' -f1)"
