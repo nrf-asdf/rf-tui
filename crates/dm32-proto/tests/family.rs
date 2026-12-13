@@ -69,12 +69,51 @@ fn other_repo_unknown() {
 
 #[test]
 fn source_only_upstream() {
-    for src in ["official", "local", "fork", "unknown"] {
+    for src in ["official", "local", "unknown", "OFFICIAL"] {
         let i = v(&format!("source={src}\nfeatures=FM\n"));
         assert_eq!(family(&i), RadioFamily::Upstream, "{src}");
     }
     // an empty `repo=` is no repository
     assert_eq!(family(&v("source=local\nrepo=\n")), RadioFamily::Upstream);
+    // a fork of unknown origin never gets upstream meanings, whatever its tokens say
+    for extra in [
+        "source=fork\nfeatures=FM\n",
+        "source=FORK\nfeatures=FM,DMR_AES\n",
+        "source=fork\nrepo=\nfeatures=FM,YSF\n",
+    ] {
+        assert_eq!(family(&v(extra)), RadioFamily::Unknown, "{extra}");
+    }
+}
+
+#[test]
+fn empty_source_is_absent() {
+    // an empty `source=` decides nothing: the later rules do
+    assert_eq!(family(&v("source=\nfeatures=FM,YSF\n")), RadioFamily::Fork);
+    assert_eq!(
+        family(&v("source=\nfeatures=FM,SUPPORT_INFO\n")),
+        RadioFamily::Upstream
+    );
+    assert_eq!(family(&v("source=\nfeatures=FM\n")), RadioFamily::Unknown);
+    assert_eq!(
+        family(&v("source=\nrepo=\nprogramming_locked=1\n")),
+        RadioFamily::Fork
+    );
+}
+
+#[test]
+fn source_case_ignored() {
+    assert_eq!(
+        family(&v("source=Fork\nrepo=donttellmeimcute/DM32-nxdn-p25\n")),
+        RadioFamily::Fork
+    );
+    assert_eq!(
+        family(&v("source=FORK\nrepo=RadioFoundry/RadioFoundry\n")),
+        RadioFamily::Unknown
+    );
+    assert_eq!(
+        family(&v("source=Local\nrepo=RadioFoundry/RadioFoundry\n")),
+        RadioFamily::Upstream
+    );
 }
 
 #[test]
@@ -87,6 +126,16 @@ fn lock_or_pin_is_fork() {
         "cps_read_pin=1\nfeatures=FM,DMR_AES\n",
     ] {
         assert_eq!(family(&v(extra)), RadioFamily::Fork, "{extra}");
+    }
+    // the parsed flags count too, for a VersionInfo built without the raw keys
+    for (locked, pin) in [(true, false), (false, true)] {
+        let i = VersionInfo {
+            programming_locked: locked,
+            cps_read_pin: pin,
+            features: vec!["FM".into(), "DMR_AES".into()],
+            ..VersionInfo::default()
+        };
+        assert_eq!(family(&i), RadioFamily::Fork, "{locked} {pin}");
     }
 }
 

@@ -164,16 +164,21 @@ pub const UPSTREAM_ONLY_TOKENS: [&str; 8] = [
 
 /// The family a VERSION reply names (reference §1.2, the token sets of spec §8.1). The first rule that decides wins:
 ///
-/// 1. A non-empty `repo=`: upstream's repository (case ignored) and `source` not `fork` → upstream; `source=fork`
-///    and the fork's repository → fork; anything else → unknown.
-/// 2. `source=` without a repository → upstream (upstream lineage, unconfirmed: only upstream sends `source=`).
-/// 3. `programming_locked=` or `cps_read_pin=` present (any value) → fork: upstream has no STARTUP_PIN.
+/// Empty `source=` and `repo=` values count as absent; both are compared ignoring ASCII case.
+///
+/// 1. A non-empty `repo=`: upstream's repository and `source` not `fork` → upstream; `source=fork` and the fork's
+///    repository → fork; anything else → unknown.
+/// 2. `source=` without a repository: `fork` → unknown (a fork of unknown origin never gets upstream meanings);
+///    any other value → upstream (upstream lineage, unconfirmed: only upstream sends `source=`).
+/// 3. `programming_locked=` or `cps_read_pin=` present (any value), or either flag set → fork: upstream has no
+///    STARTUP_PIN.
 /// 4. `features= ∪ off=`: fork-only tokens only → fork; upstream-only tokens only → upstream; both or neither →
 ///    unknown.
 ///
 /// `view=` and `release=` are corroboration only and never decide.
 pub fn family(v: &VersionInfo) -> RadioFamily {
-    let source_fork = v.source.as_deref() == Some("fork");
+    let source = v.source.as_deref().filter(|s| !s.is_empty());
+    let source_fork = source.is_some_and(|s| s.eq_ignore_ascii_case("fork"));
     if let Some(repo) = v.repo.as_deref().filter(|r| !r.is_empty()) {
         return if repo.eq_ignore_ascii_case(UPSTREAM_REPO) && !source_fork {
             RadioFamily::Upstream
@@ -183,10 +188,19 @@ pub fn family(v: &VersionInfo) -> RadioFamily {
             RadioFamily::Unknown
         };
     }
-    if v.source.is_some() {
-        return RadioFamily::Upstream;
+    if source.is_some() {
+        // a fork of unknown origin never gets upstream meanings
+        return if source_fork {
+            RadioFamily::Unknown
+        } else {
+            RadioFamily::Upstream
+        };
     }
-    if v.raw.contains_key("programming_locked") || v.raw.contains_key("cps_read_pin") {
+    if v.raw.contains_key("programming_locked")
+        || v.raw.contains_key("cps_read_pin")
+        || v.programming_locked
+        || v.cps_read_pin
+    {
         return RadioFamily::Fork;
     }
     let any_of = |set: &[&str]| {

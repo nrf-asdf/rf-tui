@@ -51,7 +51,7 @@ pub fn render(app: &App, frame: &mut Frame) {
     frame.render_widget(
         Paragraph::new(match &app.message {
             Some(m) => format!(" {m}"),
-            None => status_text(app),
+            None => status_text_fit(app, status.width),
         })
         .style(Style::new().add_modifier(Modifier::REVERSED)),
         status,
@@ -173,6 +173,24 @@ fn identity(app: &App, frame: &mut Frame, area: Rect) {
             .block(Block::bordered().title("Radio")),
         area,
     );
+}
+
+/// [`status_text`] for a bar `width` cells wide. When it is longer, the port path gives up its front first (`…` and
+/// its tail, at least 6 characters), so the firmware, family and access fields stay visible; anything still too long
+/// is cut at the end by the bar.
+pub fn status_text_fit(app: &App, width: u16) -> String {
+    let full = status_text(app);
+    let over = full.chars().count().saturating_sub(usize::from(width));
+    let Some(port) = app.port.as_deref().filter(|_| over > 0) else {
+        return full;
+    };
+    let n = port.chars().count();
+    let keep = n.saturating_sub(over + 1).max(6);
+    if keep + 1 >= n {
+        return full;
+    }
+    let tail: String = port.chars().skip(n - keep).collect();
+    full.replacen(&format!("port {port}"), &format!("port …{tail}"), 1)
 }
 
 /// `port <path|none> · <link> · fw <git> <preset> · <fork|upstream|unknown family> · <read & write|read-only> · sim`;

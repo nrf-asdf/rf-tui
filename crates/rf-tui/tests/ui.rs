@@ -584,3 +584,70 @@ fn status_bar_shows_family() {
         lines.join("\n")
     );
 }
+
+fn text_at(app: &App, w: u16, h: u16) -> Vec<String> {
+    let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+    term.draw(|f| ui::render(app, f)).unwrap();
+    let buf = term.backend().buffer().clone();
+    (0..buf.area.height)
+        .map(|y| {
+            (0..buf.area.width)
+                .map(|x| buf[(x, y)].symbol().to_string())
+                .collect::<String>()
+        })
+        .collect()
+}
+
+#[test]
+fn status_bar_fits_80_columns_with_family() {
+    let upstream = || {
+        let mut t = dm32_proto::guard::ReadOnlyGuard::new(dm32_sim::SimRadio::new(
+            dm32_sim::SimConfig::upstream(),
+        ));
+        dm32_proto::identify::identify(&mut t, &dm32_proto::identify::Timing::default()).unwrap()
+    };
+    let long = format!("/dev/cu.usbserial-{}", "x".repeat(60));
+    for path in [
+        "/dev/cu.wchusbserial14230",
+        "/dev/cu.usbserial-1420",
+        long.as_str(),
+    ] {
+        let mut app = app_with(vec![port(path, true)]);
+        let up = upstream();
+        update(&mut app, Action::Select, &mut |_| Ok(up.clone()));
+        let status = text_at(&app, 80, 24)[23].clone();
+        assert!(
+            status
+                .trim_end()
+                .ends_with("fw dd35ee19 full · upstream · read & write"),
+            "{path}: {status}"
+        );
+        assert!(status.contains(" port …"), "{path}: {status}");
+        // the wider bar shows the path whole
+        let wide = text_at(&app, 160, 24)[23].clone();
+        assert!(wide.contains(&format!("port {path} ·")), "{wide}");
+    }
+    // the longest family field, and read-only
+    let mut app = app_with(vec![port("/dev/cu.wchusbserial14230", true)]);
+    let unknown = match fw("144fc773") {
+        Firmware::OpenFw {
+            mut version,
+            info,
+            via,
+        } => {
+            version.features = vec!["FM".into()];
+            Firmware::OpenFw { version, info, via }
+        }
+        other => other,
+    };
+    update(&mut app, Action::Select, &mut |_| Ok(unknown.clone()));
+    let status = text_at(&app, 80, 24)[23].clone();
+    assert!(
+        status.trim_end().ends_with("· unknown family · read-only"),
+        "{status}"
+    );
+    assert!(
+        status.contains(" port …") && status.contains("14230 · debug link"),
+        "{status}"
+    );
+}
