@@ -62,15 +62,14 @@ pub fn radio_family(fw: &Firmware) -> Option<RadioFamily> {
     }
 }
 
-/// The codeplug family to interpret an image with, from the radio's: fork and upstream map to themselves.
-///
-/// Unknown never reaches a decode for a write (`access_for` blocks it), and stock firmware has no family. A read of
-/// either keeps today's behaviour (the fork's reading).
-// R2e: `--family` and the image heuristic decide for an Unknown or stock radio.
-pub fn codeplug_family(f: Option<RadioFamily>) -> Family {
+/// The codeplug family to interpret an image with, from the radio's: fork and upstream map to themselves; `None` for an
+/// Unknown radio and for stock firmware (no family), where a read needs `--family` (spec §8.2) and a write never gets
+/// this far (`access_for` refuses it).
+pub fn codeplug_family(f: Option<RadioFamily>) -> Option<Family> {
     match f {
-        Some(RadioFamily::Upstream) => Family::Upstream,
-        Some(RadioFamily::Fork) | Some(RadioFamily::Unknown) | None => Family::Fork,
+        Some(RadioFamily::Fork) => Some(Family::Fork),
+        Some(RadioFamily::Upstream) => Some(Family::Upstream),
+        Some(RadioFamily::Unknown) | None => None,
     }
 }
 

@@ -437,6 +437,7 @@ fn other_subcommands_not_available() {
                 file: Some(h.join("x.bin")),
             },
             out: h.join("csv"),
+            family: None,
         })
     };
     let r = go(export(), "", &sim_session("sim").unwrap());

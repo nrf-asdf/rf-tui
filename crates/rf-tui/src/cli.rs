@@ -56,12 +56,14 @@ pub enum Command {
 
 const CODEPLUG_EXIT_CODES: &str = "\
 Exit codes:
-  0  ok (validate: no errors; warnings do not count)
-  2  usage error (bad flags)
-  3  failure: port or file could not be opened or read (a radio that gives no answer, or validate --port on
-     stock firmware, included), I/O error, refusal to overwrite, or (validate and
+  0  ok (validate: no errors; warnings do not count; migrate-check: no class (a) hit)
+  2  usage error (bad flags), or no --family where the firmware family cannot be told: a file that shows no sign
+     of either family (a plain FM/DMR codeplug) or signs of both, or a radio of a family this build cannot tell
+  3  failure: port or file could not be opened or read (a radio that gives no answer, or show, export-csv or
+     validate --port on stock firmware, included), I/O error, refusal to overwrite, or (validate and
      import-csv) the codeplug has error-level problems, or import-csv matched no table, or --strict met an
-     import problem, or the base is not a full codeplug image or a CSV is not UTF-8; import-csv then writes nothing
+     import problem, or the base is not a full codeplug image or a CSV is not UTF-8; import-csv then writes nothing;
+     migrate-check: a class (a) hit (a channel that may transmit in the clear on the other family)
   4  import-csv only: the codeplug passed validation but a safety check or the encoder refused it (an integrity
      problem, a redacted model, settings area full, or fields of another type); nothing is written
 write has its own codes, 0 and 2-7: see `rf-tui codeplug write --help`";

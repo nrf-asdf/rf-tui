@@ -110,7 +110,7 @@ use dm32_proto::version::family;
 use sha2::{Digest, Sha256};
 
 use crate::codeplug_cmd::{EXIT_ENCODE_REFUSED, classify_file, read_regions, refusal_exit};
-use crate::compat::{Access, access_for, codeplug_family, describe};
+use crate::compat::{Access, ReadOnlyReason, access_for, codeplug_family, describe};
 use crate::safe_write::{CommitOps, create_partial, exists_message, finalize, hex, partial_path};
 use crate::write::{
     Pacing, WriteFailure, close, verify_with, write_verify_close_noted, x_write_secs,
@@ -1160,11 +1160,20 @@ fn gate_identify(
             ),
         ));
     }
+    // `access_for` passed, so the family is known; an Unknown one is refused here too, should that ever change
+    let Some(cp_family) = codeplug_family(Some(family(&version))) else {
+        return Err(refuse(
+            err,
+            &describe(&Access::ReadOnly(ReadOnlyReason::UnknownFamily {
+                radio_git: version.git.clone(),
+            })),
+        ));
+    };
     let _ = writeln!(err, "radio: {}, firmware {}", version.board, version.git);
     Ok(Identified {
         features: version.features.join(","),
         board: version.board.clone(),
-        family: codeplug_family(Some(family(&version))),
+        family: cp_family,
     })
 }
 

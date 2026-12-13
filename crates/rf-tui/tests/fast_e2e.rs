@@ -398,7 +398,7 @@ fn csv_round_trip(img: &Path, dir: &Path, out: &Path, edit: impl FnOnce(&Path)) 
     let (mut o, mut e) = (Vec::new(), Vec::new());
     let csv = dir.join("csv");
     assert_eq!(
-        run_export_csv_with(Source::File(img.to_path_buf()), &csv, &mut o, &mut e),
+        run_export_csv_with(Source::File(img.to_path_buf()), &csv, None, &mut o, &mut e),
         0
     );
     edit(&csv);
@@ -408,6 +408,7 @@ fn csv_round_trip(img: &Path, dir: &Path, out: &Path, edit: impl FnOnce(&Path)) 
         out,
         false,
         false,
+        None,
         &CommitOps::real(),
         &mut o,
         &mut e,

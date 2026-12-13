@@ -320,7 +320,7 @@ fn csv_round_trip(img: &Path, dir: &Path, out: &Path, edit: impl FnOnce(String) 
     let (mut o, mut e) = (Vec::new(), Vec::new());
     let csv = dir.join("csv");
     assert_eq!(
-        run_export_csv_with(Source::File(img.to_path_buf()), &csv, &mut o, &mut e),
+        run_export_csv_with(Source::File(img.to_path_buf()), &csv, None, &mut o, &mut e),
         0
     );
     let text = std::fs::read_to_string(csv.join("channels.csv")).unwrap();
@@ -331,6 +331,7 @@ fn csv_round_trip(img: &Path, dir: &Path, out: &Path, edit: impl FnOnce(String) 
         out,
         false,
         false,
+        None,
         &CommitOps::real(),
         &mut o,
         &mut e,

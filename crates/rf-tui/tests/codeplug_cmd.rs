@@ -86,8 +86,13 @@ fn corpus_file(name: &str, bytes: &[u8]) -> PathBuf {
 }
 
 fn show(src: Source, what: What, json: bool) -> (i32, String, String) {
+    show_as(src, what, json, None)
+}
+
+/// `show --family`: a file with no sign of either family (an empty one, a blank settings area) needs it.
+fn show_as(src: Source, what: What, json: bool, family: Option<Family>) -> (i32, String, String) {
     let (mut o, mut e) = (Vec::new(), Vec::new());
-    let code = run_show_with(src, what, json, None, &mut o, &mut e);
+    let code = run_show_with(src, what, json, family, &mut o, &mut e);
     (
         code,
         String::from_utf8(o).unwrap(),
@@ -322,7 +327,8 @@ fn show_from_port_reads_in_memory() {
 fn show_reports_rfkv_conditions() {
     let general = |img: &[u8], name: &str| {
         let p = corpus_file(name, img);
-        let (code, out, _) = show(Source::File(p), What::General, false);
+        // without its settings area the corpus shows no family's sign: --family fork
+        let (code, out, _) = show_as(Source::File(p), What::General, false, Some(Family::Fork));
         assert_eq!(code, 0);
         out
     };
@@ -355,7 +361,7 @@ fn show_reports_rfkv_conditions() {
 #[test]
 fn flash_dump_without_codeplug_warns() {
     let p = corpus_file("blankflash", &vec![0xFF; 0x100_0000]);
-    let (code, _, err) = show(Source::File(p), What::Channels, false);
+    let (code, _, err) = show_as(Source::File(p), What::Channels, false, Some(Family::Fork));
     assert_eq!(code, 0);
     assert!(err.contains("window holds no codeplug records"), "{err}");
 }
@@ -417,7 +423,7 @@ fn every_file_is_checked_for_codeplug_evidence_and_never_refused() {
     }
     // and through the command, the exit code is still 0
     let p = corpus_file("blankimage", &vec![0xFF; CODEPLUG_SPAN]);
-    let (code, _, err) = show(Source::File(p), What::Channels, false);
+    let (code, _, err) = show_as(Source::File(p), What::Channels, false, Some(Family::Fork));
     assert_eq!(code, 0, "{err}");
     assert!(err.contains("no codeplug records"), "{err}");
 }
@@ -464,7 +470,7 @@ fn export_csv_writes_six_files() {
     let p = corpus_file("csvok", CORPUS);
     let dir = scratch("csvout").join("new/sub");
     let (mut o, mut e) = (Vec::new(), Vec::new());
-    let code = run_export_csv_with(Source::File(p), &dir, &mut o, &mut e);
+    let code = run_export_csv_with(Source::File(p), &dir, None, &mut o, &mut e);
     assert_eq!(code, 0, "{}", String::from_utf8_lossy(&e));
     let cp = decode(&Image::from_bytes(CORPUS), Family::Fork);
     assert_eq!(export_all(&cp).len(), 6);
@@ -484,7 +490,7 @@ fn export_csv_refuses_existing() {
     let dir = scratch("csvrefout");
     std::fs::write(dir.join("zones.csv"), b"keep").unwrap();
     let (mut o, mut e) = (Vec::new(), Vec::new());
-    let code = run_export_csv_with(Source::File(p), &dir, &mut o, &mut e);
+    let code = run_export_csv_with(Source::File(p), &dir, None, &mut o, &mut e);
     assert_eq!(code, 3);
     assert!(String::from_utf8_lossy(&e).contains("zones.csv"));
     assert_eq!(std::fs::read(dir.join("zones.csv")).unwrap(), b"keep");
@@ -691,8 +697,13 @@ fn partial_is_created_only_after_the_read_succeeded() {
 }
 
 fn validate(src: Source) -> (i32, String, String) {
+    validate_as(src, None)
+}
+
+/// `validate --family`: a radio whose VERSION names no family's switches needs it.
+fn validate_as(src: Source, family: Option<Family>) -> (i32, String, String) {
     let (mut o, mut e) = (Vec::new(), Vec::new());
-    let code = run_validate_with(src, true, &mut o, &mut e);
+    let code = run_validate_with(src, true, family, &mut o, &mut e);
     (
         code,
         String::from_utf8(o).unwrap(),
@@ -726,7 +737,8 @@ fn validate_port_checks_the_modes_against_the_radios_features() {
         timing: CpsTiming::fast(),
     };
     // a radio that runs FM and DMR only: every channel of a kind is one it cannot run
-    let (_, out, err) = validate(port("FM,DMR"));
+    // (its VERSION names no family's switches: --family fork)
+    let (_, out, err) = validate_as(port("FM,DMR"), Some(Family::Fork));
     let tagged = decode(&Image::from_bytes(MODES), Family::Fork)
         .channels()
         .iter()
@@ -736,7 +748,7 @@ fn validate_port_checks_the_modes_against_the_radios_features() {
     assert_eq!(codes(&out, "mode_not_in_radio"), tagged, "{out}\n{err}");
     // a radio that runs every kind of the corpus: none
     let all = "FM,DMR,DMR_TRUNK,P25,P25_TRUNK,NXDN,AM_RX,YSF,M17,NXDN_SCRAMBLER,DSTAR";
-    let (_, out_all, err) = validate(port(all));
+    let (_, out_all, err) = validate_as(port(all), Some(Family::Fork));
     assert_eq!(codes(&out_all, "mode_not_in_radio"), 0, "{out_all}\n{err}");
     // a file is validated as the editor does with no radio connected: no features, no such warning
     let p = corpus_file("valfile", MODES);

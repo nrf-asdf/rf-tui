@@ -156,9 +156,10 @@ pub(super) fn open_entered(app: &mut App) {
 }
 
 /// The family a codeplug is opened as: the connected radio's (from identify).
-// R2e: with no radio, or an Unknown one, `--family` / the image heuristic decide; until then the fork's reading.
+// R2f: with no radio, or an Unknown one, the image's family, or ask when it is Neutral/Mixed; until then the fork's
+// reading, as before.
 fn open_family(app: &App) -> Family {
-    codeplug_family(app.firmware.as_ref().and_then(radio_family))
+    codeplug_family(app.firmware.as_ref().and_then(radio_family)).unwrap_or(Family::Fork)
 }
 
 fn open_file(app: &mut App, path: &Path) {

@@ -1,5 +1,10 @@
-//! `rf-tui codeplug read|show|export-csv|validate|import-csv`: read-only access to the radio's codeplug, or to a
-//! codeplug file, plus the offline CSV import. Nothing here writes to the radio.
+//! `rf-tui codeplug read|show|export-csv|validate|import-csv|migrate-check`: read-only access to the radio's
+//! codeplug, or to a codeplug file, plus the offline CSV import and the fork-upstream migration check. Nothing here
+//! writes to the radio (`write` is the gates' own).
+//!
+//! The family a codeplug is read with (spec §8.2-8.3): `--family` when given; else, over a port, the radio's (from
+//! identify; an Unknown radio needs `--family`); else, for a file, the image's markers ([`image_family`]): a file
+//! with none (a plain FM/DMR codeplug) or with both families' needs `--family`.
 
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -8,6 +13,7 @@ use clap::{Args, Subcommand, ValueEnum};
 use dm32_codeplug::Family;
 use dm32_codeplug::csv::export_all;
 use dm32_codeplug::csv::{ImportProblem, import_all};
+use dm32_codeplug::family::{HitClass, ImageFamily, image_family, migration_check};
 use dm32_codeplug::fields::mhz;
 use dm32_codeplug::image::{CODEPLUG_SPAN, DM32_PHYS_BASE, EDITOR_REGIONS, Image};
 use dm32_codeplug::keyring::redacted;
@@ -28,8 +34,12 @@ use crate::compat::{codeplug_family, radio_family};
 use crate::flash_cmd::{SIM_DIR, SimSession};
 use crate::safe_write::{CommitOps, create_partial, exists_message, finalize, hex, partial_path};
 
-/// Exit code for every failure here (open, I/O, link, bad file, refusal to overwrite).
+/// Exit code for every failure here (open, I/O, link, bad file, refusal to overwrite); `migrate-check`: a class (a)
+/// hit.
 const EXIT_FAIL: i32 = 3;
+/// The firmware family cannot be told without `--family` (a file with no markers or both families', a radio of an
+/// unknown family): a usage error, nothing read further.
+pub const EXIT_NEEDS_FAMILY: i32 = crate::gates::EXIT_USAGE;
 /// `import-csv` only: the model passed validation but the encoder refused it (settings area full, or fields of
 /// another type). Nothing is written.
 pub const EXIT_ENCODE_REFUSED: i32 = 4;
@@ -57,6 +67,9 @@ pub enum CodeplugCmd {
     Validate(ValidateArgs),
     /// Import CSV files into a codeplug image and write a new image (offline; never touches the radio).
     ImportCsv(ImportArgs),
+    /// What changes when a codeplug made for one firmware family goes to a radio of the other: every hit by safety
+    /// class; exit 0 with no class (a) hit (transmits in the clear where the other family encrypts), 3 with one.
+    MigrateCheck(MigrateArgs),
     /// Write a codeplug image to the radio: eight gates, a fresh backup, then a typed confirmation (a dry run without one).
     #[command(after_help = WRITE_HELP)]
     Write(WriteArgs),
@@ -153,6 +166,26 @@ pub struct ValidateArgs {
     pub source: SourceArgs,
     #[arg(long)]
     pub json: bool,
+    #[arg(long, value_enum, help = FAMILY_HELP)]
+    pub family: Option<FamilyArg>,
+}
+
+/// `--family` on the commands that read a codeplug.
+const FAMILY_HELP: &str = "Read the codeplug with this firmware family's meanings (default: the radio's, or for a \
+     file the family its contents show; required when they show none, or both)";
+
+#[derive(Args)]
+pub struct MigrateArgs {
+    /// The codeplug image to check.
+    #[arg(long)]
+    pub file: PathBuf,
+    /// The family of the radio it would go to.
+    #[arg(long, value_enum)]
+    pub to: FamilyArg,
+    /// The family the image was made for (default: the family its contents show; required when they show none, or
+    /// both).
+    #[arg(long, value_enum)]
+    pub family: Option<FamilyArg>,
 }
 
 #[derive(Args)]
@@ -172,6 +205,8 @@ pub struct ImportArgs {
     /// problems are skipped or partly taken, the image is written and the exit code is 0.
     #[arg(long)]
     pub strict: bool,
+    #[arg(long, value_enum, help = FAMILY_HELP)]
+    pub family: Option<FamilyArg>,
 }
 
 #[derive(Args)]
@@ -205,8 +240,7 @@ pub struct ShowArgs {
     /// Print the whole decoded model as JSON (ignores --what).
     #[arg(long)]
     pub json: bool,
-    /// Read the codeplug with this firmware family's meanings (default: the fork's, as before).
-    #[arg(long, value_enum)]
+    #[arg(long, value_enum, help = FAMILY_HELP)]
     pub family: Option<FamilyArg>,
 }
 
@@ -233,6 +267,8 @@ pub struct ExportArgs {
     /// Directory for the CSV files; created if missing, and none of the files may exist.
     #[arg(long)]
     pub out: PathBuf,
+    #[arg(long, value_enum, help = FAMILY_HELP)]
+    pub family: Option<FamilyArg>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -340,7 +376,7 @@ const NO_RECORDS_READ: &str = "the image read from the radio holds no codeplug r
 /// Whether the window holds any open-firmware records (a light version of detect.js
 /// `openfwEvidence`: any decoded channel, zone, contact or list, or a callsign with a DMR ID).
 pub fn has_codeplug_evidence(img: &Image) -> bool {
-    // R2e: --family; this light check reads the same records whichever family wrote them
+    // channels, zones, contacts, lists and the callsign decode alike for both families: the fork's reading will do
     let cp = decode(img, Family::Fork);
     !(cp.channels().is_empty()
         && cp.zones().is_empty()
@@ -529,8 +565,8 @@ fn abandon(file: std::fs::File, partial: &Path, detail: &str, err: &mut dyn Writ
 /// The model comes back **redacted** (`dm32_codeplug::keyring::redacted`: no traffic key, system secret or DMR Basic
 /// Privacy key in it), and `show` and `export-csv` only ever see this one, so no key reaches their output. The
 /// files `read` and `dump` write are the radio's own bytes and are not touched.
-fn load(src: Source, err: &mut dyn Write) -> Result<Codeplug, i32> {
-    Ok(load_shown(src, None, err)?.0)
+fn load(src: Source, family: Option<Family>, err: &mut dyn Write) -> Result<Codeplug, i32> {
+    Ok(load_shown(src, family, err)?.0)
 }
 
 /// [`load`] plus, per system (in order), whether the **raw** model holds a secret: `redacted` clears every secret,
@@ -540,8 +576,9 @@ fn load_shown(
     family: Option<Family>,
     err: &mut dyn Write,
 ) -> Result<(Codeplug, Vec<bool>), i32> {
-    // R2e: without --family, the image heuristic; a port is not identified here, so the fork's reading as before
-    let raw = decode(&load_raw(src, err)?, family.unwrap_or(Family::Fork));
+    // a port is identified first: its family is the radio's (ruling R4)
+    let (img, probe) = load_raw_probed(src, true, err)?;
+    let raw = decode(&img, choose_family(&img, probe.as_ref(), family, err)?);
     let flags = raw.systems().iter().map(|s| s.has_secret()).collect();
     Ok((redacted(&raw), flags))
 }
@@ -561,6 +598,7 @@ fn probe_features(t: &mut dyn Transport, err: &mut dyn Write) -> Result<Probe, i
             Firmware::OpenFw { version, .. } => Ok(Probe {
                 features: version.features.join(","),
                 family: codeplug_family(radio_family(&fw)),
+                git: version.git.clone(),
             }),
             Firmware::Stock { .. } => {
                 let _ = writeln!(
@@ -577,10 +615,89 @@ fn probe_features(t: &mut dyn Transport, err: &mut dyn Write) -> Result<Probe, i
     }
 }
 
-/// What identify tells a read: the features `validate` needs, and the radio's codeplug family.
+/// What identify tells a read: the features `validate` needs, and the radio's codeplug family (`None`: this build
+/// cannot tell which family the radio's firmware `git` is).
 struct Probe {
     features: String,
-    family: Family,
+    family: Option<Family>,
+    git: String,
+}
+
+/// `fork` or `upstream`, as `--family` takes it.
+fn family_word(f: Family) -> &'static str {
+    match f {
+        Family::Fork => "fork",
+        Family::Upstream => "upstream",
+    }
+}
+
+/// For a person: the DM32-nxdn-p25 fork, upstream RadioFoundry.
+fn family_title(f: Family) -> &'static str {
+    match f {
+        Family::Fork => "the DM32-nxdn-p25 fork",
+        Family::Upstream => "upstream RadioFoundry",
+    }
+}
+
+/// The family the image is read with (spec §8.2-8.3): `flag` (`--family`) when given; over a port (`probe`), the
+/// radio's, which an Unknown radio does not give; for a file, the family the image's markers show. A file with no
+/// marker (Neutral) or both families' (Mixed), or a radio of an unknown family, without `--family` is refused
+/// ([`EXIT_NEEDS_FAMILY`]).
+fn choose_family(
+    img: &Image,
+    probe: Option<&Probe>,
+    flag: Option<Family>,
+    err: &mut dyn Write,
+) -> Result<Family, i32> {
+    let refuse = |err: &mut dyn Write, why: String| {
+        let _ = writeln!(
+            err,
+            "{why}: say which family to read it with, --family fork (the DM32-nxdn-p25 fork) or --family upstream \
+             (upstream RadioFoundry); nothing was read further"
+        );
+        Err(EXIT_NEEDS_FAMILY)
+    };
+    match (flag, probe) {
+        (Some(f), Some(Probe { family: Some(r), .. })) if f != *r => {
+            let _ = writeln!(
+                err,
+                "warning: reading the codeplug as {}'s (--family {}), but the radio runs {}",
+                family_title(f),
+                family_word(f),
+                family_title(*r)
+            );
+            Ok(f)
+        }
+        (Some(f), _) => Ok(f),
+        (None, Some(p)) => match p.family {
+            Some(f) => Ok(f),
+            None => refuse(
+                err,
+                format!(
+                    "this build cannot tell whether the radio's firmware {} is the DM32-nxdn-p25 fork or upstream \
+                     RadioFoundry",
+                    p.git
+                ),
+            ),
+        },
+        (None, None) => match image_family(img) {
+            ImageFamily::Fork { .. } => Ok(Family::Fork),
+            ImageFamily::Upstream { .. } => Ok(Family::Upstream),
+            ImageFamily::Neutral => refuse(
+                err,
+                "the file shows no sign of either firmware family (a plain FM/DMR codeplug reads the same in both but \
+                 for a few record bytes)"
+                    .to_string(),
+            ),
+            ImageFamily::Mixed { fork, upstream } => refuse(
+                err,
+                format!(
+                    "the file holds signs of both firmware families ({fork} of the fork's, {upstream} of upstream's); \
+                     codeplug migrate-check lists what reads differently"
+                ),
+            ),
+        },
+    }
 }
 
 /// [`load_raw`], and with `probe` set and a port, the radio's features ([`probe_features`], before the read);
@@ -924,6 +1041,7 @@ pub fn run_show_with(
 pub fn run_export_csv_with(
     src: Source,
     dir: &Path,
+    family: Option<Family>,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> i32 {
@@ -936,7 +1054,7 @@ pub fn run_export_csv_with(
             }
         }
     }
-    let cp = match load(src, err) {
+    let cp = match load(src, family, err) {
         Ok(cp) => cp,
         Err(c) => return c,
     };
@@ -1042,13 +1160,21 @@ fn count(ps: &[Problem], l: Level) -> usize {
 /// As the web app's editor: a file is validated with no radio connected ([`ValidateOpts::dm32_default`]); a port is
 /// a connected radio, so its VERSION features come first and say which channel modes it runs
 /// ([`ValidateOpts::connected`], `mode_not_in_radio`).
-pub fn run_validate_with(src: Source, json: bool, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+pub fn run_validate_with(
+    src: Source,
+    json: bool,
+    family: Option<Family>,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
     let (image, probe) = match load_raw_probed(src, true, err) {
         Ok(i) => i,
         Err(c) => return c,
     };
-    // a port: the radio's family from identify; a file: the fork's reading as before (R2e: --family)
-    let family = probe.as_ref().map_or(Family::Fork, |p| p.family);
+    let family = match choose_family(&image, probe.as_ref(), family, err) {
+        Ok(f) => f,
+        Err(c) => return c,
+    };
     let cp = decode(&image, family);
     let opts = match &probe {
         Some(p) => ValidateOpts::connected(&p.features),
@@ -1217,6 +1343,7 @@ pub fn run_import_csv_with(
     out_path: &Path,
     json: bool,
     strict: bool,
+    family: Option<Family>,
     ops: &CommitOps,
     out: &mut dyn Write,
     err: &mut dyn Write,
@@ -1262,8 +1389,11 @@ pub fn run_import_csv_with(
         Ok(i) => i,
         Err(c) => return c,
     };
-    // R2e: --family (and the image heuristic)
-    let mut cp = decode(&image, Family::Fork);
+    let family = match choose_family(&image, None, family, err) {
+        Ok(f) => f,
+        Err(c) => return c,
+    };
+    let mut cp = decode(&image, family);
     let all = import_all(&mut cp, &files);
     if all.results.is_empty() {
         let names = all.skipped.join(", ");
@@ -1463,6 +1593,82 @@ pub fn run_import_csv_with(
     0
 }
 
+// --- migrate-check ---
+
+/// A safety class's heading.
+fn class_heading(c: HitClass) -> &'static str {
+    match c {
+        HitClass::A => "class (a), transmits in the clear where the other family encrypts",
+        HitClass::B => {
+            "class (b), changes RF behaviour (power, squelch, mode, ID, transmit allowed, frequency)"
+        }
+        HitClass::C => "class (c), cosmetic or parsing",
+    }
+}
+
+/// `codeplug migrate-check`: the file is read with `family` (or the family its markers show; none or both without
+/// `--family` is refused, [`EXIT_NEEDS_FAMILY`]) and every hit of moving it to a radio of family `to` is printed by
+/// class, each with its record. Exit 0 with no class (a) hit, 3 ([`EXIT_FAIL`]) with one. Only record numbers, names
+/// and key IDs are printed, never key bytes.
+pub fn run_migrate_check_with(
+    file: &Path,
+    to: Family,
+    family: Option<Family>,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    let image = match load_raw(Source::File(file.to_path_buf()), err) {
+        Ok(i) => i,
+        Err(c) => return c,
+    };
+    let from = match choose_family(&image, None, family, err) {
+        Ok(f) => f,
+        Err(c) => return c,
+    };
+    if from == to {
+        let _ = writeln!(
+            out,
+            "the codeplug is read as {}'s, the family of the radio it would go to: nothing reads differently",
+            family_title(from)
+        );
+        return 0;
+    }
+    let hits = migration_check(&decode(&image, from), to);
+    let _ = writeln!(
+        out,
+        "migration check: a codeplug made for {} on a radio running {}",
+        family_title(from),
+        family_title(to)
+    );
+    let n = |c: HitClass| hits.iter().filter(|h| h.class == c).count();
+    for c in [HitClass::A, HitClass::B, HitClass::C] {
+        if n(c) == 0 {
+            continue;
+        }
+        let _ = writeln!(out, "{}: {}", class_heading(c), n(c));
+        for h in hits.iter().filter(|h| h.class == c) {
+            let _ = writeln!(out, "  {} {}: {}", h.id, h.item, h.message);
+        }
+    }
+    let _ = writeln!(
+        out,
+        "{} class (a), {} class (b), {} class (c)",
+        n(HitClass::A),
+        n(HitClass::B),
+        n(HitClass::C)
+    );
+    if n(HitClass::A) > 0 {
+        let _ = writeln!(
+            err,
+            "{} class (a) hits: on a radio running {} these channels may transmit in the clear",
+            n(HitClass::A),
+            family_title(to)
+        );
+        return EXIT_FAIL;
+    }
+    0
+}
+
 fn real_source(s: SourceArgs) -> Source {
     match (s.file, s.port) {
         (Some(f), _) => Source::File(f),
@@ -1497,18 +1703,34 @@ pub fn run(cmd: CodeplugCmd, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
             out,
             err,
         ),
-        CodeplugCmd::ExportCsv(a) => run_export_csv_with(real_source(a.source), &a.out, out, err),
-        CodeplugCmd::Validate(a) => run_validate_with(real_source(a.source), a.json, out, err),
+        CodeplugCmd::ExportCsv(a) => run_export_csv_with(
+            real_source(a.source),
+            &a.out,
+            a.family.map(Family::from),
+            out,
+            err,
+        ),
+        CodeplugCmd::Validate(a) => run_validate_with(
+            real_source(a.source),
+            a.json,
+            a.family.map(Family::from),
+            out,
+            err,
+        ),
         CodeplugCmd::ImportCsv(a) => run_import_csv_with(
             &a.file,
             &a.csv,
             &a.out,
             a.json,
             a.strict,
+            a.family.map(Family::from),
             &CommitOps::real(),
             out,
             err,
         ),
+        CodeplugCmd::MigrateCheck(a) => {
+            run_migrate_check_with(&a.file, a.to.into(), a.family.map(Family::from), out, err)
+        }
         CodeplugCmd::Write(a) => run_write(a, out, err),
     }
 }
@@ -1663,6 +1885,7 @@ fn subcommand_name(cmd: &CodeplugCmd) -> &'static str {
         CodeplugCmd::ExportCsv(_) => "export-csv",
         CodeplugCmd::Validate(_) => "validate",
         CodeplugCmd::ImportCsv(_) => "import-csv",
+        CodeplugCmd::MigrateCheck(_) => "migrate-check",
         CodeplugCmd::Write(_) => "write",
     }
 }
@@ -1833,7 +2056,8 @@ mod tests {
         let p = dir.join("modes.bin");
         std::fs::write(&p, MODES).unwrap();
         let mut err = Vec::new();
-        let cp = load(Source::File(p), &mut err).unwrap_or_else(|c| panic!("load failed ({c})"));
+        let cp =
+            load(Source::File(p), None, &mut err).unwrap_or_else(|c| panic!("load failed ({c})"));
         assert!(!cp.keyring().keys().is_empty());
         assert!(cp.keyring().keys().iter().all(|k| !k.is_valid()));
         assert!(cp.systems().iter().all(|s| !s.has_secret()));
