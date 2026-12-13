@@ -747,6 +747,22 @@ write to it (the git hashes in `crates/rf-tui/compat.toml`). Otherwise it report
 - **lock state unknown**: the radio answered only through the CPS shim, which cannot
   report the lock, so the build will not assume it is unlocked.
 
+### Building the upstream image
+
+`UPSTREAM.lock [radiofoundry_firmware]` pins the RadioFoundry commit whose DM-32 firmware this rf-tui is
+tested with. `tools/build-upstream.sh` builds that image from a RadioFoundry clone without modifying the clone: it
+checks the pin out detached into a temp dir (a shared clone, with the pin's submodules), builds `BOARD=dm32`, packages
+it with the pin's own `tools/release.py` as `dev-<git8>`, and then verifies it (`shasum -c`, `flash check` with the
+manifest). It prints the image's SHA-256.
+
+    tools/build-upstream.sh [--clone DIR] [--toolchain BIN_DIR] [--out DIR]
+
+`--clone` defaults to `~/Projects/github.com/RadioFoundry/RadioFoundry`; `--toolchain` is the csky-elf cross
+toolchain's `bin` directory (default `$RFOUNDRY_CROSS_BIN`, else `csky-elf-gcc` on `PATH`); `--out` defaults to
+`<data_dir>/images/upstream-<git8>/` and must be absent or empty. `RFTUI_BIN` names the rf-tui used for the
+check. It needs the network for the submodules. Exit codes: 0 built and verified, 1 build or verification failed (or
+`--out` is not empty), 2 usage, 3 the clone, the pinned commit, the toolchain or python is missing.
+
 ### Linux serial access
 
 On Linux your user needs access to the serial device: add yourself to the `dialout` group
