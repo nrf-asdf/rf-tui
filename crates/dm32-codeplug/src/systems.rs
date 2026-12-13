@@ -777,12 +777,13 @@ pub(crate) fn apply_traffic(
     systems: &[(&System, u8)],
     stored: &[(u16, Vec<u8>)],
     sizing: bool,
+    f: Family,
 ) -> Result<usize, TrafficError> {
     let in_family = |k: u16| (TRAFFIC_KEY..TRAFFIC_KEY + MAX_TRAFFIC).contains(&k);
     let mut pending: Vec<Vec<u8>> = Vec::new();
     let mut written = HashSet::new();
     for &(s, num) in systems {
-        let Some(codec) = system_type(s.type_id, s.family).and_then(|t| t.traffic()) else {
+        let Some(codec) = system_type(s.type_id, f).and_then(|t| t.traffic()) else {
             continue;
         };
         for k in &s.traffic_keys {
@@ -801,7 +802,6 @@ pub(crate) fn apply_traffic(
             continue;
         }
         let owner = get_value(stored, SYSTEM_KEY + v[0] as u16).filter(|r| is_system(r));
-        let f = systems.first().map_or(Family::Upstream, |(s, _)| s.family);
         let Some(codec) = owner
             .and_then(|r| system_type(r[0], f))
             .and_then(|t| t.traffic())

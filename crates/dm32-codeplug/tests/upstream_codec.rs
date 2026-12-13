@@ -276,6 +276,14 @@ fn wrong_family_raw_round_trip() {
             differ_at(img.bytes(), out.bytes())
         );
     }
+    // a fork channel upstream's decode normalises (ruling R11): RX in the air band, TX allowed, squelch 22 (open)
+    let (img, _) = listen_band_fork_image();
+    let out = encode(&decode(&img, Family::Upstream)).unwrap();
+    assert!(
+        out == img,
+        "a listen-band fork channel read as upstream differs at {:x?}",
+        differ_at(img.bytes(), out.bytes())
+    );
     let img = Image::from_bytes(CORPUS);
     let out = encode(&decode(&img, Family::Fork)).unwrap();
     assert!(
@@ -283,4 +291,50 @@ fn wrong_family_raw_round_trip() {
         "the upstream corpus read as fork differs at {:x?}",
         differ_at(img.bytes(), out.bytes())
     );
+}
+
+/// The fork corpus with its first plain channel moved into the air band (RX 120, TX 121 MHz), allowed to transmit,
+/// squelch 22 (the fork's "open", which upstream reads as 10); and that channel's number.
+fn listen_band_fork_image() -> (Image, u16) {
+    use dm32_codeplug::fields::freq_encode;
+    use dm32_codeplug::records::channel_offset;
+    let mut bytes = FORK_CORPUS.to_vec();
+    let cp = decode(&Image::from_bytes(&bytes), Family::Fork);
+    let n = cp
+        .channels()
+        .iter()
+        .find(|e| e.tag().is_none())
+        .map(|e| e.channel.number())
+        .unwrap();
+    let off = channel_offset(n).2;
+    bytes[off + 0x10..off + 0x14].copy_from_slice(&freq_encode(120_000_000));
+    bytes[off + 0x14..off + 0x18].copy_from_slice(&freq_encode(121_000_000));
+    bytes[off + 0x33] &= !0x04;
+    bytes[off + 0x37] = 22;
+    (Image::from_bytes(&bytes), n)
+}
+
+/// Ruling R11: upstream's decode makes a channel in a listen band receive only with TX on RX (`followListen`), and its
+/// encode then rewrites that record on save although nobody edited it (TX, the RX-only bit, and a fork squelch 22 as
+/// 10). rf-tui never rewrites an unedited record: it compares the stored record with the same normalised
+/// decode. The model reads as upstream's; an edited listen-band record is written as upstream writes it.
+#[test]
+fn unedited_listen_band_record_is_kept_unlike_upstream() {
+    use dm32_codeplug::records::channel_offset;
+    let (img, n) = listen_band_fork_image();
+    let mut cp = decode(&img, Family::Upstream);
+    let ch = &cp.channel(n).unwrap().channel;
+    assert!(
+        ch.flags.rx_only && ch.tx_hz == ch.rx_hz && ch.squelch == 10,
+        "upstream's reading"
+    );
+    assert!(encode(&cp).unwrap() == img, "an unedited record is kept");
+    // edited: written as upstream's encode writes it (TX on RX, receive only, squelch 10)
+    cp.edit_channel(n, |c| c.name = "AIR EDIT".into()).unwrap();
+    let out = encode(&cp).unwrap();
+    let off = channel_offset(n).2;
+    let r = &out.bytes()[off..off + 56];
+    assert_eq!(&r[0x14..0x18], &r[0x10..0x14], "TX on RX");
+    assert!(r[0x33] & 0x04 != 0, "receive only");
+    assert_eq!(r[0x37], 10, "squelch as upstream reads it");
 }

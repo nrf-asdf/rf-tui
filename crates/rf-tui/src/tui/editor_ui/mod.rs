@@ -266,6 +266,8 @@ fn column_for(t: CsvTable, field: Option<&str>, f: Family) -> usize {
         "dmrId" => "DMR ID",
         "rxOnly" => "RX Only",
         "keyId" => "NXDN Scrambler Key ID",
+        // upstream's NXDN transmit key (`nxdn_missing_tx_key`): no CSV column holds it; the Mode cell is the kind's
+        "txKeyId" => "Mode",
         "id" => "ID",
         "channels" => "Channels",
         "contacts" => "Contacts",
@@ -350,5 +352,23 @@ fn clamp(app: &mut App) {
         if i == v.item && n == 0 && v.pane == Pane::Form {
             v.pane = Pane::List;
         }
+    }
+}
+
+#[cfg(test)]
+mod column_tests {
+    use super::*;
+
+    /// Upstream's `nxdn_missing_tx_key` (field `txKeyId`) lands on the Mode cell, not on the Number column.
+    #[test]
+    fn upstream_tx_key_problem_lands_on_mode() {
+        let mode = csv::columns(CsvTable::Channels, Family::Upstream)
+            .iter()
+            .position(|h| *h == "Mode")
+            .unwrap();
+        assert_eq!(
+            column_for(CsvTable::Channels, Some("txKeyId"), Family::Upstream),
+            mode
+        );
     }
 }

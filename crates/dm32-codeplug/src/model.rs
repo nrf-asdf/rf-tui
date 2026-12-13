@@ -1081,7 +1081,15 @@ fn encode_numbered(cp: &Codeplug) -> Result<(Image, Vec<Option<u16>>), EncodeErr
         }
         let off = channel_offset(n).2;
         let stored: [u8; CH_SIZE] = arr(b, off);
-        if !decode_channel(n, &stored, fam).is_some_and(|d| same_channel(&d, &flat)) {
+        // upstream: the stored record as decode read it (`followListen` applied), so a record nobody edited is never
+        // rewritten (ruling R11: upstream's own encode rewrites such a record; rf-tui keeps its bytes)
+        let read = decode_channel(n, &stored, fam).map(|mut d| {
+            if fam == Family::Upstream {
+                follow_listen(&mut d);
+            }
+            d
+        });
+        if !read.is_some_and(|d| same_channel(&d, &flat)) {
             b[off..off + CH_SIZE].copy_from_slice(&encode_channel(&flat, &stored, fam));
         }
     }
@@ -1311,7 +1319,7 @@ fn mode_entries(
         Family::Upstream => {
             let stored = dedupe(&cp.kv.entries);
             // as upstream's editor, a key that takes a free slot does not keep it in the model
-            out.overflow = systems::apply_traffic(&mut out, numbered_systems, &stored, sizing)
+            out.overflow = systems::apply_traffic(&mut out, numbered_systems, &stored, sizing, f)
                 .map_err(|e| EncodeError::TrafficKey(e.0))?;
         }
     }

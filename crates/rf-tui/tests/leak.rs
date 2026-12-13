@@ -553,3 +553,111 @@ fn a_refused_x2_into_the_settings_area_prints_no_key_in_any_format() {
     }
     assert!(refused >= 2, "only {refused} refused frames were driven");
 }
+
+/// The upstream corpus's FAKE secrets (conformance/upstream/corpus.mjs `FAKE`): the T3 key and its PSN, the three
+/// per-system AES-256 traffic keys, the unknown type's raw secret and the fork keyring record's key. (Its NXDN seeds
+/// are small numbers that a display prints for other reasons, so they are not looked for.)
+fn upstream_fakes() -> Vec<(&'static str, Vec<u8>)> {
+    let rep = |p: &[u8], n: usize| p.iter().cycle().take(n).copied().collect::<Vec<u8>>();
+    vec![
+        ("t3 key", rep(&[0xA5, 0x5A], 16)),
+        ("aes north 0", rep(&[0x3C, 0xC3], 32)),
+        ("aes north 255", rep(&[0xC3, 0x3C], 32)),
+        ("aes south 0", rep(&[0x5A, 0xA5], 32)),
+        (
+            "raw secret",
+            vec![0xA5, 0x5A, 0xC3, 0x3C, 0xA5, 0x5A, 0xC3, 0x3C],
+        ),
+        ("fork key", rep(&[0xC4, 0x4C], 32)),
+        ("t3 psn decimal", b"1193046".to_vec()),
+    ]
+}
+
+fn upstream_leaks(hay: &[u8]) -> Vec<&'static str> {
+    upstream_fakes()
+        .into_iter()
+        .filter(|(_, b)| {
+            needles(b)
+                .iter()
+                .any(|n| hay.windows(n.len()).any(|w| w == n.as_slice()))
+        })
+        .map(|(name, _)| name)
+        .collect()
+}
+
+/// Upstream's per-system traffic keys and secrets leave the CLI as the fork's do not: `codeplug show --family upstream`
+/// (JSON and text), the CSV export and the TUI's autosaved draft of the upstream corpus carry none of its keys, while
+/// the image itself holds them all (the positive control).
+#[test]
+fn upstream_show_csv_and_draft_carry_no_key() {
+    use dm32_codeplug::csv::export_all;
+    use dm32_codeplug::image::Image;
+    use dm32_codeplug::keyring::redacted;
+    use dm32_codeplug::model::decode;
+    use rf_tui::tui::editor::{Draft, Editor, EditorSource};
+    const UP: &[u8] = include_bytes!("../../../conformance/codeplug-upstream/corpus.bin");
+    let control: Vec<&str> = upstream_leaks(UP);
+    for (name, _) in upstream_fakes() {
+        if !name.ends_with("decimal") {
+            assert!(
+                control.contains(&name),
+                "{name} is not in the upstream corpus"
+            );
+        }
+    }
+    let p = scratch("up").join("up.bin");
+    std::fs::write(&p, UP).unwrap();
+    let f = p.to_str().unwrap();
+    for args in [
+        vec![
+            "codeplug", "show", "--file", f, "--family", "upstream", "--json",
+        ],
+        vec![
+            "codeplug", "show", "--file", f, "--family", "upstream", "--what", "systems",
+        ],
+        vec![
+            "codeplug", "show", "--file", f, "--family", "upstream", "--what", "channels",
+        ],
+    ] {
+        let (code, out, err) = run(&args);
+        assert_eq!(code, 0, "{args:?}: {}", String::from_utf8_lossy(&err));
+        assert!(
+            upstream_leaks(&out).is_empty(),
+            "{args:?} stdout carries {:?}",
+            upstream_leaks(&out)
+        );
+        assert!(
+            upstream_leaks(&err).is_empty(),
+            "{args:?} stderr carries {:?}",
+            upstream_leaks(&err)
+        );
+    }
+    let cp = decode(&Image::from_bytes(UP), Family::Upstream);
+    for file in export_all(&redacted(&cp)) {
+        assert!(
+            upstream_leaks(&file.bytes).is_empty(),
+            "{} carries {:?}",
+            file.name,
+            upstream_leaks(&file.bytes)
+        );
+    }
+    let dir = scratch("up-draft");
+    let ed = Editor::open(
+        Image::from_bytes(UP),
+        EditorSource::File(p.clone()),
+        Family::Upstream,
+    );
+    Draft {
+        dir: dir.join("drafts"),
+    }
+    .save(&ed)
+    .unwrap();
+    for name in ["current.bin", "current.json"] {
+        let b = std::fs::read(dir.join("drafts").join(name)).unwrap();
+        assert!(
+            upstream_leaks(&b).is_empty(),
+            "draft {name} carries {:?}",
+            upstream_leaks(&b)
+        );
+    }
+}

@@ -1843,12 +1843,8 @@ fn upstream_kinds_visible_in_the_list() {
         .find(|l| l.contains("Mode") && l.contains("RX MHz"))
         .expect("a header");
     assert!(header.contains("Kind"), "{header}");
-    let line = lines
-        .iter()
-        .find(|l| l.contains("AES North 255"))
-        .expect("channel 48 shown");
-    assert!(line.contains("AES"), "{line}");
     for (name, kind) in [
+        ("AES North 255", "AES"),
         ("NXDN Keyed", "NXDN"),
         ("P25 Conv", "P25"),
         ("P25T County", "P25T"),

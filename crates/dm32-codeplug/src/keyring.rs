@@ -417,13 +417,13 @@ fn redact_dmr_basic_keys(b: &mut [u8]) {
 /// zeroed, and every system secret and traffic key removed from a valid settings area (the rest of the area
 /// deduped, the first of each key). An area that is not valid, or is of a newer version, is left alone.
 ///
-/// `family` is the family whose secrets these are: upstream has no DMR Basic Privacy marker (its `withoutSecrets`
-/// zeroes no record byte); the settings-area families are the same in both.
-pub fn without_secrets(img: &Image, family: Family) -> Image {
+/// `_family` is the family whose secrets these are; the settings-area families are the same in both. Upstream has no
+/// DMR Basic Privacy marker (its own `withoutSecrets` zeroes no record byte), but the key byte behind a fork marker is
+/// zeroed for it too, so a fork image read as upstream never exports a fork key number (an upstream image holds no
+/// such marker, so its export is upstream's).
+pub fn without_secrets(img: &Image, _family: Family) -> Image {
     let mut out = img.clone();
-    if family == Family::Fork {
-        redact_dmr_basic_keys(out.bytes_mut());
-    }
+    redact_dmr_basic_keys(out.bytes_mut());
     let Some(sector) = out.bytes().get(KV_ADDR..KV_ADDR + KV_SIZE) else {
         return out;
     };
