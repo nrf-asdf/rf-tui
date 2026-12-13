@@ -53,7 +53,7 @@ pub fn tg_range(contact: Option<&Contact>, out: &mut Vec<Problem>) {
     }
 }
 
-// R2d: the P25 block codec is per family (fork: crypto bytes 5-7; upstream: 0-4, follow-all).
+/// The fork's kind 2 (upstream's is `upstream::UpstreamP25`).
 pub struct P25;
 
 impl KindCodec for P25 {
@@ -134,7 +134,7 @@ impl KindCodec for P25 {
     }
 }
 
-// R2d: the P25 trunk-follow codec is per family (fork: rx key; upstream: follow-all).
+/// The fork's kind 3 (upstream's is `upstream::UpstreamP25Trunk`).
 pub struct P25Trunk;
 
 impl KindCodec for P25Trunk {

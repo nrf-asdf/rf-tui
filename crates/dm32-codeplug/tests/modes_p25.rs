@@ -1,5 +1,6 @@
 //! P25 kinds 2 and 3, the radio-wide unit record, the P25 trunked system block and its entry classes, replayed
 //! from conformance/codeplug/mode-vectors.json (the web app's own mode_p25.js), plus hand tests.
+use dm32_codeplug::Family;
 use dm32_codeplug::modes::p25::{self, P25Settings};
 use dm32_codeplug::modes::{
     EntryFields, EntryRef, KindCtx, Level, Params, Problem, SysFields, kind_codec, system_type,
@@ -29,11 +30,11 @@ fn opt_bytes(v: &Value) -> Option<Vec<u8>> {
 
 /// decode a block to the JSON the generator wrote; encode that JSON back over a prev
 fn decode(kind: &str, b: &[u8]) -> Value {
-    let sys = system_type(3).unwrap();
+    let sys = system_type(3, Family::Fork).unwrap();
     let class = |c: u8| sys.classes().iter().find(|x| x.cls == c).unwrap();
     match kind {
-        "p25" => serde_json::to_value(kind_codec(2).unwrap().decode(b)).unwrap(),
-        "p25t" => serde_json::to_value(kind_codec(3).unwrap().decode(b)).unwrap(),
+        "p25" => serde_json::to_value(kind_codec(2, Family::Fork).unwrap().decode(b)).unwrap(),
+        "p25t" => serde_json::to_value(kind_codec(3, Family::Fork).unwrap().decode(b)).unwrap(),
         "p25_settings" => serde_json::to_value(P25Settings::decode(b)).unwrap(),
         "p25_system" => serde_json::to_value(sys.decode(b)).unwrap(),
         "p25_site" => serde_json::to_value(class(1).decode(b)).unwrap(),
@@ -44,7 +45,7 @@ fn decode(kind: &str, b: &[u8]) -> Value {
 }
 
 fn encode(kind: &str, v: &Value, prev: Option<&[u8]>) -> Option<Vec<u8>> {
-    let sys = system_type(3).unwrap();
+    let sys = system_type(3, Family::Fork).unwrap();
     let class = |c: u8| sys.classes().iter().find(|x| x.cls == c).unwrap();
     let ent = |c: u8| {
         let e: EntryFields = serde_json::from_value(v.clone()).unwrap();
@@ -54,7 +55,12 @@ fn encode(kind: &str, v: &Value, prev: Option<&[u8]>) -> Option<Vec<u8>> {
         "p25" | "p25t" => {
             let id = if kind == "p25" { 2 } else { 3 };
             let p: Params = serde_json::from_value(v.clone()).unwrap();
-            Some(kind_codec(id).unwrap().encode(&p, prev).unwrap())
+            Some(
+                kind_codec(id, Family::Fork)
+                    .unwrap()
+                    .encode(&p, prev)
+                    .unwrap(),
+            )
         }
         "p25_settings" => serde_json::from_value::<P25Settings>(v.clone())
             .unwrap()
@@ -140,7 +146,7 @@ fn registry_matches_the_web_app() {
     for (name, id) in [("p25", 2u8), ("p25t", 3)] {
         let row = &d["registry"][name];
         assert_eq!(row["id"].as_u64().unwrap() as u8, id);
-        let c = kind_codec(id).unwrap();
+        let c = kind_codec(id, Family::Fork).unwrap();
         assert_eq!(c.id(), id);
         assert_eq!(c.own_freqs(), row["own_freqs"].as_bool().unwrap(), "{name}");
         assert_eq!(
@@ -166,10 +172,14 @@ fn registry_matches_the_web_app() {
     }
     // only kind 3 is rx-key-only, among every ported kind
     for id in 2..=9u8 {
-        assert_eq!(kind_codec(id).unwrap().rx_key_only(), id == 3, "kind {id}");
+        assert_eq!(
+            kind_codec(id, Family::Fork).unwrap().rx_key_only(),
+            id == 3,
+            "kind {id}"
+        );
     }
     let row = &d["system_registry"]["p25"];
-    let s = system_type(3).unwrap();
+    let s = system_type(3, Family::Fork).unwrap();
     assert_eq!(s.id(), row["id"].as_u64().unwrap() as u8);
     assert_eq!(s.id_len(), row["id_len"].as_u64().unwrap() as u8);
     assert_eq!(s.default_tx(), row["default_tx"].as_bool().unwrap());
@@ -205,7 +215,11 @@ fn registry_matches_the_web_app() {
         .map(|c| (u64::from(c.cls), c.name.to_string(), c.group, c.control))
         .collect();
     assert_eq!(got, want);
-    assert!(system_type(2).is_none() && system_type(0).is_none() && system_type(4).is_none());
+    assert!(
+        system_type(2, Family::Fork).is_none()
+            && system_type(0, Family::Fork).is_none()
+            && system_type(4, Family::Fork).is_none()
+    );
 }
 
 #[test]
@@ -235,7 +249,7 @@ fn channel() -> dm32_codeplug::records::Channel {
     let f = dm32_codeplug::fields::freq_encode(146_520_000);
     rec[0x10..0x14].copy_from_slice(&f);
     rec[0x14..0x18].copy_from_slice(&f);
-    dm32_codeplug::records::decode_channel(1, &rec).unwrap()
+    dm32_codeplug::records::decode_channel(1, &rec, Family::Fork).unwrap()
 }
 
 #[test]
@@ -244,7 +258,7 @@ fn kind_validate_nac_errors() {
     let run = |id: u8, v: Value| {
         let p: Params = serde_json::from_value(v).unwrap();
         let mut out = Vec::new();
-        kind_codec(id)
+        kind_codec(id, Family::Fork)
             .unwrap()
             .validate(&ch, &p, &KindCtx::default(), &mut out);
         out
@@ -304,7 +318,7 @@ fn eref(cls: u8, group: u8, control: bool) -> EntryRef {
 
 #[test]
 fn system_validate_entry_checks() {
-    let s = system_type(3).unwrap();
+    let s = system_type(3, Family::Fork).unwrap();
     let f = s.new_fields();
     let run = |e: &[EntryRef]| {
         let mut out = Vec::new();
@@ -355,7 +369,7 @@ fn system_validate_entry_checks() {
 
 #[test]
 fn foreign_fields_are_an_error_never_bytes() {
-    let s = system_type(3).unwrap();
+    let s = system_type(3, Family::Fork).unwrap();
     let site = EntryFields::P25Site {
         rfss: None,
         site: None,
@@ -382,19 +396,19 @@ fn foreign_fields_are_an_error_never_bytes() {
         }
     }
     // kinds 2 and 3 refuse each other's and another kind's parameters
-    let k2 = kind_codec(2).unwrap();
-    let k3 = kind_codec(3).unwrap();
+    let k2 = kind_codec(2, Family::Fork).unwrap();
+    let k3 = kind_codec(3, Family::Fork).unwrap();
     assert_eq!(k2.encode(&k3.new_params(), None).unwrap_err().kind, 2);
     assert_eq!(k3.encode(&k2.new_params(), None).unwrap_err().kind, 3);
     assert!(
-        k2.encode(&kind_codec(4).unwrap().new_params(), None)
+        k2.encode(&kind_codec(4, Family::Fork).unwrap().new_params(), None)
             .is_err()
     );
 }
 
 #[test]
 fn nac_and_key_branches_by_hand() {
-    let k2 = kind_codec(2).unwrap();
+    let k2 = kind_codec(2, Family::Fork).unwrap();
     // NAC: bit 15 set with bits 12-14 clear is a value; any of 12-14 set reads as the default
     let blk = |rx: u16, tx: u16| {
         let mut b = vec![0u8; 8];
@@ -452,7 +466,7 @@ fn nac_and_key_branches_by_hand() {
         }
     }
     // kind 3: 3 bytes keyed, 1 otherwise, and a stale key is cleared when it was keyed and no longer is
-    let k3 = kind_codec(3).unwrap();
+    let k3 = kind_codec(3, Family::Fork).unwrap();
     let t = |f: bool, a: bool, d: bool, k: u16| Params::P25t {
         follow_all: f,
         aes: a,
@@ -482,7 +496,7 @@ fn nac_and_key_branches_by_hand() {
 
 #[test]
 fn system_wildcards_and_entry_edges_by_hand() {
-    let s = system_type(3).unwrap();
+    let s = system_type(3, Family::Fork).unwrap();
     let sys = |b: &[u8]| match s.decode(b) {
         SysFields::P25 {
             wacn,
@@ -491,7 +505,7 @@ fn system_wildcards_and_entry_edges_by_hand() {
             roam_dbm,
             ..
         } => (wacn, sysid, cc_nac, roam_dbm),
-        SysFields::T3 { .. } => unreachable!(),
+        _ => unreachable!(),
     };
     let mut b = vec![0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7E, 0x8F, 0, 0, 0x80];
     assert_eq!(sys(&b), (None, None, None, -128));

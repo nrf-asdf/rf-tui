@@ -607,7 +607,7 @@ fn a_copy_of_the_tuis_draft_is_refused() {
     let src = file(&d, CORPUS);
     let (img, _) = rf_tui::codeplug_cmd::classify_file(CORPUS).unwrap();
     let mut ed = Editor::open(img, EditorSource::File(src), Family::Fork);
-    let name = columns(CsvTable::Channels)
+    let name = columns(CsvTable::Channels, Family::Fork)
         .iter()
         .position(|h| *h == "Name")
         .unwrap();

@@ -8,6 +8,7 @@ pub mod m17;
 pub mod nxdn;
 pub mod p25;
 pub mod t3;
+pub mod upstream;
 pub mod ysf;
 
 use serde::{Deserialize, Serialize};
@@ -17,7 +18,10 @@ pub use nxdn::NxdnSettings;
 pub use p25::P25Settings;
 pub use ysf::YsfSettings;
 
+use crate::family::Family;
 use crate::records::{Channel, Contact};
+use crate::systems::System;
+pub use upstream::TrafficCodec;
 
 /// A kind's decoded parameter block. Field names are the JS's, camelCase to snake_case (`rxRan` is
 /// `rx_ran`, `keyId` is `key_id`); the serde tag is the `Kind` name.
@@ -74,6 +78,28 @@ pub enum Params {
         aes: bool,
         des: bool,
         key_id: u16,
+    },
+    /// Upstream kind 2: squelch and the NACs (no encryption fields).
+    UpstreamP25 {
+        squelch: u8,
+        rx_nac: u16,
+        tx_nac: u16,
+    },
+    /// Upstream kind 3: follow every grant.
+    UpstreamP25t {
+        follow_all: bool,
+    },
+    /// Upstream kind 4; `tx_key_id` is the scrambler key (of the channel's type-4 system) it transmits with, `None` clear.
+    UpstreamNxdn {
+        rate9600: bool,
+        squelch: u8,
+        rx_ran: u8,
+        tx_ran: u8,
+        tx_key_id: Option<u8>,
+    },
+    /// Upstream kind 5, DMR AES-256: the key ID (of the channel's type-5 system), `None` for no key.
+    Aes {
+        id: Option<u8>,
     },
 }
 
@@ -160,6 +186,10 @@ impl Params {
             Params::P25 { .. } => "p25",
             Params::P25t { .. } => "p25t",
             Params::T3 {} => "t3",
+            Params::UpstreamP25 { .. } => "upstream_p25",
+            Params::UpstreamP25t { .. } => "upstream_p25t",
+            Params::UpstreamNxdn { .. } => "upstream_nxdn",
+            Params::Aes { .. } => "aes",
         }
     }
 }
@@ -195,6 +225,15 @@ pub trait KindCodec: Sync {
     fn record_fields(&self) -> &'static [&'static str] {
         &[]
     }
+    /// A channel of the kind may have no system (JS `optionalSystem`: upstream NXDN): `set_kind` links none, and
+    /// removing its system leaves the kind.
+    fn optional_system(&self) -> bool {
+        false
+    }
+    /// The channel transmits encrypted or scrambled with these parameters (JS `encryptsTx`; upstream).
+    fn encrypts_tx(&self, _p: &Params) -> bool {
+        false
+    }
     fn new_params(&self) -> Params;
     fn decode(&self, b: &[u8]) -> Params;
     /// The block bytes, written over `prev` (bytes no field covers are kept).
@@ -210,12 +249,24 @@ pub trait KindCodec: Sync {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct KindCtx<'a> {
     pub contact: Option<&'a Contact>,
+    /// The channel's system when it is one of the model's (JS `c.system` an object; a number as read is none).
+    pub system: Option<&'a System>,
 }
 
-/// The codec for a kind id, for the kinds ported so far (1 T3, 2 P25, 3 P25T, 4 NXDN, 5 AM, 6 YSF, 7 M17, 8 NXDN scrambler,
-/// 9 D-STAR).
-// R2d: the kind registry is per family (fork 1-9 with 5 = AM; upstream 1-5 with 5 = DMR AES).
-pub fn kind_codec(id: u8) -> Option<&'static dyn KindCodec> {
+/// The codec for a kind id in the family's registry (modes.js `KINDS`). The fork: 1 T3, 2 P25, 3 P25T, 4 NXDN, 5 AM,
+/// 6 YSF, 7 M17, 8 NXDN scrambler, 9 D-STAR. Upstream (dd35ee19e): 1 T3, 2 P25, 3 P25T, 4 NXDN, 5 DMR AES-256; 6 and up
+/// are no kind it knows.
+pub fn kind_codec(id: u8, f: Family) -> Option<&'static dyn KindCodec> {
+    if f == Family::Upstream {
+        return match id {
+            1 => Some(&t3::T3),
+            2 => Some(&upstream::UpstreamP25),
+            3 => Some(&upstream::UpstreamP25Trunk),
+            4 => Some(&upstream::UpstreamNxdn),
+            5 => Some(&upstream::Aes),
+            _ => None,
+        };
+    }
     match id {
         1 => Some(&t3::T3),
         2 => Some(&p25::P25),
@@ -277,6 +328,10 @@ pub enum SysFields {
         /// Up to 8 are stored; more are cut on write and reported by `validate`.
         sites: Vec<u16>,
     },
+    /// Upstream type 4 (NXDN): no block.
+    Nxdn {},
+    /// Upstream type 5 (DMR AES): the network byte, the system's identity.
+    Aes { network: u8 },
 }
 
 impl SysFields {
@@ -284,6 +339,8 @@ impl SysFields {
         match self {
             SysFields::P25 { .. } => "p25",
             SysFields::T3 { .. } => "t3",
+            SysFields::Nxdn {} => "nxdn",
+            SysFields::Aes { .. } => "aes",
         }
     }
 }
@@ -426,17 +483,27 @@ pub trait SystemType: Sync {
     fn secret(&self) -> Option<&dyn SecretCodec>;
     /// The tag/secret keys system `n` owns beyond the generic ones (JS `ownedKeys`).
     fn owned_keys(&self, n: u8) -> Vec<u16>;
+    /// The highest own ID (JS `ownIdMax`; `None` is 0xFFFFFFFF).
+    fn own_id_max(&self) -> Option<u32> {
+        None
+    }
+    /// The type's traffic-key codec (JS `traffic`; upstream types 4 and 5).
+    fn traffic(&self) -> Option<&dyn TrafficCodec> {
+        None
+    }
     /// JS `validate(s, f, entries, problem)`; `f` of another type reports nothing. `own_id` is the header's `s.ownId`
     /// (T3 checks it against `ID_MAX`, last, as the JS does).
     fn validate(&self, f: &SysFields, own_id: u32, entries: &[EntryRef], out: &mut Vec<Problem>);
 }
 
-/// The system type for an id (1 T3, 3 P25 trunked).
-// R2d: the system-type registry is per family (fork 1, 3; upstream 1, 3, 4, 5).
-pub fn system_type(id: u8) -> Option<&'static dyn SystemType> {
-    match id {
-        1 => Some(&t3::T3System),
-        3 => Some(&p25::P25System),
+/// The system type for an id in the family's registry (modes.js `SYSTEM_TYPES`): the fork 1 T3, 3 P25 trunked;
+/// upstream also 4 NXDN and 5 DMR AES.
+pub fn system_type(id: u8, f: Family) -> Option<&'static dyn SystemType> {
+    match (id, f) {
+        (1, _) => Some(&t3::T3System),
+        (3, _) => Some(&p25::P25System),
+        (4, Family::Upstream) => Some(&upstream::NxdnSystem),
+        (5, Family::Upstream) => Some(&upstream::AesSystem),
         _ => None,
     }
 }

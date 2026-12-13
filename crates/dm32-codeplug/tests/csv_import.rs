@@ -368,7 +368,7 @@ fn parse_and_detect_are_the_web_apps() {
     }
     for c in v["detect"].as_array().unwrap() {
         let text = c["text"].as_str().unwrap();
-        let got = detect(text).map(|t| t.js_name());
+        let got = detect(text, Family::Fork).map(|t| t.js_name());
         assert_eq!(got, c["table"].as_str(), "detect({text:?})");
     }
 }
@@ -504,7 +504,7 @@ fn a_dangling_system_link_stays_a_number_when_a_system_takes_it() {
     };
     assert!(cp.channel(n).unwrap().system_dangling() && missing(&cp));
     // a new T3 system, numbered by assign_numbers, takes 4: the link stays a number
-    let s = System::new(1, "LATE").expect("T3 is a known type");
+    let s = System::new(1, "LATE", Family::Fork).expect("T3 is a known type");
     assert_eq!(cp.add_system(s).unwrap(), 4);
     cp.assign_numbers();
     assert!(

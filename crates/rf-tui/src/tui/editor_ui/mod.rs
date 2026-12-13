@@ -23,6 +23,7 @@ pub use keys::key;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use dm32_codeplug::Family;
 use dm32_codeplug::csv::{self, CsvTable};
 use dm32_codeplug::validate::ProblemTable;
 
@@ -250,7 +251,7 @@ fn csv_table(t: ProblemTable) -> Option<CsvTable> {
 }
 
 /// The column a problem's field (the validator's JS name) is shown in; the first column when none matches.
-fn column_for(t: CsvTable, field: Option<&str>) -> usize {
+fn column_for(t: CsvTable, field: Option<&str>, f: Family) -> usize {
     let header = match field.unwrap_or("") {
         "name" => "Name",
         "mode" => "Mode",
@@ -272,7 +273,7 @@ fn column_for(t: CsvTable, field: Option<&str>) -> usize {
         "comment" => "Comment",
         _ => "",
     };
-    csv::columns(t)
+    csv::columns(t, f)
         .iter()
         .position(|h| *h == header)
         .unwrap_or(0)

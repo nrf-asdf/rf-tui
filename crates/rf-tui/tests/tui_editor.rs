@@ -124,7 +124,7 @@ fn screen(app: &App, w: u16, h: u16) -> Vec<String> {
 }
 
 fn col(t: CsvTable, header: &str) -> usize {
-    columns(t)
+    columns(t, Family::Fork)
         .iter()
         .position(|h| *h == header)
         .unwrap_or_else(|| panic!("no column {header}"))
@@ -481,7 +481,7 @@ fn form_fits_80x24() {
     let (mut app, _) = app("fits");
     let t = CsvTable::Channels;
     open_record(&mut app, t, 0);
-    let last = columns(t).last().unwrap();
+    let last = columns(t, Family::Fork).last().unwrap();
     go_to_field(&mut app, t, last);
     let lines = screen(&app, 80, 24);
     let all = lines.join("\n");
@@ -1815,4 +1815,49 @@ fn clean_model_keeps_no_draft() {
     // and a quit asks nothing
     real_ch(&mut app, 'q');
     assert!(app.quit);
+}
+
+/// R2 (spec 8.5, review focus 2): the channel list of an upstream codeplug has a Kind column marking its AES, NXDN and
+/// P25 channels.
+#[test]
+fn upstream_kinds_visible_in_the_list() {
+    const UP_CORPUS: &[u8] = include_bytes!("../../../conformance/codeplug-upstream/corpus.bin");
+    let dir = scratch("upstream-list");
+    let mut app = App::new(true, Box::new(NoNet));
+    app.data_dir = Some(dir);
+    app.tab = Tab::Codeplug;
+    app.editor = Some(Editor::open(
+        Image::from_bytes(UP_CORPUS),
+        EditorSource::File("up.bin".into()),
+        Family::Upstream,
+    ));
+    open_item(&mut app, Item::Table(CsvTable::Channels));
+    // the list scrolls to the selection: select channel 48 (AES) and look at its row
+    let row = row_of_number(&app, CsvTable::Channels, "48");
+    for _ in 0..row {
+        key(&mut app, KeyCode::Down);
+    }
+    let lines = screen(&app, 120, 40);
+    let header = lines
+        .iter()
+        .find(|l| l.contains("Mode") && l.contains("RX MHz"))
+        .expect("a header");
+    assert!(header.contains("Kind"), "{header}");
+    let line = lines
+        .iter()
+        .find(|l| l.contains("AES North 255"))
+        .expect("channel 48 shown");
+    assert!(line.contains("AES"), "{line}");
+    for (name, kind) in [
+        ("NXDN Keyed", "NXDN"),
+        ("P25 Conv", "P25"),
+        ("P25T County", "P25T"),
+    ] {
+        let l = lines
+            .iter()
+            .find(|l| l.contains(name))
+            .unwrap_or_else(|| panic!("{name} not shown:\n{}", lines.join("\n")));
+        let after = &l[l.find(name).unwrap() + name.len()..];
+        assert!(after.split_whitespace().any(|w| w == kind), "{l}");
+    }
 }

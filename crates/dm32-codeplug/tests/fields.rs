@@ -1,3 +1,4 @@
+use dm32_codeplug::Family;
 use dm32_codeplug::fields::*;
 use dm32_codeplug::image::*;
 
@@ -80,15 +81,24 @@ fn tones() {
 
 #[test]
 fn names() {
-    assert_eq!(name_decode(&[0x43, 0x48, 0x31, 0xFF, 0xFF]), "CH1");
-    assert_eq!(name_decode(&[0x41, 0xE9, 0x00, 0x42]), "Aé");
-    assert_eq!(name_decode(&[0x41; 16]).chars().count(), 16);
-    assert_eq!(name_encode("CH1", 6), [0x43, 0x48, 0x31, 0xFF, 0xFF, 0xFF]);
-    assert_eq!(name_encode("é", 3), [0xE9, 0xFF, 0xFF]);
+    assert_eq!(
+        name_decode(&[0x43, 0x48, 0x31, 0xFF, 0xFF], Family::Fork),
+        "CH1"
+    );
+    assert_eq!(name_decode(&[0x41, 0xE9, 0x00, 0x42], Family::Fork), "Aé");
+    assert_eq!(name_decode(&[0x41; 16], Family::Fork).chars().count(), 16);
+    assert_eq!(
+        name_encode("CH1", 6, Family::Fork),
+        [0x43, 0x48, 0x31, 0xFF, 0xFF, 0xFF]
+    );
+    assert_eq!(name_encode("é", 3, Family::Fork), [0xE9, 0xFF, 0xFF]);
     // 0xFF (ÿ) and non-Latin-1 become '?'; astral chars are two UTF-16 units, so two '?'
-    assert_eq!(name_encode("ÿ€", 3), [0x3F, 0x3F, 0xFF]);
-    assert_eq!(name_encode("\u{1F600}", 4), [0x3F, 0x3F, 0xFF, 0xFF]);
-    assert_eq!(name_encode("toolong", 4), b"tool");
+    assert_eq!(name_encode("ÿ€", 3, Family::Fork), [0x3F, 0x3F, 0xFF]);
+    assert_eq!(
+        name_encode("\u{1F600}", 4, Family::Fork),
+        [0x3F, 0x3F, 0xFF, 0xFF]
+    );
+    assert_eq!(name_encode("toolong", 4, Family::Fork), b"tool");
 }
 
 #[test]

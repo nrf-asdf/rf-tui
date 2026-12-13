@@ -161,7 +161,10 @@ fn set_each_kind_matches_js() {
         "kind_each_9",
     ];
     for (id, name) in (1..=9u8).zip(names) {
-        run(name, |cp| cp.set_kind(5, Some(Kind::from_id(id))).unwrap());
+        run(name, |cp| {
+            cp.set_kind(5, Some(Kind::from_id(id, Family::Fork)))
+                .unwrap()
+        });
     }
     // T3 and P25T link the first system of their type and take its control channel
     let mut cp = decode(&image_of("kind_each_1"), Family::Fork);
@@ -852,7 +855,9 @@ fn a_tag_follows_its_channel_and_a_stale_tag_is_kept() {
         .find(|(k, _)| *k == 0x0400)
         .map(|(_, v)| v.clone());
     assert!(
-        tag1.as_deref().and_then(parse_tag).is_some(),
+        tag1.as_deref()
+            .and_then(|t| parse_tag(t, Family::Fork))
+            .is_some(),
         "the stale tag at 1 is kept"
     );
     assert!(out.kv().entries.iter().all(|(k, _)| *k != 0x0401));

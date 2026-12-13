@@ -15,6 +15,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use super::{POWER_WORDS, js_number, js_space, tx_ran_default};
+use crate::family::Family;
 use crate::fields::Tone;
 use crate::model::{ChannelEntry, Codeplug, Table};
 use crate::modes::{Params, kind_codec};
@@ -91,13 +92,16 @@ impl CsvTable {
         }
     }
 
-    fn columns(self) -> &'static [Spec] {
+    fn columns(self, f: Family) -> &'static [Spec] {
         match self {
             CsvTable::Contacts => CONTACT_COLS,
             CsvTable::RxLists => RX_LIST_COLS,
             CsvTable::DtmfContacts => DTMF_COLS,
             CsvTable::Aprs => APRS_COLS,
-            CsvTable::Channels => CHANNEL_COLS,
+            CsvTable::Channels => match f {
+                Family::Fork => CHANNEL_COLS,
+                Family::Upstream => UPSTREAM_CHANNEL_COLS,
+            },
             CsvTable::Zones => ZONE_COLS,
         }
     }
@@ -189,8 +193,8 @@ pub(super) struct Spec {
 }
 
 /// The column of table `t` whose header is `header` (the exporter's name for it).
-pub(super) fn spec(t: CsvTable, header: &str) -> Option<&'static Spec> {
-    t.columns().iter().find(|c| c.header == header)
+pub(super) fn spec(t: CsvTable, header: &str, f: Family) -> Option<&'static Spec> {
+    t.columns(f).iter().find(|c| c.header == header)
 }
 
 const fn sp(
@@ -283,7 +287,86 @@ const APRS_COLS: &[Spec] = &[
     ),
 ];
 
-// R2d: the CSV column set is per family.
+/// Upstream's channel columns (csv.js at dd35ee19e): FM or DMR, the base record's fields, no kind parameters.
+const UPSTREAM_CHANNEL_COLS: &[Spec] = &[
+    NUMBER,
+    sp("Name", "name", Col::Name, &["Channel Name", "Channel"]),
+    sp(
+        "Mode",
+        "mode",
+        Col::Mode,
+        &["Channel Mode", "Channel Type", "Type"],
+    ),
+    sp(
+        "RX Frequency (MHz)",
+        "rxHz",
+        Col::RxHz,
+        &["RX Frequency", "RX Freq", "Receive Frequency", "RX"],
+    ),
+    sp(
+        "TX Frequency (MHz)",
+        "txHz",
+        Col::TxHz,
+        &["TX Frequency", "TX Freq", "Transmit Frequency", "TX"],
+    ),
+    sp("Power", "power", Col::Power, &["TX Power"]),
+    sp("Timeout (s)", "tot", Col::Tot, &["Timeout", "TOT"]),
+    sp("Bandwidth (kHz)", "bw", Col::Bw, &["Bandwidth", "BW"]),
+    sp(
+        "RX Tone",
+        "rxTone",
+        Col::RxTone,
+        &["RX CTCSS/DCS", "Decode", "RX CTCSS"],
+    ),
+    sp(
+        "TX Tone",
+        "txTone",
+        Col::TxTone,
+        &["TX CTCSS/DCS", "Encode", "TX CTCSS"],
+    ),
+    sp("Squelch", "squelch", Col::Squelch, &[]),
+    sp(
+        "Color Code",
+        "colorCode",
+        Col::ColorCode,
+        &["CC", "Colour Code"],
+    ),
+    sp(
+        "Timeslot",
+        "timeslot",
+        Col::Timeslot,
+        &["TS", "Time Slot", "Slot"],
+    ),
+    sp("TX Contact", "contact", Col::Contact, &["Contact"]),
+    sp(
+        "RX Group List",
+        "rxList",
+        Col::RxList,
+        &["Group List", "RX List"],
+    ),
+    sp("APRS", "aprs", Col::AprsRef, &["APRS Configuration"]),
+    sp("DMR ID", "dmrId", Col::DmrId, &["Channel DMR ID"]),
+    sp("RX Only", "rxOnly", Col::RxOnly, &[]),
+    sp("All Skip", "allSkip", Col::AllSkip, &["Scan Skip"]),
+    sp("Zone Skip", "zoneSkip", Col::ZoneSkip, &[]),
+    sp("VOX", "vox", Col::Vox, &[]),
+    sp("Tone Burst", "toneBurst", Col::ToneBurst, &["1750 Hz"]),
+    sp("No Beep", "noBeep", Col::NoBeep, &[]),
+    sp("No Eco", "noEco", Col::NoEco, &[]),
+    sp("DMO", "dmo", Col::Dmo, &[]),
+    sp("Accept Invalid CRC", "acceptBadCrc", Col::AcceptBadCrc, &[]),
+    sp("Roaming", "roam", Col::Roam, &[]),
+    sp("Talker Alias TS1", "aliasTs1", Col::AliasTs1, &[]),
+    sp("Talker Alias TS2", "aliasTs2", Col::AliasTs2, &[]),
+    sp("Use Location", "useLocation", Col::UseLocation, &[]),
+    sp("Latitude", "lat", Col::Lat, &[]),
+    sp("Longitude", "lon", Col::Lon, &[]),
+    sp("SFR", "sfr", Col::Sfr, &[]),
+    sp("SFR A", "sfrA", Col::SfrA, &[]),
+    sp("SFR B", "sfrB", Col::SfrB, &[]),
+];
+
+/// The fork's channel columns (csv.js at c33a716).
 const CHANNEL_COLS: &[Spec] = &[
     NUMBER,
     sp("Name", "name", Col::Name, &["Channel Name", "Channel"]),
@@ -606,8 +689,12 @@ fn norm(s: &str) -> String {
 }
 
 /// csv.js `mapHeader`: the columns a header row names, as (column, cell index), and the headers no column took.
-fn map_header(t: CsvTable, head: &[String]) -> (Vec<(&'static Spec, usize)>, Vec<String>) {
-    let cols = t.columns();
+fn map_header(
+    t: CsvTable,
+    head: &[String],
+    f: Family,
+) -> (Vec<(&'static Spec, usize)>, Vec<String>) {
+    let cols = t.columns(f);
     let mut found: Vec<(&'static Spec, usize)> = Vec::new();
     let mut unknown = Vec::new();
     let mut used = vec![false; cols.len()];
@@ -629,14 +716,14 @@ fn map_header(t: CsvTable, head: &[String]) -> (Vec<(&'static Spec, usize)>, Vec
     (found, unknown)
 }
 
-/// csv.js `detect`: the table whose columns the header row names most, among those whose required columns it has;
-/// a tie goes to the first in `ORDER`.
-pub fn detect(text: &str) -> Option<CsvTable> {
+/// csv.js `detect` with family `f`'s columns: the table whose columns the header row names most, among those whose
+/// required columns it has; a tie goes to the first in `ORDER`.
+pub fn detect(text: &str, f: Family) -> Option<CsvTable> {
     let rows = parse(text);
     let head: &[String] = rows.first().map_or(&[], |r| r.as_slice());
     let (mut best, mut score) = (None, 0);
     for t in ORDER {
-        let (found, _) = map_header(t, head);
+        let (found, _) = map_header(t, head, f);
         let keys: HashSet<&str> = found.iter().map(|(c, _)| c.key).collect();
         if !t.required().iter().all(|k| keys.contains(k)) {
             continue;
@@ -1013,6 +1100,7 @@ pub(super) struct Cx<'a> {
     aprs: Pool,
     pub(super) channels: Pool,
     systems: &'a [System],
+    pub(super) family: Family,
 }
 
 impl<'a> Cx<'a> {
@@ -1039,6 +1127,7 @@ impl<'a> Cx<'a> {
                 MAX_CHANNELS,
             ),
             systems: &cp.systems,
+            family: cp.family,
         }
     }
 }
@@ -1145,14 +1234,14 @@ fn set_rate(e: &mut ChannelEntry, rate: bool) {
 }
 
 /// csv.js `modeCol.set`.
-// R2d: the CSV Mode words are per family (upstream: FM and DMR only; fork: every kind).
-fn set_mode(e: &mut ChannelEntry, s: &str, systems: &[System]) -> Result<(), Bad> {
+/// The fork's Mode column (csv.js `modeCol.set`): a kind's name makes the channel that kind.
+fn set_mode(e: &mut ChannelEntry, s: &str, systems: &[System], f: Family) -> Result<(), Bad> {
     let v = trim(s).to_lowercase();
     if v.is_empty() {
         return Ok(());
     }
     let kind = |e: &mut ChannelEntry, id: u8| {
-        e.js_set_kind(id, systems)
+        e.js_set_kind(id, systems, f)
             .expect("every kind csv.js names has a codec")
     };
     if matches!(
@@ -1357,7 +1446,10 @@ pub(super) fn set_channel(e: &mut ChannelEntry, spec: &Spec, s: &str, cx: &Cx) -
     let c = &mut e.channel;
     match col {
         Col::Name => c.name = as_name(s, 16, true)?,
-        Col::Mode => return set_mode(e, s, cx.systems),
+        _ if cx.family == Family::Upstream && upstream_col(col) => {
+            return set_upstream(e, col, s, cx);
+        }
+        Col::Mode => return set_mode(e, s, cx.systems, cx.family),
         Col::RxHz => c.rx_hz = as_freq(s, None)?,
         Col::TxHz => c.tx_hz = as_freq(s, None)?,
         Col::Power => c.power = as_power(s)?,
@@ -1473,6 +1565,73 @@ pub(super) fn set_channel(e: &mut ChannelEntry, spec: &Spec, s: &str, cx: &Cx) -
     Ok(())
 }
 
+/// The channel columns whose setter upstream's csv.js (dd35ee19e) spells differently from the fork's.
+fn upstream_col(col: Col) -> bool {
+    matches!(
+        col,
+        Col::Mode
+            | Col::Tot
+            | Col::RxTone
+            | Col::TxTone
+            | Col::Power
+            | Col::Squelch
+            | Col::Timeslot
+            | Col::AcceptBadCrc
+            | Col::RxOnly
+            | Col::Contact
+            | Col::RxList
+            | Col::AprsRef
+    )
+}
+
+/// Upstream csv.js's setters for [`upstream_col`]: Mode is the base record's FM or DMR (a channel of a kind keeps its
+/// kind), the timeout rounds up to its 15 s steps, a tone has no `none` word, power no `Middle`, squelch 0-21, the
+/// time slot a number, accept-invalid-CRC and RX Only plain flags, and a reference cell has no `0`/`none` word.
+fn set_upstream(e: &mut ChannelEntry, col: Col, s: &str, cx: &Cx) -> Result<(), Bad> {
+    let c = &mut e.channel;
+    match col {
+        Col::Mode => {
+            let v = trim(s).to_lowercase();
+            c.dmr = match v.as_str() {
+                "" | "fm" => false,
+                "dmr" => true,
+                _ => return Err(bad_value(trim(s), "FM, DMR")),
+            };
+        }
+        Col::Tot => {
+            let t = as_int(s, 0, 3825, Some(0))? as u16;
+            c.tot_15s = t.div_ceil(15) as u8;
+            c.tot_s = None;
+        }
+        Col::RxTone => c.rx_tone = parse_tone(&comma(trim(s))).ok_or_else(|| bad("bad_tone"))?,
+        Col::TxTone => c.tx_tone = parse_tone(&comma(trim(s))).ok_or_else(|| bad("bad_tone"))?,
+        Col::Power => {
+            if trim(s).eq_ignore_ascii_case("middle") {
+                return Err(bad_value(trim(s), "Default, Min, Low, Mid, High, Max"));
+            }
+            c.power = as_power(s)?;
+        }
+        Col::Squelch => c.squelch = as_int(s, 0, 21, Some(0))? as u8,
+        Col::Timeslot => c.ts2 = as_int(s, 1, 2, Some(1))? == 2,
+        Col::AcceptBadCrc => c.flags.accept_bad_crc = as_bool(s)?,
+        Col::RxOnly => c.flags.rx_only = as_bool(s)?,
+        Col::Contact => {
+            c.tx_contact = cx.contacts.find(trim(s))?.unwrap_or(0);
+            c.dangling.contact = false;
+        }
+        Col::RxList => {
+            c.rx_list = cx.rx_lists.find(trim(s))?.unwrap_or(0) as u8;
+            c.dangling.rx_list = false;
+        }
+        Col::AprsRef => {
+            c.aprs = cx.aprs.find(trim(s))?.unwrap_or(0) as u8;
+            c.dangling.aprs = false;
+        }
+        _ => unreachable!("not an upstream column: {col:?}"),
+    }
+    Ok(())
+}
+
 /// JS `.replace(/\s*khz$/i, "")`.
 fn strip_khz(v: &str) -> &str {
     let n = v.len();
@@ -1525,6 +1684,7 @@ struct Outcome<R> {
 #[allow(clippy::too_many_arguments)]
 fn rows_of<R: Clone>(
     t: CsvTable,
+    f: Family,
     rows: &[Vec<String>],
     found: &[(&'static Spec, usize)],
     old: &[R],
@@ -1532,7 +1692,7 @@ fn rows_of<R: Clone>(
     name: impl Fn(&R) -> &str,
     create: impl Fn() -> R,
     mut set: impl FnMut(&mut R, &Spec, &str, &mut Vec<Bad>) -> Result<(), Bad>,
-    mut post: impl FnMut(&mut R),
+    mut post: impl FnMut(&mut R, &Row),
 ) -> Outcome<R> {
     let max = t.limit() as u16;
     let has_number = found.iter().any(|(c, _)| c.key == "number");
@@ -1584,6 +1744,11 @@ fn rows_of<R: Clone>(
             None => (create(), None),
         };
         let mut skip = false;
+        let mut seen = Row {
+            fresh,
+            set: HashSet::new(),
+            bad: HashSet::new(),
+        };
         for (spec, index) in found {
             let s = row.get(*index).map_or("", String::as_str);
             let mut bads = Vec::new();
@@ -1601,12 +1766,20 @@ fn rows_of<R: Clone>(
                     skipped: None,
                 });
             }
+            match &r {
+                Ok(()) => {
+                    seen.set.insert(spec.key);
+                }
+                Err(_) => {
+                    seen.bad.insert(spec.key);
+                }
+            }
             if let Err(e) = r {
-                // a new record must not be saved without a required value (a channel: nor as default FM when
+                // a new record must not be saved without a required value (a fork channel: nor as default FM when
                 // its explicit mode is invalid)
                 let lost = fresh
                     && (required.contains(&spec.key)
-                        || (t == CsvTable::Channels && spec.key == "mode"));
+                        || (t == CsvTable::Channels && f == Family::Fork && spec.key == "mode"));
                 o.problems.push(ImportProblem {
                     row: i + 1,
                     column: spec.header.to_string(),
@@ -1630,7 +1803,7 @@ fn rows_of<R: Clone>(
         if skip {
             continue;
         }
-        post(&mut work);
+        post(&mut work, &seen);
         if fresh {
             o.added += 1;
         } else {
@@ -1640,6 +1813,14 @@ fn rows_of<R: Clone>(
     }
     o.taken = taken;
     o
+}
+
+/// What a row did, for the table's `post` step: whether it made a new record, and the columns it gave a value and a
+/// bad value (csv.js `set`, `bad`).
+struct Row {
+    fresh: bool,
+    set: HashSet<&'static str>,
+    bad: HashSet<&'static str>,
 }
 
 /// The numbers the records end with (model.js `assignNumbers` over the JS numbers; 0 for none), and the references
@@ -1710,14 +1891,16 @@ pub fn import_table(
     text: &str,
     table: Option<CsvTable>,
 ) -> Result<ImportResult, ImportError> {
+    let f = cp.family;
     let t = match table {
         Some(t) => t,
-        None => detect(text).ok_or(ImportError::NotATable)?,
+        None => detect(text, f).ok_or(ImportError::NotATable)?,
     };
     let rows = parse(text);
     let head: &[String] = rows.first().map_or(&[], |r| r.as_slice());
-    let (mut found, unknown) = map_header(t, head);
-    if t == CsvTable::Channels {
+    let (mut found, unknown) = map_header(t, head, f);
+    // the fork's channels: the required columns and the column order (upstream's importTable has neither)
+    if t == CsvTable::Channels && f == Family::Fork {
         let keys: HashSet<&str> = found.iter().map(|(c, _)| c.key).collect();
         if !t.required().iter().all(|k| keys.contains(k)) {
             return Err(ImportError::NotATable);
@@ -1739,6 +1922,7 @@ pub fn import_table(
                 let old = cp.contacts.clone();
                 rows_of(
                     t,
+                    f,
                     &rows,
                     &found,
                     &old,
@@ -1746,7 +1930,7 @@ pub fn import_table(
                     |c| &c.name,
                     new_contact,
                     |c, spec, s, _| set_contact(c, spec.col, s),
-                    |_| {},
+                    |_, _| {},
                 )
             };
             let old_raw: Vec<u16> = cp.contacts.iter().map(|c| c.number).collect();
@@ -1770,6 +1954,7 @@ pub fn import_table(
                 let old = cp.rx_lists.clone();
                 rows_of(
                     t,
+                    f,
                     &rows,
                     &found,
                     &old,
@@ -1792,7 +1977,7 @@ pub fn import_table(
                         }
                         Ok(())
                     },
-                    |_| {},
+                    |_, _| {},
                 )
             };
             let old_raw: Vec<u16> = cp.rx_lists.iter().map(|l| l.number as u16).collect();
@@ -1815,6 +2000,7 @@ pub fn import_table(
                 let old = cp.dtmf_contacts.clone();
                 rows_of(
                     t,
+                    f,
                     &rows,
                     &found,
                     &old,
@@ -1826,7 +2012,7 @@ pub fn import_table(
                         code: String::new(),
                     },
                     |d, spec, s, _| set_dtmf(d, spec.col, s),
-                    |_| {},
+                    |_, _| {},
                 )
             };
             let old_raw: Vec<u16> = cp.dtmf_contacts.iter().map(|d| d.number as u16).collect();
@@ -1849,6 +2035,7 @@ pub fn import_table(
                 let old = cp.aprs.clone();
                 rows_of(
                     t,
+                    f,
                     &rows,
                     &found,
                     &old,
@@ -1856,7 +2043,7 @@ pub fn import_table(
                     |a| &a.name,
                     AprsConfig::new_config,
                     |a, spec, s, _| set_aprs(a, spec.col, s),
-                    |_| {},
+                    |_, _| {},
                 )
             };
             let old_raw: Vec<u16> = cp.aprs.iter().map(|a| a.number as u16).collect();
@@ -1880,6 +2067,7 @@ pub fn import_table(
                 let old = cp.channels.clone();
                 rows_of(
                     t,
+                    f,
                     &rows,
                     &found,
                     &old,
@@ -1887,9 +2075,21 @@ pub fn import_table(
                     |e| &e.channel.name,
                     || ChannelEntry::plain(Channel::new_js()),
                     |e, spec, s, _| set_channel(e, spec, s, &cx),
-                    |e| {
-                        if e.kind_id().is_none() {
-                            apply_low_fm(e);
+                    |e, row| match f {
+                        Family::Fork => {
+                            if e.kind_id().is_none() {
+                                apply_low_fm(e);
+                            }
+                        }
+                        // upstream csv.js `fresh`: a new channel the file gave no TX frequency transmits where it
+                        // listens; with a TX cell that cannot be read it is receive only
+                        Family::Upstream => {
+                            if row.fresh && !row.set.contains("txHz") {
+                                e.channel.tx_hz = e.channel.rx_hz;
+                                if row.bad.contains("txHz") {
+                                    e.channel.flags.rx_only = true;
+                                }
+                            }
                         }
                     },
                 )
@@ -1897,8 +2097,10 @@ pub fn import_table(
             let old_raw: Vec<u16> = cp.channels.iter().map(|e| e.channel.number).collect();
             let (finals, map, gone) = renumber(&o, &old_raw, MAX_CHANNELS);
             // an unknown kind (a live tag with no codec) that the row made plain
-            let unknown_kind =
-                |e: &ChannelEntry| e.kind_id().is_some_and(|k| kind_codec(k).is_none());
+            let unknown_kind = |e: &ChannelEntry| {
+                e.kind_id()
+                    .is_some_and(|k| kind_codec(k, cp.family).is_none())
+            };
             unknown_mode_plain = o
                 .out
                 .iter()
@@ -1928,6 +2130,7 @@ pub fn import_table(
                 let old = cp.zones.clone();
                 rows_of(
                     t,
+                    f,
                     &rows,
                     &found,
                     &old,
@@ -1950,7 +2153,7 @@ pub fn import_table(
                         }
                         Ok(())
                     },
-                    |_| {},
+                    |_, _| {},
                 )
             };
             // zones are not numbered: the file's order is the zones' order
@@ -2028,7 +2231,7 @@ pub fn problem_text(code: &str, params: &Value) -> String {
 /// table's files in file order), and the files no table matches listed.
 pub fn import_all(cp: &mut Codeplug, files: &[(String, String)]) -> ImportAll {
     let tagged: Vec<(&(String, String), Option<CsvTable>)> =
-        files.iter().map(|f| (f, detect(&f.1))).collect();
+        files.iter().map(|f| (f, detect(&f.1, cp.family))).collect();
     let mut results = Vec::new();
     for t in ORDER {
         for ((name, text), _) in tagged.iter().filter(|(_, x)| *x == Some(t)) {

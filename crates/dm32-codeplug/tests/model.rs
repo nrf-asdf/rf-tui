@@ -452,7 +452,8 @@ fn a_live_base_own_tag_of_an_unknown_kind_is_kept() {
     let cp = decode(&img, Family::Fork);
     assert_eq!(cp.channels()[0].kind(), None);
     assert_eq!(cp.channels()[0].kind_id(), Some(0x42));
-    let tag = dm32_codeplug::tags::parse_tag(cp.channels()[0].tag().unwrap()).unwrap();
+    let tag =
+        dm32_codeplug::tags::parse_tag(cp.channels()[0].tag().unwrap(), Family::Fork).unwrap();
     assert_eq!(tag.params, [7, 8]);
     assert_eq!(
         cp.channels()[0].params(),

@@ -205,6 +205,25 @@ pub struct ShowArgs {
     /// Print the whole decoded model as JSON (ignores --what).
     #[arg(long)]
     pub json: bool,
+    /// Read the codeplug with this firmware family's meanings (default: the fork's, as before).
+    #[arg(long, value_enum)]
+    pub family: Option<FamilyArg>,
+}
+
+/// `--family`: the firmware family whose meanings a codeplug is read with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum FamilyArg {
+    Fork,
+    Upstream,
+}
+
+impl From<FamilyArg> for Family {
+    fn from(f: FamilyArg) -> Family {
+        match f {
+            FamilyArg::Fork => Family::Fork,
+            FamilyArg::Upstream => Family::Upstream,
+        }
+    }
 }
 
 #[derive(Args)]
@@ -511,14 +530,18 @@ fn abandon(file: std::fs::File, partial: &Path, detail: &str, err: &mut dyn Writ
 /// Privacy key in it), and `show` and `export-csv` only ever see this one, so no key reaches their output. The
 /// files `read` and `dump` write are the radio's own bytes and are not touched.
 fn load(src: Source, err: &mut dyn Write) -> Result<Codeplug, i32> {
-    Ok(load_shown(src, err)?.0)
+    Ok(load_shown(src, None, err)?.0)
 }
 
 /// [`load`] plus, per system (in order), whether the **raw** model holds a secret: `redacted` clears every secret,
 /// so the flag cannot be read off the shown model. Only the boolean leaves the raw model.
-fn load_shown(src: Source, err: &mut dyn Write) -> Result<(Codeplug, Vec<bool>), i32> {
-    // R2e: --family (and the image heuristic); a port is not identified here, so the fork's reading as before
-    let raw = decode(&load_raw(src, err)?, Family::Fork);
+fn load_shown(
+    src: Source,
+    family: Option<Family>,
+    err: &mut dyn Write,
+) -> Result<(Codeplug, Vec<bool>), i32> {
+    // R2e: without --family, the image heuristic; a port is not identified here, so the fork's reading as before
+    let raw = decode(&load_raw(src, err)?, family.unwrap_or(Family::Fork));
     let flags = raw.systems().iter().map(|s| s.has_secret()).collect();
     Ok((redacted(&raw), flags))
 }
@@ -643,11 +666,13 @@ fn table(out: &mut dyn Write, header: &[&str], rows: &[Vec<String>]) {
     }
 }
 
-fn system_type_name(id: u8) -> String {
-    match id {
-        1 => "T3".to_string(),
-        3 => "P25 trunked".to_string(),
-        n => format!("type {n}"),
+fn system_type_name(id: u8, f: Family) -> String {
+    match (id, f) {
+        (1, _) => "T3".to_string(),
+        (3, _) => "P25 trunked".to_string(),
+        (4, Family::Upstream) => "NXDN".to_string(),
+        (5, Family::Upstream) => "DMR AES".to_string(),
+        (n, _) => format!("type {n}"),
     }
 }
 
@@ -667,10 +692,12 @@ fn channel_rows(cp: &Codeplug) -> Vec<Vec<String>> {
         .iter()
         .map(|e| {
             let c = &e.channel;
+            // the fork's Mode names the kind (as its CSV); upstream's is the base record's (as its CSV), and the Kind
+            // column names the kind for both
             let mode = match e.kind() {
-                Some(k) => k.display_name(e.params()),
-                None if c.dmr => "DMR".to_string(),
-                None => "FM".to_string(),
+                Some(k) if cp.family() == Family::Fork => k.display_name(e.params()),
+                _ if c.dmr => "DMR".to_string(),
+                _ => "FM".to_string(),
             };
             let tones = if c.dmr {
                 format!("CC{}", c.color_code)
@@ -690,6 +717,7 @@ fn channel_rows(cp: &Codeplug) -> Vec<Vec<String>> {
                 c.number().to_string(),
                 c.name.clone(),
                 mode,
+                e.kind_label(),
                 mhz(c.rx_hz),
                 mhz(c.tx_hz),
                 dm32_codeplug::csv::power_text(c.power),
@@ -706,7 +734,8 @@ fn show_text(cp: &Codeplug, secrets: &[bool], what: What, out: &mut dyn Write) {
         What::Channels => table(
             out,
             &[
-                "Number", "Name", "Mode", "RX MHz", "TX MHz", "Power", "Tones/CC", "TS", "Contact",
+                "Number", "Name", "Mode", "Kind", "RX MHz", "TX MHz", "Power", "Tones/CC", "TS",
+                "Contact",
             ],
             &channel_rows(cp),
         ),
@@ -778,7 +807,7 @@ fn show_text(cp: &Codeplug, secrets: &[bool], what: What, out: &mut dyn Write) {
                 .map(|(s, &secret)| {
                     vec![
                         s.number().to_string(),
-                        system_type_name(s.type_id),
+                        system_type_name(s.type_id, cp.family()),
                         s.name.clone(),
                         s.own_id.to_string(),
                         s.entries.len().to_string(),
@@ -861,10 +890,11 @@ pub fn run_show_with(
     src: Source,
     what: What,
     json: bool,
+    family: Option<Family>,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> i32 {
-    let (cp, secrets) = match load_shown(src, err) {
+    let (cp, secrets) = match load_shown(src, family, err) {
         Ok(x) => x,
         Err(c) => return c,
     };
@@ -1459,7 +1489,14 @@ pub fn run(cmd: CodeplugCmd, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
             out,
             err,
         ),
-        CodeplugCmd::Show(a) => run_show_with(real_source(a.source), a.what, a.json, out, err),
+        CodeplugCmd::Show(a) => run_show_with(
+            real_source(a.source),
+            a.what,
+            a.json,
+            a.family.map(Family::from),
+            out,
+            err,
+        ),
         CodeplugCmd::ExportCsv(a) => run_export_csv_with(real_source(a.source), &a.out, out, err),
         CodeplugCmd::Validate(a) => run_validate_with(real_source(a.source), a.json, out, err),
         CodeplugCmd::ImportCsv(a) => run_import_csv_with(

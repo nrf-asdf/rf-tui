@@ -1,3 +1,4 @@
+use dm32_codeplug::Family;
 use dm32_codeplug::kv::*;
 use dm32_codeplug::records::*;
 use dm32_codeplug::tags::*;
@@ -181,7 +182,7 @@ fn name_check_ignores_bytes_after_terminator() {
 #[test]
 fn tag_parse() {
     // Node decodeTag(04 ff 3412 06 1000 2000 07)
-    let t = parse_tag(&h("04ff3412061000200007")).unwrap();
+    let t = parse_tag(&h("04ff3412061000200007"), Family::Fork).unwrap();
     assert_eq!(t.kind, Kind::Nxdn);
     assert_eq!(t.system, None);
     assert_eq!(t.check, 0x1234);
@@ -189,11 +190,11 @@ fn tag_parse() {
     assert_eq!(t.fallback, Some((0x10, 0x20)));
     assert_eq!(t.params, vec![7]);
     // fallback flag with a short value is no tag; kind 0 / 0xFF are no tag
-    assert_eq!(parse_tag(&[4, 1, 0, 0, 4, 1, 2]), None);
-    assert_eq!(parse_tag(&[0, 1, 0, 0, 0]), None);
-    assert_eq!(parse_tag(&[0xFF, 1, 0, 0, 0]), None);
-    assert_eq!(parse_tag(&[4, 1, 0, 0]), None);
-    let t = parse_tag(&[0x63, 3, 1, 0, 0, 9, 9]).unwrap();
+    assert_eq!(parse_tag(&[4, 1, 0, 0, 4, 1, 2], Family::Fork), None);
+    assert_eq!(parse_tag(&[0, 1, 0, 0, 0], Family::Fork), None);
+    assert_eq!(parse_tag(&[0xFF, 1, 0, 0, 0], Family::Fork), None);
+    assert_eq!(parse_tag(&[4, 1, 0, 0], Family::Fork), None);
+    let t = parse_tag(&[0x63, 3, 1, 0, 0, 9, 9], Family::Fork).unwrap();
     assert_eq!(t.kind, Kind::Unknown(0x63));
     assert_eq!(t.system, Some(3));
     assert_eq!(t.params, vec![9, 9]);
@@ -201,15 +202,15 @@ fn tag_parse() {
 
 #[test]
 fn kind_names() {
-    assert_eq!(Kind::from_id(1).short_name(), "T3");
-    assert_eq!(Kind::from_id(9).short_name(), "D-STAR");
+    assert_eq!(Kind::from_id(1, Family::Fork).short_name(), "T3");
+    assert_eq!(Kind::from_id(9, Family::Fork).short_name(), "D-STAR");
     assert_eq!(Kind::Unknown(77).short_name(), "?");
     for id in 1..=9 {
-        assert_eq!(Kind::from_id(id).id(), id);
+        assert_eq!(Kind::from_id(id, Family::Fork).id(), id);
     }
     // the rate from the decoded parameters (csv.js: `params.rate9600 === false` is 4800)
     let name = |k: Kind, b: &[u8]| {
-        let p = dm32_codeplug::modes::kind_codec(k.id()).map(|c| c.decode(b));
+        let p = dm32_codeplug::modes::kind_codec(k.id(), Family::Fork).map(|c| c.decode(b));
         k.display_name(p.as_ref())
     };
     assert_eq!(name(Kind::Nxdn, &[0]), "NXDN 9600");
@@ -225,7 +226,7 @@ const DMR: &str = "444d522054473931ffffffffffffffff0000854300003543010acb00a1902
 
 fn channel(dmr: bool, rx_only: bool) -> Channel {
     let r: [u8; CH_SIZE] = h(DMR).try_into().unwrap();
-    let mut c = decode_channel(1, &r).unwrap();
+    let mut c = decode_channel(1, &r, Family::Fork).unwrap();
     c.dmr = dmr;
     c.flags.rx_only = rx_only;
     c

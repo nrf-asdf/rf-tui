@@ -12,9 +12,10 @@ fn family_round_trips() {
     }
 }
 
-/// Upstream behaves as the fork until R2d: the same image encodes to the same bytes under either family.
+/// The fork corpus holds nothing whose bytes upstream's meanings change: it encodes to the same bytes under either
+/// family (the cross-family round trips are `upstream_codec.rs`'s `wrong_family_raw_round_trip`).
 #[test]
-fn upstream_behaves_as_fork_for_now() {
+fn fork_corpus_encodes_alike_under_either_family() {
     let img = Image::from_bytes(include_bytes!("../../../conformance/codeplug/corpus.bin"));
     let fork = encode(&decode(&img, Family::Fork)).expect("fork encodes");
     let up = encode(&decode(&img, Family::Upstream)).expect("upstream encodes");

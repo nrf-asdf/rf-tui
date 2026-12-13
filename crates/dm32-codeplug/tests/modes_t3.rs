@@ -1,6 +1,7 @@
 //! Tier III: kind 1, system type 1 (the 39-byte block), entry class 0 (control channel colour code) and the secret
 //! codec (K + PSN), replayed from conformance/codeplug/mode-vectors.json (the web app's own mode_t3.js), plus hand
 //! tests. Every key here is FAKE: K is an A5 5A pattern, the PSN 0x123456.
+use dm32_codeplug::Family;
 use dm32_codeplug::modes::t3::{self, T3Category};
 use dm32_codeplug::modes::{
     EntryFields, EntryRef, Level, Params, Problem, Secret, SysFields, kind_codec, system_type,
@@ -34,7 +35,7 @@ const FAKE_K: [u8; 16] = [
 const FAKE_PSN: u32 = 0x123456;
 
 fn t3sys() -> &'static dyn dm32_codeplug::modes::SystemType {
-    system_type(1).unwrap()
+    system_type(1, Family::Fork).unwrap()
 }
 
 fn class0() -> &'static dm32_codeplug::modes::EntryClass {
@@ -43,7 +44,7 @@ fn class0() -> &'static dm32_codeplug::modes::EntryClass {
 
 fn decode(kind: &str, b: &[u8]) -> Value {
     match kind {
-        "t3" => serde_json::to_value(kind_codec(1).unwrap().decode(b)).unwrap(),
+        "t3" => serde_json::to_value(kind_codec(1, Family::Fork).unwrap().decode(b)).unwrap(),
         "t3_system" => serde_json::to_value(t3sys().decode(b)).unwrap(),
         "t3_channel" => serde_json::to_value(class0().decode(b)).unwrap(),
         k => panic!("unknown vector kind {k}"),
@@ -54,7 +55,10 @@ fn encode(kind: &str, v: &Value, prev: Option<&[u8]>) -> Vec<u8> {
     match kind {
         "t3" => {
             let p: Params = serde_json::from_value(v.clone()).unwrap();
-            kind_codec(1).unwrap().encode(&p, prev).unwrap()
+            kind_codec(1, Family::Fork)
+                .unwrap()
+                .encode(&p, prev)
+                .unwrap()
         }
         "t3_system" => {
             let f: SysFields = serde_json::from_value(v.clone()).unwrap();
@@ -218,7 +222,7 @@ fn identity_and_model_limits_match_the_web_app() {
 fn registry_matches_the_web_app() {
     let d = doc();
     let row = &d["registry"]["t3"];
-    let c = kind_codec(1).unwrap();
+    let c = kind_codec(1, Family::Fork).unwrap();
     assert_eq!(c.id(), 1);
     assert_eq!(c.own_freqs(), row["own_freqs"].as_bool().unwrap());
     assert_eq!(c.default_tx(), row["default_tx"].as_bool().unwrap());
@@ -244,7 +248,7 @@ fn registry_matches_the_web_app() {
         ("t3", 1),
     ] {
         let row = &d["registry"][name];
-        let c = kind_codec(id).unwrap();
+        let c = kind_codec(id, Family::Fork).unwrap();
         let want: Vec<&str> = row["record_fields"]
             .as_array()
             .unwrap()
@@ -437,21 +441,24 @@ fn control_channel_cc_is_ff_for_the_systems_own() {
 
 #[test]
 fn kind_one_returns_prev_untouched() {
-    let k = kind_codec(1).unwrap();
+    let k = kind_codec(1, Family::Fork).unwrap();
     let p = k.new_params();
     assert_eq!(p, Params::T3 {});
     assert_eq!(k.encode(&p, None).unwrap(), Vec::<u8>::new());
     assert_eq!(k.encode(&p, Some(&[9, 8, 7])).unwrap(), [9, 8, 7]);
     assert_eq!(k.decode(&[1, 2, 3]), Params::T3 {});
     assert_eq!(
-        k.encode(&kind_codec(5).unwrap().new_params(), None)
+        k.encode(&kind_codec(5, Family::Fork).unwrap().new_params(), None)
             .unwrap_err()
             .kind,
         1
     );
     assert!(
-        k.encode(&kind_codec(3).unwrap().new_params(), Some(&[1]))
-            .is_err()
+        k.encode(
+            &kind_codec(3, Family::Fork).unwrap().new_params(),
+            Some(&[1])
+        )
+        .is_err()
     );
 }
 
@@ -598,7 +605,7 @@ fn validate_checks() {
     many.extend((0..9).map(|_| eref(false)));
     assert!(run(&s.new_fields(), &many).is_empty());
     // another type's fields report nothing
-    assert!(run(&system_type(3).unwrap().new_fields(), &ctl(9)).is_empty());
+    assert!(run(&system_type(3, Family::Fork).unwrap().new_fields(), &ctl(9)).is_empty());
     // the ID check is the header's ownId, passed to validate and run last
     let mut out = Vec::new();
     s.validate(&s.new_fields(), 16_776_415, &[], &mut out);
@@ -643,7 +650,7 @@ fn text_key_validity() {
 #[test]
 fn foreign_fields_are_an_error_never_bytes() {
     let one = t3sys();
-    let three = system_type(3).unwrap();
+    let three = system_type(3, Family::Fork).unwrap();
     let t3f = one.new_fields();
     let p25f = three.new_fields();
     let e = one

@@ -5,6 +5,7 @@
 
 use serde::Serialize;
 
+use crate::family::Family;
 use crate::fields::{
     Tone, bcd_id_decode, bcd_id_encode, coord_decode, coord_encode, freq_decode, freq_encode,
     name_decode, name_encode, tone_decode, tone_encode,
@@ -45,8 +46,8 @@ fn put16(r: &mut [u8], off: usize, v: u16) {
     r[off..off + 2].copy_from_slice(&v.to_le_bytes());
 }
 
-fn put_name(r: &mut [u8], len: usize, text: &str) {
-    r[..len].copy_from_slice(&name_encode(text, len));
+fn put_name(r: &mut [u8], len: usize, text: &str, f: Family) {
+    r[..len].copy_from_slice(&name_encode(text, len, f));
 }
 
 // --- Channels (7.3.3) ---
@@ -252,7 +253,7 @@ impl Channel {
         let hz = freq_encode(446_006_250);
         r[0x10..0x14].copy_from_slice(&hz);
         r[0x14..0x18].copy_from_slice(&hz);
-        let mut c = decode_record(0, &r, true).expect("a blank channel decodes");
+        let mut c = decode_record(0, &r, true, Family::Fork).expect("a blank channel decodes");
         c.name = String::new();
         c.dmr = false;
         c.power = 0;
@@ -307,7 +308,16 @@ fn freq_at(r: &[u8], off: usize) -> Option<u32> {
 }
 
 /// The marker's privacy kind, `None` for default / unknown markers.
-// R2d: record 0x34 (DMR privacy marker) is fork-only; upstream has none.
+/// The record's FM squelch maximum: the fork reads 0-22 (22 open), upstream's editor 0-21 (its firmware does not read
+/// the byte); a stored value above reads as 10.
+pub fn squelch_max(f: Family) -> u8 {
+    match f {
+        Family::Fork => FM_SQUELCH_OPEN,
+        Family::Upstream => 21,
+    }
+}
+
+/// The fork's DMR privacy marker at record 0x34 (upstream has none: its decoder never calls this).
 pub(crate) fn privacy_kind(r: &[u8]) -> Option<PrivacyKind> {
     let marker = u16le(r, 0x34);
     if marker == DMR_AES128_TX {
@@ -317,27 +327,29 @@ pub(crate) fn privacy_kind(r: &[u8]) -> Option<PrivacyKind> {
 }
 
 /// `None` when either frequency fails to decode (an erased or broken record).
-pub fn decode_channel(number: u16, r: &[u8; CH_SIZE]) -> Option<Channel> {
-    decode_record(number, r, true)
+pub fn decode_channel(number: u16, r: &[u8; CH_SIZE], f: Family) -> Option<Channel> {
+    decode_record(number, r, true, f)
 }
 
 /// A VFO record (records.js `decodeChannel(r)`, `memory` false): no DMR privacy, and the receive-only bit as
 /// stored (bytes 0x34..0x37 hold the VFO's offset and step). Its number is 0.
-pub fn decode_vfo(r: &[u8; CH_SIZE]) -> Option<Channel> {
-    decode_record(0, r, false)
+pub fn decode_vfo(r: &[u8; CH_SIZE], f: Family) -> Option<Channel> {
+    decode_record(0, r, false, f)
 }
 
-fn decode_record(number: u16, r: &[u8; CH_SIZE], memory: bool) -> Option<Channel> {
+fn decode_record(number: u16, r: &[u8; CH_SIZE], memory: bool, f: Family) -> Option<Channel> {
+    // upstream reads no DMR privacy marker (record 0x34 is the fork's), squelch 0-21 and SFR B without bits 6-4
+    let fork = f == Family::Fork;
     let rx_hz = freq_at(r, 0x10)?;
     let tx_hz = freq_at(r, 0x14)?;
     let (l1, f1, f4) = (r[0x26], r[0x30], r[0x33]);
     let dmr = r[0x18] == 1;
-    let kind = privacy_kind(r);
+    let kind = if fork { privacy_kind(r) } else { None };
     let id = ((r[0x27] as u32) << 16) | ((r[0x28] as u32) << 8) | r[0x29] as u32;
     let b2a = r[0x2A];
     Some(Channel {
         number,
-        name: name_decode(&r[0..16]),
+        name: name_decode(&r[0..16], f),
         rx_hz,
         tx_hz,
         dmr,
@@ -351,8 +363,7 @@ fn decode_record(number: u16, r: &[u8; CH_SIZE], memory: bool) -> Option<Channel
         rx_list: r[0x2B],
         tx_contact: u16le(r, 0x2E),
         aprs: r[0x2D],
-        // R2d: record 0x37 squelch is a fork extra (0-22); upstream ignores it (editor 0-21).
-        squelch: if r[0x37] <= FM_SQUELCH_OPEN {
+        squelch: if r[0x37] <= squelch_max(f) {
             r[0x37]
         } else {
             10
@@ -367,14 +378,14 @@ fn decode_record(number: u16, r: &[u8; CH_SIZE], memory: bool) -> Option<Channel
             vox: f4 & 0x40 != 0,
             zone_skip: f4 & 0x20 != 0,
             all_skip: f4 & 0x10 != 0,
-            rx_only: f4 & 0x04 != 0 && !(memory && dmr && u16le(r, 0x34) == DMR_AES128_TX),
+            rx_only: f4 & 0x04 != 0 && !(fork && memory && dmr && u16le(r, 0x34) == DMR_AES128_TX),
             wide_25k: f4 & 0x02 != 0,
             tone_burst: b2a != 0xFF && b2a & 0x40 != 0,
             accept_bad_crc: b2a & 0x30 == 0x20,
             talker_alias_ts1: f1 & 0x03,
             talker_alias_ts2: (f1 >> 2) & 0x03,
             sfr_a: r[0x25],
-            sfr_b: b2a & 0xBF,
+            sfr_b: b2a & if fork { 0xBF } else { 0x8F },
         },
         lat: coord_decode(r[0x1D], r[0x1C], r[0x1A]),
         lon: coord_decode(r[0x24], r[0x1F], r[0x1E]),
@@ -393,23 +404,25 @@ fn decode_record(number: u16, r: &[u8; CH_SIZE], memory: bool) -> Option<Channel
 
 /// Write a channel's fields onto its stored record (a blank one if the stored record does not
 /// decode). Bits no field owns survive. records.js encodeChannel(c, r, memory = true).
-pub fn encode_channel(c: &Channel, stored: &[u8; CH_SIZE]) -> [u8; CH_SIZE] {
-    encode_record(c, stored, true)
+pub fn encode_channel(c: &Channel, stored: &[u8; CH_SIZE], f: Family) -> [u8; CH_SIZE] {
+    encode_record(c, stored, true, f)
 }
 
 /// A VFO record written over `stored` (records.js `encodeChannel(c, r)`, `memory` false): bytes 0x34..0x37 (the
 /// VFO's offset and step) are never touched, and `privacy` is ignored.
-pub fn encode_vfo(c: &Channel, stored: &[u8; CH_SIZE]) -> [u8; CH_SIZE] {
-    encode_record(c, stored, false)
+pub fn encode_vfo(c: &Channel, stored: &[u8; CH_SIZE], f: Family) -> [u8; CH_SIZE] {
+    encode_record(c, stored, false, f)
 }
 
-fn encode_record(c: &Channel, stored: &[u8; CH_SIZE], memory: bool) -> [u8; CH_SIZE] {
+fn encode_record(c: &Channel, stored: &[u8; CH_SIZE], memory: bool, fam: Family) -> [u8; CH_SIZE] {
+    // upstream has no DMR memory extension: privacy is never written (the bytes stay as stored)
+    let memory = memory && fam == Family::Fork;
     let mut r = *stored;
     if freq_at(&r, 0x10).is_none() {
         r = blank_channel();
     }
     let f = &c.flags;
-    r[0..16].copy_from_slice(&name_encode(&c.name, 16));
+    r[0..16].copy_from_slice(&name_encode(&c.name, 16, fam));
     r[0x10..0x14].copy_from_slice(&freq_encode(c.rx_hz));
     r[0x14..0x18].copy_from_slice(&freq_encode(c.tx_hz));
     r[0x18] = c.dmr as u8;
@@ -450,8 +463,7 @@ fn encode_record(c: &Channel, stored: &[u8; CH_SIZE], memory: bool) -> [u8; CH_S
         | if f.all_skip { 0x10 } else { 0 }
         | if f.zone_skip { 0x20 } else { 0 }
         | if f.vox { 0x40 } else { 0 };
-    // R2d: record 0x37 squelch is a fork extra (0-22); upstream ignores it (editor 0-21).
-    r[0x37] = c.squelch.min(FM_SQUELCH_OPEN);
+    r[0x37] = c.squelch.min(squelch_max(fam));
     r[0x2C] = (r[0x2C] & 0xF0) | (c.color_code & 0x0F);
     r[0x31] = (r[0x31] & !0x40) | if c.ts2 { 0x40 } else { 0 };
     put16(&mut r, 0x2E, c.tx_contact);
@@ -485,6 +497,13 @@ fn encode_record(c: &Channel, stored: &[u8; CH_SIZE], memory: bool) -> [u8; CH_S
         (r[0x24], r[0x1F], r[0x1E]) = (oh, om, ol);
     }
     r[0x25] = f.sfr_a;
+    if fam == Family::Upstream {
+        // bits 5-4 always written: never 0xFF (records.js encodeChannel at dd35ee19e)
+        r[0x2A] = (f.sfr_b & 0x8F)
+            | if f.tone_burst { 0x40 } else { 0 }
+            | if f.accept_bad_crc { 0x20 } else { 0 };
+        return r;
+    }
     r[0x2A] = (f.sfr_b & 0xBF) | if f.tone_burst { 0x40 } else { 0 };
     // Retain the off pattern from an older writer unless the checkbox changed
     if f.accept_bad_crc {
@@ -548,7 +567,7 @@ pub fn zone_is_80(layout_byte: u8) -> bool {
 
 /// A zone record: 0xB0 bytes (80 channels) or 0x30 (16). Returns `None` for an unused slot
 /// (first byte 0x00 or 0xFF, model.js:77) or a buffer shorter than the layout; the channel list ends at the first 0.
-pub fn decode_zone(slot: u8, rec: &[u8], eighty: bool) -> Option<Zone> {
+pub fn decode_zone(slot: u8, rec: &[u8], eighty: bool, f: Family) -> Option<Zone> {
     let per = if eighty { 80 } else { 16 };
     if rec.len() < 16 + 2 * per || rec[0] == 0x00 || rec[0] == 0xFF {
         return None;
@@ -559,7 +578,7 @@ pub fn decode_zone(slot: u8, rec: &[u8], eighty: bool) -> Option<Zone> {
         .collect();
     Some(Zone {
         slot: Some(slot),
-        name: name_decode(&rec[0..16]),
+        name: name_decode(&rec[0..16], f),
         channels,
         dangling: Vec::new(),
     })
@@ -567,9 +586,9 @@ pub fn decode_zone(slot: u8, rec: &[u8], eighty: bool) -> Option<Zone> {
 
 /// The 80-channel layout: name, channel numbers, zeros after the last (encodeZone). The stored
 /// record is not consulted: the whole 0xB0 bytes are rewritten.
-pub fn encode_zone(z: &Zone, _stored: &[u8; ZONE_RECORD]) -> [u8; ZONE_RECORD] {
+pub fn encode_zone(z: &Zone, _stored: &[u8; ZONE_RECORD], f: Family) -> [u8; ZONE_RECORD] {
     let mut r = [0u8; ZONE_RECORD];
-    put_name(&mut r, 16, &z.name);
+    put_name(&mut r, 16, &z.name, f);
     for (i, &n) in z.channels.iter().take(80).enumerate() {
         put16(&mut r, 16 + 2 * i, n);
     }
@@ -621,7 +640,7 @@ impl Contact {
 }
 
 /// `None` for an empty slot: first byte 0xFF, type above 2, or a malformed / zero ID.
-pub fn decode_contact(number: u16, r: &[u8; CONTACT_SIZE]) -> Option<Contact> {
+pub fn decode_contact(number: u16, r: &[u8; CONTACT_SIZE], f: Family) -> Option<Contact> {
     if r[0] == 0xFF || r[0x14] > 2 {
         return None;
     }
@@ -642,7 +661,7 @@ pub fn decode_contact(number: u16, r: &[u8; CONTACT_SIZE]) -> Option<Contact> {
     };
     Some(Contact {
         number,
-        name: name_decode(&r[0..16]),
+        name: name_decode(&r[0..16], f),
         id,
         call,
         ts,
@@ -650,10 +669,10 @@ pub fn decode_contact(number: u16, r: &[u8; CONTACT_SIZE]) -> Option<Contact> {
     })
 }
 
-pub fn encode_contact(c: &Contact, stored: &[u8; CONTACT_SIZE]) -> [u8; CONTACT_SIZE] {
+pub fn encode_contact(c: &Contact, stored: &[u8; CONTACT_SIZE], f: Family) -> [u8; CONTACT_SIZE] {
     let mut r = *stored;
-    let was = decode_contact(c.number, stored);
-    put_name(&mut r, 16, &c.name);
+    let was = decode_contact(c.number, stored, f);
+    put_name(&mut r, 16, &c.name, f);
     let id = if c.call == CallType::All {
         0xFF_FFFF
     } else {
@@ -726,7 +745,12 @@ pub fn member_dangling(marks: &[bool], i: usize) -> bool {
 
 /// `count_byte` is the byte at `LIST_COUNTS + number - 1`: 0 and 0xFF mean unused; otherwise
 /// the record holds `count - 1` members (max 32), ending early at a 0 or a number above 1024.
-pub fn decode_rx_list(number: u8, count_byte: u8, rec: &[u8; LIST_SIZE]) -> Option<RxList> {
+pub fn decode_rx_list(
+    number: u8,
+    count_byte: u8,
+    rec: &[u8; LIST_SIZE],
+    f: Family,
+) -> Option<RxList> {
     if count_byte == 0 || count_byte == 0xFF {
         return None;
     }
@@ -737,16 +761,16 @@ pub fn decode_rx_list(number: u8, count_byte: u8, rec: &[u8; LIST_SIZE]) -> Opti
         .collect();
     Some(RxList {
         number,
-        name: name_decode(&rec[0..16]),
+        name: name_decode(&rec[0..16], f),
         members,
         dangling: Vec::new(),
     })
 }
 
 /// The whole 80 bytes are rewritten (encodeList). The count byte is `members.len() + 1`.
-pub fn encode_rx_list(l: &RxList, _stored: &[u8; LIST_SIZE]) -> [u8; LIST_SIZE] {
+pub fn encode_rx_list(l: &RxList, _stored: &[u8; LIST_SIZE], f: Family) -> [u8; LIST_SIZE] {
     let mut r = [0u8; LIST_SIZE];
-    put_name(&mut r, 16, &l.name);
+    put_name(&mut r, 16, &l.name, f);
     for (i, &n) in l.members.iter().take(32).enumerate() {
         put16(&mut r, 16 + 2 * i, n);
     }
@@ -788,7 +812,7 @@ impl DtmfContact {
 
 /// records.js `decodeDtmf`: `None` for an empty slot (first byte 0xFF or 0x00). The code ends at the first byte
 /// above 15.
-pub fn decode_dtmf(number: u8, r: &[u8; DTMF_SIZE]) -> Option<DtmfContact> {
+pub fn decode_dtmf(number: u8, r: &[u8; DTMF_SIZE], f: Family) -> Option<DtmfContact> {
     if r[0] == 0xFF || r[0] == 0x00 {
         return None;
     }
@@ -799,16 +823,16 @@ pub fn decode_dtmf(number: u8, r: &[u8; DTMF_SIZE]) -> Option<DtmfContact> {
         .collect();
     Some(DtmfContact {
         number,
-        name: name_decode(&r[0..16]),
+        name: name_decode(&r[0..16], f),
         code,
     })
 }
 
 /// records.js `encodeDtmf`: the name, then the code's digits (characters outside `0-9A-D*#` dropped, at most 16),
 /// 0xFF after them.
-pub fn encode_dtmf(d: &DtmfContact, stored: &[u8; DTMF_SIZE]) -> [u8; DTMF_SIZE] {
+pub fn encode_dtmf(d: &DtmfContact, stored: &[u8; DTMF_SIZE], f: Family) -> [u8; DTMF_SIZE] {
     let mut r = *stored;
-    put_name(&mut r, 16, &d.name);
+    put_name(&mut r, 16, &d.name, f);
     r[16..32].fill(0xFF);
     let mut n = 0;
     for ch in d.code.to_uppercase().chars() {
@@ -892,8 +916,8 @@ impl AprsConfig {
     }
 }
 
-fn get_path(r: &[u8], off: usize) -> String {
-    let call = name_decode(&r[off..off + 6]);
+fn get_path(r: &[u8], off: usize, f: Family) -> String {
+    let call = name_decode(&r[off..off + 6], f);
     let call = call.trim_end_matches(' ');
     if call.is_empty() {
         return String::new();
@@ -934,7 +958,7 @@ fn char_byte(s: &str, dflt: u8) -> u8 {
 
 /// records.js `decodeAprs`: `None` for an empty slot (first byte 0xFF or 0x00, or neither magic, the current
 /// 0x4153 or the old 0x4152 whose ambiguity sits in bits 4..6).
-pub fn decode_aprs(number: u8, r: &[u8; APRS_SIZE]) -> Option<AprsConfig> {
+pub fn decode_aprs(number: u8, r: &[u8; APRS_SIZE], f: Family) -> Option<AprsConfig> {
     let magic = u16le(r, 0x3E);
     if r[0] == 0xFF || r[0] == 0x00 || (magic != APRS_MAGIC && magic != APRS_MAGIC - 1) {
         return None;
@@ -947,15 +971,15 @@ pub fn decode_aprs(number: u8, r: &[u8; APRS_SIZE]) -> Option<AprsConfig> {
     };
     Some(AprsConfig {
         number,
-        name: name_decode(&r[0..8]),
+        name: name_decode(&r[0..8], f),
         ssid: if r[0x08] <= 15 { r[0x08] } else { 0 },
         lat: coord_decode(r[0x09], r[0x0A], r[0x0B]),
         lon: coord_decode(r[0x0C], r[0x0D], r[0x0E]),
-        path1: get_path(r, 0x0F),
-        path2: get_path(r, 0x16),
+        path1: get_path(r, 0x0F, f),
+        path2: get_path(r, 0x16, f),
         sym_table: latin1(r[0x1D]),
         sym_code: latin1(r[0x1E]),
-        comment: name_decode(&r[0x1F..0x1F + 23]),
+        comment: name_decode(&r[0x1F..0x1F + 23], f),
         tx_hz: freq_at(r, 0x37).unwrap_or(0),
         baud300: flags & 0x01 != 0,
         use_fixed: flags & 0x02 != 0,
@@ -968,13 +992,13 @@ pub fn decode_aprs(number: u8, r: &[u8; APRS_SIZE]) -> Option<AprsConfig> {
 /// records.js `encodeAprs`: always the current layout (an old 0x4152 record is upgraded). The location, the
 /// paths and the comment are rewritten only when they differ from the record as stored (a record that does not
 /// decode starts from zeros).
-pub fn encode_aprs(a: &AprsConfig, stored: &[u8; APRS_SIZE]) -> [u8; APRS_SIZE] {
+pub fn encode_aprs(a: &AprsConfig, stored: &[u8; APRS_SIZE], f: Family) -> [u8; APRS_SIZE] {
     let mut r = *stored;
-    let was = decode_aprs(a.number, stored);
+    let was = decode_aprs(a.number, stored, f);
     if was.is_none() {
         r.fill(0);
     }
-    put_name(&mut r, 8, &a.name);
+    put_name(&mut r, 8, &a.name, f);
     r[0x08] = a.ssid & 0x0F;
     if was
         .as_ref()
@@ -992,7 +1016,7 @@ pub fn encode_aprs(a: &AprsConfig, stored: &[u8; APRS_SIZE]) -> [u8; APRS_SIZE] 
     r[0x1D] = char_byte(&a.sym_table, b'/');
     r[0x1E] = char_byte(&a.sym_code, b'>');
     if was.as_ref().is_none_or(|w| w.comment != a.comment) {
-        r[0x1F..0x1F + 24].copy_from_slice(&name_encode(&a.comment, 24));
+        r[0x1F..0x1F + 24].copy_from_slice(&name_encode(&a.comment, 24, f));
     }
     if a.tx_hz != 0 {
         r[0x37..0x3B].copy_from_slice(&freq_encode(a.tx_hz));

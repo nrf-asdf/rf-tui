@@ -1,5 +1,6 @@
 //! The Codeplug tab's drawing: the left pane, the table list, the record form, Problems, and the lines below.
 
+use dm32_codeplug::Family;
 use dm32_codeplug::csv::{self, CsvTable};
 use dm32_codeplug::validate::{Level, table_label};
 use ratatui::Frame;
@@ -105,7 +106,10 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App) {
     let prompt = if let Some(typing) = &v.edit {
         let title = match typing {
             Typing::Cell(t, _, c) => {
-                format!("{}  (Enter accept, Esc cancel)", csv::columns(*t)[*c])
+                format!(
+                    "{}  (Enter accept, Esc cancel)",
+                    csv::columns(*t, family(app))[*c]
+                )
             }
             Typing::Open => {
                 "Open: radio, or a codeplug file's path  (Enter open, Esc cancel)".into()
@@ -192,13 +196,24 @@ fn left_pane(f: &mut Frame, area: Rect, app: &App) {
     );
 }
 
-/// The list's columns per table: (header shown, CSV column or `None` for the zone's member count, width).
+/// The channel list's Kind column: not a CSV column; the channel's kind from its tag (`ChannelEntry::kind_label`).
+const KIND: &str = "\0kind";
+
+/// The family of the open editor (the fork's with none open, as before).
+fn family(app: &App) -> Family {
+    app.editor
+        .as_ref()
+        .map_or(Family::Fork, |e| e.cp().family())
+}
+
+/// The list's columns per table: (header shown, CSV column, [`KIND`], or `None` for the zone's member count, width).
 fn list_columns(t: CsvTable) -> &'static [(&'static str, Option<&'static str>, u16)] {
     match t {
         CsvTable::Channels => &[
             ("No.", Some("Number"), 4),
             ("Name", Some("Name"), 16),
             ("Mode", Some("Mode"), 5),
+            ("Kind", Some(KIND), 6),
             ("RX MHz", Some("RX Frequency (MHz)"), 9),
             ("TX MHz", Some("TX Frequency (MHz)"), 9),
             ("Power", Some("Power"), 8),
@@ -240,10 +255,12 @@ fn records(f: &mut Frame, area: Rect, app: &App, t: CsvTable) {
     let cp = ed.cp();
     let v = &app.codeplug;
     let cols = list_columns(t);
-    let index = |h: &str| csv::columns(t).iter().position(|c| *c == h);
+    let index = |h: &str| csv::columns(t, cp.family()).iter().position(|c| *c == h);
     let rows: Vec<Row> = (0..csv::rows(cp, t))
         .map(|r| {
             Row::new(cols.iter().map(|(_, c, _)| match c {
+                // the channel's kind: read-only, from its tag (no CSV column carries it on upstream)
+                Some(h) if *h == KIND => cp.channels()[r].kind_label(),
                 Some(h) => index(h).map(|i| csv::cell(cp, t, r, i)).unwrap_or_default(),
                 None => {
                     let members = index("Channels").map(|i| csv::cell(cp, t, r, i));
@@ -298,10 +315,10 @@ fn form(f: &mut Frame, area: Rect, app: &App, t: CsvTable) {
     let cp = ed.cp();
     let v = &app.codeplug;
     let row = v.row();
-    let heads = csv::columns(t);
+    let heads = csv::columns(t, cp.family());
     let pad = heads.iter().map(|h| h.chars().count()).max().unwrap_or(0);
     let lock_of = |c: usize| {
-        if csv::is_read_only(t, c) {
+        if csv::is_read_only(t, c, cp.family()) {
             Some("R renumbers the table".to_string())
         } else {
             csv::is_locked(cp, t, row, c)

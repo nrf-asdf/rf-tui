@@ -170,7 +170,7 @@ fn seeded() -> SimSession {
 }
 
 fn name_col() -> usize {
-    columns(CsvTable::Channels)
+    columns(CsvTable::Channels, Family::Fork)
         .iter()
         .position(|c| *c == "Name")
         .unwrap()

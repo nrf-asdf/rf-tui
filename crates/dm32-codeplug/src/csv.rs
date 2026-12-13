@@ -2,6 +2,7 @@
 //! contacts, APRS configurations, channels, zones: RFC 4180, CRLF, a UTF-8 BOM, `Yes`/`No`, references by name
 //! with `#n` when a name is shared or holds the `|` list separator) and `importTable` / `importAll`.
 
+use crate::family::Family;
 use crate::fields::mhz;
 use crate::model::{ChannelEntry, Codeplug};
 use crate::modes::Params;
@@ -14,8 +15,8 @@ use crate::tags::Kind;
 mod cells;
 mod import;
 pub use cells::{
-    CellError, Changed, add_row, cell, columns, duplicate_row, is_locked, is_read_only, references,
-    remove_row, renumber_table, rows, set_cell,
+    CellError, Changed, UPSTREAM_KINDS_READ_ONLY, add_row, cell, columns, duplicate_row, is_locked,
+    is_read_only, references, remove_row, renumber_table, rows, set_cell,
 };
 pub use import::{
     CsvTable, ImportAll, ImportError, ImportProblem, ImportResult, NamedResult, ORDER, detect,
@@ -37,7 +38,8 @@ pub struct CsvFile {
 /// - D-STAR URCALL, RPT1, RPT2: D-STAR params.
 /// - NXDN Scrambler Key ID: scrambler params. (NXDN Scrambler TX is the tag's TX flag, not a
 ///   parameter, so it is emitted.)
-// R2d: the CSV column set is per family.
+///
+/// The fork's columns: upstream's export has none of them.
 pub const PARAM_COLUMNS: &[&str] = &[
     "RX RAN",
     "TX RAN",
@@ -75,14 +77,17 @@ fn file_name(t: CsvTable) -> &'static str {
     }
 }
 
-/// The exported headers of table `t`, in the file's order.
-pub(crate) fn headers(t: CsvTable) -> &'static [&'static str] {
+/// The exported headers of table `t` for family `f`, in the file's order (only the channels' differ).
+pub(crate) fn headers(t: CsvTable, f: Family) -> &'static [&'static str] {
     match t {
         CsvTable::Contacts => &CONTACT_HEADERS,
         CsvTable::RxLists => &RX_LIST_HEADERS,
         CsvTable::DtmfContacts => &DTMF_HEADERS,
         CsvTable::Aprs => &APRS_HEADERS,
-        CsvTable::Channels => &CHANNEL_HEADERS,
+        CsvTable::Channels => match f {
+            Family::Fork => &CHANNEL_HEADERS,
+            Family::Upstream => &UPSTREAM_CHANNEL_HEADERS,
+        },
         CsvTable::Zones => &ZONE_HEADERS,
     }
 }
@@ -106,14 +111,22 @@ pub(crate) fn row_cells(cp: &Codeplug, t: CsvTable, i: usize) -> Vec<String> {
         CsvTable::RxLists => rx_list_row(cp, &cp.rx_lists[i]),
         CsvTable::DtmfContacts => dtmf_row(&cp.dtmf_contacts[i]),
         CsvTable::Aprs => aprs_row(&cp.aprs[i]),
-        CsvTable::Channels => channel_row(cp, &cp.channels[i]),
+        CsvTable::Channels => match cp.family {
+            Family::Fork => channel_row(cp, &cp.channels[i]),
+            Family::Upstream => upstream_channel_row(cp, &cp.channels[i]),
+        },
         CsvTable::Zones => zone_row(cp, &cp.zones[i]),
     }
 }
 
 /// A table's rows: the headers, then a row per record.
 fn table(cp: &Codeplug, t: CsvTable) -> Vec<Vec<String>> {
-    let mut rows = vec![headers(t).iter().map(|h| h.to_string()).collect()];
+    let mut rows = vec![
+        headers(t, cp.family)
+            .iter()
+            .map(|h| h.to_string())
+            .collect(),
+    ];
     rows.extend((0..record_count(cp, t)).map(|i| row_cells(cp, t, i)));
     rows
 }
@@ -428,7 +441,7 @@ fn aprs_row(a: &AprsConfig) -> Vec<String> {
     ]
 }
 
-// R2d: the CSV column set is per family.
+/// The fork's channel columns (csv.js at c33a716).
 const CHANNEL_HEADERS: [&str; 49] = [
     "Number",
     "Name",
@@ -481,6 +494,45 @@ const CHANNEL_HEADERS: [&str; 49] = [
     "SFR B",
 ];
 
+/// Upstream's channel columns (csv.js at dd35ee19e): no kind parameters, Mode FM or DMR only.
+const UPSTREAM_CHANNEL_HEADERS: [&str; 35] = [
+    "Number",
+    "Name",
+    "Mode",
+    "RX Frequency (MHz)",
+    "TX Frequency (MHz)",
+    "Power",
+    "Timeout (s)",
+    "Bandwidth (kHz)",
+    "RX Tone",
+    "TX Tone",
+    "Squelch",
+    "Color Code",
+    "Timeslot",
+    "TX Contact",
+    "RX Group List",
+    "APRS",
+    "DMR ID",
+    "RX Only",
+    "All Skip",
+    "Zone Skip",
+    "VOX",
+    "Tone Burst",
+    "No Beep",
+    "No Eco",
+    "DMO",
+    "Accept Invalid CRC",
+    "Roaming",
+    "Talker Alias TS1",
+    "Talker Alias TS2",
+    "Use Location",
+    "Latitude",
+    "Longitude",
+    "SFR",
+    "SFR A",
+    "SFR B",
+];
+
 /// records.js `POWER_NAMES` (csv.js `asWord(POWER, 0, 0, 10, { middle: 6 })`): the one table the CSV
 /// exporter, the CSV importer and `codeplug show` all read power words from.
 pub const POWER_WORDS: [(u8, &str); 6] = [
@@ -517,7 +569,7 @@ fn coord_text(x: f64) -> String {
     trimmed.to_string()
 }
 
-// R2d: the CSV Mode words are per family (upstream: FM and DMR only; fork: every kind).
+/// The fork's Mode cell: a channel of a kind its kind's name (upstream's is the base record's mode, FM or DMR).
 fn mode_text(e: &ChannelEntry) -> String {
     match e.kind() {
         Some(k) => k.display_name(e.params()),
@@ -590,6 +642,54 @@ fn param_cells(e: &ChannelEntry) -> [String; 13] {
         out[12] = k.to_string();
     }
     out
+}
+
+/// Upstream csv.js's channel row: the base record's fields (a channel of a kind shows its stand-in record, as upstream's
+/// export does).
+fn upstream_channel_row(cp: &Codeplug, e: &ChannelEntry) -> Vec<String> {
+    let c = &e.channel;
+    let f = &c.flags;
+    vec![
+        number_text(c.number, MAX_CHANNELS),
+        c.name.clone(),
+        if c.dmr { "DMR" } else { "FM" }.to_string(),
+        mhz(c.rx_hz),
+        mhz(c.tx_hz),
+        power_text(c.power),
+        c.tot_seconds().to_string(),
+        if f.wide_25k { "25" } else { "12.5" }.to_string(),
+        c.rx_tone.to_string(),
+        c.tx_tone.to_string(),
+        c.squelch.to_string(),
+        c.color_code.to_string(),
+        if c.ts2 { "2" } else { "1" }.to_string(),
+        loose_ref(c.dangling.contact, c.tx_contact as u32)
+            .unwrap_or_else(|| ref_by_number(c.tx_contact as u32, MAX_CONTACTS, contact_pool(cp))),
+        loose_ref(c.dangling.rx_list, c.rx_list as u32).unwrap_or_else(|| {
+            ref_by_number(c.rx_list as u32, MAX_RX_LISTS as u16, rx_list_pool(cp))
+        }),
+        loose_ref(c.dangling.aprs, c.aprs as u32)
+            .unwrap_or_else(|| ref_by_number(c.aprs as u32, MAX_APRS as u16, aprs_pool(cp))),
+        c.dmr_id_override.map(|v| v.to_string()).unwrap_or_default(),
+        yes_no(f.rx_only),
+        yes_no(f.all_skip),
+        yes_no(f.zone_skip),
+        yes_no(f.vox),
+        yes_no(f.tone_burst),
+        yes_no(f.no_beep),
+        yes_no(f.no_eco),
+        yes_no(f.dmo),
+        yes_no(f.accept_bad_crc),
+        yes_no(f.roam),
+        f.talker_alias_ts1.to_string(),
+        f.talker_alias_ts2.to_string(),
+        yes_no(f.use_location),
+        coord_text(c.lat),
+        coord_text(c.lon),
+        yes_no(f.sfr),
+        f.sfr_a.to_string(),
+        f.sfr_b.to_string(),
+    ]
 }
 
 fn channel_row(cp: &Codeplug, e: &ChannelEntry) -> Vec<String> {

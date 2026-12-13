@@ -504,7 +504,7 @@ fn the_web_apps_nxdn_scrambler_case() {
 
 /// The parameter bytes of a channel's tag as stored.
 fn tag_params(e: &dm32_codeplug::model::ChannelEntry) -> Vec<u8> {
-    dm32_codeplug::tags::parse_tag(e.tag().unwrap())
+    dm32_codeplug::tags::parse_tag(e.tag().unwrap(), Family::Fork)
         .unwrap()
         .params
 }

@@ -1,3 +1,4 @@
+use dm32_codeplug::Family;
 use dm32_codeplug::fields::Tone;
 use dm32_codeplug::raw;
 use dm32_codeplug::records::*;
@@ -23,14 +24,14 @@ const VENDOR: &str = "4142ffffffffffffffffffffffffffff000085430000854301ffff04ff
 fn channel_roundtrip_unedited() {
     for s in [FM, DMR, VENDOR] {
         let r = rec(s);
-        let c = decode_channel(1, &r).unwrap();
-        assert_eq!(encode_channel(&c, &r), r, "{s}");
+        let c = decode_channel(1, &r, Family::Fork).unwrap();
+        assert_eq!(encode_channel(&c, &r, Family::Fork), r, "{s}");
     }
 }
 
 #[test]
 fn channel_decode_matches_js() {
-    let c = decode_channel(7, &rec(FM)).unwrap();
+    let c = decode_channel(7, &rec(FM), Family::Fork).unwrap();
     assert_eq!(
         (c.name.as_str(), c.rx_hz, c.tx_hz, c.dmr, c.power, c.tot_15s),
         ("FM Simplex", 446_006_250, 446_006_250, false, 6, 4)
@@ -51,7 +52,7 @@ fn channel_decode_matches_js() {
         (3, 1, false, None, None)
     );
 
-    let c = decode_channel(1, &rec(DMR)).unwrap();
+    let c = decode_channel(1, &rec(DMR), Family::Fork).unwrap();
     assert!(
         c.dmr
             && c.ts2
@@ -82,7 +83,7 @@ fn channel_decode_matches_js() {
     );
     assert!((c.lat + 33.8651).abs() < 1e-9 && (c.lon - 151.2093).abs() < 1e-9);
 
-    let c = decode_channel(1, &rec(VENDOR)).unwrap();
+    let c = decode_channel(1, &rec(VENDOR), Family::Fork).unwrap();
     assert_eq!(
         c.privacy,
         Some(Privacy {
@@ -101,9 +102,9 @@ fn channel_decode_matches_js() {
 fn channel_edit_touches_only_name() {
     for s in [FM, DMR, VENDOR] {
         let r = rec(s);
-        let mut c = decode_channel(1, &r).unwrap();
+        let mut c = decode_channel(1, &r, Family::Fork).unwrap();
         c.name = "Renamed".into();
-        let e = encode_channel(&c, &r);
+        let e = encode_channel(&c, &r, Family::Fork);
         assert_eq!(&e[16..], &r[16..], "{s}");
         assert_eq!(&e[..16], &h("52656e616d6564ffffffffffffffffff")[..]);
     }
@@ -112,42 +113,45 @@ fn channel_edit_touches_only_name() {
 #[test]
 fn channel_encode_rules() {
     let r = rec(FM);
-    let mut c = decode_channel(1, &r).unwrap();
+    let mut c = decode_channel(1, &r, Family::Fork).unwrap();
     // tone burst off with sfr_b 0 -> 0x2A == 0 ; on with everything set writes 0xCF, not 0xFF
     c.flags.sfr_b = 0xBF;
     c.flags.tone_burst = true;
     c.flags.accept_bad_crc = false;
-    assert_eq!(encode_channel(&c, &r)[0x2A], 0xCF);
+    assert_eq!(encode_channel(&c, &r, Family::Fork)[0x2A], 0xCF);
     // unset DMR ID override is 00 16 00
     let d = rec(DMR);
-    let mut c = decode_channel(1, &d).unwrap();
+    let mut c = decode_channel(1, &d, Family::Fork).unwrap();
     c.dmr_id_override = None;
-    let e = encode_channel(&c, &d);
+    let e = encode_channel(&c, &d, Family::Fork);
     assert_eq!(&e[0x27..0x2A], &[0x00, 0x16, 0x00]);
     assert_eq!(e[0x26] & 0x80, 0);
     // dropping privacy clears the marker
     c.privacy = None;
-    assert_eq!(&encode_channel(&c, &d)[0x34..0x37], &[0, 0, 0]);
+    assert_eq!(
+        &encode_channel(&c, &d, Family::Fork)[0x34..0x37],
+        &[0, 0, 0]
+    );
     // AES-128 TX marker 0x5AAA unless rx_only
-    let mut c = decode_channel(1, &d).unwrap();
+    let mut c = decode_channel(1, &d, Family::Fork).unwrap();
     c.privacy = Some(Privacy {
         kind: PrivacyKind::Aes128,
         key: 3,
     });
-    let e = encode_channel(&c, &d);
+    let e = encode_channel(&c, &d, Family::Fork);
     assert_eq!((e[0x34], e[0x35], e[0x36], e[0x33] & 4), (0xAA, 0x5A, 3, 4));
     c.flags.rx_only = true;
-    let e = encode_channel(&c, &d);
+    let e = encode_channel(&c, &d, Family::Fork);
     assert_eq!((e[0x34], e[0x35]), (0xA9, 0x5A));
     // Off writes key 0
     c.privacy = Some(Privacy {
         kind: PrivacyKind::Off,
         key: 9,
     });
-    assert_eq!(encode_channel(&c, &d)[0x36], 0);
+    assert_eq!(encode_channel(&c, &d, Family::Fork)[0x36], 0);
     // a stored record that does not decode starts from the blank one
-    let c = decode_channel(1, &d).unwrap();
-    let e = encode_channel(&c, &[0xFF; CH_SIZE]);
+    let c = decode_channel(1, &d, Family::Fork).unwrap();
+    let e = encode_channel(&c, &[0xFF; CH_SIZE], Family::Fork);
     assert_eq!(&e[0x34..0x38], &[0xA5, 0x5A, 9, 0]);
 }
 
@@ -155,10 +159,10 @@ fn channel_encode_rules() {
 fn bad_bcd_is_none() {
     let mut r = rec(FM);
     r[0x11] = 0x0A;
-    assert!(decode_channel(1, &r).is_none());
+    assert!(decode_channel(1, &r, Family::Fork).is_none());
     let mut r = rec(FM);
     r[0x14..0x18].fill(0);
-    assert!(decode_channel(1, &r).is_none());
+    assert!(decode_channel(1, &r, Family::Fork).is_none());
 }
 
 #[test]
@@ -193,27 +197,33 @@ fn zone_rec(len: usize, name: &str, chans: &[u16]) -> Vec<u8> {
 
 #[test]
 fn zone_80_and_16_layout_decode() {
-    let z = decode_zone(3, &zone_rec(0xB0, "Local", &[1, 2, 300]), true).unwrap();
+    let z = decode_zone(
+        3,
+        &zone_rec(0xB0, "Local", &[1, 2, 300]),
+        true,
+        Family::Fork,
+    )
+    .unwrap();
     assert_eq!(
         (z.slot(), z.name.as_str(), z.channels(), z.dangling()),
         (Some(3), "Local", &[1u16, 2, 300][..], &[][..])
     );
     // 16-channel record: the list is cut at 16 even with more data after it
     let all: Vec<u16> = (1..=16).collect();
-    let z = decode_zone(0, &zone_rec(0x30, "Full", &all), false).unwrap();
+    let z = decode_zone(0, &zone_rec(0x30, "Full", &all), false, Family::Fork).unwrap();
     assert_eq!(z.channels(), all);
     // a 0 ends the list early
-    let z = decode_zone(0, &zone_rec(0x30, "Gap", &[5, 0, 6]), false).unwrap();
+    let z = decode_zone(0, &zone_rec(0x30, "Gap", &[5, 0, 6]), false, Family::Fork).unwrap();
     assert_eq!(z.channels(), vec![5]);
     // unused slots
-    assert!(decode_zone(0, &[0xFF; 0xB0], true).is_none());
-    assert!(decode_zone(0, &[0; 0xB0], true).is_none());
+    assert!(decode_zone(0, &[0xFF; 0xB0], true, Family::Fork).is_none());
+    assert!(decode_zone(0, &[0; 0xB0], true, Family::Fork).is_none());
     assert!(zone_is_80(0x04) && !zone_is_80(0x05));
     // encode: always the 80-channel layout, zeros after the last
     let mut z = Zone::new("Local");
     raw::set_zone_slot(&mut z, Some(0));
     *raw::zone_channels_mut(&mut z) = vec![1, 2, 300];
-    let e = encode_zone(&z, &[0xFF; ZONE_RECORD]);
+    let e = encode_zone(&z, &[0xFF; ZONE_RECORD], Family::Fork);
     assert_eq!(e.to_vec(), zone_rec(0xB0, "Local", &[1, 2, 300]));
 }
 
@@ -232,7 +242,7 @@ fn contact_rec(name: &str, id: [u8; 4], ty: u8, ts: u8) -> [u8; CONTACT_SIZE] {
 #[test]
 fn contact_empty_rules() {
     let ok = contact_rec("TG 91", [0, 0, 0, 0x91], 0, 0x02);
-    let c = decode_contact(4, &ok).unwrap();
+    let c = decode_contact(4, &ok, Family::Fork).unwrap();
     let mut want = raw::numbered(Contact::new_js(), 4);
     want.name = "TG 91".into();
     want.id = 91;
@@ -241,24 +251,27 @@ fn contact_empty_rules() {
     assert_eq!(c, want);
     let mut r = ok;
     r[0] = 0xFF;
-    assert!(decode_contact(1, &r).is_none(), "first byte 0xFF");
+    assert!(
+        decode_contact(1, &r, Family::Fork).is_none(),
+        "first byte 0xFF"
+    );
     let mut r = ok;
     r[0x14] = 3;
-    assert!(decode_contact(1, &r).is_none(), "type > 2");
+    assert!(decode_contact(1, &r, Family::Fork).is_none(), "type > 2");
     assert!(
-        decode_contact(1, &contact_rec("Z", [0; 4], 0, 0)).is_none(),
+        decode_contact(1, &contact_rec("Z", [0; 4], 0, 0), Family::Fork).is_none(),
         "id 0"
     );
     assert!(
-        decode_contact(1, &contact_rec("Z", [0, 0, 0, 0xA0], 0, 0)).is_none(),
+        decode_contact(1, &contact_rec("Z", [0, 0, 0, 0xA0], 0, 0), Family::Fork).is_none(),
         "bad bcd"
     );
     // All Call needs no ID
-    let a = decode_contact(1, &contact_rec("All", [0; 4], 2, 0x01)).unwrap();
+    let a = decode_contact(1, &contact_rec("All", [0; 4], 2, 0x01), Family::Fork).unwrap();
     assert_eq!((a.call, a.id, a.ts), (CallType::All, 0xFF_FFFF, None));
     // timeslot byte rules
     let ts = |b| {
-        decode_contact(1, &contact_rec("T", [0, 0, 0, 1], 1, b))
+        decode_contact(1, &contact_rec("T", [0, 0, 0, 1], 1, b), Family::Fork)
             .unwrap()
             .ts
     };
@@ -271,16 +284,16 @@ fn contact_empty_rules() {
 #[test]
 fn contact_encode_is_field_masked() {
     let r = contact_rec("TG 91", [0, 0, 0, 0x91], 0, 0x02);
-    let mut c = decode_contact(4, &r).unwrap();
-    assert_eq!(encode_contact(&c, &r), r, "unedited");
+    let mut c = decode_contact(4, &r, Family::Fork).unwrap();
+    assert_eq!(encode_contact(&c, &r, Family::Fork), r, "unedited");
     c.name = "Renamed".into();
     c.ts = Some(1);
-    let e = encode_contact(&c, &r);
+    let e = encode_contact(&c, &r, Family::Fork);
     assert_eq!((e[0x15], e[0x16], e[0x17]), (0x12, 0x34, 0x00));
     assert_eq!(&e[0x10..0x15], &r[0x10..0x15]);
     // into an empty slot: ring bytes zeroed, no timeslot = 0x01
     c.ts = None;
-    let e = encode_contact(&c, &[0xFF; CONTACT_SIZE]);
+    let e = encode_contact(&c, &[0xFF; CONTACT_SIZE], Family::Fork);
     assert_eq!((e[0x15], e[0x16], e[0x17]), (0, 0, 0x01));
 }
 
@@ -292,33 +305,45 @@ fn rx_list_count_rules() {
     for (i, m) in [7u16, 8, 9, 1025, 10].iter().enumerate() {
         r[16 + 2 * i..18 + 2 * i].copy_from_slice(&m.to_le_bytes());
     }
-    assert!(decode_rx_list(1, 0, &r).is_none());
-    assert!(decode_rx_list(1, 0xFF, &r).is_none());
+    assert!(decode_rx_list(1, 0, &r, Family::Fork).is_none());
+    assert!(decode_rx_list(1, 0xFF, &r, Family::Fork).is_none());
     // count 1 = an empty list
     assert_eq!(
-        decode_rx_list(1, 1, &r).unwrap().members(),
+        decode_rx_list(1, 1, &r, Family::Fork).unwrap().members(),
         Vec::<u16>::new()
     );
     // count - 1 members, stopping at a number above 1024
-    assert_eq!(decode_rx_list(2, 3, &r).unwrap().members(), vec![7, 8]);
-    let l = decode_rx_list(2, 10, &r).unwrap();
+    assert_eq!(
+        decode_rx_list(2, 3, &r, Family::Fork).unwrap().members(),
+        vec![7, 8]
+    );
+    let l = decode_rx_list(2, 10, &r, Family::Fork).unwrap();
     assert_eq!(
         (l.number(), l.name.as_str(), l.members()),
         (2, "RX", &[7, 8, 9][..])
     );
     // a 0 ends the list
     r[20..22].copy_from_slice(&0u16.to_le_bytes());
-    assert_eq!(decode_rx_list(2, 10, &r).unwrap().members(), vec![7, 8]);
+    assert_eq!(
+        decode_rx_list(2, 10, &r, Family::Fork).unwrap().members(),
+        vec![7, 8]
+    );
     // count 33 reads 32 at most
     let mut full = [0u8; LIST_SIZE];
     for i in 0..32 {
         full[16 + 2 * i] = i as u8 + 1;
     }
-    assert_eq!(decode_rx_list(1, 0xFE, &full).unwrap().members().len(), 32);
+    assert_eq!(
+        decode_rx_list(1, 0xFE, &full, Family::Fork)
+            .unwrap()
+            .members()
+            .len(),
+        32
+    );
     // encode rewrites the whole record
     let mut l = raw::numbered(RxList::new("RX"), 1);
     *raw::members_mut(&mut l) = vec![7, 8];
-    let e = encode_rx_list(&l, &[0xFF; LIST_SIZE]);
+    let e = encode_rx_list(&l, &[0xFF; LIST_SIZE], Family::Fork);
     assert_eq!(&e[..4], b"RX\xff\xff");
     assert_eq!(&e[16..20], &[7, 0, 8, 0]);
     assert!(e[20..].iter().all(|&b| b == 0));
@@ -332,7 +357,7 @@ fn rx_only_aes128_marker_roundtrip() {
     r[0x35] = 0x5A;
     r[0x36] = 3;
     r[0x33] |= 0x04;
-    let c = decode_channel(1, &r).unwrap();
+    let c = decode_channel(1, &r, Family::Fork).unwrap();
     assert!(c.flags.rx_only);
     assert_eq!(
         c.privacy,
@@ -341,16 +366,16 @@ fn rx_only_aes128_marker_roundtrip() {
             key: 3
         })
     );
-    assert_eq!(encode_channel(&c, &r), r);
+    assert_eq!(encode_channel(&c, &r, Family::Fork), r);
     // the TX marker 0x5AAA masks rx_only
     r[0x34] = 0xAA;
-    assert!(!decode_channel(1, &r).unwrap().flags.rx_only);
+    assert!(!decode_channel(1, &r, Family::Fork).unwrap().flags.rx_only);
 }
 
 #[test]
 fn contact_ts_some_zero_is_none() {
     let r = contact_rec("TG", [0, 0, 0, 0x91], 0, 0x01);
-    let mut c = decode_contact(1, &r).unwrap();
+    let mut c = decode_contact(1, &r, Family::Fork).unwrap();
     c.ts = Some(0);
-    assert_eq!(encode_contact(&c, &r), r);
+    assert_eq!(encode_contact(&c, &r, Family::Fork), r);
 }

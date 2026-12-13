@@ -1,6 +1,76 @@
 //! The English texts of the Problems tab (`editor.problem.*` and `editor.field.*` of the web app's English page,
 //! `en/codeplug/index.html`), copied from the pinned web app: do not edit by hand. The conformance test compares
 //! `message()` against the web app's own rendering for every problem of every golden.
+//!
+//! Upstream RadioFoundry's editor (site/i18n/en.json at dd35ee19e) words the same problems with the differences in
+//! [`UPSTREAM_PROBLEMS`], [`UPSTREAM_FIELDS`] and [`FORK_ONLY_PROBLEMS`]; its conformance test compares the composed
+//! catalogue with upstream's.
+
+use crate::family::Family;
+
+/// Upstream's texts where they differ from the fork's, and its codes the fork lacks.
+pub const UPSTREAM_PROBLEMS: &[(&str, &str)] = &[
+    (
+        "crypto_amateur",
+        "This channel transmits encrypted or scrambled voice on an amateur frequency. Most countries, including the US, do not allow encrypted messages on amateur bands.",
+    ),
+    (
+        "nxdn_missing_tx_key",
+        "The selected NXDN transmit key is missing from this channel\u{2019}s system.",
+    ),
+    (
+        "sig_range",
+        "The {field} has a frequency over {hz} Hz or not in steps of 10 Hz, a length over {ms} ms or not in steps of 10 ms, or an output that event doesn't have.",
+    ),
+];
+
+/// Upstream's field names the fork's catalogue lacks.
+pub const UPSTREAM_FIELDS: &[(&str, &str)] = &[
+    ("sigBegin", "start tone"),
+    ("sigEnd", "end tone"),
+    ("sigIdle", "idle tone"),
+];
+
+/// The fork's codes upstream's catalogue does not have.
+pub const FORK_ONLY_PROBLEMS: &[&str] = &[
+    "dstar_route_pair",
+    "dstar_rpt_format",
+    "dstar_ur_chars",
+    "key_bad",
+    "key_duplicate",
+    "key_id_range",
+    "listen_dmr_low_fm",
+    "listen_tx_air",
+    "listen_tx_bcast",
+    "listen_tx_low_fm",
+    "m17_call_chars",
+    "nxdn_scrambler_key_missing",
+    "ysf_dest_chars",
+    "ysf_dev_mismatch",
+];
+
+/// The family's text for problem `code`.
+pub fn problem_text(f: Family, code: &str) -> Option<&'static str> {
+    let find = |t: &'static [(&'static str, &'static str)]| {
+        t.iter().find(|(c, _)| *c == code).map(|(_, t)| *t)
+    };
+    match f {
+        Family::Fork => find(PROBLEMS),
+        Family::Upstream if FORK_ONLY_PROBLEMS.contains(&code) => None,
+        Family::Upstream => find(UPSTREAM_PROBLEMS).or_else(|| find(PROBLEMS)),
+    }
+}
+
+/// The family's name for field `f`.
+pub fn field_text(fam: Family, f: &str) -> Option<&'static str> {
+    let find = |t: &'static [(&'static str, &'static str)]| {
+        t.iter().find(|(c, _)| *c == f).map(|(_, t)| *t)
+    };
+    match fam {
+        Family::Fork => find(FIELDS),
+        Family::Upstream => find(UPSTREAM_FIELDS).or_else(|| find(FIELDS)),
+    }
+}
 
 /// `editor.problem.<code>`, by code.
 pub const PROBLEMS: &[(&str, &str)] = &[

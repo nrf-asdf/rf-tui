@@ -270,11 +270,11 @@ fn apply(cp: &mut Codeplug, op: &Value) {
             let n = n();
             let t = raw::tables(cp);
             t.systems.retain(|s| s.number() != n);
-            let s = System::new(1, op["name"].as_str().unwrap()).unwrap();
+            let s = System::new(1, op["name"].as_str().unwrap(), Family::Fork).unwrap();
             t.systems.push(raw::numbered(s, n.into()));
         }
         "add_t3_system" => {
-            let s = System::new(1, op["name"].as_str().unwrap()).unwrap();
+            let s = System::new(1, op["name"].as_str().unwrap(), Family::Fork).unwrap();
             raw::tables(cp).systems.push(raw::numbered(s, n().into()));
         }
         "renumber_system" => {
@@ -312,7 +312,7 @@ fn apply(cp: &mut Codeplug, op: &Value) {
             let n = op["number"].as_u64().unwrap() as u16;
             let kind = match op["kind"].as_u64().unwrap() as u8 {
                 0 => None,
-                k => Some(Kind::from_id(k)),
+                k => Some(Kind::from_id(k, Family::Fork)),
             };
             cp.set_kind(n, kind).unwrap();
         }
@@ -492,7 +492,7 @@ fn a_none_settings_record_is_deleted_and_an_unchanged_one_kept() {
 fn a_new_system_gets_the_lowest_free_number_and_its_entries() {
     let img = corpus();
     let mut cp = decode(&img, Family::Fork);
-    let mut s = System::new(3, "New P25").unwrap();
+    let mut s = System::new(3, "New P25", Family::Fork).unwrap();
     s.entries.push(Entry {
         cls: 1,
         group: 0,
@@ -527,7 +527,7 @@ fn only_the_tx_and_needs_key_bits_are_written_from_the_model() {
     let mut cp = decode(&img, Family::Fork);
     assert_eq!(sys(&mut cp, 2, |s| s.flags), 0x42);
     sys(&mut cp, 1, |s| s.flags |= 0x40);
-    let mut s = System::new(1, "Fresh").unwrap();
+    let mut s = System::new(1, "Fresh", Family::Fork).unwrap();
     s.flags = 0xF0 | 0x01;
     cp.add_system(s).unwrap();
     let back = decode(&encode(&cp).unwrap(), Family::Fork);
@@ -555,7 +555,7 @@ fn a_fresh_system_at_a_deleted_systems_number_has_no_secret() {
     assert!(area_value(&img, 0x0301).is_some());
     let mut cp = decode(&img, Family::Fork);
     cp.remove_system(2).unwrap();
-    let s = System::new(1, "T3 Fresh").unwrap();
+    let s = System::new(1, "T3 Fresh", Family::Fork).unwrap();
     assert!(!s.has_secret());
     assert_eq!(cp.add_system(s).unwrap(), 2);
     let out = encode(&cp).unwrap();

@@ -3,6 +3,7 @@
 
 use serde::Serialize;
 
+use crate::family::Family;
 use crate::modes::Params;
 use crate::records::Channel;
 
@@ -26,12 +27,24 @@ pub enum Kind {
     M17,
     NxdnS,
     Dstar,
+    /// Upstream's kind 5, DMR AES-256 (the fork's 5 is `Am`).
+    Aes,
     Unknown(u8),
 }
 
 impl Kind {
-    /// modes.js KINDS ids.
-    pub fn from_id(id: u8) -> Kind {
+    /// The kind an id names in the family's registry (modes.js `KINDS`): ids the family does not know are `Unknown`.
+    pub fn from_id(id: u8, f: Family) -> Kind {
+        if f == Family::Upstream {
+            return match id {
+                1 => Kind::T3,
+                2 => Kind::P25,
+                3 => Kind::P25T,
+                4 => Kind::Nxdn,
+                5 => Kind::Aes,
+                n => Kind::Unknown(n),
+            };
+        }
         match id {
             1 => Kind::T3,
             2 => Kind::P25,
@@ -57,6 +70,7 @@ impl Kind {
             Kind::M17 => 7,
             Kind::NxdnS => 8,
             Kind::Dstar => 9,
+            Kind::Aes => 5,
             Kind::Unknown(n) => n,
         }
     }
@@ -73,6 +87,7 @@ impl Kind {
             Kind::M17 => "M17",
             Kind::NxdnS => "NXDN-S",
             Kind::Dstar => "D-STAR",
+            Kind::Aes => "AES",
             Kind::Unknown(_) => "?",
         }
     }
@@ -87,6 +102,9 @@ impl Kind {
                     rate9600: false,
                     ..
                 } | Params::NxdnS {
+                    rate9600: false,
+                    ..
+                } | Params::UpstreamNxdn {
                     rate9600: false,
                     ..
                 }
@@ -115,7 +133,7 @@ pub struct ChannelTag {
 }
 
 /// `decodeTag`: `None` when the value is no tag.
-pub fn parse_tag(v: &[u8]) -> Option<ChannelTag> {
+pub fn parse_tag(v: &[u8], f: Family) -> Option<ChannelTag> {
     if v.len() < TAG_HDR || v[0] == 0 || v[0] == 0xFF {
         return None;
     }
@@ -125,7 +143,7 @@ pub fn parse_tag(v: &[u8]) -> Option<ChannelTag> {
     }
     let u16at = |o: usize| u16::from_le_bytes([v[o], v[o + 1]]);
     Some(ChannelTag {
-        kind: Kind::from_id(v[0]),
+        kind: Kind::from_id(v[0], f),
         system: if v[1] == 0xFF { None } else { Some(v[1]) },
         check: u16at(2),
         flags: v[4],

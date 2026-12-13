@@ -21,7 +21,7 @@ fn corpus() -> Image {
 }
 
 fn col(t: CsvTable, header: &str) -> usize {
-    columns(t)
+    columns(t, Family::Fork)
         .iter()
         .position(|h| *h == header)
         .unwrap_or_else(|| panic!("no column {header}"))

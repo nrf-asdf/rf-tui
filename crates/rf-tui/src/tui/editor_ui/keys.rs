@@ -133,7 +133,9 @@ fn step(app: &mut App, by: isize) {
     let (at, n) = match v.pane {
         Pane::Tables => (&mut v.item, ITEMS.len()),
         Pane::Form => {
-            let n = v.table().map_or(0, |t| csv::columns(t).len());
+            let n = v
+                .table()
+                .map_or(0, |t| csv::columns(t, ed.cp().family()).len());
             (&mut v.field, n)
         }
         Pane::List => {
@@ -162,10 +164,10 @@ fn enter(app: &mut App) {
         }
         (Pane::Form, Item::Table(t)) => {
             let (row, col) = (v.row(), v.field);
-            if csv::is_read_only(t, col) {
+            if csv::is_read_only(t, col, ed.cp().family()) {
                 v.message = Some(format!(
                     "{} cannot be typed; R renumbers the table.",
-                    csv::columns(t)[col]
+                    csv::columns(t, ed.cp().family())[col]
                 ));
             } else if let Some(why) = csv::is_locked(ed.cp(), t, row, col) {
                 v.message = Some(why);
@@ -212,7 +214,7 @@ fn jump(app: &mut App) {
                 .expect("every table is listed");
             v.sel[v.item] = row;
             v.pane = Pane::Form;
-            v.field = column_for(t, p.field.as_deref());
+            v.field = column_for(t, p.field.as_deref(), ed.cp().family());
         }
         None => v.message = Some(format!("{}: {}", table_label(p.table), p.message())),
     }
@@ -364,7 +366,7 @@ fn ask_delete(app: &mut App) {
         return;
     };
     let cp = app.editor.as_ref().expect("a record is selected").cp();
-    let name = csv::columns(t)
+    let name = csv::columns(t, cp.family())
         .iter()
         .position(|h| *h == "Name")
         .map(|c| csv::cell(cp, t, row, c))

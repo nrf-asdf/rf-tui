@@ -211,19 +211,26 @@ fn set_value(entries: Entries, key: u16, value: &[u8]) -> Entries {
 ///
 /// The ruling gave `base: &Image` and no error; the web app passes `undefined` for a base it does not have and throws,
 /// and the result must match what it sends, so both are modelled.
+///
+/// `family` is the merge policy: the fork's forces keys; upstream's `areaForWrite` (kv.js at dd35ee19e) has no forced
+/// keys at all (`force_keys` is ignored), and instead its editor clears the baseline (`base` `None`) when a file is
+/// opened or the destination radio changes, so the file's whole valid area goes ([`choose_area`]).
 pub fn area_for_write(
     file: &Image,
     radio: &Image,
     base: Option<&Image>,
     force_keys: &[u16],
-    _family: Family,
+    family: Family,
 ) -> Result<AreaChoice, AreaConflict> {
-    // R2d: kvmerge policy: the fork's `forceKeys`; upstream clears the baseline on a file open or a radio change.
+    let force: &[u16] = match family {
+        Family::Fork => force_keys,
+        Family::Upstream => &[],
+    };
     choose_sector(
         &sector_of(file),
         &sector_of(radio),
         base.map(sector_of).as_ref(),
-        force_keys,
+        force,
     )
 }
 
@@ -260,13 +267,18 @@ fn id_of(e: &(u16, Vec<u8>)) -> u16 {
 ///   and [`AreaConflict::Full`] is what a fuller ring gives.)
 ///
 /// The result is always [`AreaChoice::Merged`] when a key came with the file.
+///
+/// The path is the fork editor's (its keyring of system 0xFF); upstream's editor has no stock-AES migration, so for
+/// `Family::Upstream` this is upstream's plain [`area_for_write`].
 pub fn stock_aes_area_for_write(
     file: &Image,
     radio: &Image,
     base: Option<&Image>,
-    _family: Family,
+    family: Family,
 ) -> Result<AreaChoice, AreaConflict> {
-    // R2d: the fork's DMR AES-256 keyring records (`is_aes`); upstream keeps its keys per system.
+    if family == Family::Upstream {
+        return area_for_write(file, radio, base, &[], family);
+    }
     let file_sector = sector_of(file);
     let radio_sector = sector_of(radio);
     let f = parse_area(&file_sector);
@@ -344,8 +356,12 @@ pub struct AreaOrigin {
 
 /// The channel-mode tag keys a write forces (editor/app.js :1155): every numbered channel of a kind with no system
 /// link of its own, tag key `0x0400 + number - 1`.
+///
+/// The fork's policy only: an upstream model forces nothing.
 pub fn forced_tags(model: &Codeplug) -> Vec<u16> {
-    // R2d: the fork's `forceKeys` policy (the family is `model.family()`).
+    if model.family() == Family::Upstream {
+        return Vec::new();
+    }
     model
         .channels()
         .iter()
@@ -371,7 +387,12 @@ pub fn choose_area(
     radio: &Image,
     origin: AreaOrigin,
 ) -> Result<AreaChoice, AreaConflict> {
-    let base = Some(model.base());
+    // upstream's editor clears its baseline when it opens a file (or a draft, or the radio changes): the file's whole
+    // valid area goes; a radio read keeps its baseline
+    let base = match model.family() {
+        Family::Upstream if !origin.from_radio => None,
+        _ => Some(model.base()),
+    };
     if origin.stock_aes {
         stock_aes_area_for_write(file, radio, base, model.family())
     } else {
@@ -503,8 +524,11 @@ pub struct KeyChange {
 /// adds, by slot. Records are the keyring family (`KEY_BASE..+KEY_MAX`) with a 5-byte header (`FF alg id flags`); the
 /// first entry of a key counts, as everywhere. A radio area that is not valid has no records; a `merged_area` that is
 /// not one sector or not valid reads as none, so every radio key is `Deleted`.
+///
+/// The traffic-key family and the record header are the same in both families (the fork's keyring: system 0xFF;
+/// upstream's per-system keys: the system's index in byte 0), so `_family` changes nothing; it names whose keys these
+/// are.
 pub fn key_changes(radio: &Image, merged_area: &[u8], _family: Family) -> Vec<KeyChange> {
-    // R2d: the fork's keyring ring (`KEY_BASE..+KEY_MAX`); upstream's keys are per-system traffic records.
     let ring = |a: KvArea| -> Entries {
         dedupe(&a.entries)
             .into_iter()

@@ -398,7 +398,7 @@ fn a_key_edit_cannot_change_its_algorithm_nor_a_system_edit_its_raw_records() {
         cp.systems()[0].raw_header().to_vec(),
         cp.systems()[0].raw_block().to_vec(),
     );
-    let other = dm32_codeplug::systems::System::new(3, "Other").unwrap();
+    let other = dm32_codeplug::systems::System::new(3, "Other", Family::Fork).unwrap();
     cp.edit_system(n, |s| *s = other.clone()).unwrap();
     let s = &cp.systems()[0];
     assert!(s.raw_header() == h.as_slice() && s.raw_block() == b.as_slice());

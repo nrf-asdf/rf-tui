@@ -10,8 +10,8 @@
 //! let _ = decode(&Image::blank());
 //! ```
 //!
-//! R2b: `Upstream` behaves exactly as `Fork` everywhere. Every site that must become family-specific is marked
-//! `// R2d:`.
+//! `Upstream` is upstream RadioFoundry's editor at dd35ee19e (site/static/js), held to its own goldens
+//! (conformance/codeplug-upstream); `Fork` is the fork's web app at c33a716.
 
 /// A firmware family: the fork (`Fork`) or upstream RadioFoundry (`Upstream`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

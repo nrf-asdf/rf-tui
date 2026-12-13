@@ -562,7 +562,7 @@ mod tests {
 
         const CORPUS: &[u8] = include_bytes!("../../../../conformance/codeplug/corpus.bin");
         let d = scratch("codeplug");
-        let name = columns(CsvTable::Channels)
+        let name = columns(CsvTable::Channels, Family::Fork)
             .iter()
             .position(|c| *c == "Name")
             .unwrap();

@@ -87,7 +87,7 @@ fn corpus_file(name: &str, bytes: &[u8]) -> PathBuf {
 
 fn show(src: Source, what: What, json: bool) -> (i32, String, String) {
     let (mut o, mut e) = (Vec::new(), Vec::new());
-    let code = run_show_with(src, what, json, &mut o, &mut e);
+    let code = run_show_with(src, what, json, None, &mut o, &mut e);
     (
         code,
         String::from_utf8(o).unwrap(),
@@ -239,7 +239,8 @@ fn channels_table_shows_power_words() {
     assert_eq!(
         names,
         [
-            "Number", "Name", "Mode", "RX MHz", "TX MHz", "Power", "Tones/CC", "TS", "Contact"
+            "Number", "Name", "Mode", "Kind", "RX MHz", "TX MHz", "Power", "Tones/CC", "TS",
+            "Contact"
         ]
     );
     let col = header.find("Power").unwrap();
@@ -441,7 +442,7 @@ fn read_and_show_port_warn_when_the_image_has_no_codeplug() {
         port: "fake".into(),
         timing: CpsTiming::fast(),
     };
-    assert_eq!(run_show_with(src, What::General, false, o, &mut e), 0);
+    assert_eq!(run_show_with(src, What::General, false, None, o, &mut e), 0);
     assert!(String::from_utf8(e).unwrap().contains("stock firmware"));
     // with a codeplug: no warning
     let f = scratch("readfull").join("cp.bin");
@@ -789,4 +790,72 @@ fn validate_port_on_stock_firmware_or_a_silent_radio_exits_3_reading_nothing() {
     assert_eq!(code, 3, "{out}\n{err}");
     assert!(err.contains("no answer"), "{err}");
     assert!(out.is_empty(), "{out}");
+}
+
+/// R2 (spec 8.5, review focus 2): `codeplug show --family upstream` on the upstream corpus marks its AES, NXDN and
+/// P25 channels in the Kind column, so none of them looks like plain DMR or FM. Mode is the base record's (FM or DMR,
+/// as upstream's CSV), and a live tag of a kind upstream does not know shows its id.
+#[test]
+fn upstream_kinds_visible() {
+    const UP_CORPUS: &[u8] = include_bytes!("../../../conformance/codeplug-upstream/corpus.bin");
+    let p = scratch("upstream-kinds").join("up.bin");
+    std::fs::write(&p, UP_CORPUS).unwrap();
+    let (mut o, mut e) = (Vec::new(), Vec::new());
+    let code = run_show_with(
+        Source::File(p),
+        What::Channels,
+        false,
+        Some(Family::Upstream),
+        &mut o,
+        &mut e,
+    );
+    let out = String::from_utf8(o).unwrap();
+    assert_eq!(code, 0, "{}", String::from_utf8_lossy(&e));
+    let header = out.lines().find(|l| l.starts_with("Number")).expect(&out);
+    let (kind_at, mode_at) = (header.find("Kind").unwrap(), header.find("Mode").unwrap());
+    let field = |n: u16, at: usize| -> String {
+        let line = out
+            .lines()
+            .find(|l| l.split_whitespace().next() == Some(&n.to_string()))
+            .unwrap_or_else(|| panic!("no row {n}: {out}"));
+        line.chars()
+            .skip(at)
+            .take(6)
+            .collect::<String>()
+            .trim()
+            .to_string()
+    };
+    for (n, kind) in [
+        (40, "T3"),
+        (42, "P25"),
+        (43, "P25T"),
+        (45, "NXDN"),
+        (46, "NXDN"),
+        (48, "AES"),
+        (49, "AES"),
+        (50, "AES"),
+        (52, "kind 6"),
+    ] {
+        assert_eq!(field(n, kind_at), kind, "channel {n}");
+    }
+    assert_eq!(field(48, mode_at), "DMR", "an AES channel's record is DMR");
+    assert_eq!(field(1, kind_at), "", "a plain channel has no kind");
+    // the fork's reading of the same image: kind 5 is AM there, and is marked so
+    let (mut o, mut e) = (Vec::new(), Vec::new());
+    let p = scratch("upstream-kinds-fork").join("up.bin");
+    std::fs::write(&p, UP_CORPUS).unwrap();
+    run_show_with(
+        Source::File(p),
+        What::Channels,
+        false,
+        Some(Family::Fork),
+        &mut o,
+        &mut e,
+    );
+    let out = String::from_utf8(o).unwrap();
+    let line = out
+        .lines()
+        .find(|l| l.split_whitespace().next() == Some("48"))
+        .unwrap();
+    assert!(line.contains("AM"), "{line}");
 }
