@@ -1529,6 +1529,7 @@ fn already_held_not_confirmed_after_keeps_the_advice() {
         plan: Some(PlanShown {
             hash: "h".into(),
             sectors: 0,
+            accepted: Vec::new(),
         }),
         after: Some(After::Silent),
         ..Flashed::default()

@@ -144,6 +144,7 @@ fn flow(data: &Path, gate0: Gate0) -> (i32, i32, String) {
             dry_run: dry,
             yes: false,
             expect_plan: None,
+            accept_clear_transmit: false,
         })
     };
     let (_, out, _) = go(&w(true), "");

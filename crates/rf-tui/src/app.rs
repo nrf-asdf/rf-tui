@@ -557,7 +557,7 @@ impl App {
                     self.flasher.rom_box.clear();
                     match (job, done) {
                         (Job::Flash { step, cmd, then }, OpDone::Flash(f)) => {
-                            self.finish(step, cmd, then, errors, f)
+                            self.finish(step, cmd, then, errors, *f)
                         }
                         (Job::Codeplug(job), OpDone::Codeplug(c)) => {
                             let wrote = matches!(job, CodeplugJob::Write { .. });

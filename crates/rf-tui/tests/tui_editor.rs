@@ -780,6 +780,7 @@ fn an_operations_question_drops_a_field_being_typed() {
         dry_run: false,
         yes: false,
         expect_plan: None,
+        accept_clear_transmit: false,
     };
     app.start_op(Step::Install, FlashCmd::Write(w)).unwrap();
     // an edit while the flash runs is allowed (it touches no port): type into a field
@@ -1384,6 +1385,7 @@ fn write_refused_while_flashing() {
         dry_run: false,
         yes: false,
         expect_plan: None,
+        accept_clear_transmit: false,
     };
     app.start_op(Step::Install, FlashCmd::Write(w)).unwrap();
     app.tab = Tab::Codeplug;

@@ -136,6 +136,8 @@ fn write_req(image: &[u8], backup: BackupChoice) -> FlashWriteRequest {
         yes: true,
         allow_scripted: false,
         expect_plan: None,
+        accept_clear_transmit: false,
+        clear_by_typing: false,
     }
 }
 
@@ -150,6 +152,8 @@ fn restore_req(bundle: &Path) -> FlashRestoreRequest {
         allow_scripted: false,
         expect_plan: None,
         accept_unproven: false,
+        accept_clear_transmit: false,
+        clear_by_typing: false,
     }
 }
 

@@ -250,6 +250,7 @@ fn write_args(img: &std::path::Path) -> WriteArgs {
         dry_run: false,
         yes: false,
         expect_plan: None,
+        accept_clear_transmit: false,
     }
 }
 

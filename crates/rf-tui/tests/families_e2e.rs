@@ -618,6 +618,7 @@ fn flash_write_plan_warns_across_families() {
                     dry_run: true,
                     yes: false,
                     expect_plan: None,
+                    accept_clear_transmit: false,
                 }),
                 FlashIo {
                     confirm: &mut confirm,
@@ -663,4 +664,57 @@ fn title(f: Family) -> &'static str {
         Family::Fork => "the DM32-nxdn-p25 fork",
         Family::Upstream => "upstream RadioFoundry",
     }
+}
+
+/// R3 Task 2: the TUI's flash entry (`flash_cmd::run_with_session`) takes the migration check's typed `clear N` for
+/// an image of the other family, as its codeplug entry does; the hits accepted come back with the plan.
+#[test]
+fn flash_install_tui_entry_takes_typed_clear() {
+    let (_g, h) = home("flash-typed-clear");
+    let s = session(Family::Fork, &fork_class_a());
+    let fw = h.join("fw.bin");
+    std::fs::write(&fw, dm32_sim::synthetic_app(UPSTREAM_GIT, 0x8000, 7)).unwrap();
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let mut confirm = Cursor::new(b"clear 2\nwrite 8\n".to_vec());
+    let done = flash_with_session(
+        FlashCmd::Write(FlashWriteArgs {
+            port: "sim".into(),
+            any_cable: false,
+            image: fw,
+            slow_cable: false,
+            manifest: None,
+            backup: true,
+            use_backup: None,
+            data_flash: false,
+            dry_run: false,
+            yes: false,
+            expect_plan: None,
+            accept_clear_transmit: false,
+        }),
+        FlashIo {
+            confirm: &mut confirm,
+            out: &mut out,
+            err: &mut err,
+            rom_countdown: false,
+        },
+        &s,
+    );
+    let (out, err) = (
+        String::from_utf8(out).unwrap(),
+        String::from_utf8(err).unwrap(),
+    );
+    assert!(done.report.is_some(), "written: {out}{err}");
+    let ids: Vec<&str> = done
+        .plan
+        .as_ref()
+        .unwrap()
+        .accepted
+        .iter()
+        .map(|h| h.id)
+        .collect();
+    assert_eq!(ids, vec!["A1", "A2"], "{out}");
+    assert!(
+        out.contains("2 class (a) accepted (typed `clear N`)"),
+        "{out}"
+    );
 }

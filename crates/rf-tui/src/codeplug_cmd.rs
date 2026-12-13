@@ -493,6 +493,31 @@ fn read_by_route(
     }
 }
 
+/// The radio's codeplug, read into memory as `codeplug read` reads it ([`read_by_route`]: identify, then the fast
+/// protocol when the radio offers it, else the X path), behind the read-only guard whatever port `t` is (the flash
+/// gates hand their port in before the loader is sent: R3's pre-flash migration check). Writes no file. Progress on
+/// `err`; `Err`: why the read failed.
+pub(crate) fn read_radio_codeplug<T: Transport>(
+    t: &mut T,
+    err: &mut dyn Write,
+) -> Result<Image, String> {
+    /// The caller's port, borrowed for the guard.
+    struct Lent<'a>(&'a mut dyn Transport);
+    impl Transport for Lent<'_> {
+        fn write_all(&mut self, b: &[u8]) -> std::io::Result<()> {
+            self.0.write_all(b)
+        }
+        fn read(&mut self, buf: &mut [u8], timeout: std::time::Duration) -> std::io::Result<usize> {
+            self.0.read(buf, timeout)
+        }
+    }
+    let mut guarded = ReadOnlyGuard::new(Lent(t));
+    match read_by_route(&mut guarded, CpsTiming::default(), false, err) {
+        Ok(b) => Ok(Image::from_bytes(&b)),
+        Err(f) => Err(format!("the read failed at 0x{:06X}: {}", f.at, f.what)),
+    }
+}
+
 /// `codeplug read`: exit 0 on success, 3 on any failure. The radio is read into memory first; on a read
 /// failure nothing was ever written (neither `out` nor `<out>.partial` is created). Over the fast protocol when the
 /// radio offers it, unless `cps` ([`crate::fast_path`]): the same bytes either way.

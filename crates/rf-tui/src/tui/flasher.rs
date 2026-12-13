@@ -252,6 +252,8 @@ impl Forms {
                     dry_run: plan_only,
                     yes: false,
                     expect_plan: None,
+                    // the TUI accepts class (a) hits by the typed `clear N` (flash_cmd::run_with), never the flag
+                    accept_clear_transmit: false,
                 }))
             }
             Step::Restore => {
@@ -271,6 +273,7 @@ impl Forms {
                     yes: false,
                     expect_plan: None,
                     accept_unproven: false,
+                    accept_clear_transmit: false,
                 }))
             }
             Step::Recover => {

@@ -96,6 +96,15 @@ in the environment. --yes alone is refused there. A restore of a bundle that can
 (no chip UID in the bundle or on the connection) also needs --accept-unproven with --yes (it stands for
 `restore NAME`).";
 
+const MIGRATION_CHECK: &str = "\
+An image (or, for a restore, a bundle) of the other firmware family than the radio runs (the DM32-nxdn-p25 fork,
+upstream RadioFoundry; both must be known) first has the radio's codeplug read, into memory, and checked as
+`codeplug migrate-check` does (no file is written). A channel that may transmit in the clear once the radio runs the
+other family (class (a)) refuses the write, exit 3, before the loader is sent and before the backup, unless
+--accept-clear-transmit is given (in the TUI: the typed `clear N`, N the number of them). A dry run is not refused:
+it lists them, shows the plan, and says what the write will need; its plan hash binds them, so --yes --expect-plan
+HASH needs --accept-clear-transmit too. A codeplug read that fails refuses, exit 3.";
+
 const BACKUP_MANDATORY: &str = "\
 The backup is mandatory: --backup backs the radio up now (program flash and calibration, every sector checked,
 saved under ~/.local/share/rf-tui/radios/<UID>/backups/, never overwritten; through the boot ROM, which
@@ -126,8 +135,8 @@ Exit codes:
      or no typed confirmation)
   2  usage error: --yes on a real port without RFTUI_ALLOW_SCRIPTED_WRITE=1 and --expect-plan, a malformed
      --expect-plan, or --backup with --use-backup
-  3  refused before anything was written (the port, image, journal, backup gate, which radio, codec slot, plan
-     hash), or a failure before the first sector (the radio is restarted)
+  3  refused before anything was written (the port, image, journal, backup gate, the migration check, which radio,
+     codec slot, plan hash), or a failure before the first sector (the radio is restarted)
   5  the typed answer was wrong; nothing written
   6  the write or its verify failed after sectors were sent; the journal stays. If the radio still answers, run the
      same command again (it attaches to the loader still running); if not, `flash recover --port P FILE`
@@ -187,6 +196,7 @@ fn write_help() -> String {
     [
         WRITE_HELP,
         TYPED_WORDS,
+        MIGRATION_CHECK,
         BACKUP_MANDATORY,
         WHAT_IS_SENT,
         CODEC_PARKED,
@@ -198,6 +208,7 @@ fn restore_help() -> String {
     [
         RESTORE_HELP,
         TYPED_WORDS,
+        MIGRATION_CHECK,
         BACKUP_MANDATORY,
         WHAT_IS_SENT,
         CODEC_PARKED,
@@ -284,6 +295,10 @@ pub struct WriteArgs {
     /// Refuse unless the plan's hash is this one (from a dry run).
     #[arg(long, value_name = "SHA256")]
     pub expect_plan: Option<String>,
+    /// An image of the other firmware family: go on although the migration check found channels in the radio's
+    /// codeplug that may transmit in the clear once it runs the image (class (a)). They become part of the plan hash.
+    #[arg(long)]
+    pub accept_clear_transmit: bool,
 }
 
 #[derive(Args, Clone, Debug, PartialEq, Eq)]
@@ -314,6 +329,10 @@ pub struct RestoreArgs {
     /// With --yes: go on with a bundle that can't prove it came from this radio (stands for `restore NAME`).
     #[arg(long)]
     pub accept_unproven: bool,
+    /// A bundle of the other firmware family: go on although the migration check found channels in the radio's
+    /// codeplug that may transmit in the clear once it runs the bundle's firmware (class (a)).
+    #[arg(long)]
+    pub accept_clear_transmit: bool,
 }
 
 #[derive(Args, Clone, Debug, PartialEq, Eq)]
@@ -467,6 +486,7 @@ impl FlashCmd {
                 l.flag("dry-run", a.dry_run);
                 l.flag("yes", a.yes);
                 l.value("expect-plan", a.expect_plan.clone());
+                l.flag("accept-clear-transmit", a.accept_clear_transmit);
                 "write"
             }
             FlashCmd::Restore(a) => {
@@ -480,6 +500,7 @@ impl FlashCmd {
                 l.flag("yes", a.yes);
                 l.value("expect-plan", a.expect_plan.clone());
                 l.flag("accept-unproven", a.accept_unproven);
+                l.flag("accept-clear-transmit", a.accept_clear_transmit);
                 "restore"
             }
             FlashCmd::Recover(a) => {
@@ -739,12 +760,14 @@ pub fn run(cmd: FlashCmd, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         err,
         rom_countdown,
     };
-    run_prepared(&cmd, p, io).code
+    run_prepared(&cmd, p, io, false).code
 }
 
 /// [`run`] with the caller's reader, writers and countdown choice, and none of its terminal checks: what the TUI runs.
 /// The same steps otherwise (`check` and `bench`, the simulator's options, the data dir, gate 0 on a real port, a
-/// fresh simulated radio for `--port sim`), and the gate's outcome instead of only the exit code.
+/// fresh simulated radio for `--port sim`), and the gate's outcome instead of only the exit code. The migration
+/// check's class (a) hits may be accepted by typing `clear N` on the reader (the TUI's input line), as for a
+/// `codeplug write` the TUI runs.
 pub fn run_with(cmd: FlashCmd, io: FlashIo<'_>) -> Flashed {
     run_with_in(cmd, io, None)
 }
@@ -758,7 +781,7 @@ pub(crate) fn run_with_in(cmd: FlashCmd, io: FlashIo<'_>, dir: Option<PathBuf>) 
         _ => {}
     }
     match prepare(&cmd, io.err, dir) {
-        Ok(p) => run_prepared(&cmd, p, io),
+        Ok(p) => run_prepared(&cmd, p, io, true),
         Err(code) => Flashed::code(code),
     }
 }
@@ -778,7 +801,8 @@ fn sim_radio_config(opts: SimOpts) -> SimConfig {
     cfg
 }
 
-fn run_prepared(cmd: &FlashCmd, p: Prepared, io: FlashIo<'_>) -> Flashed {
+/// `clear_by_typing`: the migration check's class (a) hits may be accepted by typing `clear N` (the TUI's entries).
+fn run_prepared(cmd: &FlashCmd, p: Prepared, io: FlashIo<'_>, clear_by_typing: bool) -> Flashed {
     let (port, any_cable, kind) = cmd.port().expect("every other subcommand has a port");
     let FlashIo {
         confirm,
@@ -795,7 +819,16 @@ fn run_prepared(cmd: &FlashCmd, p: Prepared, io: FlashIo<'_>) -> Flashed {
         let mut env = env_for(p.dir, true, rom_countdown);
         env.git = real.git;
         env.radio_family = real.family;
-        return run_on_gated_flashed(cmd, &mut real.port, real.gate0, &env, confirm, out, err);
+        return run_gated_logged(
+            cmd,
+            &mut real.port,
+            real.gate0,
+            &env,
+            clear_by_typing,
+            confirm,
+            out,
+            err,
+        );
     };
     let cfg = sim_radio_config(opts);
     let mut env = env_for(p.dir, false, rom_countdown);
@@ -804,7 +837,16 @@ fn run_prepared(cmd: &FlashCmd, p: Prepared, io: FlashIo<'_>) -> Flashed {
     if let Some(k) = opts.cut {
         t.handle().arm_power_cut_after_writes(k);
     }
-    run_on_flashed(cmd, &mut t, &env, confirm, out, err)
+    run_gated_logged(
+        cmd,
+        &mut t,
+        Gate0::Simulator,
+        &env,
+        clear_by_typing,
+        confirm,
+        out,
+        err,
+    )
 }
 
 /// One simulated radio kept across several commands, as one radio on one cable is: what a TUI `--sim` session drives
@@ -930,7 +972,16 @@ pub(crate) fn run_with_session_in(
     session.handle.configure(|c| family = sim_family(c));
     env.radio_family = family;
     session.with_port(cmd.boot_rom(), |mut t| {
-        run_on_flashed(&cmd, &mut t, &env, confirm, out, err)
+        run_gated_logged(
+            &cmd,
+            &mut t,
+            Gate0::Simulator,
+            &env,
+            true,
+            confirm,
+            out,
+            err,
+        )
     })
 }
 
@@ -1079,8 +1130,23 @@ fn run_on_gated_flashed<T: Transport + Simulated>(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Flashed {
+    run_gated_logged(cmd, t, gate0, env, false, confirm, out, err)
+}
+
+/// [`run_on_gated_flashed`] with whether the migration check's class (a) hits may be accepted by typing `clear N`.
+#[allow(clippy::too_many_arguments)]
+fn run_gated_logged<T: Transport + Simulated>(
+    cmd: &FlashCmd,
+    t: &mut T,
+    gate0: Gate0,
+    env: &FlashEnv,
+    clear_by_typing: bool,
+    confirm: &mut dyn BufRead,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Flashed {
     let _ = crate::bench::take_warnings();
-    let f = run_gated(cmd, t, gate0, env, confirm, out, err);
+    let f = run_gated(cmd, t, gate0, env, clear_by_typing, confirm, out, err);
     // the bench log could not be written: said once, after the command, and the exit code stands
     for w in crate::bench::take_warnings() {
         let _ = writeln!(err, "{w}");
@@ -1088,11 +1154,13 @@ fn run_on_gated_flashed<T: Transport + Simulated>(
     f
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_gated<T: Transport + Simulated>(
     cmd: &FlashCmd,
     t: &mut T,
     gate0: Gate0,
     env: &FlashEnv,
+    clear_by_typing: bool,
     confirm: &mut dyn BufRead,
     out: &mut dyn Write,
     err: &mut dyn Write,
@@ -1166,6 +1234,8 @@ fn run_gated<T: Transport + Simulated>(
                     yes: a.yes,
                     allow_scripted,
                     expect_plan: a.expect_plan.clone(),
+                    accept_clear_transmit: a.accept_clear_transmit,
+                    clear_by_typing,
                 },
                 env,
                 confirm,
@@ -1185,6 +1255,8 @@ fn run_gated<T: Transport + Simulated>(
                 allow_scripted,
                 expect_plan: a.expect_plan.clone(),
                 accept_unproven: a.accept_unproven,
+                accept_clear_transmit: a.accept_clear_transmit,
+                clear_by_typing,
             },
             env,
             confirm,
@@ -1244,6 +1316,9 @@ fn run_gated<T: Transport + Simulated>(
                         allow_scripted,
                         expect_plan: a.expect_plan.clone(),
                         accept_unproven: a.accept_unproven,
+                        // the boot ROM path: no family, no migration check (gate 1b)
+                        accept_clear_transmit: false,
+                        clear_by_typing: false,
                     },
                     env,
                     confirm,
@@ -1268,6 +1343,8 @@ fn run_gated<T: Transport + Simulated>(
                         yes: a.yes,
                         allow_scripted,
                         expect_plan: a.expect_plan.clone(),
+                        accept_clear_transmit: false,
+                        clear_by_typing: false,
                     },
                     env,
                     confirm,
