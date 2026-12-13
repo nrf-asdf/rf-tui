@@ -310,7 +310,7 @@ impl SimConfig {
     /// says it: `U:core/debuglink/debuglink.c` cmd_version). Synthetic: no upstream radio's reply was captured. Its
     /// `features=` is the fork capture's list without the fork-only switches (P25_DES, YSF, M17, DSTAR) and with
     /// upstream's DMR_AES and SUPPORT_INFO; `off=` names two upstream-only switches a DM-32 build leaves off. The
-    /// program flash runs the upstream git. `R 9` still answers the captured fork reply, as after any flash here.
+    /// program flash runs the upstream git; `R 9` names the same git (the CPS shim reads it).
     pub fn upstream() -> Self {
         let mut c = Self::firmware_dm32();
         c.version_text = "proto=1\nview=7\ngit=dd35ee19\ngit_time=1797000000\nsource=local\n\
@@ -988,8 +988,19 @@ impl Sim {
 
     fn area9(&self) -> Vec<u8> {
         if self.cfg.info_chip_family {
-            // Firmware profile: the captured real reply.
-            return FW_R9.to_vec();
+            // Firmware profile: the captured real reply, with the git the radio's VERSION names (so an upstream
+            // sim reached over the CPS shim reads as upstream; the fork's is the captured bytes unchanged).
+            let mut r = FW_R9.to_vec();
+            let git = self
+                .cfg
+                .version_text
+                .lines()
+                .find_map(|l| l.strip_prefix("git="))
+                .filter(|g| g.len() == 8 && g.is_ascii());
+            if let Some(g) = git {
+                r[11..19].copy_from_slice(g.as_bytes());
+            }
+            return r;
         }
         // fakecps.js lines 56-64
         let mut d = [0u8; 46];

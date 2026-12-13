@@ -234,3 +234,15 @@ fn huge_address_does_not_panic() {
     let (_, p) = debug(&mut r, 0x0F, &[&[1u8][..], &a, &[0xE8, 3]].concat());
     assert_eq!(p, [7]);
 }
+
+/// Ruling R3: `R 9` names the git VERSION names, so an upstream sim reached over the CPS shim reads as upstream; the
+/// fork's reply stays the captured bytes.
+#[test]
+fn r9_git_follows_version() {
+    let mut up = SimRadio::new(SimConfig::upstream());
+    let r = ask(&mut up, &R9_REQUEST);
+    assert_eq!(&r[11..19], b"dd35ee19");
+    let fork = ask(&mut fw(), &R9_REQUEST);
+    assert_eq!(&fork[..11], &r[..11]);
+    assert_eq!(&fork[19..], &r[19..]);
+}
