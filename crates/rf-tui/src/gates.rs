@@ -123,8 +123,8 @@ use dm32_proto::version::family;
 use sha2::{Digest, Sha256};
 
 use crate::codeplug_cmd::{
-    EXIT_ENCODE_REFUSED, EXIT_NEEDS_FAMILY, classify_file, family_title, family_word,
-    print_migration, read_regions, refusal_exit,
+    EXIT_ENCODE_REFUSED, EXIT_NEEDS_FAMILY, classify_file, family_title, print_migration,
+    read_regions, refusal_exit,
 };
 use crate::compat::{Access, ReadOnlyReason, access_for, codeplug_family, describe};
 use crate::safe_write::{CommitOps, create_partial, exists_message, finalize, hex, partial_path};
@@ -308,19 +308,28 @@ pub fn default_backup_path(dir: &Path, now: std::time::SystemTime) -> PathBuf {
     stamped_path(dir, "codeplug-before-write", now)
 }
 
-/// `DIR/STEM-YYYYMMDDTHHMMSSZ.bin`, UTC.
+/// `DIR/STEM-YYYYMMDDTHHMMSSZ.bin`, UTC, or `DIR/STEM-YYYYMMDDTHHMMSSZ-2.bin` (and on) when that or its `.partial` is
+/// taken (ruling R9): two backups in one second each get a file. Never an existing name; [`backup_free`] still checks
+/// the one returned.
 fn stamped_path(dir: &Path, stem: &str, now: std::time::SystemTime) -> PathBuf {
     let secs = now
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let (days, rem) = (secs / 86_400, secs % 86_400);
     let (y, m, d) = civil_from_days(days as i64);
-    dir.join(format!(
-        "{stem}-{y:04}{m:02}{d:02}T{:02}{:02}{:02}Z.bin",
+    let base = format!(
+        "{stem}-{y:04}{m:02}{d:02}T{:02}{:02}{:02}Z",
         rem / 3600,
         rem / 60 % 60,
         rem % 60
-    ))
+    );
+    (1u32..)
+        .map(|n| match n {
+            1 => dir.join(format!("{base}.bin")),
+            n => dir.join(format!("{base}-{n}.bin")),
+        })
+        .find(|p| p.symlink_metadata().is_err() && partial_path(p).symlink_metadata().is_err())
+        .expect("an unused name")
 }
 
 /// Days since 1970-01-01 to (year, month, day), proleptic Gregorian (H. Hinnant's `civil_from_days`).
@@ -762,7 +771,7 @@ fn run_write_gates<T: Transport + Simulated>(
     // made for) ---
     if let Some(n) = file_image
         .as_ref()
-        .and_then(|img| family_notice(img, req.family))
+        .and_then(|img| family_notice(img, req.family, identified.family))
     {
         let _ = writeln!(err, "{n}");
     }
@@ -1194,14 +1203,6 @@ struct Accepted {
     how: &'static str,
 }
 
-/// The other family.
-fn other(f: Family) -> Family {
-    match f {
-        Family::Fork => Family::Upstream,
-        Family::Upstream => Family::Fork,
-    }
-}
-
 /// The migration check of writing `img` to a radio of family `to` (spec 8.3, rulings R18, R21). The family the hits
 /// are read from:
 ///
@@ -1219,8 +1220,8 @@ fn cross_check(img: &Image, flag: Option<Family>, to: Family) -> Option<CrossChe
     let (from, neutral) = match image_family(img) {
         ImageFamily::Fork { .. } => (Family::Fork, false),
         ImageFamily::Upstream { .. } => (Family::Upstream, false),
-        ImageFamily::Neutral => (other(to), true),
-        ImageFamily::Mixed { .. } => (flag.unwrap_or_else(|| other(to)), false),
+        ImageFamily::Neutral => (to.other(), true),
+        ImageFamily::Mixed { .. } => (flag.unwrap_or_else(|| to.other()), false),
     };
     let cp = decode(img, from);
     let source = migration_source(&cp, to)?;
@@ -1230,8 +1231,8 @@ fn cross_check(img: &Image, flag: Option<Family>, to: Family) -> Option<CrossChe
              it is checked as if made for {}; only class (a) hits are listed here, `codeplug migrate-check --file \
              FILE --family {} --to {}` lists the rest",
             family_title(from),
-            family_word(from),
-            family_word(to)
+            from.name(),
+            to.name()
         ))
     } else if from != source {
         Some(format!(
@@ -1251,20 +1252,32 @@ fn cross_check(img: &Image, flag: Option<Family>, to: Family) -> Option<CrossChe
     })
 }
 
-/// A `--family` that contradicts the file's signs (ruling R21): the signs decide what the migration check reads, and
-/// the user is told so in one line.
-fn family_notice(img: &Image, flag: Option<Family>) -> Option<String> {
+/// A `--family` the write does not follow, in one line: one that contradicts the file's signs (ruling R21: the signs
+/// decide what the migration check reads), or any given with a file that shows neither family's signs (it is read as
+/// the radio's family `to` and checked as if made for the other, ruling R18, whatever `--family` says).
+fn family_notice(img: &Image, flag: Option<Family>, to: Family) -> Option<String> {
+    let f = flag?;
     let shown = match image_family(img) {
         ImageFamily::Fork { .. } => Family::Fork,
         ImageFamily::Upstream { .. } => Family::Upstream,
-        _ => return None,
+        ImageFamily::Neutral => {
+            return Some(format!(
+                "note: the file shows neither firmware family's signs, so --family {} is not used: it is read as the \
+                 radio's ({}) and the migration check reads it as if made for {}",
+                f.name(),
+                family_title(to),
+                family_title(to.other())
+            ));
+        }
+        ImageFamily::Mixed { .. } => return None,
     };
-    let f = flag.filter(|&f| f != shown)?;
-    Some(format!(
-        "note: the file shows {}'s signs: the migration check reads it as made for that family, not --family {}",
-        family_title(shown),
-        family_word(f)
-    ))
+    (f != shown).then(|| {
+        format!(
+            "note: the file shows {}'s signs: the migration check reads it as made for that family, not --family {}",
+            family_title(shown),
+            f.name()
+        )
+    })
 }
 
 /// Gate 1b: the migration check's report (stdout), then its class (a) hits (channels that may transmit in the clear
@@ -2051,6 +2064,37 @@ mod tests {
         );
         assert_eq!(civil_from_days(0), (1970, 1, 1));
         assert_eq!(civil_from_days(11_016), (2000, 2, 29));
+    }
+
+    /// Ruling R9: two backups in the same second get two names (`-2`, then `-3`), a `.partial` counts as taken, and
+    /// nothing is overwritten.
+    #[test]
+    fn same_second_backups_get_a_suffix() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = std::time::UNIX_EPOCH + Duration::from_secs(1_796_083_200 + 3 * 3600 + 4 * 60 + 5);
+        let first = default_backup_path(dir.path(), t);
+        assert_eq!(
+            first,
+            dir.path()
+                .join("codeplug-before-write-20261201T030405Z.bin")
+        );
+        std::fs::write(&first, b"one").unwrap();
+        let second = default_backup_path(dir.path(), t);
+        assert_eq!(
+            second,
+            dir.path()
+                .join("codeplug-before-write-20261201T030405Z-2.bin")
+        );
+        std::fs::write(partial_path(&second), b"in flight").unwrap();
+        let third = default_backup_path(dir.path(), t);
+        assert_eq!(
+            third,
+            dir.path()
+                .join("codeplug-before-write-20261201T030405Z-3.bin")
+        );
+        let mut sink = Vec::new();
+        assert!(backup_free(&third, &mut sink).is_ok());
+        assert_eq!(std::fs::read(&first).unwrap(), b"one");
     }
 
     #[test]

@@ -18,6 +18,8 @@ use crate::flash_cmd::{CheckArgs, run_check};
 
 /// The release repo, from `UPSTREAM.lock` `[firmware] repo` (build.rs).
 pub const REPO: &str = env!("DM32_FW_REPO");
+/// The family every release of [`REPO`] is for: the fork's releases (ruling R23 compares it with the radio's).
+pub const RELEASE_FAMILY: dm32_proto::version::RadioFamily = dm32_proto::version::RadioFamily::Fork;
 /// Releases per page of the list (GitHub's maximum).
 const PER_PAGE: usize = 100;
 /// Pages one refresh may ask for. The fork publishes several releases a day, so the release this rf-tui knows

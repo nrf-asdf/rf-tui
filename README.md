@@ -89,7 +89,10 @@ arrows move, Enter picks or runs, Esc goes back, `r` refreshes, PgUp/PgDn scroll
     lists its firmwares, the one for the radio's preset first; Enter on one downloads its `.bin` and `.json` into
     `<data_dir>/firmware/<tag>/` and uses it only after its SHA-256 equals both its `SHA256SUMS` line and its
     manifest, and `flash check` accepts it. A release this rf-tui does not know is labelled before Run (codeplug
-    editing becomes read-only until rf-tui is updated). A release or firmware that can't be used is listed with
+    editing becomes read-only until rf-tui is updated). On a radio that runs upstream RadioFoundry every
+    release row also says `warning: for the DM32-nxdn-p25 fork, the radio runs upstream RadioFoundry`, and a warning
+    before Run says the radio's codeplug will be read with the other family's meanings once it runs it (run
+    `codeplug migrate-check` first); it warns, it does not block. A release or firmware that can't be used is listed with
     the reason and can't be picked.
   - **custom file**: type (or paste) the `.bin`'s path and, optionally, its manifest's.
 - **Writes still need the typed word.** Run on Install runs `flash check`, then `flash write --backup` (a fresh
@@ -227,7 +230,10 @@ fork radio, unless you edit the channel. `migrate-check --to upstream` lists suc
   the leftover `FILE.partial` cannot be removed, a warning names it. It prints the sha256 and runs no identify.
 - `codeplug show` lists `--what channels` (default), `zones`, `contacts`, `rx-lists`,
   `general`, `systems`, `keyring`, `dtmf` or `aprs` from the radio (`--port`, read in memory, nothing saved) or a file (`--file`).
-  Channel columns: `Number Name Mode RX MHz TX MHz Tones/CC TS Contact`. The first line states
+  Channel columns: `Number Name Mode Kind RX MHz TX MHz Power Tones/CC TS Contact`. Kind is the channel's
+  digital kind's short name (`T3`, `P25`, `P25T`, `NXDN`, `AES`, ...; `kind N` for a kind the codeplug's family does
+  not know; empty for a plain FM/DMR channel); on the fork Mode names the kind too, on upstream it is the base
+  record's `FM` or `DMR`. Power is the channel's power level. The first line states
   the settings area: `valid`, `empty`, `bad (not a valid RFKV area; not decoded)` or `newer (not decoded)`.
   `--json` prints the whole decoded model (the settings-area line then goes to stderr).
   `systems` shows number, type, name, own ID, entry count and whether a secret is present (yes/no;
@@ -353,8 +359,8 @@ and, when `--backup PATH` is given, that path checked free, before the port is o
    file's, and goes with any write of sector 0x7000. If nothing differs: `the radio already holds this codeplug`,
    exit 0, nothing sent;
 7. **the backup**: the fresh read, saved through the same safe writer as `read` (never overwrites, 0600), to
-   `--backup PATH` or `<data_dir>/radios/<UID>/backups/codeplug-before-write-<UTC time>.bin`. If it cannot be saved,
-   nothing is sent;
+   `--backup PATH` or `<data_dir>/radios/<UID>/backups/codeplug-before-write-<UTC time>.bin` (`-2`, `-3`, ... before
+   `.bin` when a backup of the same second is there). If it cannot be saved, nothing is sent;
 8. **the typed confirmation**: the radio (board and the last four hex digits of its chip UID), the file, whether
    `--keep-identity` is on, the plan (sectors, bytes, each run's address and length and what it touches, such as
    `channel 1 (RX frequency, TX frequency)`, `zone 2`, `settings area`), the plan hash, the estimated time (about
@@ -515,7 +521,10 @@ The real-radio ladder (stage 7a): every rung, 1 to 7, passed on a real DM-32UV o
   unless you type `write N` at a terminal, or pass `--yes --expect-plan HASH`. The backup is mandatory: `--backup` makes
   one now, `--use-backup BUNDLE` names an existing one (you also type `use NAME`). The bootloader and calibration are
   never written; the radio's codec is kept; the flash is verified sector by sector and the radio's `git=` is compared
-  with the image's.
+  with the image's. When the image is for the other firmware family than the radio runs (its git in the known list,
+  else its manifest's feature switches), the plan says so in one `warning: this firmware is for ...` line: the
+  radio's codeplug will then be read with the other family's meanings, so read it and run `codeplug migrate-check`
+  first. A warning only; nothing is blocked.
 - `restore` puts a bundle's application and codec slot back, with the same backup gate. A bundle that can't prove it
   came from this radio (no chip UID: the web flasher's, or the boot ROM path) needs the typed `restore NAME`, or
   `--accept-unproven` with `--yes`. A bundle with no RadioFoundry application is refused: restore to stock comes in a

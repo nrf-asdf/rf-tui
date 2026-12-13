@@ -73,6 +73,54 @@ pub fn codeplug_family(f: Option<RadioFamily>) -> Option<Family> {
     }
 }
 
+/// The family a firmware image is for (ruling R23): its git in one family's known list, else its manifest's
+/// `features` naming one family's switches only (the token sets `family` reads in VERSION). `None`: it cannot be
+/// told (an unknown git and no manifest, or one naming both families' switches or neither).
+pub fn firmware_family(git: Option<&str>, features: Option<&str>) -> Option<RadioFamily> {
+    if let Some(g) = git
+        && let Some(f) = [RadioFamily::Fork, RadioFamily::Upstream]
+            .into_iter()
+            .find(|&f| known_gits(f).iter().any(|k| k == g))
+    {
+        return Some(f);
+    }
+    let tokens: Vec<&str> = features?
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|t| !t.is_empty())
+        .collect();
+    let any_of = |set: &[&str]| tokens.iter().any(|t| set.contains(t));
+    match (
+        any_of(&dm32_proto::version::FORK_ONLY_TOKENS),
+        any_of(&dm32_proto::version::UPSTREAM_ONLY_TOKENS),
+    ) {
+        (true, false) => Some(RadioFamily::Fork),
+        (false, true) => Some(RadioFamily::Upstream),
+        _ => None,
+    }
+}
+
+/// Ruling R23: a firmware for one family going to a radio that runs the other (both known), in one line: the
+/// radio's codeplug will be read with the other family's meanings once it runs it. A warning only: nothing is
+/// blocked (R3 designs the check). `None`: the same family, or either not known.
+pub fn cross_family_warning(
+    firmware: Option<RadioFamily>,
+    radio: Option<RadioFamily>,
+) -> Option<String> {
+    let fw = codeplug_family(firmware)?;
+    let r = codeplug_family(radio)?;
+    (fw != r).then(|| {
+        format!(
+            "warning: this firmware is for {}, the radio runs {}: once installed, its codeplug will be read with the \
+             other family's meanings; read it (codeplug read) and run `codeplug migrate-check --file FILE --family {} \
+             --to {}` first",
+            crate::codeplug_cmd::family_title(fw),
+            crate::codeplug_cmd::family_title(r),
+            r.name(),
+            fw.name()
+        )
+    })
+}
+
 pub fn access_for(fw: &Firmware) -> Access {
     match fw {
         Firmware::Stock { .. } => Access::ReadOnly(ReadOnlyReason::StockFirmware),
@@ -122,6 +170,61 @@ pub fn describe(a: &Access) -> String {
         }
         Access::ReadOnly(ReadOnlyReason::ProgrammingLocked) => {
             "read-only: programming is locked on the radio (Settings › My radio › Unlock or relock programming)".to_string()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Ruling R23: a firmware's family from its git (the known lists) or its manifest's switches.
+    #[test]
+    fn firmware_family_from_git_or_features() {
+        assert_eq!(
+            firmware_family(Some("144fc773"), None),
+            Some(RadioFamily::Fork)
+        );
+        assert_eq!(
+            firmware_family(Some("dd35ee19"), None),
+            Some(RadioFamily::Upstream)
+        );
+        assert_eq!(firmware_family(Some("deadbee1"), None), None);
+        assert_eq!(
+            firmware_family(Some("deadbee1"), Some("FM,DMR,YSF,M17")),
+            Some(RadioFamily::Fork)
+        );
+        assert_eq!(
+            firmware_family(None, Some("FM DMR_AES SUPPORT_INFO")),
+            Some(RadioFamily::Upstream)
+        );
+        assert_eq!(firmware_family(None, Some("FM,DMR")), None);
+        assert_eq!(firmware_family(None, Some("YSF,DMR_AES")), None);
+    }
+
+    /// Ruling R23: warned only when both families are known and differ.
+    #[test]
+    fn cross_family_warning_only_across_known_families() {
+        let w = cross_family_warning(Some(RadioFamily::Fork), Some(RadioFamily::Upstream)).unwrap();
+        assert_eq!(
+            w,
+            "warning: this firmware is for the DM32-nxdn-p25 fork, the radio runs upstream RadioFoundry: once \
+             installed, its codeplug will be read with the other family's meanings; read it (codeplug read) and run \
+             `codeplug migrate-check --file FILE --family upstream --to fork` first"
+        );
+        assert!(
+            cross_family_warning(Some(RadioFamily::Upstream), Some(RadioFamily::Fork))
+                .unwrap()
+                .contains("--family fork --to upstream")
+        );
+        for (fw, r) in [
+            (Some(RadioFamily::Fork), Some(RadioFamily::Fork)),
+            (Some(RadioFamily::Upstream), Some(RadioFamily::Upstream)),
+            (Some(RadioFamily::Fork), Some(RadioFamily::Unknown)),
+            (Some(RadioFamily::Fork), None),
+            (None, Some(RadioFamily::Upstream)),
+        ] {
+            assert_eq!(cross_family_warning(fw, r), None, "{fw:?} on {r:?}");
         }
     }
 }

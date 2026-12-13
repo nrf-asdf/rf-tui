@@ -343,11 +343,7 @@ fn neutral_image() {
 
 /// The one hit `id` of moving `b`'s image (read as `from`) to the other family.
 fn hit(b: &B, from: Family, id: &str) -> Hit {
-    let to = match from {
-        Family::Fork => Family::Upstream,
-        Family::Upstream => Family::Fork,
-    };
-    let hits = migration_check(&decode(&b.image(), from), to);
+    let hits = migration_check(&decode(&b.image(), from), from.other());
     let mine: Vec<&Hit> = hits.iter().filter(|h| h.id == id).collect();
     assert_eq!(mine.len(), 1, "one {id} hit in {hits:#?}");
     mine[0].clone()
@@ -805,4 +801,12 @@ fn u5_u6_one_hit_for_all_channels() {
         .patch(9, 0x37, &[7]);
     up_hit(&b, "U5", HitClass::B, "channels 1, 9");
     up_hit(&b, "U6", HitClass::B, "channels 1, 4, 9");
+}
+
+#[test]
+fn family_name_and_other() {
+    assert_eq!(Family::Fork.name(), "fork");
+    assert_eq!(Family::Upstream.name(), "upstream");
+    assert_eq!(Family::Fork.other(), Family::Upstream);
+    assert_eq!(Family::Upstream.other(), Family::Fork);
 }

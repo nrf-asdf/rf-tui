@@ -1836,7 +1836,9 @@ fn neutral_image_same_family_unchanged() {
             );
         }
         assert!(!done.out.contains("class (b),"), "{}", done.text());
+        assert!(!done.out.contains("a codeplug made for"), "{}", done.text());
         for want in [
+            "migration check: family unknown, checked as if made for ",
             "shows no sign of either firmware family",
             "only class (a) hits are listed here, `codeplug migrate-check",
             "0 class (a); class (b) and (c) not listed",
@@ -1890,6 +1892,73 @@ fn family_flag_cannot_hide_class_a() {
         "{}",
         done.text()
     );
+}
+
+/// Spec 8.3: a file with both families' signs and no `--family` is refused (exit 2) before the port is opened:
+/// nothing opened, no backup.
+#[test]
+fn mixed_file_without_family_opens_nothing() {
+    let d = scratch("mixed-nofamily");
+    let backup = d.join("backup.bin");
+    let r = req(WriteWhat::File(file(&d, UPSTREAM)), &backup);
+    let opened = std::cell::Cell::new(false);
+    let (mut o, mut e) = (Vec::new(), Vec::new());
+    let code = run_write_with(
+        |_| {
+            opened.set(true);
+            Ok(ReadOnlyGuard::new(SimRadio::new(upstream_radio())))
+        },
+        "sim",
+        &r,
+        &mut env(),
+        &mut Cursor::new(Vec::new()),
+        &mut o,
+        &mut e,
+    );
+    let err = String::from_utf8(e).unwrap();
+    assert_eq!(code, EXIT_USAGE, "{err}");
+    assert!(!opened.get(), "the port was opened");
+    assert!(!backup.exists());
+    assert!(err.contains("signs of both firmware families"), "{err}");
+    assert!(err.contains("Nothing was sent"), "{err}");
+}
+
+/// A `--family` given with a file that shows neither family's signs is not used (ruling R18 reads it as the radio's
+/// and checks it as if made for the other family): the write says so in one line on stderr, and goes on as without it.
+#[test]
+fn family_flag_on_neutral_file_noticed() {
+    for (cfg, flag, line) in [
+        (
+            fork_radio(),
+            Family::Fork,
+            "note: the file shows neither firmware family's signs, so --family fork is not used: it is read as the \
+             radio's (the DM32-nxdn-p25 fork) and the migration check reads it as if made for upstream RadioFoundry",
+        ),
+        (
+            upstream_radio(),
+            Family::Fork,
+            "note: the file shows neither firmware family's signs, so --family fork is not used: it is read as the \
+             radio's (upstream RadioFoundry) and the migration check reads it as if made for the DM32-nxdn-p25 fork",
+        ),
+    ] {
+        let d = scratch("neutral-flag");
+        let mut r = req(WriteWhat::File(file(&d, &neutral())), &d.join("backup.bin"));
+        r.family = Some(flag);
+        r.yes = false;
+        r.dry_run = true;
+        let done = run_on(SimRadio::new(cfg), &r, "");
+        assert_eq!(done.code, 0, "{}", done.text());
+        assert_eq!(hash_in(&done), NEUTRAL_HASH, "{}", done.text());
+        assert_eq!(done.err.matches(line).count(), 1, "{}", done.text());
+    }
+    // without --family: no such line
+    let d = scratch("neutral-noflag");
+    let mut r = req(WriteWhat::File(file(&d, &neutral())), &d.join("backup.bin"));
+    r.yes = false;
+    r.dry_run = true;
+    let done = run_on(SimRadio::new(fork_radio()), &r, "");
+    assert_eq!(done.code, 0, "{}", done.text());
+    assert!(!done.err.contains("is not used"), "{}", done.text());
 }
 
 /// The runs a plan printed (`    0xADDR +LEN: ...`), their bytes from `img` (the radio's codeplug after the write).

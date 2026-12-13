@@ -453,13 +453,14 @@ fn backups_list_shows_all_radios() {
     assert_eq!(label(&b), "...9F2E");
     assert_eq!(label(&c), "unsorted");
     let all = screen(&app).join("\n");
+    // bundles of two radios taken in the same second share a file name in their own folders (ruling R9): each
+    // must be shown on a row of its own radio
     for (p, want) in [(&a, "...3333"), (&b, "...9F2E"), (&c, "unsorted")] {
         let name = p.file_name().unwrap().to_string_lossy().into_owned();
-        let line = all
-            .lines()
-            .find(|l| l.contains(&name))
-            .unwrap_or_else(|| panic!("{name} not shown: {all}"));
-        assert!(line.contains(want), "{want}: {line}");
+        assert!(
+            all.lines().any(|l| l.contains(&name) && l.contains(want)),
+            "{name} not shown as {want}: {all}"
+        );
     }
 }
 
@@ -1243,6 +1244,70 @@ fn release_newer_label_before_run() {
     pick_variant(&mut app, &stem(KNOWN_TAG, "full"));
     let all = screen(&app).join("\n");
     assert!(!all.contains("codeplug editing becomes read-only"), "{all}");
+}
+
+/// The radio's VERSION made to name `f`'s repository (what `compat::radio_family` reads).
+fn set_family(app: &mut App, f: &str) {
+    match &mut app.firmware {
+        Some(Firmware::OpenFw { version, .. }) => match f {
+            "upstream" => {
+                version.source = Some("local".into());
+                version.repo = Some("RadioFoundry/RadioFoundry".into());
+            }
+            _ => {
+                version.source = Some("fork".into());
+                version.repo = Some("donttellmeimcute/DM32-nxdn-p25".into());
+            }
+        },
+        other => panic!("no open firmware: {other:?}"),
+    }
+}
+
+/// Ruling R23: the releases are the fork's. On a radio that runs upstream every release row says so beside its other
+/// labels (the known release included), and the Install form warns before Run, naming the migration check; a warning
+/// only. On a fork radio neither appears.
+#[test]
+fn release_for_other_family_warned() {
+    const ROW: &str = "warning: for the DM32-nxdn-p25 fork, the radio runs upstream RadioFoundry";
+    const FORM: &str = "warning: this firmware is for the DM32-nxdn-p25 fork, the radio runs upstream RadioFoundry";
+    let (mut app, _dir) = sim_app_with("rel-family", Box::new(fake_releases()));
+    set_family(&mut app, "upstream");
+    open_releases(&mut app);
+    let all = screen_w(&app, 400);
+    for tag in [NEW_TAG, KNOWN_TAG, OLD_TAG] {
+        assert!(
+            row_with(&all, tag).contains(ROW),
+            "{tag}: {}",
+            all.join("\n")
+        );
+    }
+    assert!(row_with(&all, KNOWN_TAG).contains("known to this rf-tui"));
+    pick_release(&mut app, KNOWN_TAG);
+    pick_variant(&mut app, &stem(KNOWN_TAG, "full"));
+    assert!(!app.flasher.picker.open, "the form is back");
+    let all = screen_w(&app, 400);
+    let warned = all
+        .iter()
+        .position(|l| l.contains(FORM))
+        .unwrap_or_else(|| panic!("the warning: {}", all.join("\n")));
+    assert!(
+        all[warned]
+            .contains("`codeplug migrate-check --file FILE --family upstream --to fork` first"),
+        "{}",
+        all[warned]
+    );
+    let run = all.iter().position(|l| l.contains("[ Run ]")).unwrap();
+    assert!(warned < run, "shown before Run");
+
+    // a fork radio: no family warning anywhere
+    set_family(&mut app, "fork");
+    let all = screen_w(&app, 400).join("\n");
+    assert!(!all.contains("this firmware is for"), "{all}");
+    go_to(&mut app, Field::Release);
+    act(&mut app, Action::Select);
+    assert!(app.flasher.picker.open);
+    let all = screen_w(&app, 400).join("\n");
+    assert!(!all.contains("warning: for"), "{all}");
 }
 
 #[test]

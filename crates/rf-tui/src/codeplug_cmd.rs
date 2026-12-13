@@ -657,14 +657,6 @@ struct Probe {
     git: String,
 }
 
-/// `fork` or `upstream`, as `--family` takes it.
-pub(crate) fn family_word(f: Family) -> &'static str {
-    match f {
-        Family::Fork => "fork",
-        Family::Upstream => "upstream",
-    }
-}
-
 /// For a person: the DM32-nxdn-p25 fork, upstream RadioFoundry.
 pub(crate) fn family_title(f: Family) -> &'static str {
     match f {
@@ -712,7 +704,7 @@ fn choose_family(
                 err,
                 "warning: reading the codeplug as {}'s (--family {}), but the radio runs {}",
                 family_title(f),
-                family_word(f),
+                f.name(),
                 family_title(*r)
             );
             Ok(f)
@@ -1660,28 +1652,38 @@ fn class_heading(c: HitClass) -> &'static str {
 }
 
 /// The migration check's report: the heading (`made for` `source`, `to` the radio's family), `note` if any, each class
-/// that has hits under its heading (`  ID item: message`; class (a) only with `only_a`), then the counts. `codeplug migrate-check` prints it, and so
-/// does `codeplug write` before a write across the families.
+/// that has hits under its heading (`  ID item: message`), then the counts. `codeplug migrate-check` prints it, and so
+/// does `codeplug write` before a write across the families. With `neutral` (a file that shows neither family's signs,
+/// rulings R18/R19) the heading says the family is unknown and `source` only assumed, and class (a) alone is listed.
 pub(crate) fn print_migration(
     source: Family,
     to: Family,
     note: Option<&str>,
     hits: &[Hit],
-    only_a: bool,
+    neutral: bool,
     out: &mut dyn Write,
 ) {
-    let _ = writeln!(
-        out,
-        "migration check: a codeplug made for {} on a radio running {}",
-        family_title(source),
-        family_title(to)
-    );
+    if neutral {
+        let _ = writeln!(
+            out,
+            "migration check: family unknown, checked as if made for {}, on a radio running {}",
+            family_title(source),
+            family_title(to)
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "migration check: a codeplug made for {} on a radio running {}",
+            family_title(source),
+            family_title(to)
+        );
+    }
     if let Some(note) = note {
         let _ = writeln!(out, "{note}");
     }
     let n = |c: HitClass| hits.iter().filter(|h| h.class == c).count();
     for c in [HitClass::A, HitClass::B, HitClass::C] {
-        if n(c) == 0 || (only_a && c != HitClass::A) {
+        if n(c) == 0 || (neutral && c != HitClass::A) {
             continue;
         }
         let _ = writeln!(out, "{}: {}", class_heading(c), n(c));
@@ -1689,7 +1691,7 @@ pub(crate) fn print_migration(
             let _ = writeln!(out, "  {} {}: {}", h.id, h.item, h.message);
         }
     }
-    if only_a {
+    if neutral {
         let _ = writeln!(
             out,
             "{} class (a); class (b) and (c) not listed",
@@ -1957,7 +1959,7 @@ pub fn command_line(cmd: &CodeplugCmd) -> Option<String> {
                 w.extend(["--touch".into(), format!("0x{t:X}")]);
             }
             if let Some(f) = a.family {
-                w.extend(["--family".into(), family_word(f.into()).into()]);
+                w.extend(["--family".into(), Family::from(f).name().into()]);
             }
         }
         _ => return None,

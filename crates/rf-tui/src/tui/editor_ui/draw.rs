@@ -13,7 +13,7 @@ use super::{
     DIRTY, ITEMS, Item, LEFT_WIDTH, Pane, Question, Typing, WriteForm, record_word, title,
 };
 use crate::app::App;
-use crate::codeplug_cmd::{family_title, family_word};
+use crate::codeplug_cmd::family_title;
 use crate::compat::{codeplug_family, radio_family};
 
 fn bold() -> Style {
@@ -51,7 +51,7 @@ fn status_text(app: &App) -> String {
     let warnings = ed.problems().len() - errors;
     let mut f = vec![
         ed.source().describe(),
-        format!("{} codeplug", family_word(ed.cp().family())),
+        format!("{} codeplug", ed.cp().family().name()),
         if ed.dirty() { DIRTY } else { "unchanged" }.to_string(),
         format!("{errors} errors, {warnings} warnings"),
     ];

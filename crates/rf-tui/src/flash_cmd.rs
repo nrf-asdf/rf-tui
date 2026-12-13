@@ -26,6 +26,7 @@ use dm32_flash::map;
 use dm32_flash::ops::RestartTiming;
 use dm32_flash::stub::{ROM_REPEAT, ROM_REPEAT_AFTER, Timing};
 use dm32_proto::transport::Transport;
+use dm32_proto::version::RadioFamily;
 use dm32_sim::{Line, RomTiming, SimConfig, SimHandle, SimRadio};
 
 use crate::gates::flash::{
@@ -591,7 +592,16 @@ pub fn sim_env(data_dir: PathBuf) -> FlashEnv {
         data_dir,
         rom_countdown: false,
         git: None,
+        radio_family: None,
     }
+}
+
+/// The family a simulated radio runs, from its VERSION text (what identify would tell; `None` for a text that does
+/// not parse).
+fn sim_family(cfg: &SimConfig) -> Option<RadioFamily> {
+    dm32_proto::version::parse(&cfg.version_text)
+        .ok()
+        .map(|v| dm32_proto::version::family(&v))
 }
 
 /// `--port sim[:options]`'s options.
@@ -778,26 +788,23 @@ fn run_prepared(cmd: &FlashCmd, p: Prepared, io: FlashIo<'_>) -> Flashed {
     } = io;
     let Some(opts) = p.sim else {
         // gate 0 on a real port: the cable, a read-only identify, the decision; then the real timings
-        let (mut t, gate0, git) = match open_real_port(port, any_cable, kind, out, err) {
+        let mut real = match open_real_port(port, any_cable, kind, out, err) {
             Ok(x) => x,
             Err(code) => return Flashed::code(code),
         };
         let mut env = env_for(p.dir, true, rom_countdown);
-        env.git = git;
-        return run_on_gated_flashed(cmd, &mut t, gate0, &env, confirm, out, err);
+        env.git = real.git;
+        env.radio_family = real.family;
+        return run_on_gated_flashed(cmd, &mut real.port, real.gate0, &env, confirm, out, err);
     };
-    let mut t = SimPort::new(sim_radio_config(opts), cmd.boot_rom());
+    let cfg = sim_radio_config(opts);
+    let mut env = env_for(p.dir, false, rom_countdown);
+    env.radio_family = sim_family(&cfg);
+    let mut t = SimPort::new(cfg, cmd.boot_rom());
     if let Some(k) = opts.cut {
         t.handle().arm_power_cut_after_writes(k);
     }
-    run_on_flashed(
-        cmd,
-        &mut t,
-        &env_for(p.dir, false, rom_countdown),
-        confirm,
-        out,
-        err,
-    )
+    run_on_flashed(cmd, &mut t, &env, confirm, out, err)
 }
 
 /// One simulated radio kept across several commands, as one radio on one cable is: what a TUI `--sim` session drives
@@ -918,15 +925,12 @@ pub(crate) fn run_with_session_in(
         err,
         rom_countdown,
     } = io;
+    let mut env = env_for(p.dir, false, rom_countdown);
+    let mut family = None;
+    session.handle.configure(|c| family = sim_family(c));
+    env.radio_family = family;
     session.with_port(cmd.boot_rom(), |mut t| {
-        run_on_flashed(
-            &cmd,
-            &mut t,
-            &env_for(p.dir, false, rom_countdown),
-            confirm,
-            out,
-            err,
-        )
+        run_on_flashed(&cmd, &mut t, &env, confirm, out, err)
     })
 }
 

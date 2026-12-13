@@ -27,8 +27,8 @@ use rf_tui::codeplug_cmd::{
 use rf_tui::compat::radio_family;
 use rf_tui::confirm::Tty;
 use rf_tui::flash_cmd::{
-    BackupArgs, FlashCmd, FlashIo, SimSession, run_with_session as flash_with_session,
-    sim_session_cfg,
+    BackupArgs, FlashCmd, FlashIo, SimSession, WriteArgs as FlashWriteArgs,
+    run_with_session as flash_with_session, sim_session_cfg,
 };
 use rf_tui::gates::EXIT_REFUSED;
 use rf_tui::live_cmd::{LiveCmd, LiveEnv, run_live_with};
@@ -588,5 +588,79 @@ fn flash_backup_both() {
                 Family::Upstream => RadioFamily::Upstream,
             })
         );
+    }
+}
+
+// ---- flash write across the families (ruling R23) ----
+
+/// Ruling R23: a firmware for the other family warns in the write's plan (one line, before the plan; a warning only,
+/// nothing blocked); the same family's firmware does not. A dry run: nothing is written.
+#[test]
+fn flash_write_plan_warns_across_families() {
+    for radio in [Family::Fork, Family::Upstream] {
+        for image in [Family::Fork, Family::Upstream] {
+            let (_g, h) = home(&format!("flash-{}-{}", git(radio), git(image)));
+            let s = session(radio, CORPUS);
+            let fw = h.join("fw.bin");
+            std::fs::write(&fw, dm32_sim::synthetic_app(git(image), 0x8000, 7)).unwrap();
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let mut confirm = Cursor::new(Vec::new());
+            let done = flash_with_session(
+                FlashCmd::Write(FlashWriteArgs {
+                    port: "sim".into(),
+                    any_cable: false,
+                    image: fw,
+                    slow_cable: false,
+                    manifest: None,
+                    backup: true,
+                    use_backup: None,
+                    data_flash: false,
+                    dry_run: true,
+                    yes: false,
+                    expect_plan: None,
+                }),
+                FlashIo {
+                    confirm: &mut confirm,
+                    out: &mut out,
+                    err: &mut err,
+                    rom_countdown: false,
+                },
+                &s,
+            );
+            let (out, err) = (
+                String::from_utf8(out).unwrap(),
+                String::from_utf8(err).unwrap(),
+            );
+            assert_eq!(done.code, 0, "{out}{err}");
+            assert!(out.contains("plan hash "), "{out}{err}");
+            let warned: Vec<&str> = out
+                .lines()
+                .filter(|l| l.starts_with("warning: this firmware is for"))
+                .collect();
+            if radio == image {
+                assert!(warned.is_empty(), "{out}");
+                continue;
+            }
+            assert_eq!(warned.len(), 1, "{out}");
+            let want = format!(
+                "warning: this firmware is for {}, the radio runs {}: once installed, its codeplug will be read with \
+                 the other family's meanings; read it (codeplug read) and run `codeplug migrate-check --file FILE \
+                 --family {} --to {}` first",
+                title(image),
+                title(radio),
+                radio.name(),
+                image.name()
+            );
+            assert_eq!(warned[0], want);
+            let at = |p: &str| out.lines().position(|l| l.starts_with(p)).unwrap();
+            assert!(at("warning: this firmware") < at("plan: "), "{out}");
+        }
+    }
+}
+
+fn title(f: Family) -> &'static str {
+    match f {
+        Family::Fork => "the DM32-nxdn-p25 fork",
+        Family::Upstream => "upstream RadioFoundry",
     }
 }

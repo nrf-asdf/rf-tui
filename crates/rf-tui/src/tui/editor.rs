@@ -452,14 +452,6 @@ impl Meta {
     }
 }
 
-/// `fork` or `upstream`, as `current.json` records it.
-fn family_name(f: Family) -> &'static str {
-    match f {
-        Family::Fork => "fork",
-        Family::Upstream => "upstream",
-    }
-}
-
 /// The autosaved draft: `<dir>/current.bin` ([`DRAFT_MAGIC`], then the encoded model, secrets stripped) and
 /// `<dir>/current.json` ([`Meta`]). The caller picks `dir`: `<data_dir>/drafts`, or `<data_dir>/sim/drafts` in sim
 /// mode.
@@ -501,7 +493,7 @@ impl Draft {
             source_sha256: ed.source_sha256.clone(),
             source_at,
             keys_restorable,
-            family: Some(family_name(family).into()),
+            family: Some(family.name().into()),
         };
         let json = serde_json::to_vec_pretty(&meta).map_err(io::Error::other)?;
 

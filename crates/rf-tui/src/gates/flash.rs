@@ -116,6 +116,7 @@ use dm32_proto::identify::{Firmware, IdentifyError, Link, Timing as IdTiming, id
 use dm32_proto::ports::list_ports;
 use dm32_proto::serial::{SerialTransport, open_readonly};
 use dm32_proto::transport::Transport;
+use dm32_proto::version::RadioFamily;
 use sha2::{Digest, Sha256};
 
 use super::real_port::{
@@ -154,6 +155,9 @@ pub struct FlashEnv {
     pub rom_countdown: bool,
     /// The firmware git string gate 0's identify heard (a real port), for the bench log.
     pub git: Option<String>,
+    /// The family the radio runs, as gate 0's identify (a real port) or the simulator's VERSION told it; `None`: not
+    /// known (nothing answered, stock firmware). A write of a firmware for the other family warns (ruling R23).
+    pub radio_family: Option<RadioFamily>,
 }
 
 impl FlashEnv {
@@ -165,6 +169,7 @@ impl FlashEnv {
             data_dir,
             rom_countdown: std::io::IsTerminal::is_terminal(&std::io::stderr()),
             git: None,
+            radio_family: None,
         }
     }
 
@@ -1386,6 +1391,11 @@ pub fn run_flash_write<T: Transport + Simulated>(
             image.manifest_source.label()
         ),
     ];
+    // ruling R23: a firmware for the other family warns (it does not block)
+    lines.extend(crate::compat::cross_family_warning(
+        crate::compat::firmware_family(image.git.as_deref(), image.manifest.features.as_deref()),
+        env.radio_family,
+    ));
 
     // --- the backup gate ---
     let mut words: Vec<(String, &str)> = Vec::new();
@@ -1903,6 +1913,15 @@ fn port_refusal(path: &str, why: &str, probed: bool) -> String {
     )
 }
 
+/// A real port past gate 0 ([`open_real_port`]): the stub port, gate 0's answer, and what identify heard of the
+/// firmware (its git, for the bench log; its family, for ruling R23's warning).
+pub struct RealPort {
+    pub port: StubPort<SerialTransport>,
+    pub gate0: Gate0,
+    pub git: Option<String>,
+    pub family: Option<RadioFamily>,
+}
+
 /// Gate 0 on a real port (spec 3.1): the cable's USB ID (before the port is opened), the port opened behind the
 /// read-only guard, a read-only identify, [`real_port_decision`]; only then the stub port's permit, and the guard
 /// taken off for the stub link. `Err`: the exit code, the reason written; nothing but identify's probes was sent.
@@ -1914,7 +1933,7 @@ pub fn open_real_port(
     kind: FlashKind,
     out: &mut dyn Write,
     err: &mut dyn Write,
-) -> Result<(StubPort<SerialTransport>, Gate0, Option<String>), i32> {
+) -> Result<RealPort, i32> {
     let refuse = |err: &mut dyn Write, why: &str, probed: bool| {
         let _ = writeln!(err, "{}", port_refusal(path, why, probed));
         EXIT_REFUSED
@@ -1938,7 +1957,9 @@ pub fn open_real_port(
         Ok(g) => g,
         Err(e) => return Err(refuse(err, &e.to_string(), false)),
     };
-    let heard = heard(identify(&mut guarded, &IdTiming::default()));
+    let fw = identify(&mut guarded, &IdTiming::default());
+    let family = fw.as_ref().ok().and_then(crate::compat::radio_family);
+    let heard = heard(fw);
     match &heard {
         Heard::OpenFw { board, git } => {
             let _ = writeln!(out, "identify: the open firmware on a {board}, git={git}");
@@ -1977,14 +1998,15 @@ pub fn open_real_port(
         );
     }
     match real_port_decision(&port, &heard, kind) {
-        Ok(g @ Gate0::RealChecked { .. }) => Ok((
-            guarded.into_stub_port(StubPortPermit::new(RealPortOk { _sealed: () })),
-            g,
-            match heard {
+        Ok(g @ Gate0::RealChecked { .. }) => Ok(RealPort {
+            port: guarded.into_stub_port(StubPortPermit::new(RealPortOk { _sealed: () })),
+            gate0: g,
+            git: match heard {
                 Heard::OpenFw { git, .. } if !git.is_empty() => Some(git),
                 _ => None,
             },
-        )),
+            family,
+        }),
         Ok(Gate0::Simulator) => Err(refuse(err, "a real port can't pass as the simulator", true)),
         Err(why) => Err(refuse(err, &why, true)),
     }

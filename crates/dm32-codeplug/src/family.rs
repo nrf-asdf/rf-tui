@@ -35,6 +35,24 @@ pub enum Family {
     Upstream,
 }
 
+impl Family {
+    /// `fork` or `upstream`: the word `--family` takes and a draft's `current.json` records.
+    pub fn name(self) -> &'static str {
+        match self {
+            Family::Fork => "fork",
+            Family::Upstream => "upstream",
+        }
+    }
+
+    /// The other family.
+    pub fn other(self) -> Family {
+        match self {
+            Family::Fork => Family::Upstream,
+            Family::Upstream => Family::Fork,
+        }
+    }
+}
+
 // --- which family an image was written for (reference §1.3) ---
 
 /// What [`image_family`] makes of an image's markers (reference §1.3). The image itself carries no family: these are
@@ -307,10 +325,7 @@ pub fn migration_source(cp: &Codeplug, to: Family) -> Option<Family> {
     if from != to {
         return Some(from);
     }
-    matches!(image_family(cp.base()), ImageFamily::Mixed { .. }).then_some(match to {
-        Family::Fork => Family::Upstream,
-        Family::Upstream => Family::Fork,
-    })
+    matches!(image_family(cp.base()), ImageFamily::Mixed { .. }).then_some(to.other())
 }
 
 /// Every hit of moving `cp` to a radio of family `to`, read with [`migration_source`]'s family (empty when that is
