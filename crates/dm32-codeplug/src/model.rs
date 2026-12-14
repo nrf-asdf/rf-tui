@@ -1486,6 +1486,18 @@ pub enum EditError {
     KeyIdRange { alg: KeyAlg, id: u16 },
     /// Another key of this algorithm has this ID (the editor's `editor.problem.key_duplicate`).
     KeyIdTaken { alg: KeyAlg, id: u16 },
+    /// A `Member::Kept` the list does not hold as a number as read (a dangling member cannot be invented).
+    NotKept { number: u16 },
+    /// More members than a zone (80) or an RX list (32) holds.
+    TooMany { max: usize },
+}
+
+/// A zone or RX-list member as the member setters take it: a record of the pool, or a member the list already holds
+/// as a number as read (naming no record), kept as it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Member {
+    Record(u16),
+    Kept(u16),
 }
 
 impl std::fmt::Display for EditError {
@@ -1528,6 +1540,10 @@ impl std::fmt::Display for EditError {
             EditError::KeyIdTaken { alg, id } => {
                 write!(f, "another {} key has ID {id}", alg.token())
             }
+            EditError::NotKept { number } => {
+                write!(f, "the list does not hold {number} as a number as read")
+            }
+            EditError::TooMany { max } => write!(f, "more than {max} members"),
         }
     }
 }
@@ -2737,6 +2753,105 @@ impl Codeplug {
         let z = &mut self.zones[index];
         z.channels = channels;
         z.dangling = Vec::new();
+        Ok(())
+    }
+
+    /// Zone `index`'s members as stored: a number as read (dangling mark set) is `Kept`, unless a channel now has
+    /// its number, when it reads as `Record`.
+    pub fn zone_members(&self, index: usize) -> Option<Vec<Member>> {
+        let z = self.zones.get(index)?;
+        Some(self.read_members(Table::Channels, &z.channels, &z.dangling))
+    }
+
+    /// RX list `list`'s members as stored (see [`Codeplug::zone_members`]; contacts).
+    pub fn rx_members(&self, list: u8) -> Option<Vec<Member>> {
+        let l = self.rx_lists.iter().find(|l| l.number == list)?;
+        Some(self.read_members(Table::Contacts, &l.members, &l.dangling))
+    }
+
+    fn read_members(&self, t: Table, members: &[u16], marks: &[bool]) -> Vec<Member> {
+        members
+            .iter()
+            .enumerate()
+            .map(|(i, &n)| {
+                if member_dangling(marks, i) && !self.has(t, n) {
+                    Member::Kept(n)
+                } else {
+                    Member::Record(n)
+                }
+            })
+            .collect()
+    }
+
+    /// Check `members` against pool `t` and the lists's current `members`/`marks`; the new members and marks.
+    fn build_members(
+        &self,
+        t: Table,
+        max: usize,
+        cur: &[u16],
+        marks: &[bool],
+        members: &[Member],
+    ) -> Result<(Vec<u16>, Vec<bool>), EditError> {
+        if members.len() > max {
+            return Err(EditError::TooMany { max });
+        }
+        let mut out = Vec::with_capacity(members.len());
+        let mut loose = Vec::with_capacity(members.len());
+        for &m in members {
+            match m {
+                Member::Record(n) => {
+                    if !self.has(t, n) {
+                        return Err(EditError::NoRecord {
+                            table: t,
+                            number: n,
+                        });
+                    }
+                    out.push(n);
+                    loose.push(false);
+                }
+                Member::Kept(n) => {
+                    if !cur
+                        .iter()
+                        .enumerate()
+                        .any(|(i, &c)| c == n && member_dangling(marks, i))
+                    {
+                        return Err(EditError::NotKept { number: n });
+                    }
+                    out.push(n);
+                    loose.push(true);
+                }
+            }
+        }
+        Ok((out, loose))
+    }
+
+    /// Set zone `index`'s members (at most 80), keeping the dangling ones given as `Kept`. See [`Member`].
+    pub fn set_zone_members(
+        &mut self,
+        index: usize,
+        members: Vec<Member>,
+    ) -> Result<(), EditError> {
+        let z = self.zones.get(index).ok_or(EditError::NoIndex {
+            what: "zones",
+            index,
+        })?;
+        let (ch, marks) =
+            self.build_members(Table::Channels, 80, &z.channels, &z.dangling, &members)?;
+        let z = &mut self.zones[index];
+        z.channels = ch;
+        z.dangling = marks;
+        Ok(())
+    }
+
+    /// Set RX list `list`'s members (at most 32), keeping the dangling ones given as `Kept`. See [`Member`].
+    pub fn set_rx_members(&mut self, list: u8, members: Vec<Member>) -> Result<(), EditError> {
+        let i = self.index_of(Table::RxLists, list.into())?;
+        let l = &self.rx_lists[i];
+        let (m, marks) =
+            self.build_members(Table::Contacts, 32, &l.members, &l.dangling, &members)?;
+        let l = &mut self.rx_lists[i];
+        l.members = m;
+        l.dangling = marks;
         Ok(())
     }
 
