@@ -1167,7 +1167,7 @@ fn recover_of_silent_radio_unchanged() {
 /// A cross-family dry run lists class (a) hits and records them; its restart fails (the sim refuses the restart's
 /// POKEs), so the loader keeps running. The write after it can't read the codeplug (the probe meets the loader): it
 /// refuses without the acceptance (exit 3, nothing sent past the probe's HELLO, no backup), and with
-/// `--accept-clear-transmit` writes. The record stays: the attach told no chip UID, and only the connected UID's go.
+/// `--accept-clear-transmit` writes; the record it showed and had accepted is gone.
 #[test]
 fn dry_run_restart_failed_then_write_needs_acceptance() {
     let d = scratch("pending");
@@ -1283,9 +1283,8 @@ fn dry_run_restart_failed_then_write_needs_acceptance() {
         "{}",
         r.text()
     );
-    // a loader left running tells no chip UID, so the record (made with this radio's UID) is not cleared: only records
-    // of the connected UID go (ruling R12); it asks again only where the check can't run (fail closed)
-    assert!(marker.exists(), "{}", r.text());
+    // the record shown and accepted goes, by its id (ruling R15), though the attach told no chip UID
+    assert!(!marker.exists(), "{}", r.text());
 }
 
 /// The same refusal where the radio's family is not known (a real port whose identify heard nothing while the
@@ -1443,8 +1442,8 @@ fn record_binds_every_image_of_the_family() {
     let want = other_upstream_image();
     assert_eq!(&pm[0xC000..0xC000 + want.len()], &want[..]);
     assert!(
-        d.join("migration-pending.json").exists(),
-        "an attach knows no UID: {}",
+        !d.join("migration-pending.json").exists(),
+        "the accepted record goes by its id: {}",
         r.text()
     );
 }
@@ -1646,4 +1645,172 @@ fn only_an_accepting_or_checking_write_clears() {
     );
     r.assert_written(UPSTREAM_GIT);
     assert!(!marker.exists(), "{}", r.text());
+}
+
+// --- ruling R15: a run clears only the records it showed and had accepted ---
+
+/// Radio Y's boot ROM recover dry run records its hits without a UID (and its restart may fail); radio Z, through the
+/// boot ROM with its firmware answering, runs its own check and the operator accepts Z's hits with the flag. The
+/// connection has no UID, so Z's acceptance clears nothing: Y's record survives and still refuses Y.
+#[test]
+fn accepting_own_hits_without_uid_keeps_other_records() {
+    let made = scratch("r15-bundle");
+    let bundle = fork_bundle(&made);
+    let d = scratch("r15-route-a");
+    let e = env(&d, Some(RadioFamily::Fork));
+    let marker = d.join("migration-pending.json");
+    let y = write_on(
+        fork_radio(&fork_class_a()),
+        &dry(&recover_req(&image(UPSTREAM_GIT), &bundle)),
+        &e,
+        "",
+        |_| {},
+    );
+    assert_eq!(y.f.code, 0, "{}", y.text());
+    assert!(marker.exists(), "{}", y.text());
+    let z = write_on(
+        fork_radio(&fork_class_a()),
+        &FlashWriteRequest {
+            accept_clear_transmit: true,
+            ..recover_req(&image(UPSTREAM_GIT), &bundle)
+        },
+        &e,
+        "",
+        |_| {},
+    );
+    z.assert_written(UPSTREAM_GIT);
+    assert_eq!(accepted_ids(&z), vec!["A1", "A2"]);
+    assert!(
+        marker.exists(),
+        "Y's record survives Z's acceptance: {}",
+        z.text()
+    );
+    let r = write(
+        fork_radio(&fork_class_a()),
+        &write_req(&image(UPSTREAM_GIT)),
+        &env(&d, None),
+        "",
+    );
+    assert_eq!(r.f.code, EXIT_REFUSED, "{}", r.text());
+    assert!(r.h.stub_frames().is_empty(), "{}", r.text());
+}
+
+/// A reader of typed answers that, when the question is read (after the records were listed), adds another record
+/// to the file: one written between the show and the clear.
+struct InjectOnRead {
+    inner: Cursor<Vec<u8>>,
+    marker: PathBuf,
+    done: bool,
+}
+
+impl InjectOnRead {
+    fn inject(&mut self) {
+        if std::mem::replace(&mut self.done, true) {
+            return;
+        }
+        let mut v: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&self.marker).unwrap()).unwrap();
+        v["pending"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "id": "written-meanwhile",
+                "radio_uid": null,
+                "to": "upstream",
+                "class_a": ["A1"],
+                "created": "meanwhile",
+            }));
+        std::fs::write(&self.marker, serde_json::to_vec(&v).unwrap()).unwrap();
+    }
+}
+
+impl std::io::Read for InjectOnRead {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.inject();
+        self.inner.read(buf)
+    }
+}
+
+impl std::io::BufRead for InjectOnRead {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        self.inject();
+        self.inner.fill_buf()
+    }
+    fn consume(&mut self, n: usize) {
+        self.inner.consume(n);
+    }
+}
+
+/// Two UID-less records (two radios' boot ROM dry runs): an install that can't read the codeplug lists both, N is
+/// the sum of their hits (`clear 4`), and accepting it clears exactly those two; a record written after the list was
+/// shown stays.
+#[test]
+fn every_record_shown_and_only_those_cleared() {
+    let made = scratch("r15-bundle-b");
+    let bundle = fork_bundle(&made);
+    let d = scratch("r15-route-b");
+    let e = env(&d, Some(RadioFamily::Fork));
+    let marker = d.join("migration-pending.json");
+    for _ in 0..2 {
+        let y = write_on(
+            fork_radio(&fork_class_a()),
+            &dry(&recover_req(&image(UPSTREAM_GIT), &bundle)),
+            &e,
+            "",
+            |_| {},
+        );
+        assert_eq!(y.f.code, 0, "{}", y.text());
+    }
+    let req = FlashWriteRequest {
+        yes: false,
+        clear_by_typing: true,
+        ..write_req(&image(UPSTREAM_GIT))
+    };
+    // a wrong count (one record's): refused
+    let r = write(
+        fork_radio(&fork_class_a()),
+        &req,
+        &env(&d, None),
+        "clear 2\n",
+    );
+    assert_eq!(r.f.code, EXIT_REFUSED, "{}", r.text());
+    assert!(r.out.contains("2 records in"), "{}", r.text());
+    assert_eq!(r.out.matches("  a dry run (").count(), 2, "{}", r.text());
+    assert!(r.err.contains("Type `clear 4`"), "{}", r.text());
+    // `clear 4`: written; the two shown go, the one written meanwhile stays
+    let mut port = SimPort::new(fork_radio(&fork_class_a()), false);
+    let h = port.handle();
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let mut typed = InjectOnRead {
+        inner: Cursor::new(b"clear 4\nwrite 8\n".to_vec()),
+        marker: marker.clone(),
+        done: false,
+    };
+    let f = run_flash_write(
+        &mut port,
+        Gate0::Simulator,
+        &req,
+        &env(&d, None),
+        &mut typed,
+        &mut out,
+        &mut err,
+    );
+    let text = format!(
+        "{}\n--- stderr ---\n{}",
+        String::from_utf8_lossy(&out),
+        String::from_utf8_lossy(&err)
+    );
+    assert_eq!(f.code, 0, "{text}");
+    assert!(f.report.is_some(), "{text}");
+    let left: serde_json::Value = serde_json::from_slice(&std::fs::read(&marker).unwrap()).unwrap();
+    let ids: Vec<&str> = left["pending"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, vec!["written-meanwhile"], "{text}");
+    let pm = h.program_flash();
+    let want = image(UPSTREAM_GIT);
+    assert_eq!(&pm[0xC000..0xC000 + want.len()], &want[..]);
 }

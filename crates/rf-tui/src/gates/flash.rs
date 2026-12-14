@@ -44,9 +44,10 @@
 //!    listed class (a) hits records them for the radio's chip UID and the target family, not the image, in case its
 //!    restart fails and leaves the loader running) of the same target family, this radio's or one of unknown radio,
 //!    must be accepted as the hits themselves (refused otherwise, exit 3, nothing sent past the probe); with no record,
-//!    as before; an unreadable record file refuses a write, naming it. Completion never clears a record (ruling R14):
-//!    after the loader told the UID, a write to that family that accepted the hits or read and checked this radio's
-//!    codeplug drops the records with that UID; UID-less ones go only when it accepted them on a UID-less connection.
+//!    as before; an unreadable record file refuses a write, naming it. Every matching record is shown, N is the sum of
+//!    their hits. Completion never clears a record (ruling R14): a write drops exactly the records it showed and had
+//!    accepted, by id (ruling R15), and one that read and checked this radio's codeplug the records with the connected
+//!    UID (none when it has no UID).
 //! 2. **The journal and the backup gate's route**, before anything is sent. A journal holding a recorded failure (a
 //!    changed bootloader) refuses everything until a person removes it. With no journal: a backup made now
 //!    (`--backup`, not through the boot ROM nor on a radio gate 0's identify could not place, either of which may be
@@ -1293,9 +1294,9 @@ struct Migration {
     /// A dry run recorded its class (a) hits ([`pending`]): that record's id, which gets the chip UID once the loader
     /// tells it.
     recorded: Option<String>,
-    /// A write accepted class (a) hits (found now, or recorded by a dry run): once the loader told the radio's UID,
-    /// this radio's records of `to` go.
-    forget: bool,
+    /// The records a write showed and had accepted ([`pending_gate`], ruling R15): exactly these go, by id, once the
+    /// loader answered.
+    forget_ids: Vec<String>,
 }
 
 /// Gate 1b (module docs): when `image` (the family of what is put on the radio) and the radio's family are both known
@@ -1473,8 +1474,6 @@ fn migration_gate<T: Transport>(
             family_title(check.source),
             check.rest()
         )],
-        // a write that accepted them: this radio's records of the family go once the loader tells its UID
-        forget: n > 0 && !how.dry_run,
         accepted: accepted.hits,
         checked: true,
         recorded,
@@ -1482,23 +1481,15 @@ fn migration_gate<T: Transport>(
     })
 }
 
-/// Drop this radio's pending records of family `to` ([`pending::PendingStore::clear`]: `uid` is the connection's,
-/// after the loader told it); a failure only warns (the records stay, and ask for the acceptance again: fail closed).
-fn forget_pending(
-    store: &pending::PendingStore,
-    to: dm32_codeplug::Family,
-    uid: Option<&str>,
-    err: &mut dyn Write,
-) {
-    if let Err(e) = store.clear(to, uid) {
-        let _ = writeln!(
-            err,
-            "warning: the migration check's pending record in {} could not be updated ({e}): a later install to {} \
-             that can't read the codeplug will ask for the acceptance again",
-            store.path().display(),
-            family_title(to)
-        );
-    }
+/// A pending-record update that failed: a warning only (the records stay, and ask for the acceptance again: fail
+/// closed).
+fn pending_not_updated(store: &pending::PendingStore, e: &std::io::Error, err: &mut dyn Write) {
+    let _ = writeln!(
+        err,
+        "warning: the migration check's pending records in {} could not be updated ({e}): a later install that can't \
+         read the codeplug will ask for the acceptance again",
+        store.path().display()
+    );
 }
 
 /// Gate 1b when the radio's codeplug can't be read (`why`): a dry run's record of class (a) hits for target family
@@ -1528,14 +1519,14 @@ fn pending_gate(
             &format!("{more}. Nothing was sent past the probe (no loader was sent)"),
         ))
     };
-    let p = match store.find(to, None) {
-        Ok(None) => {
+    let found = match store.find(to, None) {
+        Ok(v) if v.is_empty() => {
             if let Some(line) = quiet {
                 let _ = writeln!(err, "{line}");
             }
             return Ok(base);
         }
-        Ok(Some(p)) => p,
+        Ok(v) => v,
         Err(e) => {
             let what = format!(
                 "the migration check can't run ({why}), and the record of class (a) hits dry runs found, {}, can't \
@@ -1550,26 +1541,41 @@ fn pending_gate(
             return Err(refuse(err, &what));
         }
     };
-    let n = p.class_a.len();
+    // ruling R15: every record that may be about this install, each with its hits; N is their sum, and an acceptance
+    // is of exactly these (by id)
+    let n: usize = found.iter().map(|p| p.class_a.len()).sum();
     let _ = writeln!(
         out,
-        "migration check: not run: {why}; a dry run ({}) found {} ({}) in {} codeplug, recorded in {}: once the radio \
-         runs {} those channels may transmit in the clear",
-        p.created,
-        plural(n, "class (a) hit", "class (a) hits"),
-        p.class_a.join(", "),
-        match &p.radio_uid {
-            Some(u) => format!("the radio with chip UID {u}'s"),
-            None => "a radio's (its chip UID not known)".to_string(),
-        },
+        "migration check: not run: {why}; {} in {} of class (a) hits dry runs found, which may be this radio's: once \
+         the radio runs {} those channels may transmit in the clear",
+        plural(found.len(), "record", "records"),
         store.path().display(),
         family_title(to)
     );
-    let line = |state: String, forget: bool| Migration {
+    for p in &found {
+        let _ = writeln!(
+            out,
+            "  a dry run ({}) found {} ({}) in {} codeplug",
+            p.created,
+            plural(p.class_a.len(), "class (a) hit", "class (a) hits"),
+            p.class_a.join(", "),
+            match &p.radio_uid {
+                Some(u) => format!("the radio with chip UID {u}'s"),
+                None => "a radio's (its chip UID not known)".to_string(),
+            },
+        );
+    }
+    let shown: Vec<String> = found.into_iter().map(|p| p.id).collect();
+    let records = if shown.len() == 1 {
+        "the dry run's".to_string()
+    } else {
+        format!("{} dry runs'", shown.len())
+    };
+    let line = |state: String, accepted: bool| Migration {
         lines: vec![format!(
-            "migration check (above): not run (the codeplug can't be read now); the dry run's {state}"
+            "migration check (above): not run (the codeplug can't be read now); {records} {state}"
         )],
-        forget,
+        forget_ids: if accepted { shown.clone() } else { Vec::new() },
         ..base
     };
     if how.flag {
@@ -1596,12 +1602,12 @@ fn pending_gate(
     if !how.by_typing || how.yes {
         return Err(refuse(
             err,
-            "the class (a) hits a dry run found were not accepted; give --accept-clear-transmit to write anyway",
+            "the class (a) hits dry runs found were not accepted; give --accept-clear-transmit to write anyway",
         ));
     }
     let _ = write!(
         err,
-        "Type `clear {n}` ({n} = the number of class (a) hits) to write anyway, anything else to stop: "
+        "Type `clear {n}` ({n} = the number of class (a) hits listed) to write anyway, anything else to stop: "
     );
     let _ = err.flush();
     let mut answer = String::new();
@@ -1619,11 +1625,11 @@ fn pending_gate(
     ))
 }
 
-/// After the loader told the connection's UID (`None`: it has none): a dry run's record ([`Migration::recorded`])
-/// gets it. Ruling R14: completing a run never clears a record; a write (not a dry run) clears this radio's records of
-/// the family only when it accepted class (a) hits ([`Migration::forget`]) or read and checked this radio's codeplug
-/// itself ([`Migration::checked`]): those with the connected UID; UID-less ones only when it accepted the hits and the
-/// connection has no UID either (they may be another radio's otherwise).
+/// After the loader answered (`uid`: the connection's chip UID, `None`: it has none): a dry run's record
+/// ([`Migration::recorded`]) gets the UID. Ruling R14: completing a run never clears a record. Ruling R15: a write
+/// clears exactly the records it showed and had accepted ([`Migration::forget_ids`]), and, when it read and checked
+/// this radio's codeplug itself ([`Migration::checked`]) and the UID is known, the records with that UID; with no UID,
+/// nothing else.
 fn after_connect(
     m: &Migration,
     env: &FlashEnv,
@@ -1642,15 +1648,16 @@ fn after_connect(
             store.path().display()
         );
     }
-    let Some(to) = m.to else {
+    if dry_run {
         return;
-    };
-    let clears = match uid {
-        Some(_) => !dry_run && (m.forget || m.checked),
-        None => m.forget,
-    };
-    if clears {
-        forget_pending(&store, to, uid, err);
+    }
+    if let Err(e) = store.clear_ids(&m.forget_ids) {
+        pending_not_updated(&store, &e, err);
+    }
+    if let (Some(to), Some(uid), true) = (m.to, uid, m.checked)
+        && let Err(e) = store.clear(to, uid)
+    {
+        pending_not_updated(&store, &e, err);
     }
 }
 

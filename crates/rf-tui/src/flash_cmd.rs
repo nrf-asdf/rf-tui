@@ -108,9 +108,10 @@ A dry run that found class (a) channels records them (migration-pending.json in 
 UID and the family its codeplug would be read as; not for the image). If the radio's restart after it fails, the
 loader stays running and the next run can't read the codeplug (nor can one whose radio answers nothing): any write,
 restore or recover to that family then refuses, exit 3, nothing sent past the probe, unless --accept-clear-transmit
-(the typed `clear N`) accepts them. Completing an install does not clear records: a radio's records go only when
-a write to that family accepts the hits or reads and checks its codeplug itself. A record file that can't be read
-refuses such a run: delete it after checking the radio's codeplug.";
+(the typed `clear N`, N the hits of every record listed) accepts them. Completing an install does not clear records:
+a write clears only the records it listed and had accepted, and, when it reads and checks the radio's codeplug
+itself, that radio's records (by chip UID). A record file that can't be read refuses such a run: delete it after
+checking the radio's codeplug.";
 
 const BACKUP_MANDATORY: &str = "\
 The backup is mandatory: --backup backs the radio up now (program flash and calibration, every sector checked,

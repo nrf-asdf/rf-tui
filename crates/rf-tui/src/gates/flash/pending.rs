@@ -9,9 +9,9 @@
 //! simulator answers the loader-left-running probe). Such a write, restore or recover to that family refuses while a
 //! record matches (the same target family and the same UID, or either UID unknown: fail closed) unless the hits are
 //! accepted (`--accept-clear-transmit`, or the typed `clear N`). Completing an install never clears a record (ruling
-//! R14). After the loader told the connection's UID, a write to that family that accepted the hits, or that read and
-//! checked this radio's codeplug itself, drops the records with that UID; UID-less records go only when the write
-//! accepted the hits and the connection has no UID either (the boot ROM path, a loader left running).
+//! R14). A run that showed records and had their hits accepted drops exactly those records, by id (ruling R15); a
+//! write that read and checked this radio's codeplug itself drops the records with the connected UID, once the loader
+//! told it (none when the connection has no UID).
 //!
 //! Written atomically (a partial of this writer's own, mode 0600, synced, renamed over, the directory synced), as the
 //! flash journal is; every load-modify-save holds an exclusive advisory lock on `migration-pending.lock` beside it, so
@@ -156,16 +156,21 @@ impl PendingStore {
         f()
     }
 
-    /// A record that may be about this install: target family `to`, and the same UID or either side not knowing it
-    /// (`uid` `None`: not known yet). `Err`: the file is there but can't be read (the caller refuses).
-    pub(crate) fn find(&self, to: Family, uid: Option<&str>) -> io::Result<Option<Pending>> {
-        Ok(self.load()?.pending.into_iter().find(|p| {
-            p.to == to.name()
-                && match (p.radio_uid.as_deref(), uid) {
-                    (Some(a), Some(b)) => a == b,
-                    _ => true,
-                }
-        }))
+    /// Every record that may be about this install: target family `to`, and the same UID or either side not knowing
+    /// it (`uid` `None`: not known yet). `Err`: the file is there but can't be read (the caller refuses).
+    pub(crate) fn find(&self, to: Family, uid: Option<&str>) -> io::Result<Vec<Pending>> {
+        Ok(self
+            .load()?
+            .pending
+            .into_iter()
+            .filter(|p| {
+                p.to == to.name()
+                    && match (p.radio_uid.as_deref(), uid) {
+                        (Some(a), Some(b)) => a == b,
+                        _ => true,
+                    }
+            })
+            .collect())
     }
 
     /// Record a dry run's class (a) hits for target family `to` (UID not known yet); every other record stays. The
@@ -208,24 +213,34 @@ impl PendingStore {
         self.save(&f)
     }
 
-    /// Drop the records of target family `to` whose UID is exactly `uid` (`None`: the UID-less ones). Which a run may
-    /// drop is the caller's rule (ruling R14). None there is fine.
-    pub(crate) fn clear(&self, to: Family, uid: Option<&str>) -> io::Result<()> {
+    /// Drop the records of target family `to` whose UID is exactly `uid` (a write that read and checked that radio's
+    /// codeplug itself, ruling R14; UID-less records never go this way). None there is fine.
+    pub(crate) fn clear(&self, to: Family, uid: &str) -> io::Result<()> {
+        self.drop_where(|p| p.to == to.name() && p.radio_uid.as_deref() == Some(uid))
+    }
+
+    /// Drop exactly the records with these ids (the ones a run showed and had accepted, ruling R15); others stay,
+    /// those written since among them.
+    pub(crate) fn clear_ids(&self, ids: &[String]) -> io::Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        self.drop_where(|p| ids.contains(&p.id))
+    }
+
+    fn drop_where(&self, gone: impl Fn(&Pending) -> bool) -> io::Result<()> {
         if !self.path().exists() {
             return Ok(());
         }
-        self.locked(|| self.clear_locked(to, uid))
-    }
-
-    fn clear_locked(&self, to: Family, uid: Option<&str>) -> io::Result<()> {
-        let mut f = self.load()?;
-        let before = f.pending.len();
-        f.pending
-            .retain(|p| !(p.to == to.name() && p.radio_uid.as_deref() == uid));
-        if f.pending.len() == before {
-            return Ok(());
-        }
-        self.save(&f)
+        self.locked(|| {
+            let mut f = self.load()?;
+            let before = f.pending.len();
+            f.pending.retain(|p| !gone(p));
+            if f.pending.len() == before {
+                return Ok(());
+            }
+            self.save(&f)
+        })
     }
 }
 
@@ -265,19 +280,21 @@ mod tests {
     fn keyed_by_radio_and_target_family() {
         let d = scratch("keys");
         let s = PendingStore::new(&d);
-        assert_eq!(s.find(Family::Upstream, None).unwrap(), None);
+        assert!(s.find(Family::Upstream, None).unwrap().is_empty());
         let x = s.record(Family::Upstream, &["A1", "A2"]).unwrap();
         s.set_uid(&x, "1-2-3").unwrap();
-        let p = s.find(Family::Upstream, None).unwrap().unwrap();
+        let p = s.find(Family::Upstream, None).unwrap().remove(0);
         assert_eq!(p.radio_uid.as_deref(), Some("1-2-3"));
         assert_eq!(p.class_a, vec!["A1", "A2"]);
-        assert!(s.find(Family::Upstream, Some("1-2-3")).unwrap().is_some());
-        assert_eq!(
-            s.find(Family::Upstream, Some("4-5-6")).unwrap(),
-            None,
+        assert_eq!(s.find(Family::Upstream, Some("1-2-3")).unwrap().len(), 1);
+        assert!(
+            s.find(Family::Upstream, Some("4-5-6")).unwrap().is_empty(),
             "another radio"
         );
-        assert_eq!(s.find(Family::Fork, None).unwrap(), None, "another family");
+        assert!(
+            s.find(Family::Fork, None).unwrap().is_empty(),
+            "another family"
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -313,34 +330,35 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
     }
 
-    /// Ruling R12 (b): clearing for X keeps Y's and the UID-less record; clearing with no UID drops only UID-less ones.
+    /// Ruling R14: clearing for X keeps Y's and the UID-less record; ruling R15: clearing by id drops exactly those.
     #[test]
-    fn clear_only_this_radios() {
+    fn clear_only_this_radios_or_these_ids() {
         let d = scratch("clear");
         let s = PendingStore::new(&d);
         for who in ["X", "Y"] {
             let id = s.record(Family::Upstream, &["A1"]).unwrap();
             s.set_uid(&id, who).unwrap();
         }
-        s.record(Family::Upstream, &["A1"]).unwrap();
-        s.clear(Family::Upstream, Some("X")).unwrap();
+        let a = s.record(Family::Upstream, &["A1"]).unwrap();
+        let b = s.record(Family::Upstream, &["A2"]).unwrap();
+        s.clear(Family::Upstream, "X").unwrap();
+        s.clear(Family::Fork, "Y").unwrap();
         let mut got = uids(&s);
         got.sort();
         assert_eq!(
             got,
             vec![
                 (None, "upstream".to_string()),
+                (None, "upstream".to_string()),
                 (Some("Y".to_string()), "upstream".to_string())
             ]
         );
-        s.clear(Family::Fork, Some("Y")).unwrap();
-        assert_eq!(uids(&s).len(), 2, "another family's clear");
-        s.clear(Family::Upstream, None).unwrap();
-        assert_eq!(
-            uids(&s),
-            vec![(Some("Y".to_string()), "upstream".to_string())]
-        );
-        s.clear(Family::Upstream, Some("Y")).unwrap();
+        s.clear_ids(&[a]).unwrap();
+        let left = s.find(Family::Upstream, None).unwrap();
+        assert_eq!(left.len(), 2);
+        assert!(left.iter().any(|p| p.id == b), "only the id given goes");
+        s.clear_ids(&[b]).unwrap();
+        s.clear(Family::Upstream, "Y").unwrap();
         assert!(!s.path().exists(), "the last record gone: the file gone");
         let leftovers: Vec<_> = fs::read_dir(&d)
             .unwrap()
