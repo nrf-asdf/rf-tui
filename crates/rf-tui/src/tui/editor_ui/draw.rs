@@ -7,10 +7,13 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::Line;
-use ratatui::widgets::{Block, List, ListItem, ListState, Paragraph, Row, Table, TableState, Wrap};
+use ratatui::widgets::{
+    Block, Borders, Clear, List, ListItem, ListState, Paragraph, Row, Table, TableState, Wrap,
+};
 
 use super::{
-    DIRTY, ITEMS, Item, LEFT_WIDTH, Pane, Question, Typing, WriteForm, record_word, title,
+    DIRTY, ITEMS, Item, LEFT_WIDTH, Pane, PickerView, Question, Side, Typing, WriteForm,
+    members_column, record_word, title,
 };
 use crate::app::App;
 use crate::codeplug_cmd::family_title;
@@ -66,7 +69,13 @@ fn status_text(app: &App) -> String {
 
 fn help_text(app: &App) -> &'static str {
     let v = &app.codeplug;
-    if v.editing() {
+    if let Some(pv) = &v.picker {
+        if pv.filtering {
+            "type to filter   Backspace delete   Enter keep the filter   Esc clear it"
+        } else {
+            "Tab side   / filter   ↑/↓ PgUp/PgDn move   Space add/remove   [ ] move   Enter save   Esc cancel"
+        }
+    } else if v.editing() {
         "Enter accept   Esc cancel   Ctrl-U clear"
     } else if matches!(v.question, Some(Question::OpenFamily { .. })) {
         "f fork   u upstream   n/Esc open nothing"
@@ -81,6 +90,10 @@ fn help_text(app: &App) -> &'static str {
             (_, Item::Problems) => {
                 "↑/↓ move   Enter go to the record   Esc back   u undo   Ctrl-R redo   o open   s save   w write   \
                  Tab next tab   q quit"
+            }
+            (Pane::Form, Item::Table(t)) if members_column(t, family(app)) == Some(v.field) => {
+                "↑/↓ move   Enter pick members   e edit as text   Esc list   a add   d duplicate   x/Del delete   \
+                 R renumber   u undo   Ctrl-R redo   p problems   o open   s save   w write"
             }
             (Pane::Form, _) => {
                 "↑/↓ move   Enter edit   Esc list   a add   d duplicate   x/Del delete   R renumber   u undo   \
@@ -201,6 +214,79 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App) {
             form(f, right, app, t)
         }
         Item::Table(t) => records(f, right, app, t),
+    }
+    if let Some(pv) = &v.picker {
+        picker(f, main, app, pv);
+    }
+}
+
+/// The member picker, over the tables and the record (spec §5.2): the pool still available on the left, the chosen
+/// members in order on the right.
+fn picker(f: &mut Frame, area: Rect, app: &App, pv: &PickerView) {
+    let ed = app.editor.as_ref().expect("drawn with an editor");
+    let cp = ed.cp();
+    let t = pv.table;
+    let p = &pv.picker;
+    let name = csv::columns(t, cp.family())
+        .iter()
+        .position(|h| *h == "Name")
+        .filter(|_| pv.row < csv::rows(cp, t))
+        .map(|c| csv::cell(cp, t, pv.row, c))
+        .unwrap_or_default();
+    let (what, holder) = if t == CsvTable::RxLists {
+        ("RX list", "In the list")
+    } else {
+        ("Zone", "In the zone")
+    };
+    let block = Block::bordered().title(format!(
+        "{what} \"{name}\" members (Tab side, / filter, Space add/remove, [ ] move, Enter save, Esc cancel)"
+    ));
+    let inner = block.inner(area);
+    f.render_widget(Clear, area);
+    f.render_widget(block, area);
+    let [left, right] =
+        Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)]).areas(inner);
+    let mut left_title = "Available".to_string();
+    if !p.filter().is_empty() || pv.filtering {
+        let cursor = if pv.filtering { "_" } else { "" };
+        left_title.push_str(&format!(" (filter: {}{cursor})", p.filter()));
+    }
+    let (n, max) = p.count();
+    let columns = [
+        (
+            left,
+            Side::Available,
+            left_title,
+            p.available()
+                .into_iter()
+                .map(|(_, l)| l)
+                .collect::<Vec<_>>(),
+            Borders::RIGHT,
+        ),
+        (
+            right,
+            Side::Chosen,
+            format!("{holder}  {n}/{max}"),
+            p.chosen(),
+            Borders::NONE,
+        ),
+    ];
+    for (a, side, head, labels, borders) in columns {
+        let empty = labels.is_empty();
+        let mut state = ListState::default();
+        if !empty {
+            state.select(Some(p.cursor(side)));
+        }
+        let focused = p.side() == side && !pv.filtering;
+        let list = List::new(labels.into_iter().map(ListItem::new).collect::<Vec<_>>())
+            .block(
+                Block::new()
+                    .borders(borders)
+                    .title(Line::from(head).style(bold())),
+            )
+            .highlight_symbol("> ")
+            .highlight_style(selected_style(focused));
+        f.render_stateful_widget(list, a, &mut state);
     }
 }
 

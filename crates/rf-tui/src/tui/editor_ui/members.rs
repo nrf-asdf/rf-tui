@@ -20,6 +20,7 @@ pub enum Side {
     Chosen,
 }
 
+#[derive(Debug)]
 pub struct MemberPicker {
     /// Every record of the pool (channels for a zone, contacts for an RX list), number order, labelled.
     pool: Vec<(u16, String)>,

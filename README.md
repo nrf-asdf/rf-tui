@@ -112,10 +112,18 @@ arrows move, Enter picks or runs, Esc goes back, `r` refreshes, PgUp/PgDn scroll
 - **Codeplug**: an editor for the six tables a ham changes day to day: channels, zones, contacts, RX group lists,
   DTMF contacts and APRS, plus the Problems list (`validate`, live after every edit; Enter goes to the record). A
   record's form shows every CSV column as `Header: value`; Enter edits one in the input line, and the value goes
-  through the same parser as `import-csv` (a refused value shows its message and changes nothing). Zones' members are
-  their `Channels` field (names or numbers joined by `|`). Keys (the help line shows them): `a` add, `d` duplicate,
-  `x`/Del delete (asks, naming what the removal clears), `R` renumber the table, `u` undo, Ctrl-R redo, `p`
-  Problems, and:
+  through the same parser as `import-csv` (a refused value shows its message and changes nothing). Keys (the help
+  line shows them): `a` add, `d` duplicate, `x`/Del delete (asks, naming what the removal clears), `R` renumber the
+  table, `u` undo, Ctrl-R redo, `p` Problems, and:
+  - **Members.** Enter on a zone's `Channels` field or an RX list's `Contacts` field opens the member picker: on the
+    left the channels (or contacts) not yet in it, as `number name` in number order; on the right its members in
+    order with the count against the most it holds (`n/80` for a zone, `n/32` for an RX list). A member that names
+    no record shows as `missing #n (kept)` and stays until you remove it. Keys while it is open (every key is the
+    picker's: `q`, `o` and Tab never reach the tab): Tab switch side; `/` filter the left column (case-insensitive;
+    Enter keeps the filter, Esc clears it); ↑/↓ PgUp/PgDn move; Space add the selected one to the end (left; refused
+    with a message when full) or remove it (right); `[` / `]` move the selected member up / down (right); Enter save
+    (one undo step, then Problems and the draft as after any edit); Esc cancel. `e` on the field edits the members as
+    text instead (names or numbers joined by `|`), as before.
   - `o` **open**: type `radio` (runs `codeplug read` on the picked port into
     `<data_dir>/codeplugs/<YYYYMMDDTHHMMSSZ>-from-radio.bin`, then opens it) or a file's path (anything
     `codeplug --file` takes). Unsaved edits ask y/n first. The codeplug is read with one firmware family's meanings
