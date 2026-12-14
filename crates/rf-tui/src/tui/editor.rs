@@ -435,8 +435,9 @@ struct Meta {
     /// (a draft from before R2, when every model was the fork's): the fork's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     family: Option<String>,
-    /// `current.bin`'s settings area was erased because it was not Valid (stage 8a2): a restore splices the
-    /// source's back in. Absent (a draft from before 8a2): false.
+    /// This save blanked bytes of a Bad or Newer settings area (stage 8a2): `current.bin`'s area is erased and a
+    /// restore splices the source's back in. False for a Valid or Empty area, which is not blanked. Absent (a draft
+    /// from before 8a2): false.
     #[serde(default)]
     settings_area_blanked: bool,
 }
@@ -606,6 +607,14 @@ fn secrets_back(meta: &Meta, draft: &Image, family: Family) -> Option<Codeplug> 
         return None;
     }
     let src = source_image(meta)?;
+    // an erased area where the source's is Bad or Newer, with no mark that it was blanked (a `current.json` from
+    // before 8a2, or edited): never taken as the model's area
+    if !meta.settings_area_blanked
+        && area(draft).iter().all(|&b| b == 0xFF)
+        && matches!(area_state(&src), AreaState::Bad | AreaState::Newer)
+    {
+        return None;
+    }
     let mut cp = decode(&unblanked(draft, &src, meta.settings_area_blanked), family);
     restore_secrets(&mut cp, &src).ok()?;
     Some(cp)
@@ -616,22 +625,26 @@ fn secrets_back(meta: &Meta, draft: &Image, family: Family) -> Option<Codeplug> 
 /// bytes (an Empty area is already erased).
 fn draft_image(image: &Image, family: Family) -> (Image, bool) {
     let mut out = without_secrets(image, family);
-    let Some(sector) = out.bytes_mut().get_mut(KV_ADDR..KV_ADDR + KV_SIZE) else {
-        return (out, false);
-    };
-    let state = parse_area(<&[u8; KV_SIZE]>::try_from(&*sector).expect("a sector")).state;
-    let blanked = matches!(state, AreaState::Bad | AreaState::Newer);
+    let blanked = matches!(area_state(&out), AreaState::Bad | AreaState::Newer);
     if blanked {
-        sector.fill(0xFF);
+        out.bytes_mut()[KV_ADDR..KV_ADDR + KV_SIZE].fill(0xFF);
     }
     (out, blanked)
+}
+
+/// The settings area (KV sector) of `img`.
+fn area(img: &Image) -> &[u8] {
+    &img.bytes()[KV_ADDR..KV_ADDR + KV_SIZE]
+}
+
+fn area_state(img: &Image) -> AreaState {
+    parse_area(area(img).try_into().expect("a sector")).state
 }
 
 /// `draft` with the settings area of `src` copied in.
 fn splice_area(draft: &Image, src: &Image) -> Image {
     let mut out = draft.clone();
-    out.bytes_mut()[KV_ADDR..KV_ADDR + KV_SIZE]
-        .copy_from_slice(&src.bytes()[KV_ADDR..KV_ADDR + KV_SIZE]);
+    out.bytes_mut()[KV_ADDR..KV_ADDR + KV_SIZE].copy_from_slice(area(src));
     out
 }
 

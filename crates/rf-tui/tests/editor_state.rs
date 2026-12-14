@@ -872,7 +872,7 @@ fn empty_area_is_not_blanked() {
 }
 
 /// A `current.json` from before 8a2 (no `settings_area_blanked`) over a blanked `current.bin`: restored, without a
-/// panic; nothing says the area was blanked, so its keys may be missing.
+/// panic, and keys-missing: an erased area where the source's is Bad or Newer is never taken as the model's.
 #[test]
 fn pre_8a2_draft_json_restores_as_before() {
     let dir = tempfile::tempdir().unwrap();
@@ -888,8 +888,14 @@ fn pre_8a2_draft_json_restores_as_before() {
     )
     .unwrap();
     assert!(draft.offer().is_some());
+    assert!(!draft.offer().unwrap().keys_ok);
     let r = draft.restore().expect("restored");
     assert_eq!(name(&r, 0), "AreaEdit");
+    assert!(r.keys_missing());
+    assert!(matches!(
+        r.encode_for_write(),
+        Err(WriteImageError::KeysMissing)
+    ));
 }
 
 /// Spec 8a2 §5.3: no edit of the six tables rewrites a settings area that is not Valid.
