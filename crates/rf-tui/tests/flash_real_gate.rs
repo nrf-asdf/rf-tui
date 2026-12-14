@@ -231,6 +231,8 @@ fn write_req(image: &[u8], backup: BackupChoice) -> FlashWriteRequest {
         yes: true,
         allow_scripted: false,
         expect_plan: None,
+        accept_clear_transmit: false,
+        clear_by_typing: false,
     }
 }
 
@@ -445,6 +447,7 @@ fn sim_full_flow_at_default_timings() {
             expect_plan,
             any_cable: false,
             slow_cable: false,
+            accept_clear_transmit: false,
         })
     };
     let (code, out, err) = lib(&mut p, &w(true, None), &e);
@@ -485,6 +488,7 @@ fn sim_full_flow_at_default_timings() {
             accept_unproven: false,
             any_cable: false,
             slow_cable: false,
+            accept_clear_transmit: false,
         }),
         &e,
     );

@@ -78,7 +78,8 @@ fn run_tui(sim: bool) -> io::Result<()> {
     quiet_worker_panics();
     // a paste arrives as one `Event::Paste` (the input line keeps its first line) instead of key presses
     let _ = execute!(io::stdout(), EnableBracketedPaste);
-    let mut app = App::new(sim, Box::new(GitHub));
+    let mut app =
+        App::new(sim, Box::new(GitHub::fork())).with_upstream(Box::new(GitHub::upstream()));
     // a draft left by a crash or a quit asks whether to restore it
     editor_ui::offer_draft(&mut app);
     let result = event_loop(&mut terminal, &mut app);

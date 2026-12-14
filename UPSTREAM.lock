@@ -11,3 +11,6 @@ commit = "e89121e97a314f0ddd0475f848713ba10710d7db"
 [radiofoundry_site]
 repo = "https://github.com/RadioFoundry/RadioFoundry"
 commit = "dd35ee19e198cefb82b540bb03505648bdcc2933"
+[radiofoundry_firmware]
+repo = "https://github.com/RadioFoundry/RadioFoundry"
+commit = "dd35ee19e198cefb82b540bb03505648bdcc2933"

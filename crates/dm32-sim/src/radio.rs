@@ -146,6 +146,9 @@ pub struct Faults {
     pub stub_protocol: Option<u8>,
     /// The stub answers CONFIG OK but does not take it: HELLO keeps echoing what it had (`stubtool.py` `honor`).
     pub wrong_config_echo: bool,
+    /// The stub answers every POKE with BADOP, so the restart (a POKE sequence) fails and the loader keeps running, as
+    /// a restart lost on the line leaves it. Tests only.
+    pub refuse_poke: bool,
 }
 
 #[derive(Debug, Clone)]

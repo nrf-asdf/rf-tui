@@ -81,7 +81,8 @@ arrows move, Enter picks or runs, Esc goes back, `r` refreshes, PgUp/PgDn scroll
   row labelled with its radio (the last four hex digits of its chip UID, as `...XXXX`) or `unsorted` (Enter on a
   backup takes it to Restore). Each step's form shows the exact `rf-tui flash …` command it runs; the command runs the same code as the
   CLI, its output streams into the log, and its result is shown above the log.
-- **Install** takes its firmware from one of two sources (Enter on `source` switches):
+- **Install** takes its firmware from one of three sources (Enter on `source` switches; the first Enter goes to the
+  radio's family's releases, then it cycles; the form opens on custom file so nothing is fetched until a release source is picked):
   - **release**: the fork's GitHub releases (`UPSTREAM.lock` `[firmware] repo`), fetched when you pick this source
     or press `r`, never on a timer: pages of 100 until one holds a release this rf-tui knows, at most ten. Each
     release shows its tag, date, git and labels (on the radio, known to this rf-tui, newer or older than this
@@ -94,6 +95,14 @@ arrows move, Enter picks or runs, Esc goes back, `r` refreshes, PgUp/PgDn scroll
     before Run says the radio's codeplug will be read with the other family's meanings once it runs it (run
     `codeplug migrate-check` first); it warns, it does not block. A release or firmware that can't be used is listed with
     the reason and can't be picked.
+  - **upstream release**: upstream RadioFoundry's GitHub releases (`UPSTREAM.lock` `[radiofoundry] repo`), listed and
+    downloaded as the fork's are, into `<data_dir>/firmware/RadioFoundry-RadioFoundry/<tag>/`. Only `vYY.M[.N]`
+    releases are offered (a `bN` pre-release never is), and only `rfoundry-dm32-*` assets whose manifest says format
+    `rfoundry-release/1` and board `dm32`; another board's asset is never offered or downloaded. A release that is not
+    there yet shows `no upstream RadioFoundry release yet (custom file works)`. Until one is published, build the
+    image yourself with `tools/build-upstream.sh` (below) and use it as a custom file. Installing a firmware of the
+    other family than the radio's shows the same family warning, and Run reads the radio's codeplug first and asks
+    the migration check's typed `clear N` for any class (a) hit (Plan only lists the hits without asking).
   - **custom file**: type (or paste) the `.bin`'s path and, optionally, its manifest's.
 - **Writes still need the typed word.** Run on Install runs `flash check`, then `flash write --backup` (a fresh
   backup, then the plan); the log asks for `write N` and nothing is written until you type it in the input line.
@@ -500,9 +509,9 @@ Scripted writes take `--yes --expect-plan` and `RFTUI_ALLOW_SCRIPTED_WRITE=1` ex
 
     rf-tui flash check IMAGE [--manifest M]
     rf-tui flash backup  --port sim [--data-flash] [--out FILE]
-    rf-tui flash write   --port sim IMAGE [--manifest M] [--backup | --use-backup BUNDLE] [--dry-run] [--yes --expect-plan SHA256]
-    rf-tui flash restore --port sim BUNDLE [--backup | --use-backup BUNDLE] [--dry-run] [--yes --expect-plan SHA256 [--accept-unproven]]
-    rf-tui flash recover --port sim FILE [--manifest M] [--use-backup BUNDLE] [--dry-run] [--yes --expect-plan SHA256 [--accept-unproven]]
+    rf-tui flash write   --port sim IMAGE [--manifest M] [--backup | --use-backup BUNDLE] [--dry-run] [--accept-clear-transmit] [--yes --expect-plan SHA256]
+    rf-tui flash restore --port sim BUNDLE [--backup | --use-backup BUNDLE] [--dry-run] [--accept-clear-transmit] [--yes --expect-plan SHA256 [--accept-unproven]]
+    rf-tui flash recover --port sim FILE [--manifest M] [--use-backup BUNDLE] [--dry-run] [--accept-clear-transmit] [--yes --expect-plan SHA256 [--accept-unproven]]
     rf-tui flash verify  --port sim IMAGE [--manifest M]
 
 **Stage 6 built and proved the flasher against the simulator; stage 7a lets it take a real port.** Every `flash`
@@ -523,8 +532,22 @@ The real-radio ladder (stage 7a): every rung, 1 to 7, passed on a real DM-32UV o
   never written; the radio's codec is kept; the flash is verified sector by sector and the radio's `git=` is compared
   with the image's. When the image is for the other firmware family than the radio runs (its git in the known list,
   else its manifest's feature switches), the plan says so in one `warning: this firmware is for ...` line: the
-  radio's codeplug will then be read with the other family's meanings, so read it and run `codeplug migrate-check`
-  first. A warning only; nothing is blocked.
+  radio's codeplug will then be read with the other family's meanings, and the migration check below it reads it
+  first. Before the loader is sent, such a write (and a `restore` of a bundle of the other family, and a `recover` of a
+  radio whose firmware still answers identify, before the boot ROM's prompts) reads the radio's codeplug into memory
+  and runs the migration check on it (both families known): a channel
+  that may transmit in the clear on the other family (class (a)) refuses the write (exit 3, nothing sent, no backup)
+  unless `--accept-clear-transmit` is given (in the TUI, the typed `clear N`), and a dry run lists the hits without
+  refusing, its plan hash binding them. On a radio without the fast protocol that read adds about 13 s, not counted
+  in the plan's estimate.
+  A dry run that lists class (a) hits records them in `<data_dir>/migration-pending.json`, for the radio (its chip
+  UID) and the family the codeplug would be read as, not for the image: if the radio's restart after the dry run
+  fails, the loader keeps running and the next run can't read the codeplug, so any write, restore or recover to that
+  family then refuses (exit 3) unless the hits are accepted (this radio's record, or one whose radio is not known).
+  Such a run lists every record that may be this radio's, and `clear N` counts all their hits. Completing an install
+  does not clear records: a write clears only the records it listed and had accepted, and, when it reads and checks
+  the radio's codeplug itself, that radio's records (by chip UID). A record file that can't be read refuses such a run, naming the file: delete it
+  after checking the radio's codeplug.
 - `restore` puts a bundle's application and codec slot back, with the same backup gate. A bundle that can't prove it
   came from this radio (no chip UID: the web flasher's, or the boot ROM path) needs the typed `restore NAME`, or
   `--accept-unproven` with `--yes`. A bundle with no RadioFoundry application is refused: restore to stock comes in a
@@ -741,6 +764,25 @@ write to it (the git hashes in `crates/rf-tui/compat.toml`). Otherwise it report
 - **programming locked**: the radio's own lock is on (Settings > My radio).
 - **lock state unknown**: the radio answered only through the CPS shim, which cannot
   report the lock, so the build will not assume it is unlocked.
+
+### Building the upstream image
+
+`UPSTREAM.lock [radiofoundry_firmware]` pins the RadioFoundry commit whose DM-32 firmware this rf-tui is
+tested with. `tools/build-upstream.sh` builds that image from a RadioFoundry clone without modifying the clone: it
+checks the pin out detached into a temp dir (a shared clone, with the pin's submodules), builds `BOARD=dm32`, packages
+it with the pin's own `tools/release.py` as `dev-<git8>`, and then verifies it (`shasum -c`, `flash check` with the
+manifest). It prints the image's SHA-256.
+
+    tools/build-upstream.sh [--clone DIR] [--toolchain BIN_DIR] [--out DIR]
+
+`--clone` defaults to `~/Projects/github.com/RadioFoundry/RadioFoundry`; `--toolchain` is the csky-elf cross
+toolchain's `bin` directory (default `$RFOUNDRY_CROSS_BIN`, else `csky-elf-gcc` on `PATH`); `--out` defaults to
+`$HOME/.local/share/rf-tui/images/upstream-<git8>/` on macOS and Linux (elsewhere pass `--out`; the
+default is refused while only the data folder left by the tool's earlier name exists: run rf-tui once first) and must be absent
+or empty. Nothing reaches it unless the build verified, so a failure leaves it untouched. `RFTUI_BIN` names the rf-tui used for the
+check. It needs the network for the submodules. Exit codes: 0 built and verified, 1 build or verification failed (or
+`--out` is not empty), 2 usage, 3 the clone, the pinned commit, the toolchain, python, git, make, shasum or rf-tui (`RFTUI_BIN`)
+is missing, or the default `--out` is refused as above.
 
 ### Linux serial access
 

@@ -181,6 +181,7 @@ fn gate_refuses_a_real_transport_behind_the_cli() {
             dry_run: false,
             yes: true,
             expect_plan: Some(hash.clone()),
+            accept_clear_transmit: false,
         }),
         FlashCmd::Restore(RestoreArgs {
             port: "sim".into(),
@@ -193,6 +194,7 @@ fn gate_refuses_a_real_transport_behind_the_cli() {
             yes: true,
             expect_plan: Some(hash.clone()),
             accept_unproven: false,
+            accept_clear_transmit: false,
         }),
         FlashCmd::Recover(RecoverArgs {
             port: "sim".into(),
@@ -205,6 +207,7 @@ fn gate_refuses_a_real_transport_behind_the_cli() {
             yes: true,
             expect_plan: Some(hash.clone()),
             accept_unproven: false,
+            accept_clear_transmit: false,
         }),
         FlashCmd::Verify(VerifyArgs {
             port: "sim".into(),
@@ -612,6 +615,7 @@ fn wargs(img: &Path) -> WriteArgs {
         dry_run: false,
         yes: false,
         expect_plan: None,
+        accept_clear_transmit: false,
     }
 }
 
@@ -708,6 +712,7 @@ fn full_flow_backup_write_restore() {
         yes: false,
         expect_plan: None,
         accept_unproven: false,
+        accept_clear_transmit: false,
     };
     let dry = {
         ra.dry_run = true;
@@ -766,6 +771,7 @@ fn recover_flow_on_one_radio() {
         yes: true,
         expect_plan: None,
         accept_unproven: false,
+        accept_clear_transmit: false,
     });
     let r = run_lib(&sh, &rec, &data, "", true);
     assert_eq!(r.code, 0, "{r:?}");
@@ -910,6 +916,7 @@ fn recover_without_a_journal_with_use_backup() {
         yes: false,
         expect_plan: None,
         accept_unproven: false,
+        accept_clear_transmit: false,
     };
     let r = run_lib(&sh, &FlashCmd::Recover(rec.clone()), &data, "", true);
     assert_eq!(r.code, EXIT_REFUSED, "{r:?}");

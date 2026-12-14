@@ -24,6 +24,30 @@
 //! 0. **The port** (above), and the scripted-write flags.
 //! 1. **The image** (`check_image`: manifest, size, board string, stock magic): before anything is sent, so a refused
 //!    image sends no frame at all.
+//!
+//!    1b. **The migration check** (R3, spec G2, rulings 8.1 and 8.2), after the backup gate's route is decided and
+//!    before the loader: when the image's family (`compat::firmware_family`; for a restore, the bundle's recorded firmware)
+//!    and the radio's ([`FlashEnv::radio_family`]) are both known and differ, whatever the entry (the radio's family is
+//!    known only when its firmware answered identify, and that firmware answers a codeplug read: on the boot ROM path,
+//!    `flash recover` of a healthy radio, the read comes before the boot ROM's prompts; R3 final review, ruling R8), the
+//!    radio's codeplug is read into memory (no file) and checked as R2's codeplug write checks a file:
+//!    `cross_check(codeplug, Some(radio family), to = image family)` (a codeplug already made for the image's family
+//!    gets no check). A read that fails refuses (exit 3, no loader sent). Class (a) hits (channels
+//!    that may transmit in the clear once the radio runs the image's family) need `--accept-clear-transmit` or, in the
+//!    TUI (`clear_by_typing`), the typed `clear N`; otherwise refused (exit 3, no loader sent, no backup). A dry run
+//!    never refuses on them: it lists them and says what the write will need. The hits accepted (on a dry run, those
+//!    listed) are bound into the plan hash ([`super::accepted_hash`] over the flash plan's), so `--expect-plan` from a
+//!    dry run binds the set; with none the hash is the plain one. Unknown on either side: R23's warning only.
+//!    The codeplug can't be read when the radio's family is unknown (identify heard no firmware: a loader left running,
+//!    or a silent radio for `flash recover`) or a loader left running answers the probe before the read (ruling R4: an
+//!    earlier run of the command checked it). Then a dry run's record ([`pending`], rulings R9 and R12: a dry run that
+//!    listed class (a) hits records them for the radio's chip UID and the target family, not the image, in case its
+//!    restart fails and leaves the loader running) of the same target family, this radio's or one of unknown radio,
+//!    must be accepted as the hits themselves (refused otherwise, exit 3, nothing sent past the probe); with no record,
+//!    as before; an unreadable record file refuses a write, naming it. Every matching record is shown, N is the sum of
+//!    their hits. Completion never clears a record (ruling R14): a write drops exactly the records it showed and had
+//!    accepted, by id (ruling R15), and one that read and checked this radio's codeplug the records with the connected
+//!    UID (none when it has no UID).
 //! 2. **The journal and the backup gate's route**, before anything is sent. A journal holding a recorded failure (a
 //!    changed bootloader) refuses everything until a person removes it. With no journal: a backup made now
 //!    (`--backup`, not through the boot ROM nor on a radio gate 0's identify could not place, either of which may be
@@ -102,6 +126,7 @@
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
+use dm32_codeplug::family::Hit;
 use dm32_flash::bundle::{Bundle, Calibration, What, open_bundle};
 use dm32_flash::handoff::{Entry, QuietPrompt, RadioOff, Refusal, RomPrompt, enter_with};
 use dm32_flash::image::{CheckedImage, Manifest, check_image};
@@ -111,7 +136,7 @@ use dm32_flash::ops::{self, After, BackupOpts, Progress, RestartTiming, WriteRep
 use dm32_flash::permit::{FlashGatesPassed, FlashPermit};
 use dm32_flash::plan::{self, APP_OFF, SLOT_OFF, WritePlan};
 use dm32_flash::stub::{BoardProfile, OpRecord, SECTOR, SectorSum, StubLink, StubWriter, Timing};
-use dm32_proto::guard::{RealPortChecked, StubPort, StubPortPermit};
+use dm32_proto::guard::{MIN_WRITE_GAP, RealPortChecked, StubPort, StubPortPermit};
 use dm32_proto::identify::{Firmware, IdentifyError, Link, Timing as IdTiming, identify};
 use dm32_proto::ports::list_ports;
 use dm32_proto::serial::{SerialTransport, open_readonly};
@@ -123,9 +148,14 @@ use super::real_port::{
     FlashKind, Gate0, Heard, NOTHING_ANSWERED, PortCheck, cable_check, real_port_decision,
 };
 use super::{
-    EXIT_NOT_CONFIRMED, EXIT_REFUSED, EXIT_USAGE, EXIT_WRITE_FAILED, Simulated, check_scripted,
+    Acceptance, EXIT_NOT_CONFIRMED, EXIT_REFUSED, EXIT_USAGE, EXIT_WRITE_FAILED, Simulated,
+    accept_class_a, accepted_hash, check_scripted, cross_check_of, plural,
 };
 use crate::bench;
+use crate::codeplug_cmd::{family_title, read_radio_codeplug};
+use crate::compat::{FamilyCheck, codeplug_family, cross_family_warning, firmware_family};
+
+mod pending;
 
 /// Written and verified, but what the radio said after the restart is not a success (see the module docs).
 pub const EXIT_NOT_CONFIRMED_AFTER: i32 = 7;
@@ -213,6 +243,13 @@ pub struct FlashWriteRequest {
     pub yes: bool,
     pub allow_scripted: bool,
     pub expect_plan: Option<String>,
+    /// `--accept-clear-transmit`: an image of the other family goes on although the migration check found class (a)
+    /// hits in the radio's codeplug (channels that may transmit in the clear once it runs the image); they are bound
+    /// into the plan hash.
+    pub accept_clear_transmit: bool,
+    /// Those hits may be accepted by typing `clear N` (N the number of them) instead: the TUI, whose answers come from
+    /// its input line. The CLI never sets it.
+    pub clear_by_typing: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -229,6 +266,10 @@ pub struct FlashRestoreRequest {
     /// With `--yes`: go on with a bundle that can't prove it came from this radio (stands for the typed
     /// `restore NAME`).
     pub accept_unproven: bool,
+    /// As [`FlashWriteRequest::accept_clear_transmit`], for a bundle of the other family.
+    pub accept_clear_transmit: bool,
+    /// As [`FlashWriteRequest::clear_by_typing`].
+    pub clear_by_typing: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -248,11 +289,14 @@ pub struct Flashed {
     pub after: Option<After>,
 }
 
-/// The plan as shown: its hash and size.
+/// The plan as shown: its hash and size, and the migration check's class (a) hits its hash binds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlanShown {
     pub hash: String,
     pub sectors: usize,
+    /// The class (a) hits the plan hash binds (module docs, gate 1b): accepted, or on a dry run the ones the write
+    /// will need accepted. Empty when none (a same-family install, or no class (a) hit).
+    pub accepted: Vec<Hit>,
 }
 
 impl Flashed {
@@ -1236,6 +1280,399 @@ fn write_tail(
     Ok(report)
 }
 
+/// What the migration check before the loader (module docs, gate 1b) adds to the plan: its lines, and the class (a)
+/// hits the plan hash binds.
+#[derive(Default)]
+struct Migration {
+    lines: Vec<String>,
+    accepted: Vec<Hit>,
+    /// The radio's codeplug was read and checked (R23's warning then points at the check, not at `migrate-check`).
+    checked: bool,
+    /// The family the radio's codeplug would be read as (the image's), when known: the pending records ([`pending`])
+    /// this install may add, accept or finish are that family's.
+    to: Option<dm32_codeplug::Family>,
+    /// A dry run recorded its class (a) hits ([`pending`]): that record's id, which gets the chip UID once the loader
+    /// tells it.
+    recorded: Option<String>,
+    /// The records a write showed and had accepted ([`pending_gate`], ruling R15): exactly these go, by id, once the
+    /// loader answered.
+    forget_ids: Vec<String>,
+}
+
+/// Gate 1b (module docs): when `image` (the family of what is put on the radio) and the radio's family are both known
+/// and differ, the radio's codeplug read into memory and checked, whatever the entry (the radio's family is known only
+/// when its firmware answered, which then answers a codeplug read: `flash recover` of a healthy radio too); its report
+/// on `out`, its class (a) hits accepted, bound on a dry run (and recorded as pending for the image's family), or
+/// refused. When the codeplug can't be read (the radio's family not known, or a loader left running answers), a
+/// pending record for the image's family must be accepted ([`pending_gate`]). Before the loader: a refusal sends no loader and makes no backup.
+/// Nothing checked: no lines, no hits (the plan as before).
+#[allow(clippy::too_many_arguments)]
+fn migration_gate<T: Transport>(
+    t: &mut T,
+    image: Option<RadioFamily>,
+    entry: Entry,
+    port: &PortChecked,
+    env: &FlashEnv,
+    how: &Acceptance,
+    confirm: &mut dyn BufRead,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<Migration, Box<Flashed>> {
+    let Some(to) = codeplug_family(image) else {
+        return Ok(Migration::default());
+    };
+    let base = Migration {
+        to: Some(to),
+        ..Migration::default()
+    };
+    let store = pending::PendingStore::new(&env.data_dir);
+    let Some(radio) = codeplug_family(env.radio_family) else {
+        // identify heard no firmware (a silent radio: a loader left running, or one switched off for the boot ROM),
+        // or one of no known family: R23's warning only, unless a dry run recorded class (a) hits for this family
+        return pending_gate(
+            &store,
+            to,
+            "the radio's firmware did not answer identify, so its codeplug can't be read",
+            None,
+            how,
+            confirm,
+            out,
+            err,
+        );
+    };
+    if to == radio {
+        return Ok(base);
+    }
+    if port.recovery_only && entry == Entry::DebugLink {
+        // gate 0 heard nothing on the debug link (a real port then has no family; kept for the shape): only a loader
+        // left running may be met, which can't answer a codeplug read
+        return pending_gate(
+            &store,
+            to,
+            "nothing answered identify on the debug link, so the radio's codeplug can't be read",
+            None,
+            how,
+            confirm,
+            out,
+            err,
+        );
+    }
+    // a loader left running (an earlier run of this command failed, or a dry run's restart did, with the radio still
+    // powered) can't answer a codeplug read: asked as `connect` asks it (a quiet line, one HELLO). An earlier write
+    // checked the codeplug and the run attaches to it (ruling R4: "run the same command again"); a dry run that bound
+    // class (a) hits recorded them, and then they must be accepted (ruling R9)
+    if enter_with(
+        &mut *t,
+        Entry::AlreadyRunning,
+        env.timing.clone(),
+        &mut QuietPrompt,
+    )
+    .is_ok()
+    {
+        return pending_gate(
+            &store,
+            to,
+            "a loader left running answers, and the radio's firmware can't answer a codeplug read now",
+            Some(
+                "migration check: skipped: a loader left running answers (an earlier run of this command checked the \
+                 radio's codeplug; its firmware can't answer a codeplug read now)",
+            ),
+            how,
+            confirm,
+            out,
+            err,
+        );
+    }
+    let _ = writeln!(
+        err,
+        "migration check: this firmware is for {}, the radio runs {}: reading the radio's codeplug first (into \
+         memory; nothing is written){}",
+        family_title(to),
+        family_title(radio),
+        if entry == Entry::BootRom {
+            ", before the boot ROM's prompts"
+        } else {
+            ""
+        }
+    );
+    let codeplug = match read_radio_codeplug(t, err) {
+        Ok(img) => img,
+        Err(e) => {
+            return Err(Box::new(refused(
+                err,
+                &format!(
+                    "the radio's codeplug could not be read for the migration check ({e}), so whether its channels \
+                     would transmit in the clear on {} is not known. No loader was sent",
+                    family_title(to)
+                ),
+            )));
+        }
+    };
+    if !crate::codeplug_cmd::has_codeplug_evidence(&codeplug) {
+        let _ = writeln!(err, "warning: {}", crate::codeplug_cmd::NO_RECORDS_READ);
+    }
+    // the read went through the read-only guard, which kept the gap between its frames; the stub link's first frame
+    // keeps it too
+    std::thread::sleep(MIN_WRITE_GAP);
+    // ruling 8.1: R2's `cross_check` with the radio's family as the flag and the image's as the target
+    let Some(check) = cross_check_of(&codeplug, Some(radio), to, "the radio's codeplug") else {
+        return Ok(Migration {
+            lines: vec![format!(
+                "codeplug: made for {} already (its records carry that family's signs): nothing reads differently",
+                family_title(to)
+            )],
+            checked: true,
+            ..base
+        });
+    };
+    check.print(out);
+    let accepted = accept_class_a(&check, how, confirm, err, &|err, why| {
+        refused(err, &format!("{why}. No loader was sent")).code
+    })
+    .map_err(|c| Box::new(Flashed::code(c)))?;
+    let n = accepted.hits.len();
+    let mut recorded = None;
+    if n > 0 && how.dry_run {
+        // rulings R9, R12: the dry run sends the loader; if the radio's restart after it fails, the next install to
+        // this family can't read the codeplug, so the hits are recorded for it (before the loader, so a failure here
+        // sends nothing)
+        let ids: Vec<&'static str> = accepted.hits.iter().map(|h| h.id).collect();
+        match store.record(to, &ids) {
+            Ok(id) => recorded = Some(id),
+            Err(e) => {
+                return Err(Box::new(refused(
+                    err,
+                    &format!(
+                        "the class (a) hits could not be recorded in {} ({e}), so an install after a failed restart \
+                         would not know of them; delete it after checking the radio's codeplug. No loader was sent",
+                        store.path().display()
+                    ),
+                )));
+            }
+        }
+    }
+    let class_a = if n == 0 {
+        "0 class (a)".to_string()
+    } else if accepted.pending {
+        format!(
+            "{n} class (a), not accepted: these channels may transmit in the clear, and the write will need {}",
+            if how.by_typing {
+                format!("the typed `clear {n}`")
+            } else {
+                "--accept-clear-transmit".to_string()
+            }
+        )
+    } else {
+        format!(
+            "{n} class (a) accepted ({}): these channels may transmit in the clear",
+            accepted.how
+        )
+    };
+    Ok(Migration {
+        lines: vec![format!(
+            "migration check (above), the radio's codeplug read as made for {}: {class_a}, {}",
+            family_title(check.source),
+            check.rest()
+        )],
+        accepted: accepted.hits,
+        checked: true,
+        recorded,
+        ..base
+    })
+}
+
+/// A pending-record update that failed: a warning only (the records stay, and ask for the acceptance again: fail
+/// closed).
+fn pending_not_updated(store: &pending::PendingStore, e: &std::io::Error, err: &mut dyn Write) {
+    let _ = writeln!(
+        err,
+        "warning: the migration check's pending records in {} could not be updated ({e}): a later install that can't \
+         read the codeplug will ask for the acceptance again",
+        store.path().display()
+    );
+}
+
+/// Gate 1b when the radio's codeplug can't be read (`why`): a dry run's record of class (a) hits for target family
+/// `to` ([`pending`]: this radio's, or one whose radio is not known, as the UID is not known before the loader) makes
+/// them need accepting as if the check had found them (`--accept-clear-transmit`, or the typed `clear N`); refused
+/// otherwise (exit 3, nothing sent past the probe). No record: as before, with `quiet` on stderr when given (a loader
+/// left running), or R23's warning only. A record file that can't be read refuses a write whatever is accepted,
+/// naming the file to delete after checking the radio's codeplug (a dry run only warns).
+#[allow(clippy::too_many_arguments)]
+fn pending_gate(
+    store: &pending::PendingStore,
+    to: dm32_codeplug::Family,
+    why: &str,
+    quiet: Option<&str>,
+    how: &Acceptance,
+    confirm: &mut dyn BufRead,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<Migration, Box<Flashed>> {
+    let base = Migration {
+        to: Some(to),
+        ..Migration::default()
+    };
+    let refuse = |err: &mut dyn Write, more: &str| -> Box<Flashed> {
+        Box::new(refused(
+            err,
+            &format!("{more}. Nothing was sent past the probe (no loader was sent)"),
+        ))
+    };
+    let found = match store.find(to, None) {
+        Ok(v) if v.is_empty() => {
+            if let Some(line) = quiet {
+                let _ = writeln!(err, "{line}");
+            }
+            return Ok(base);
+        }
+        Ok(v) => v,
+        Err(e) => {
+            let what = format!(
+                "the migration check can't run ({why}), and the record of class (a) hits dry runs found, {}, can't \
+                 be read ({e}): delete it after checking the radio's codeplug (`codeplug read`, then `codeplug \
+                 migrate-check`)",
+                store.path().display()
+            );
+            if how.dry_run {
+                let _ = writeln!(err, "warning: {what}");
+                return Ok(base);
+            }
+            return Err(refuse(err, &what));
+        }
+    };
+    // ruling R15: every record that may be about this install, each with its hits; N is their sum, and an acceptance
+    // is of exactly these (by id)
+    let n: usize = found.iter().map(|p| p.class_a.len()).sum();
+    let _ = writeln!(
+        out,
+        "migration check: not run: {why}; {} in {} of class (a) hits dry runs found, which may be this radio's: once \
+         the radio runs {} those channels may transmit in the clear",
+        plural(found.len(), "record", "records"),
+        store.path().display(),
+        family_title(to)
+    );
+    for p in &found {
+        let _ = writeln!(
+            out,
+            "  a dry run ({}) found {} ({}) in {} codeplug",
+            p.created,
+            plural(p.class_a.len(), "class (a) hit", "class (a) hits"),
+            p.class_a.join(", "),
+            match &p.radio_uid {
+                Some(u) => format!("the radio with chip UID {u}'s"),
+                None => "a radio's (its chip UID not known)".to_string(),
+            },
+        );
+    }
+    let shown: Vec<String> = found.into_iter().map(|p| p.id).collect();
+    let records = if shown.len() == 1 {
+        "the dry run's".to_string()
+    } else {
+        format!("{} dry runs'", shown.len())
+    };
+    let line = |state: String, accepted: bool| Migration {
+        lines: vec![format!(
+            "migration check (above): not run (the codeplug can't be read now); {records} {state}"
+        )],
+        forget_ids: if accepted { shown.clone() } else { Vec::new() },
+        ..base
+    };
+    if how.flag {
+        return Ok(line(
+            format!(
+                "{n} class (a) accepted (--accept-clear-transmit): these channels may transmit in the clear"
+            ),
+            !how.dry_run,
+        ));
+    }
+    if how.dry_run {
+        let need = if how.by_typing {
+            format!("the typed `clear {n}`")
+        } else {
+            "--accept-clear-transmit".to_string()
+        };
+        return Ok(line(
+            format!(
+                "{n} class (a), not accepted: these channels may transmit in the clear, and the write will need {need}"
+            ),
+            false,
+        ));
+    }
+    if !how.by_typing || how.yes {
+        return Err(refuse(
+            err,
+            "the class (a) hits dry runs found were not accepted; give --accept-clear-transmit to write anyway",
+        ));
+    }
+    let _ = write!(
+        err,
+        "Type `clear {n}` ({n} = the number of class (a) hits listed) to write anyway, anything else to stop: "
+    );
+    let _ = err.flush();
+    let mut answer = String::new();
+    if !matches!(confirm.read_line(&mut answer), Ok(g) if g > 0) {
+        let _ = writeln!(err);
+    }
+    if answer.trim() != format!("clear {n}") {
+        return Err(refuse(err, "the class (a) hits were not accepted"));
+    }
+    Ok(line(
+        format!(
+            "{n} class (a) accepted (typed `clear N`): these channels may transmit in the clear"
+        ),
+        true,
+    ))
+}
+
+/// After the loader answered (`uid`: the connection's chip UID, `None`: it has none): a dry run's record
+/// ([`Migration::recorded`]) gets the UID. Ruling R14: completing a run never clears a record. Ruling R15: a write
+/// clears exactly the records it showed and had accepted ([`Migration::forget_ids`]), and, when it read and checked
+/// this radio's codeplug itself ([`Migration::checked`]) and the UID is known, the records with that UID; with no UID,
+/// nothing else.
+fn after_connect(
+    m: &Migration,
+    env: &FlashEnv,
+    uid: Option<&str>,
+    dry_run: bool,
+    err: &mut dyn Write,
+) {
+    let store = pending::PendingStore::new(&env.data_dir);
+    if let (Some(id), Some(uid)) = (&m.recorded, uid)
+        && let Err(e) = store.set_uid(id, uid)
+    {
+        let _ = writeln!(
+            err,
+            "warning: the chip UID could not be added to the migration check's pending record in {} ({e}); the \
+             record stands for any radio",
+            store.path().display()
+        );
+    }
+    if dry_run {
+        return;
+    }
+    if let Err(e) = store.clear_ids(&m.forget_ids) {
+        pending_not_updated(&store, &e, err);
+    }
+    if let (Some(to), Some(uid), true) = (m.to, uid, m.checked)
+        && let Err(e) = store.clear(to, uid)
+    {
+        pending_not_updated(&store, &e, err);
+    }
+}
+
+/// [`Acceptance`] for a flash request's flags: a dry run binds the class (a) hits (ruling 8.2).
+fn acceptance(flag: bool, by_typing: bool, yes: bool, dry_run: bool) -> Acceptance {
+    Acceptance {
+        flag,
+        by_typing,
+        yes,
+        dry_run,
+        dry_run_binds: true,
+        install: true,
+    }
+}
+
 // --- the commands ---
 
 /// `flash backup`: the program flash and calibration (and the data flash if asked), saved in the radio's folder
@@ -1366,6 +1803,30 @@ pub fn run_flash_write<T: Transport + Simulated>(
         Ok(r) => r,
         Err(why) => return refused(err, &why),
     };
+    let image_family = firmware_family(image.git.as_deref(), image.manifest.features.as_deref());
+    // the migration check talks to the running firmware: the simulated operator's switch-on waits for the loader
+    t.hold_switch_on(true);
+    let checked = migration_gate(
+        &mut *t,
+        image_family,
+        req.entry,
+        &port,
+        env,
+        &acceptance(
+            req.accept_clear_transmit,
+            req.clear_by_typing,
+            req.yes,
+            req.dry_run,
+        ),
+        &mut *confirm,
+        out,
+        err,
+    );
+    t.hold_switch_on(false);
+    let migration = match checked {
+        Ok(m) => m,
+        Err(f) => return *f,
+    };
 
     // --- the loader, and which radio ---
     let mut link = match connect(&mut *t, req.entry, &port, env, "write", &mut *confirm, err) {
@@ -1374,6 +1835,7 @@ pub fn run_flash_write<T: Transport + Simulated>(
     };
     let uid_words = link.origin().chip_uid;
     let uid = uid_words.as_ref().map(ops::uid_string);
+    after_connect(&migration, env, uid.as_deref(), req.dry_run, err);
     if let Err(why) = journal_radio(journal.as_ref(), uid.as_deref(), &store) {
         stop!(link, err, refused(err, &why));
     }
@@ -1391,11 +1853,17 @@ pub fn run_flash_write<T: Transport + Simulated>(
             image.manifest_source.label()
         ),
     ];
-    // ruling R23: a firmware for the other family warns (it does not block)
-    lines.extend(crate::compat::cross_family_warning(
-        crate::compat::firmware_family(image.git.as_deref(), image.manifest.features.as_deref()),
+    // ruling R23: a firmware for the other family warns; the migration check's line after it
+    lines.extend(cross_family_warning(
+        image_family,
         env.radio_family,
+        if migration.checked {
+            FamilyCheck::Below
+        } else {
+            FamilyCheck::NotRun
+        },
     ));
+    lines.extend(migration.lines);
 
     // --- the backup gate ---
     let mut words: Vec<(String, &str)> = Vec::new();
@@ -1467,16 +1935,19 @@ pub fn run_flash_write<T: Transport + Simulated>(
             refused(err, &format!("the radio's sector sums: {e}"))
         ),
     };
-    let plan = match plan::plan_write(uid_words, &have, &image, &slot) {
+    let mut plan = match plan::plan_write(uid_words, &have, &image, &slot) {
         Ok(p) => p,
         Err(e) => stop!(link, err, refused(err, &e.to_string())),
     };
+    // the class (a) hits accepted (or, on a dry run, listed) are bound into the hash; none: the plain hash
+    plan.hash = accepted_hash(&plan.hash, &migration.accepted);
     let slot_kept = SlotKept;
     lines.push("codec slot: valid, kept (not written)".into());
     let with = |f: Flashed| Flashed {
         plan: Some(PlanShown {
             hash: plan.hash.clone(),
             sectors: plan.sectors.len(),
+            accepted: migration.accepted.clone(),
         }),
         bundle: Some(backed_up.path.clone()),
         ..f
@@ -1616,6 +2087,35 @@ pub fn run_flash_restore<T: Transport + Simulated>(
         );
         return Flashed::code(EXIT_USAGE);
     }
+    // the family of the application put back: the firmware the bundle recorded as running when it was taken
+    let fw = &bundle.meta.firmware_now;
+    let image_family = firmware_family(
+        fw.get("git").and_then(serde_json::Value::as_str),
+        fw.get("features").and_then(serde_json::Value::as_str),
+    );
+    // the migration check talks to the running firmware: the simulated operator's switch-on waits for the loader
+    t.hold_switch_on(true);
+    let checked = migration_gate(
+        &mut *t,
+        image_family,
+        req.entry,
+        &port,
+        env,
+        &acceptance(
+            req.accept_clear_transmit,
+            req.clear_by_typing,
+            req.yes,
+            req.dry_run,
+        ),
+        &mut *confirm,
+        out,
+        err,
+    );
+    t.hold_switch_on(false);
+    let migration = match checked {
+        Ok(m) => m,
+        Err(f) => return *f,
+    };
 
     // --- the loader, and which radio ---
     let mut link = match connect(
@@ -1632,6 +2132,7 @@ pub fn run_flash_restore<T: Transport + Simulated>(
     };
     let uid_words = link.origin().chip_uid;
     let uid = uid_words.as_ref().map(ops::uid_string);
+    after_connect(&migration, env, uid.as_deref(), req.dry_run, err);
     let proven = match (&bundle.meta.radio.chip, &uid) {
         (Some(b), Some(u)) if b == u => true,
         (Some(b), Some(u)) => stop!(
@@ -1693,6 +2194,16 @@ pub fn run_flash_restore<T: Transport + Simulated>(
             bundle.meta.tool.site
         ),
     ];
+    lines.extend(cross_family_warning(
+        image_family,
+        env.radio_family,
+        if migration.checked {
+            FamilyCheck::Below
+        } else {
+            FamilyCheck::NotRun
+        },
+    ));
+    lines.extend(migration.lines);
     let mut words: Vec<(String, &str)> = Vec::new();
     if proven {
         lines.push("which radio: the backup's chip UID is this radio's".into());
@@ -1779,14 +2290,16 @@ pub fn run_flash_restore<T: Transport + Simulated>(
             refused(err, &format!("the radio's sector sums: {e}"))
         ),
     };
-    let plan = match plan::plan_restore(uid_words, &bundle, &have) {
+    let mut plan = match plan::plan_restore(uid_words, &bundle, &have) {
         Ok(p) => p,
         Err(e) => stop!(link, err, refused(err, &e.to_string())),
     };
+    plan.hash = accepted_hash(&plan.hash, &migration.accepted);
     let with = |f: Flashed| Flashed {
         plan: Some(PlanShown {
             hash: plan.hash.clone(),
             sectors: plan.sectors.len(),
+            accepted: migration.accepted.clone(),
         }),
         bundle: Some(backed_up.path.clone()),
         ..f

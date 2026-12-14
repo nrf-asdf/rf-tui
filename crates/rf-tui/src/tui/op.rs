@@ -74,8 +74,8 @@ pub enum OpCmd {
 /// How an operation ended, by its kind.
 #[derive(Debug)]
 pub enum OpDone {
-    /// A flash command's: exit code, bundle, plan, report.
-    Flash(Flashed),
+    /// A flash command's: exit code, bundle, plan, report (boxed: much larger than a codeplug command's).
+    Flash(Box<Flashed>),
     /// A codeplug command's: exit code and, for a write, its outcome.
     Codeplug(CodeplugDone),
 }
@@ -131,7 +131,7 @@ fn work(
 ) {
     let (mut out, mut err, mut reader) = pipes(events.clone(), answers);
     let panicked = match &cmd {
-        OpCmd::Flash(_) => OpDone::Flash(Flashed::code(EXIT_PANICKED)),
+        OpCmd::Flash(_) => OpDone::Flash(Box::new(Flashed::code(EXIT_PANICKED))),
         OpCmd::Codeplug(c) => OpDone::Codeplug(CodeplugDone {
             code: EXIT_PANICKED,
             // a write's outcome is always given: one that panicked came to nothing the editor may count on
@@ -147,10 +147,10 @@ fn work(
                 err: &mut err,
                 rom_countdown: true,
             };
-            OpDone::Flash(match &session {
+            OpDone::Flash(Box::new(match &session {
                 Some(s) => flash_cmd::run_with_session_in(cmd, io, s, dir),
                 None => flash_cmd::run_with_in(cmd, io, dir),
-            })
+            }))
         }
         OpCmd::Codeplug(cmd) => {
             let io = CodeplugIo {
@@ -387,6 +387,7 @@ mod tests {
             dry_run: false,
             yes: false,
             expect_plan: None,
+            accept_clear_transmit: false,
         }
     }
 
@@ -778,6 +779,7 @@ mod tests {
                 dry_run: true,
                 yes: true,
                 expect_plan: Some("ab".repeat(32)),
+                accept_clear_transmit: true,
             }),
             FlashCmd::Restore(RestoreArgs {
                 port: "sim".into(),
@@ -790,6 +792,7 @@ mod tests {
                 yes: false,
                 expect_plan: None,
                 accept_unproven: false,
+                accept_clear_transmit: false,
             }),
             FlashCmd::Restore(RestoreArgs {
                 port: "COM3".into(),
@@ -802,6 +805,7 @@ mod tests {
                 yes: true,
                 expect_plan: Some("cd".repeat(32)),
                 accept_unproven: true,
+                accept_clear_transmit: true,
             }),
             FlashCmd::Recover(RecoverArgs {
                 port: "sim".into(),
@@ -814,6 +818,7 @@ mod tests {
                 yes: true,
                 expect_plan: Some("ef".repeat(32)),
                 accept_unproven: true,
+                accept_clear_transmit: true,
             }),
             FlashCmd::Verify(VerifyArgs {
                 port: "sim".into(),

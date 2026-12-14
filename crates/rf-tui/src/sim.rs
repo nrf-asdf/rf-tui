@@ -25,6 +25,8 @@ pub struct SimPort {
     inner: SimRadio,
     handle: dm32_sim::SimHandle,
     switch_on: bool,
+    /// [`crate::gates::Simulated::hold_switch_on`].
+    held: bool,
 }
 
 impl SimPort {
@@ -35,6 +37,7 @@ impl SimPort {
             inner,
             handle,
             switch_on: boot_rom,
+            held: false,
         }
     }
 
@@ -48,7 +51,7 @@ impl dm32_proto::transport::Transport for SimPort {
         self.inner.write_all(b)
     }
     fn read(&mut self, buf: &mut [u8], timeout: std::time::Duration) -> std::io::Result<usize> {
-        if std::mem::take(&mut self.switch_on) {
+        if !self.held && std::mem::take(&mut self.switch_on) {
             self.handle.power_cycle();
         }
         self.inner.read(buf, timeout)
@@ -57,6 +60,9 @@ impl dm32_proto::transport::Transport for SimPort {
 
 impl crate::gates::Simulated for SimPort {
     const SIMULATED: bool = true;
+    fn hold_switch_on(&mut self, held: bool) {
+        self.held = held;
+    }
 }
 
 /// One command's port over a radio that outlives it (`flash_cmd::SimSession`, a TUI `--sim` session): as [`SimPort`],
@@ -65,6 +71,7 @@ pub struct SessionPort<'a> {
     inner: &'a mut SimRadio,
     handle: &'a dm32_sim::SimHandle,
     switch_on: bool,
+    held: bool,
 }
 
 impl<'a> SessionPort<'a> {
@@ -77,6 +84,7 @@ impl<'a> SessionPort<'a> {
             inner,
             handle,
             switch_on: boot_rom,
+            held: false,
         }
     }
 }
@@ -86,7 +94,7 @@ impl dm32_proto::transport::Transport for SessionPort<'_> {
         self.inner.write_all(b)
     }
     fn read(&mut self, buf: &mut [u8], timeout: std::time::Duration) -> std::io::Result<usize> {
-        if std::mem::take(&mut self.switch_on) {
+        if !self.held && std::mem::take(&mut self.switch_on) {
             self.handle.power_cycle();
         }
         self.inner.read(buf, timeout)
@@ -95,4 +103,7 @@ impl dm32_proto::transport::Transport for SessionPort<'_> {
 
 impl crate::gates::Simulated for SessionPort<'_> {
     const SIMULATED: bool = true;
+    fn hold_switch_on(&mut self, held: bool) {
+        self.held = held;
+    }
 }

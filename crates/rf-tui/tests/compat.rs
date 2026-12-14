@@ -92,6 +92,25 @@ fn every_locked_git_is_known() {
     );
 }
 
+#[test]
+fn firmware_pin_is_known_upstream() {
+    let lock = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../UPSTREAM.lock"))
+        .expect("read UPSTREAM.lock");
+    let doc: toml::Table = lock.parse().expect("UPSTREAM.lock is TOML");
+    let commit = doc["radiofoundry_firmware"]["commit"]
+        .as_str()
+        .expect("[radiofoundry_firmware].commit");
+    assert_eq!(commit.len(), 40, "a full commit id");
+    assert!(commit.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert!(
+        known_gits(RadioFamily::Upstream)
+            .iter()
+            .any(|k| k == &commit[..8]),
+        "UPSTREAM.lock radiofoundry_firmware commit {} is missing from compat.toml",
+        &commit[..8]
+    );
+}
+
 /// A debug-link answer with the given VERSION text after `git=`/`board=`.
 fn openfw_text(git: &str, extra: &str) -> Firmware {
     Firmware::OpenFw {

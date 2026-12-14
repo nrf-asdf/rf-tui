@@ -401,7 +401,7 @@ pub fn classify_file(bytes: &[u8]) -> Result<(Image, Option<String>), String> {
 
 const NO_RECORDS: &str =
     "the file holds no codeplug records (empty codeplug, or not a codeplug image?)";
-const NO_RECORDS_READ: &str = "the image read from the radio holds no codeplug records (an empty codeplug, or the radio is \
+pub(crate) const NO_RECORDS_READ: &str = "the image read from the radio holds no codeplug records (an empty codeplug, or the radio is \
      running stock firmware?)";
 
 /// Whether the window holds any open-firmware records (a light version of detect.js
@@ -490,6 +490,31 @@ fn read_by_route(
     match crate::fast_path::choose(t, &features, cps, false, err) {
         crate::fast_path::Route::Fast(_) => crate::fast_path::read_editor(t, err).map(|(i, _)| i),
         crate::fast_path::Route::X => read_regions(t, timing, err),
+    }
+}
+
+/// The radio's codeplug, read into memory as `codeplug read` reads it ([`read_by_route`]: identify, then the fast
+/// protocol when the radio offers it, else the X path), behind the read-only guard whatever port `t` is (the flash
+/// gates hand their port in before the loader is sent: R3's pre-flash migration check). Writes no file. Progress on
+/// `err`; `Err`: why the read failed.
+pub(crate) fn read_radio_codeplug<T: Transport>(
+    t: &mut T,
+    err: &mut dyn Write,
+) -> Result<Image, String> {
+    /// The caller's port, borrowed for the guard.
+    struct Lent<'a>(&'a mut dyn Transport);
+    impl Transport for Lent<'_> {
+        fn write_all(&mut self, b: &[u8]) -> std::io::Result<()> {
+            self.0.write_all(b)
+        }
+        fn read(&mut self, buf: &mut [u8], timeout: std::time::Duration) -> std::io::Result<usize> {
+            self.0.read(buf, timeout)
+        }
+    }
+    let mut guarded = ReadOnlyGuard::new(Lent(t));
+    match read_by_route(&mut guarded, CpsTiming::default(), false, err) {
+        Ok(b) => Ok(Image::from_bytes(&b)),
+        Err(f) => Err(format!("the read failed at 0x{:06X}: {}", f.at, f.what)),
     }
 }
 

@@ -214,6 +214,10 @@ pub const BAD_AREA_WARNING: &str = "the radio's settings area is unreadable and 
 /// here (`SerialTransport`, false) and in the tests' shared sim ports.
 pub trait Simulated {
     const SIMULATED: bool;
+    /// The simulated operator switches the radio on at the boot ROM path's first read; `held` puts that off while the
+    /// tool still talks to the running firmware (the migration check's codeplug read before `flash recover`'s boot ROM
+    /// prompts), and `false` gives it back. A real port: nothing (the operator is real).
+    fn hold_switch_on(&mut self, _held: bool) {}
 }
 
 impl Simulated for SerialTransport {
@@ -1182,25 +1186,67 @@ fn load_file(p: &Path, err: &mut dyn Write) -> Result<Image, i32> {
 }
 
 /// A file on its way to a radio of the other family (or of unknown provenance, or with both families' signs): what
-/// the migration check made of it.
-struct CrossCheck {
+/// the migration check made of it. The flash gates ([`flash`]) make one of the radio's own codeplug on its way to the
+/// image's family (R3 ruling 8.1).
+pub(crate) struct CrossCheck {
     /// The family the hits are read from (`migration_source`).
-    source: Family,
-    /// The radio's family.
-    to: Family,
+    pub(crate) source: Family,
+    /// The radio's family (for a firmware install: the image's, the family the radio will run).
+    pub(crate) to: Family,
     /// The line under the heading: why the file is checked as made for `source`.
     note: Option<String>,
     /// A file of unknown provenance (no sign of either family, ruling R18): only its class (a) hits are listed
     /// (ruling R19); the rest would be guesses about a family it may never have been made for.
-    neutral: bool,
-    hits: Vec<Hit>,
+    pub(crate) neutral: bool,
+    pub(crate) hits: Vec<Hit>,
+}
+
+impl CrossCheck {
+    /// The migration check's report (stdout), as `codeplug migrate-check` prints it.
+    pub(crate) fn print(&self, out: &mut dyn Write) {
+        print_migration(
+            self.source,
+            self.to,
+            self.note.as_deref(),
+            &self.hits,
+            self.neutral,
+            out,
+        );
+    }
+
+    /// Its class (b) and (c) hits, counted (`class (b) and (c) not listed` for a file of unknown provenance).
+    pub(crate) fn rest(&self) -> String {
+        if self.neutral {
+            return "class (b) and (c) not listed".to_string();
+        }
+        let n = |k: HitClass| self.hits.iter().filter(|h| h.class == k).count();
+        format!("{} class (b), {} class (c)", n(HitClass::B), n(HitClass::C))
+    }
 }
 
 /// The class (a) hits a write goes ahead with, and how they were accepted (none: there were none).
 #[derive(Default)]
-struct Accepted {
-    hits: Vec<Hit>,
-    how: &'static str,
+pub(crate) struct Accepted {
+    pub(crate) hits: Vec<Hit>,
+    pub(crate) how: &'static str,
+    /// A dry run that binds its class (a) hits without accepting them (the flash gates, R3 ruling 8.2): the write
+    /// will need the acceptance.
+    pub(crate) pending: bool,
+}
+
+/// How class (a) hits may be accepted ([`accept_class_a`]).
+pub(crate) struct Acceptance {
+    /// `--accept-clear-transmit`.
+    pub(crate) flag: bool,
+    /// The typed `clear N` (the TUI only).
+    pub(crate) by_typing: bool,
+    pub(crate) yes: bool,
+    pub(crate) dry_run: bool,
+    /// A dry run lists and binds the class (a) hits instead of refusing (the flash gates, R3 ruling 8.2); R2's
+    /// codeplug write refuses them on a dry run too.
+    pub(crate) dry_run_binds: bool,
+    /// A firmware install: the hits are about the radio once it runs the image's family, not as it is now.
+    pub(crate) install: bool,
 }
 
 /// The migration check of writing `img` to a radio of family `to` (spec 8.3, rulings R18, R21). The family the hits
@@ -1216,7 +1262,17 @@ struct Accepted {
 ///
 /// `None`: made for `to` and not mixed, so nothing reads differently and nothing is checked (the plan and its hash
 /// are as before R2).
-fn cross_check(img: &Image, flag: Option<Family>, to: Family) -> Option<CrossCheck> {
+pub(crate) fn cross_check(img: &Image, flag: Option<Family>, to: Family) -> Option<CrossCheck> {
+    cross_check_of(img, flag, to, "the file")
+}
+
+/// [`cross_check`], its notes naming the image `what` (`the file`; the flash gates: `the radio's codeplug`).
+pub(crate) fn cross_check_of(
+    img: &Image,
+    flag: Option<Family>,
+    to: Family,
+    what: &str,
+) -> Option<CrossCheck> {
     let (from, neutral) = match image_family(img) {
         ImageFamily::Fork { .. } => (Family::Fork, false),
         ImageFamily::Upstream { .. } => (Family::Upstream, false),
@@ -1227,7 +1283,7 @@ fn cross_check(img: &Image, flag: Option<Family>, to: Family) -> Option<CrossChe
     let source = migration_source(&cp, to)?;
     let note = if neutral {
         Some(format!(
-            "the file shows no sign of either firmware family (a plain FM/DMR codeplug, or one that does not say): \
+            "{what} shows no sign of either firmware family (a plain FM/DMR codeplug, or one that does not say): \
              it is checked as if made for {}; only class (a) hits are listed here, `codeplug migrate-check --file \
              FILE --family {} --to {}` lists the rest",
             family_title(from),
@@ -1236,7 +1292,7 @@ fn cross_check(img: &Image, flag: Option<Family>, to: Family) -> Option<CrossChe
         ))
     } else if from != source {
         Some(format!(
-            "the file holds signs of both firmware families: read as {}'s, its records made for {} are checked",
+            "{what} holds signs of both firmware families: read as {}'s, its records made for {} are checked",
             family_title(from),
             family_title(source)
         ))
@@ -1290,7 +1346,29 @@ fn gate_cross(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<Accepted, i32> {
-    print_migration(c.source, c.to, c.note.as_deref(), &c.hits, c.neutral, out);
+    c.print(out);
+    let how = Acceptance {
+        flag: req.accept_clear_transmit,
+        by_typing: req.clear_by_typing,
+        yes: req.yes,
+        dry_run: req.dry_run,
+        dry_run_binds: false,
+        install: false,
+    };
+    accept_class_a(c, &how, confirm, err, &refuse)
+}
+
+/// The class (a) hits of `c` (channels that may transmit in the clear) accepted by `--accept-clear-transmit` or,
+/// where `how` allows it (the TUI, not `--yes`, not a dry run), by the typed `clear N`, N the number of them; on a dry
+/// run that binds them (`dry_run_binds`), listed as pending; otherwise refused with `refuse` (its exit code). No class
+/// (a) hit: nothing to accept. The report itself is the caller's ([`CrossCheck::print`]).
+pub(crate) fn accept_class_a(
+    c: &CrossCheck,
+    how: &Acceptance,
+    confirm: &mut dyn BufRead,
+    err: &mut dyn Write,
+    refuse: &dyn Fn(&mut dyn Write, &str) -> i32,
+) -> Result<Accepted, i32> {
     let class_a: Vec<Hit> = c
         .hits
         .iter()
@@ -1301,18 +1379,35 @@ fn gate_cross(
     if n == 0 {
         return Ok(Accepted::default());
     }
-    let risk = format!(
-        "the migration check found {}: on this radio ({}) those channels may transmit in the clear",
-        plural(n, "class (a) hit", "class (a) hits"),
-        family_title(c.to)
-    );
-    if req.accept_clear_transmit {
+    let risk = if how.install {
+        format!(
+            "the migration check found {} in the radio's codeplug: once the radio runs {} those channels may \
+             transmit in the clear",
+            plural(n, "class (a) hit", "class (a) hits"),
+            family_title(c.to)
+        )
+    } else {
+        format!(
+            "the migration check found {}: on this radio ({}) those channels may transmit in the clear",
+            plural(n, "class (a) hit", "class (a) hits"),
+            family_title(c.to)
+        )
+    };
+    if how.flag {
         return Ok(Accepted {
             hits: class_a,
             how: "--accept-clear-transmit",
+            pending: false,
         });
     }
-    if !req.clear_by_typing || req.yes || req.dry_run {
+    if how.dry_run && how.dry_run_binds {
+        return Ok(Accepted {
+            hits: class_a,
+            how: "",
+            pending: true,
+        });
+    }
+    if !how.by_typing || how.yes || how.dry_run {
         return Err(refuse(
             err,
             &format!("{risk}; give --accept-clear-transmit to write anyway"),
@@ -1333,6 +1428,7 @@ fn gate_cross(
     Ok(Accepted {
         hits: class_a,
         how: "typed `clear N`",
+        pending: false,
     })
 }
 
@@ -1746,9 +1842,15 @@ pub fn plan_hash_accepted(
     touch: Option<u32>,
     accepted: &[Hit],
 ) -> String {
-    let plain = plan_hash_of(uid, runs, touch);
+    accepted_hash(&plan_hash_of(uid, runs, touch), accepted)
+}
+
+/// [`plan_hash_accepted`]'s rule over any plan's hash `plain` (a codeplug plan's, or a flash plan's: R3): with no
+/// accepted hit, `plain` itself; with some, SHA-256 over `dm32-tui plan v1 accepted\n`, `plain`, then for each hit in
+/// order `A`, its id, a NUL, its item and a newline.
+pub fn accepted_hash(plain: &str, accepted: &[Hit]) -> String {
     if accepted.is_empty() {
-        return plain;
+        return plain.to_string();
     }
     let mut h = Sha256::new();
     h.update(b"dm32-tui plan v1 accepted\n");
@@ -2006,7 +2108,6 @@ fn print_plan(p: &Planned, m: &Merged, sh: &Shown<'_>, out: &mut dyn Write) {
     }
     let _ = writeln!(out, "plan hash: {}", sh.hash);
     if let Some((c, a)) = sh.cross {
-        let n = |k: HitClass| c.hits.iter().filter(|h| h.class == k).count();
         let class_a = if a.hits.is_empty() {
             "0 class (a)".to_string()
         } else {
@@ -2016,15 +2117,11 @@ fn print_plan(p: &Planned, m: &Merged, sh: &Shown<'_>, out: &mut dyn Write) {
                 a.how
             )
         };
-        let rest = if c.neutral {
-            "class (b) and (c) not listed".to_string()
-        } else {
-            format!("{} class (b), {} class (c)", n(HitClass::B), n(HitClass::C))
-        };
         let _ = writeln!(
             out,
-            "migration check (above), the file read as made for {}: {class_a}, {rest}",
+            "migration check (above), the file read as made for {}: {class_a}, {}",
             family_title(c.source),
+            c.rest()
         );
     }
     if m.keys.is_empty() {

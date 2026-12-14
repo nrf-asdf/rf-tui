@@ -560,7 +560,14 @@ impl Sim {
         // the clock starts again from zero below: what the cable still carries goes to the firmware's start, unread
         self.fs.in_flight.clear();
         let git = image_git(app).unwrap_or_else(|| "unknown".into());
-        let mut text = set_key(&self.cfg.version_text, "git", &git);
+        // a build of one of the two families the sim models (its own two radios' gits) reports that family's VERSION,
+        // as the real firmware does: installing one over the other changes the radio's family, not only its git
+        let base = match git.as_str() {
+            "dd35ee19" => SimConfig::upstream().version_text,
+            "144fc773" => SimConfig::firmware_dm32().version_text,
+            _ => self.cfg.version_text.clone(),
+        };
+        let mut text = set_key(&base, "git", &git);
         let codec = codec_id(&self.prog[SLOT..]);
         text = set_key(&text, "codec", &codec);
         self.cfg.version_text = text;
@@ -1015,7 +1022,7 @@ impl Sim {
                 Some(OK)
             }
             0x03 => {
-                if p.len() < 8 || !(p.len() - 4).is_multiple_of(4) {
+                if p.len() < 8 || !(p.len() - 4).is_multiple_of(4) || self.cfg.faults.refuse_poke {
                     return bad(self);
                 }
                 let a = be32(p);

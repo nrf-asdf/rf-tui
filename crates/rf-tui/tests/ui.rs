@@ -16,6 +16,9 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 struct NoNet;
 
 impl ReleaseSource for NoNet {
+    fn family(&self) -> dm32_proto::version::RadioFamily {
+        dm32_proto::version::RadioFamily::Fork
+    }
     fn list(&self) -> Result<Vec<Release>, String> {
         Err("no network in tests".into())
     }
@@ -247,6 +250,7 @@ fn write_args(img: &std::path::Path) -> WriteArgs {
         dry_run: false,
         yes: false,
         expect_plan: None,
+        accept_clear_transmit: false,
     }
 }
 

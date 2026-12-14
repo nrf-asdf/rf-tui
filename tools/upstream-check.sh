@@ -39,6 +39,9 @@ flag=0
 now=$(date -u +%Y-%m-%dT%H:%MZ)
 echo "# Upstream check, $now" >"$report"
 echo >>"$report"
+fwpin=$(val radiofoundry_firmware commit)
+echo "Upstream firmware build pin (tools/build-upstream.sh): $(printf '%s' "$fwpin" | cut -c1-8)" >>"$report"
+echo >>"$report"
 
 check() { # name repo pin watch
 	name=$1 repo=$2 pin=$3 watch=$4

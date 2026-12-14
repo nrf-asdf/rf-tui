@@ -19,6 +19,7 @@ use crate::gates::flash::{EXIT_NOT_CONFIRMED_AFTER, Flashed, default_data_dir};
 use crate::gates::{EXIT_NOT_CONFIRMED, EXIT_REFUSED, EXIT_USAGE, EXIT_WRITE_FAILED};
 use crate::tui::op::EXIT_PANICKED;
 use crate::tui::picker::{self, Picked, Picker};
+use dm32_proto::version::RadioFamily;
 
 /// What every step says, and does instead of running, while no port has been picked.
 pub const NO_PORT: &str = "pick a port on the Radio tab first";
@@ -106,15 +107,48 @@ pub enum Source {
     #[default]
     CustomFile,
     /// A firmware of one of the fork's GitHub releases, downloaded and checked into the cache.
-    Release,
+    ForkRelease,
+    /// A firmware of one of upstream RadioFoundry's GitHub releases, downloaded and checked into the cache.
+    UpstreamRelease,
 }
 
 impl Source {
     pub fn label(self) -> &'static str {
         match self {
             Source::CustomFile => "custom file",
-            Source::Release => "release (the fork's GitHub releases)",
+            Source::ForkRelease => "release (the fork's GitHub releases)",
+            Source::UpstreamRelease => "release (upstream RadioFoundry's GitHub releases)",
         }
+    }
+
+    /// The release sources are the fork's and upstream's; a custom file has none.
+    pub fn is_release(self) -> bool {
+        self != Source::CustomFile
+    }
+
+    /// The source Enter on `source` goes to: the radio's family's release first, then the custom file, then the other
+    /// family's release (the first Enter, from the untouched form, lands on the radio's own).
+    fn next(self, radio: Option<RadioFamily>, touched: bool) -> Source {
+        let own = match radio {
+            Some(RadioFamily::Upstream) => Source::UpstreamRelease,
+            _ => Source::ForkRelease,
+        };
+        let other = if own == Source::ForkRelease {
+            Source::UpstreamRelease
+        } else {
+            Source::ForkRelease
+        };
+        // fork radio: fork, upstream, custom; upstream radio: upstream, custom, fork
+        let order = if own == Source::ForkRelease {
+            [own, other, Source::CustomFile]
+        } else {
+            [own, Source::CustomFile, other]
+        };
+        if !touched {
+            return own;
+        }
+        let i = order.iter().position(|s| *s == self).unwrap_or(0);
+        order[(i + 1) % 3]
     }
 }
 
@@ -136,6 +170,8 @@ pub struct InstallForm {
     pub backup: Option<PathBuf>,
     /// Source `release`: the firmware downloaded into `image` / `manifest`.
     pub release: Option<Picked>,
+    /// Enter on `source` has been pressed: the next press cycles on from `source` rather than starting at the radio's.
+    pub source_chosen: bool,
 }
 
 impl InstallForm {
@@ -201,7 +237,9 @@ impl Forms {
                 // `Source` here is the field; the install's source is `self::Source`
                 let mut f = match self.install.source {
                     self::Source::CustomFile => vec![Source, Image, Manifest, Backup, Run],
-                    self::Source::Release => vec![Source, Release, Backup, Run],
+                    self::Source::ForkRelease | self::Source::UpstreamRelease => {
+                        vec![Source, Release, Backup, Run]
+                    }
                 };
                 if self.install.backup.is_some() {
                     f.push(PlanOnly);
@@ -235,7 +273,9 @@ impl Forms {
                 let i = &self.install;
                 let image = typed_path(&i.image).ok_or(match i.source {
                     Source::CustomFile => "type the image's path first (Enter on `file`)",
-                    Source::Release => "pick a release first (Enter on `release`)",
+                    Source::ForkRelease | Source::UpstreamRelease => {
+                        "pick a release first (Enter on `release`)"
+                    }
                 })?;
                 if plan_only && i.backup.is_none() {
                     return Err("Plan only needs an existing backup (Enter on `backup`)".into());
@@ -252,6 +292,8 @@ impl Forms {
                     dry_run: plan_only,
                     yes: false,
                     expect_plan: None,
+                    // the TUI accepts class (a) hits by the typed `clear N` (flash_cmd::run_with), never the flag
+                    accept_clear_transmit: false,
                 }))
             }
             Step::Restore => {
@@ -271,6 +313,7 @@ impl Forms {
                     yes: false,
                     expect_plan: None,
                     accept_unproven: false,
+                    accept_clear_transmit: false,
                 }))
             }
             Step::Recover => {
@@ -288,6 +331,8 @@ impl Forms {
                     yes: false,
                     expect_plan: None,
                     accept_unproven: false,
+                    // class (a) hits are accepted by the typed `clear N` (the TUI runs with clear_by_typing)
+                    accept_clear_transmit: false,
                 }))
             }
             Step::Verify => {
@@ -655,20 +700,22 @@ fn activate(app: &mut App, field: Field) {
         Field::SlowCable if step == Step::Recover => f.forms.recover.slow_cable ^= true,
         Field::SlowCable => f.forms.backup.slow_cable ^= true,
         Field::Source => {
-            if app.fetching.is_some() {
+            // a download in flight keeps its source; a list load still pending is dropped with the old source
+            if app.fetching.as_ref().is_some_and(|j| j.is_download()) {
                 app.message = Some(picker::DOWNLOADING.into());
                 return;
             }
-            // the files belong to the source: switching drops them
+            app.fetching = None;
+            let radio = app.firmware.as_ref().and_then(crate::compat::radio_family);
+            // the files belong to the source: switching drops them, and the list is the new source's
             let i = &mut f.forms.install;
-            i.source = match i.source {
-                Source::CustomFile => Source::Release,
-                Source::Release => Source::CustomFile,
-            };
+            i.source = i.source.next(radio, i.source_chosen);
+            i.source_chosen = true;
             i.image.clear();
             i.manifest.clear();
             i.release = None;
-            if i.source == Source::Release {
+            f.picker = Picker::default();
+            if i.source.is_release() {
                 picker::open(app);
             }
         }

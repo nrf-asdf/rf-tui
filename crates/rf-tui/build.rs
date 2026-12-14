@@ -18,4 +18,8 @@ fn main() {
     );
     println!("cargo:rustc-env=DM32_FW_GIT={}", get("firmware", "git"));
     println!("cargo:rustc-env=DM32_FW_REPO={}", get("firmware", "repo"));
+    println!(
+        "cargo:rustc-env=RF_UPSTREAM_REPO={}",
+        get("radiofoundry", "repo")
+    );
 }
