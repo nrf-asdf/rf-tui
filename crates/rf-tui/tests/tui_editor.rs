@@ -2129,7 +2129,7 @@ fn draft_family_kept() {
     let log = log_text(&app);
     assert!(
         log.contains(
-            "migration check: a codeplug made for upstream RadioFoundry on a radio running the DM32-nxdn-p25 fork"
+            "migration check: a codeplug made for upstream RadioFoundry, read by the DM32-nxdn-p25 fork"
         ),
         "{log}"
     );

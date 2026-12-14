@@ -79,7 +79,7 @@ fn migrate_check_lists_by_class() {
     ]);
     assert_eq!(code, 0, "{out}{err}");
     assert!(
-        out.contains("made for the DM32-nxdn-p25 fork on a radio running upstream RadioFoundry"),
+        out.contains("made for the DM32-nxdn-p25 fork, read by upstream RadioFoundry"),
         "{out}"
     );
     assert!(section(&out, "class (a)").is_empty(), "{out}");
@@ -263,7 +263,7 @@ fn mixed_image_is_checked_as_its_target_family() {
     assert!(!out.contains("nothing reads differently"), "{out}");
     assert!(out.contains("signs of both firmware families"), "{out}");
     assert!(
-        out.contains("made for upstream RadioFoundry on a radio running the DM32-nxdn-p25 fork"),
+        out.contains("made for upstream RadioFoundry, read by the DM32-nxdn-p25 fork"),
         "{out}"
     );
     assert!(
@@ -285,7 +285,7 @@ fn mixed_image_is_checked_as_its_target_family() {
     ]);
     assert!(code == 0 || code == EXIT_CLASS_A, "{out}{err}");
     assert!(
-        out.contains("made for the DM32-nxdn-p25 fork on a radio running upstream RadioFoundry"),
+        out.contains("made for the DM32-nxdn-p25 fork, read by upstream RadioFoundry"),
         "{out}"
     );
     assert!(

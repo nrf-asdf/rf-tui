@@ -354,7 +354,7 @@ fn fork_radio_upstream_image_class_a_refused() {
     }
     assert!(
         r.out.contains(
-            "migration check: a codeplug made for the DM32-nxdn-p25 fork on a radio running upstream RadioFoundry"
+            "migration check: a codeplug made for the DM32-nxdn-p25 fork, read by upstream RadioFoundry"
         ),
         "{}",
         r.text()
@@ -687,7 +687,7 @@ fn restore_across_families_checked() {
     assert!(r.out.contains("  U2 channel "), "{}", r.text());
     assert!(
         r.out.contains(
-            "migration check: a codeplug made for upstream RadioFoundry on a radio running the DM32-nxdn-p25 fork"
+            "migration check: a codeplug made for upstream RadioFoundry, read by the DM32-nxdn-p25 fork"
         ),
         "{}",
         r.text()

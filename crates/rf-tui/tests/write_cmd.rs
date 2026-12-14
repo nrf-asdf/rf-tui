@@ -1790,7 +1790,7 @@ fn cross_family_b_only_listed_writes() {
         assert!(done.out.contains("written and verified"), "{}", done.text());
         assert!(
             done.out.contains(&format!(
-                "migration check: a codeplug made for {made_for} on a radio running"
+                "migration check: a codeplug made for {made_for}, read by"
             )),
             "{}",
             done.text()

@@ -1691,14 +1691,14 @@ pub(crate) fn print_migration(
     if neutral {
         let _ = writeln!(
             out,
-            "migration check: family unknown, checked as if made for {}, on a radio running {}",
+            "migration check: family unknown, checked as if made for {}, read by {}",
             family_title(source),
             family_title(to)
         );
     } else {
         let _ = writeln!(
             out,
-            "migration check: a codeplug made for {} on a radio running {}",
+            "migration check: a codeplug made for {}, read by {}",
             family_title(source),
             family_title(to)
         );
