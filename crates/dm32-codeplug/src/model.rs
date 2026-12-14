@@ -2783,7 +2783,7 @@ impl Codeplug {
             .collect()
     }
 
-    /// Check `members` against pool `t` and the lists's current `members`/`marks`; the new members and marks.
+    /// Check `members` against pool `t` and the list's current `members`/`marks`; the new members and marks.
     fn build_members(
         &self,
         t: Table,
@@ -2797,6 +2797,13 @@ impl Codeplug {
         }
         let mut out = Vec::with_capacity(members.len());
         let mut loose = Vec::with_capacity(members.len());
+        // how many times each number is held with its mark set: a `Kept` uses one up
+        let mut held: Vec<u16> = cur
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| member_dangling(marks, i))
+            .map(|(_, &c)| c)
+            .collect();
         for &m in members {
             match m {
                 Member::Record(n) => {
@@ -2810,13 +2817,10 @@ impl Codeplug {
                     loose.push(false);
                 }
                 Member::Kept(n) => {
-                    if !cur
-                        .iter()
-                        .enumerate()
-                        .any(|(i, &c)| c == n && member_dangling(marks, i))
-                    {
+                    let Some(at) = held.iter().position(|&c| c == n) else {
                         return Err(EditError::NotKept { number: n });
-                    }
+                    };
+                    held.swap_remove(at);
                     out.push(n);
                     loose.push(true);
                 }

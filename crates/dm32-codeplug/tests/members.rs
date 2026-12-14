@@ -150,9 +150,48 @@ fn dangling_that_now_names_a_record_reads_as_record() {
         f.cp.zone_members(0).unwrap().last(),
         Some(&Member::Record(f.ch))
     );
-    // and Kept is no longer accepted for it: it is a record now, not a number as read
-    f.cp.set_zone_members(0, vec![Member::Record(f.ch)])
+    // re-setting it as Record clears the stale mark
+    let mut m = f.cp.zone_members(0).unwrap();
+    f.cp.set_zone_members(0, m.clone()).unwrap();
+    assert!(f.cp.zones()[0].dangling().iter().all(|d| !d));
+    m.truncate(1);
+    f.cp.set_zone_members(0, m).unwrap();
+}
+
+#[test]
+fn kept_twice_refused_when_held_once() {
+    let mut f = fixture();
+    let before = stored(&f.cp);
+    assert_eq!(
+        f.cp.set_zone_members(0, vec![Member::Kept(f.ch), Member::Kept(f.ch)]),
+        Err(EditError::NotKept { number: f.ch })
+    );
+    assert_eq!(
+        f.cp.set_rx_members(f.list, vec![Member::Kept(f.ct), Member::Kept(f.ct)]),
+        Err(EditError::NotKept { number: f.ct })
+    );
+    assert_eq!(stored(&f.cp), before);
+    // a number held dangling twice may be kept twice
+    let t = raw::tables(&mut f.cp);
+    raw::zone_channels_mut(&mut t.zones[0]).push(f.ch);
+    raw::zone_dangling_mut(&mut t.zones[0]).push(true);
+    f.cp.set_zone_members(0, vec![Member::Kept(f.ch), Member::Kept(f.ch)])
         .unwrap();
+}
+
+#[test]
+fn unknown_index_or_list() {
+    let mut f = fixture();
+    let n = f.cp.zones().len();
+    assert_eq!(
+        f.cp.set_zone_members(n, vec![]),
+        Err(EditError::NoIndex {
+            what: "zones",
+            index: n
+        })
+    );
+    assert_eq!(f.cp.zone_members(n), None);
+    assert_eq!(f.cp.rx_members(200), None);
 }
 
 #[test]
