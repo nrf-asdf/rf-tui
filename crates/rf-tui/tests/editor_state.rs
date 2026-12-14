@@ -7,7 +7,7 @@ use std::path::Path;
 use dm32_codeplug::csv::{Changed, CsvTable, columns, rows};
 use dm32_codeplug::image::Image;
 use dm32_codeplug::keyring::{is_secret_key, restore_secrets, without_secrets};
-use dm32_codeplug::kv::{KV_ADDR, KV_SIZE, dedupe, parse_area};
+use dm32_codeplug::kv::{AreaState, KV_ADDR, KV_SIZE, KV_VERSION, dedupe, parse_area};
 use dm32_codeplug::model::{decode, encode};
 use dm32_codeplug::records::{CH_SIZE, MAX_CHANNELS, PrivacyKind, channel_offset};
 use dm32_codeplug::validate::{Level, ProblemTable};
@@ -651,4 +651,293 @@ fn draft_with_unknown_family_is_offered_with_its_problem() {
     let e = draft.restore().err().expect("not restored");
     assert!(e.contains("unknown family"), "{e}");
     assert!(json.exists() && draft.dir.join("current.bin").exists());
+}
+
+// ---- stage 8a2 §5.1: a settings area the draft cannot strip is blanked ----
+
+/// Stands for a secret entry in a settings area `without_secrets` cannot parse: found nowhere else in the corpus.
+const AREA_PAYLOAD: [u8; 16] = [0xA5; 16];
+
+/// The corpus with its settings area replaced by `sector`, which holds [`AREA_PAYLOAD`] at 0x100.
+fn with_area(mut sector: Vec<u8>) -> Image {
+    sector[0x100..0x110].copy_from_slice(&AREA_PAYLOAD);
+    let mut img = corpus();
+    img.bytes_mut()[KV_ADDR..KV_ADDR + KV_SIZE].copy_from_slice(&sector);
+    assert_eq!(
+        contains(img.bytes(), &AREA_PAYLOAD),
+        1,
+        "the payload is in the area only"
+    );
+    img
+}
+
+/// A sector whose first four bytes are not the area's magic: `Bad`.
+fn with_bad_area() -> Image {
+    let img = with_area(vec![0u8; KV_SIZE]);
+    assert_eq!(area_state(&img), AreaState::Bad);
+    img
+}
+
+/// The area's magic with a version above this build's: `Newer`.
+fn with_newer_area() -> Image {
+    let mut s = vec![0u8; KV_SIZE];
+    s[..4].copy_from_slice(b"RFKV");
+    s[4] = KV_VERSION + 1;
+    let img = with_area(s);
+    assert_eq!(area_state(&img), AreaState::Newer);
+    img
+}
+
+fn area_state(img: &Image) -> AreaState {
+    parse_area(img.bytes()[KV_ADDR..KV_ADDR + KV_SIZE].try_into().unwrap()).state
+}
+
+fn area(img: &Image) -> &[u8] {
+    &img.bytes()[KV_ADDR..KV_ADDR + KV_SIZE]
+}
+
+/// How many times `needle` occurs in `hay`.
+fn contains(hay: &[u8], needle: &[u8]) -> usize {
+    hay.windows(needle.len()).filter(|w| *w == needle).count()
+}
+
+/// `img` written as the source file `dir/source.bin`, opened from it, one channel name edited, and the draft saved.
+fn saved_area_draft(dir: &Path, img: &Image) -> (std::path::PathBuf, Draft, Editor) {
+    let src = dir.join("source.bin");
+    std::fs::write(&src, img.bytes()).unwrap();
+    let (opened, _) = classify_file(&std::fs::read(&src).unwrap()).unwrap();
+    assert!(opened == *img, "the source opens as the image written");
+    let draft = Draft {
+        dir: dir.join("drafts"),
+    };
+    let mut ed = Editor::open(opened, EditorSource::File(src.clone()), Family::Fork);
+    ed.set_cell(CsvTable::Channels, 0, name_col(), "AreaEdit")
+        .unwrap();
+    draft.save(&ed).unwrap();
+    (src, draft, ed)
+}
+
+fn draft_bin(draft: &Draft) -> Vec<u8> {
+    let bin = std::fs::read(draft.dir.join("current.bin")).unwrap();
+    bin.strip_prefix(DRAFT_MAGIC)
+        .expect("the draft starts with its marker")
+        .to_vec()
+}
+
+fn draft_meta(draft: &Draft) -> serde_json::Value {
+    serde_json::from_slice(&std::fs::read(draft.dir.join("current.json")).unwrap()).unwrap()
+}
+
+/// Every cell of the six editable tables.
+fn tables(cp: &dm32_codeplug::model::Codeplug) -> Vec<Vec<String>> {
+    SIX.iter()
+        .map(|&t| {
+            let n = columns(t, Family::Fork).len();
+            (0..rows(cp, t))
+                .flat_map(|r| (0..n).map(move |c| dm32_codeplug::csv::cell(cp, t, r, c)))
+                .collect()
+        })
+        .collect()
+}
+
+const SIX: [CsvTable; 6] = [
+    CsvTable::Channels,
+    CsvTable::Zones,
+    CsvTable::Contacts,
+    CsvTable::RxLists,
+    CsvTable::DtmfContacts,
+    CsvTable::Aprs,
+];
+
+fn assert_area_blanked(img: &Image, what: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, draft, ed) = saved_area_draft(dir.path(), img);
+    let bin = draft_bin(&draft);
+    assert!(
+        bin[KV_ADDR..KV_ADDR + KV_SIZE].iter().all(|&b| b == 0xFF),
+        "{what}: the draft's settings area is not erased"
+    );
+    let file = std::fs::read(draft.dir.join("current.bin")).unwrap();
+    assert_eq!(
+        contains(&file, &AREA_PAYLOAD),
+        0,
+        "{what}: the area's payload is in current.bin"
+    );
+    assert_eq!(
+        draft_meta(&draft)["settings_area_blanked"],
+        serde_json::Value::Bool(true),
+        "{what}"
+    );
+    // the decoder takes an erased area: the six tables read as the editor's
+    let have = decode(&Image::from_bytes(&bin), Family::Fork);
+    assert!(
+        tables(&have) == tables(ed.cp()),
+        "{what}: the blanked draft decodes to other tables"
+    );
+}
+
+#[test]
+fn bad_area_draft_holds_no_area_bytes() {
+    assert_area_blanked(&with_bad_area(), "bad");
+}
+
+#[test]
+fn newer_area_draft_holds_no_area_bytes() {
+    assert_area_blanked(&with_newer_area(), "newer");
+}
+
+#[test]
+fn blanked_draft_restores_area_from_source() {
+    for (what, img) in [("bad", with_bad_area()), ("newer", with_newer_area())] {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, draft, ed) = saved_area_draft(dir.path(), &img);
+        assert!(draft.offer().unwrap().keys_ok, "{what}");
+        let r = draft.restore().unwrap();
+        assert!(!r.keys_missing(), "{what}");
+        assert_eq!(name(&r, 0), "AreaEdit", "{what}");
+        let have = r
+            .encode_for_write()
+            .expect("a restored model may be written");
+        assert!(
+            area(&have) == area(&img),
+            "{what}: the restored area is not the source's"
+        );
+        assert!(
+            have == ed.encode().unwrap(),
+            "{what}: the restored model encodes to the edited model"
+        );
+    }
+}
+
+#[test]
+fn blanked_draft_with_changed_source_is_keys_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (src, draft, _) = saved_area_draft(dir.path(), &with_bad_area());
+    let mut b = std::fs::read(&src).unwrap();
+    b[KV_ADDR + 0x100] ^= 0xFF;
+    std::fs::write(&src, b).unwrap();
+    assert!(!draft.offer().unwrap().keys_ok);
+    let r = draft.restore().unwrap();
+    assert!(r.keys_missing());
+    assert_eq!(name(&r, 0), "AreaEdit");
+    assert!(matches!(
+        r.encode_for_write(),
+        Err(WriteImageError::KeysMissing)
+    ));
+}
+
+#[test]
+fn blanked_draft_with_missing_source_is_keys_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (src, draft, _) = saved_area_draft(dir.path(), &with_newer_area());
+    std::fs::remove_file(&src).unwrap();
+    let r = draft.restore().unwrap();
+    assert!(r.keys_missing());
+    assert!(matches!(
+        r.encode_for_write(),
+        Err(WriteImageError::KeysMissing)
+    ));
+}
+
+/// A Valid area (the corpus's) or an Empty one: the draft is exactly the stripped model, as before 8a2.
+fn assert_area_not_blanked(img: &Image, what: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, draft, ed) = saved_area_draft(dir.path(), img);
+    let want = without_secrets(&ed.encode().unwrap(), Family::Fork);
+    assert!(
+        draft_bin(&draft) == want.bytes(),
+        "{what}: the draft is not the stripped model"
+    );
+    assert_eq!(
+        draft_meta(&draft)["settings_area_blanked"],
+        serde_json::Value::Bool(false),
+        "{what}"
+    );
+    assert!(!draft.restore().unwrap().keys_missing(), "{what}");
+}
+
+#[test]
+fn valid_area_draft_unchanged_by_8a2() {
+    let img = corpus();
+    assert_eq!(area_state(&img), AreaState::Valid);
+    assert_area_not_blanked(&img, "valid");
+}
+
+#[test]
+fn empty_area_is_not_blanked() {
+    let mut img = corpus();
+    img.bytes_mut()[KV_ADDR..KV_ADDR + KV_SIZE].fill(0xFF);
+    assert_eq!(area_state(&img), AreaState::Empty);
+    assert_area_not_blanked(&img, "empty");
+}
+
+/// A `current.json` from before 8a2 (no `settings_area_blanked`) over a blanked `current.bin`: restored, without a
+/// panic; nothing says the area was blanked, so its keys may be missing.
+#[test]
+fn pre_8a2_draft_json_restores_as_before() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, draft, _) = saved_area_draft(dir.path(), &with_bad_area());
+    let mut meta = draft_meta(&draft);
+    meta.as_object_mut()
+        .unwrap()
+        .remove("settings_area_blanked")
+        .expect("the field was written");
+    std::fs::write(
+        draft.dir.join("current.json"),
+        serde_json::to_vec(&meta).unwrap(),
+    )
+    .unwrap();
+    assert!(draft.offer().is_some());
+    let r = draft.restore().expect("restored");
+    assert_eq!(name(&r, 0), "AreaEdit");
+}
+
+/// Spec 8a2 §5.3: no edit of the six tables rewrites a settings area that is not Valid.
+#[test]
+fn no_edit_path_changes_a_non_valid_area() {
+    for (what, img) in [("bad", with_bad_area()), ("newer", with_newer_area())] {
+        for t in SIX {
+            let check = |ed: &Editor, op: &str| {
+                let have = ed.encode().unwrap();
+                assert!(
+                    area(&have) == area(&img),
+                    "{what}: {t:?} {op} rewrote the settings area"
+                );
+            };
+            let open = || {
+                Editor::open(
+                    img.clone(),
+                    EditorSource::File("a.bin".into()),
+                    Family::Fork,
+                )
+            };
+            let name_c = columns(t, Family::Fork)
+                .iter()
+                .position(|h| h.contains("Name"))
+                .unwrap_or_else(|| panic!("{t:?}: no name column"));
+
+            let mut ed = open();
+            if rows(ed.cp(), t) == 0 {
+                ed.add_row(t).unwrap();
+            }
+            ed.set_cell(t, 0, name_c, "Sweep").unwrap();
+            check(&ed, "set_cell");
+
+            let mut ed = open();
+            ed.add_row(t).unwrap();
+            check(&ed, "add_row");
+
+            let mut ed = open();
+            if rows(ed.cp(), t) > 0 {
+                ed.duplicate_row(t, 0).unwrap();
+                check(&ed, "duplicate_row");
+                let mut ed = open();
+                ed.remove_row(t, 0).unwrap();
+                check(&ed, "remove_row");
+                let mut ed = open();
+                ed.renumber_table(t).unwrap();
+                check(&ed, "renumber_table");
+            }
+        }
+    }
 }
