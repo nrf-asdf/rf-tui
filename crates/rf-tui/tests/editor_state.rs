@@ -947,3 +947,50 @@ fn no_edit_path_changes_a_non_valid_area() {
         }
     }
 }
+
+/// The corpus with zones and RX lists (the modes corpus has none).
+fn members_editor() -> Editor {
+    Editor::open(
+        Image::from_bytes(include_bytes!("../../../conformance/codeplug/corpus.bin")),
+        EditorSource::File("corpus.bin".into()),
+        Family::Fork,
+    )
+}
+
+#[test]
+fn set_members_is_one_undo_step() {
+    use dm32_codeplug::model::Member;
+    let mut ed = members_editor();
+    let old = ed.cp().zone_members(0).unwrap();
+    let mut new = old.clone();
+    new.pop();
+    assert_ne!(new, old);
+    ed.set_members(CsvTable::Zones, 0, new.clone()).unwrap();
+    assert!(ed.dirty());
+    assert_eq!(ed.cp().zone_members(0).unwrap(), new);
+    assert!(ed.undo());
+    assert_eq!(ed.cp().zone_members(0).unwrap(), old);
+    // an RX list too: the row is mapped to the list's number
+    let n = ed.cp().rx_lists()[0].number();
+    let old = ed.cp().rx_members(n).unwrap();
+    let new: Vec<Member> = Vec::new();
+    ed.set_members(CsvTable::RxLists, 0, new).unwrap();
+    assert!(ed.cp().rx_members(n).unwrap().is_empty());
+    assert!(ed.undo());
+    assert_eq!(ed.cp().rx_members(n).unwrap(), old);
+}
+
+#[test]
+fn set_members_unchanged_is_no_step() {
+    let mut ed = members_editor();
+    let rev = ed.revision();
+    let dirty = ed.dirty();
+    let m = ed.cp().zone_members(0).unwrap();
+    ed.set_members(CsvTable::Zones, 0, m).unwrap();
+    let n = ed.cp().rx_lists()[0].number();
+    let m = ed.cp().rx_members(n).unwrap();
+    ed.set_members(CsvTable::RxLists, 0, m).unwrap();
+    assert_eq!(ed.revision(), rev);
+    assert_eq!(ed.dirty(), dirty);
+    assert!(!ed.undo());
+}

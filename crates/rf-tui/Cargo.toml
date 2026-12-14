@@ -45,4 +45,6 @@ toml = "0.8"
 
 [dev-dependencies]
 tempfile = "3"
+# `raw`: the unchecked tables, to build a dangling member in tests
+dm32-codeplug = { path = "../dm32-codeplug", features = ["test-util"] }
 dm32-proto = { path = "../dm32-proto", features = ["test-util"] }

@@ -13,12 +13,14 @@
 mod draw;
 mod files;
 mod keys;
+mod members;
 
 pub use draw::draw;
 pub use files::{
     CODEPLUG_BUSY, NO_KEYS_SAVE, OPEN_RADIO, ask_quit, codeplugs_dir, offer_draft, op_done,
 };
 pub use keys::key;
+pub use members::{MemberPicker, Side};
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};

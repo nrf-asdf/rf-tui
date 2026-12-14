@@ -42,7 +42,7 @@ use dm32_codeplug::csv::{self, CellError, Changed, CsvTable};
 use dm32_codeplug::image::{CODEPLUG_SPAN, Image};
 use dm32_codeplug::keyring::{restore_secrets, same_secrets, without_secrets};
 use dm32_codeplug::kv::{AreaState, KV_ADDR, KV_SIZE, parse_area};
-use dm32_codeplug::model::{Codeplug, EditError, EncodeError, decode};
+use dm32_codeplug::model::{Codeplug, EditError, EncodeError, Member, decode};
 use dm32_codeplug::validate::{Level, Problem, ProblemTable, ValidateOpts, validate};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -237,6 +237,41 @@ impl Editor {
     /// `csv::add_row`: the new record's row. One undo step.
     pub fn add_row(&mut self, t: CsvTable) -> Result<usize, EditError> {
         self.step(|cp| csv::add_row(cp, t).map(|r| (r, true)))
+    }
+
+    /// Replaces the members of zone `row` (`CsvTable::Zones`) or RX list `row` (`CsvTable::RxLists`; `row` is the
+    /// table row, mapped to the list's number): dangling members given as `Kept` stay. One undo step; no step and
+    /// no dirty change when the members equal the current ones.
+    pub fn set_members(
+        &mut self,
+        t: CsvTable,
+        row: usize,
+        members: Vec<Member>,
+    ) -> Result<(), EditError> {
+        self.step(|cp| match t {
+            CsvTable::Zones => {
+                let same = cp.zone_members(row).as_ref() == Some(&members);
+                cp.set_zone_members(row, members)?;
+                Ok(((), !same))
+            }
+            CsvTable::RxLists => {
+                let number = cp
+                    .rx_lists()
+                    .get(row)
+                    .ok_or(EditError::NoIndex {
+                        what: "rx lists",
+                        index: row,
+                    })?
+                    .number();
+                let same = cp.rx_members(number).as_ref() == Some(&members);
+                cp.set_rx_members(number, members)?;
+                Ok(((), !same))
+            }
+            _ => Err(EditError::NoIndex {
+                what: "member lists",
+                index: row,
+            }),
+        })
     }
 
     /// `csv::duplicate_row`: the copy's row. One undo step.
