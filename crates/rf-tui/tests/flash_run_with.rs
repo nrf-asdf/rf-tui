@@ -402,3 +402,106 @@ fn no_uid_goes_unsorted() {
     assert_eq!(meta.radio.chip, None, "the bundle carries no UID either");
     assert!(!h.join(".local/share/rf-tui/radios").exists());
 }
+
+/// The fork's modes corpus without its AM channel: on its way to upstream, two class (a) hits (A1, A2).
+fn fork_class_a() -> Vec<u8> {
+    const MODES: &[u8] = include_bytes!("../../../conformance/codeplug/modes-corpus.bin");
+    use dm32_codeplug::Family;
+    use dm32_codeplug::image::Image;
+    use dm32_codeplug::model::{decode, encode};
+    let mut cp = decode(&Image::from_bytes(MODES), Family::Fork);
+    cp.remove_channel(8).unwrap();
+    encode(&cp).unwrap().bytes().to_vec()
+}
+
+/// An image of upstream's pinned git (`dd35ee19`).
+fn upstream_image() -> Vec<u8> {
+    synthetic_app("dd35ee19", 0x8000, 7)
+}
+
+/// R3 final review, ruling R8: the TUI's Recover (`run_with_session`, whose class (a) hits are accepted by the typed `clear N`) of a healthy fork
+/// radio holding the two hits, with the upstream image: a wrong count refuses with nothing sent; `clear 2` (then the
+/// override's `use NAME` and `write N`) recovers through the boot ROM.
+#[test]
+fn tui_recover_asks_typed_clear() {
+    use rf_tui::flash_cmd::{RecoverArgs, sim_session_cfg};
+    let (_g, home) = home("tui-recover");
+    let s = sim_session_cfg("sim", |c| c.with_codeplug(&fork_class_a())).unwrap();
+    let img = home.join("up.bin");
+    std::fs::write(&img, upstream_image()).unwrap();
+    let go = |cmd: FlashCmd, typed: &str| {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let mut confirm = Cursor::new(typed.as_bytes().to_vec());
+        let f = run_with_session(
+            cmd,
+            FlashIo {
+                confirm: &mut confirm,
+                out: &mut out,
+                err: &mut err,
+                rom_countdown: false,
+            },
+            &s,
+        );
+        (
+            f,
+            String::from_utf8(out).unwrap()
+                + "\n--- stderr ---\n"
+                + &String::from_utf8(err).unwrap(),
+        )
+    };
+    let (b, text) = go(
+        FlashCmd::Backup(BackupArgs {
+            port: "sim".into(),
+            any_cable: false,
+            data_flash: false,
+            via_rom: false,
+            slow_cable: false,
+            out: None,
+        }),
+        "",
+    );
+    assert_eq!(b.code, 0, "{text}");
+    let bundle = b.bundle.unwrap();
+    let rec = RecoverArgs {
+        port: "sim".into(),
+        any_cable: false,
+        file: img.clone(),
+        slow_cable: false,
+        manifest: None,
+        use_backup: Some(bundle.clone()),
+        dry_run: false,
+        yes: false,
+        expect_plan: None,
+        accept_unproven: false,
+        accept_clear_transmit: false,
+    };
+    let before = s.handle().program_flash();
+    let frames = s.handle().stub_frames().len();
+    let (f, text) = go(FlashCmd::Recover(rec.clone()), "clear 1\n");
+    assert_eq!(f.code, rf_tui::gates::EXIT_REFUSED, "{text}");
+    assert!(text.contains("Type `clear 2`"), "{text}");
+    assert!(!text.contains("Switch the radio off"), "{text}");
+    assert_eq!(
+        s.handle().stub_frames().len(),
+        frames,
+        "no loader sent: {text}"
+    );
+    assert_eq!(s.handle().program_flash(), before);
+    let name = bundle.file_name().unwrap().to_string_lossy().into_owned();
+    let (f, text) = go(
+        FlashCmd::Recover(rec),
+        &format!("clear 2\nuse {name}\nwrite 8\n"),
+    );
+    assert!(f.report.is_some(), "{text}");
+    assert_eq!(
+        f.plan
+            .as_ref()
+            .map(|p| p.accepted.iter().map(|h| h.id).collect::<Vec<_>>()),
+        Some(vec!["A1", "A2"]),
+        "{text}"
+    );
+    assert!(text.contains("through the boot ROM"), "{text}");
+    let pm = s.handle().program_flash();
+    let want = upstream_image();
+    assert_eq!(&pm[0xC000..0xC000 + want.len()], &want[..], "{text}");
+}

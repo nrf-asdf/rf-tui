@@ -40,10 +40,12 @@
 //!    dry run binds the set; with none the hash is the plain one. Unknown on either side: R23's warning only.
 //!    The codeplug can't be read when the radio's family is unknown (identify heard no firmware: a loader left running,
 //!    or a silent radio for `flash recover`) or a loader left running answers the probe before the read (ruling R4: an
-//!    earlier run of the command checked it). Then a dry run's record ([`pending`], ruling R9: a dry run that listed
-//!    class (a) hits records them, keyed by the image's SHA-256 and the chip UID, in case its restart fails and leaves
-//!    the loader running) must be accepted as the hits themselves (refused otherwise, exit 3, nothing sent past the
-//!    probe); with no record, as before. The record goes when a write of the image accepts the hits or completes.
+//!    earlier run of the command checked it). Then a dry run's record ([`pending`], rulings R9 and R12: a dry run that
+//!    listed class (a) hits records them for the radio's chip UID and the target family, not the image, in case its
+//!    restart fails and leaves the loader running) of the same target family, this radio's or one of unknown radio,
+//!    must be accepted as the hits themselves (refused otherwise, exit 3, nothing sent past the probe); with no record,
+//!    as before; an unreadable record file refuses a write, naming it. Records go only after the loader told the UID,
+//!    those of that radio and family, once a write to that family accepts the hits or completes.
 //! 2. **The journal and the backup gate's route**, before anything is sent. A journal holding a recorded failure (a
 //!    changed bootloader) refuses everything until a person removes it. With no journal: a backup made now
 //!    (`--backup`, not through the boot ROM nor on a radio gate 0's identify could not place, either of which may be
@@ -1284,23 +1286,28 @@ struct Migration {
     accepted: Vec<Hit>,
     /// The radio's codeplug was read and checked (R23's warning then points at the check, not at `migrate-check`).
     checked: bool,
-    /// A dry run recorded these class (a) hit ids as pending ([`pending`]): recorded again with the chip UID once the
-    /// loader tells it.
-    recorded: Option<Vec<&'static str>>,
+    /// The family the radio's codeplug would be read as (the image's), when known: the pending records ([`pending`])
+    /// this install may add, accept or finish are that family's.
+    to: Option<dm32_codeplug::Family>,
+    /// A dry run recorded its class (a) hits ([`pending`]): that record's id, which gets the chip UID once the loader
+    /// tells it.
+    recorded: Option<String>,
+    /// A write accepted class (a) hits (found now, or recorded by a dry run): once the loader told the radio's UID,
+    /// this radio's records of `to` go.
+    forget: bool,
 }
 
 /// Gate 1b (module docs): when `image` (the family of what is put on the radio) and the radio's family are both known
 /// and differ, the radio's codeplug read into memory and checked, whatever the entry (the radio's family is known only
 /// when its firmware answered, which then answers a codeplug read: `flash recover` of a healthy radio too); its report
-/// on `out`, its class (a) hits accepted, bound on a dry run (and recorded as pending, keyed by `sha`), or refused.
-/// When the codeplug can't be read (the radio's family not known, or a loader left running answers), a pending record
-/// for `sha` must be accepted ([`pending_gate`]). Before the loader: a refusal sends no loader and makes no backup.
+/// on `out`, its class (a) hits accepted, bound on a dry run (and recorded as pending for the image's family), or
+/// refused. When the codeplug can't be read (the radio's family not known, or a loader left running answers), a
+/// pending record for the image's family must be accepted ([`pending_gate`]). Before the loader: a refusal sends no loader and makes no backup.
 /// Nothing checked: no lines, no hits (the plan as before).
 #[allow(clippy::too_many_arguments)]
 fn migration_gate<T: Transport>(
     t: &mut T,
     image: Option<RadioFamily>,
-    sha: &str,
     entry: Entry,
     port: &PortChecked,
     env: &FlashEnv,
@@ -1312,13 +1319,16 @@ fn migration_gate<T: Transport>(
     let Some(to) = codeplug_family(image) else {
         return Ok(Migration::default());
     };
+    let base = Migration {
+        to: Some(to),
+        ..Migration::default()
+    };
     let store = pending::PendingStore::new(&env.data_dir);
     let Some(radio) = codeplug_family(env.radio_family) else {
         // identify heard no firmware (a silent radio: a loader left running, or one switched off for the boot ROM),
-        // or one of no known family: R23's warning only, unless a dry run of this image recorded class (a) hits
+        // or one of no known family: R23's warning only, unless a dry run recorded class (a) hits for this family
         return pending_gate(
             &store,
-            sha,
             to,
             "the radio's firmware did not answer identify, so its codeplug can't be read",
             None,
@@ -1329,14 +1339,13 @@ fn migration_gate<T: Transport>(
         );
     };
     if to == radio {
-        return Ok(Migration::default());
+        return Ok(base);
     }
     if port.recovery_only && entry == Entry::DebugLink {
         // gate 0 heard nothing on the debug link (a real port then has no family; kept for the shape): only a loader
         // left running may be met, which can't answer a codeplug read
         return pending_gate(
             &store,
-            sha,
             to,
             "nothing answered identify on the debug link, so the radio's codeplug can't be read",
             None,
@@ -1360,7 +1369,6 @@ fn migration_gate<T: Transport>(
     {
         return pending_gate(
             &store,
-            sha,
             to,
             "a loader left running answers, and the radio's firmware can't answer a codeplug read now",
             Some(
@@ -1412,7 +1420,7 @@ fn migration_gate<T: Transport>(
                 family_title(to)
             )],
             checked: true,
-            ..Migration::default()
+            ..base
         });
     };
     check.print(out);
@@ -1423,23 +1431,23 @@ fn migration_gate<T: Transport>(
     let n = accepted.hits.len();
     let mut recorded = None;
     if n > 0 && how.dry_run {
-        // ruling R9: the dry run sends the loader; if the radio's restart after it fails, the next write can't read
-        // the codeplug, so the hits are recorded for it (before the loader, so a failure here sends nothing)
+        // rulings R9, R12: the dry run sends the loader; if the radio's restart after it fails, the next install to
+        // this family can't read the codeplug, so the hits are recorded for it (before the loader, so a failure here
+        // sends nothing)
         let ids: Vec<&'static str> = accepted.hits.iter().map(|h| h.id).collect();
-        if let Err(e) = store.record(sha, None, &ids) {
-            return Err(Box::new(refused(
-                err,
-                &format!(
-                    "the class (a) hits could not be recorded in {} ({e}), so a write after a failed restart would \
-                     not know of them. No loader was sent",
-                    store.path().display()
-                ),
-            )));
+        match store.record(to, &ids) {
+            Ok(id) => recorded = Some(id),
+            Err(e) => {
+                return Err(Box::new(refused(
+                    err,
+                    &format!(
+                        "the class (a) hits could not be recorded in {} ({e}), so an install after a failed restart \
+                         would not know of them; delete it after checking the radio's codeplug. No loader was sent",
+                        store.path().display()
+                    ),
+                )));
+            }
         }
-        recorded = Some(ids);
-    } else if n > 0 {
-        // a write accepted them: a dry run's record of this image is done with
-        forget_pending(&store, sha, None, err);
     }
     let class_a = if n == 0 {
         "0 class (a)".to_string()
@@ -1464,38 +1472,43 @@ fn migration_gate<T: Transport>(
             family_title(check.source),
             check.rest()
         )],
+        // a write that accepted them: this radio's records of the family go once the loader tells its UID
+        forget: n > 0 && !how.dry_run,
         accepted: accepted.hits,
         checked: true,
         recorded,
+        ..base
     })
 }
 
-/// Drop the pending record of `sha` for this radio ([`pending`]); a failure only warns (the record stays, and asks for
-/// the acceptance again: fail closed).
+/// Drop this radio's pending records of family `to` ([`pending::PendingStore::clear`]: `uid` is the connection's,
+/// after the loader told it); a failure only warns (the records stay, and ask for the acceptance again: fail closed).
 fn forget_pending(
     store: &pending::PendingStore,
-    sha: &str,
+    to: dm32_codeplug::Family,
     uid: Option<&str>,
     err: &mut dyn Write,
 ) {
-    if let Err(e) = store.clear(sha, uid) {
+    if let Err(e) = store.clear(to, uid) {
         let _ = writeln!(
             err,
-            "warning: the migration check's pending record in {} could not be updated ({e}): a later write of this \
-             image that can't read the codeplug will ask for the acceptance again",
-            store.path().display()
+            "warning: the migration check's pending record in {} could not be updated ({e}): a later install to {} \
+             that can't read the codeplug will ask for the acceptance again",
+            store.path().display(),
+            family_title(to)
         );
     }
 }
 
-/// Gate 1b when the radio's codeplug can't be read (`why`): a dry run of this image (`sha`) that recorded class (a)
-/// hits ([`pending`]) makes them need accepting as if the check had found them (`--accept-clear-transmit`, or the
-/// typed `clear N`); refused otherwise (exit 3, nothing sent past the probe). No record: as before, with `quiet` on
-/// stderr when given (a loader left running), or R23's warning only. A record that can't be read counts as one.
+/// Gate 1b when the radio's codeplug can't be read (`why`): a dry run's record of class (a) hits for target family
+/// `to` ([`pending`]: this radio's, or one whose radio is not known, as the UID is not known before the loader) makes
+/// them need accepting as if the check had found them (`--accept-clear-transmit`, or the typed `clear N`); refused
+/// otherwise (exit 3, nothing sent past the probe). No record: as before, with `quiet` on stderr when given (a loader
+/// left running), or R23's warning only. A record file that can't be read refuses a write whatever is accepted,
+/// naming the file to delete after checking the radio's codeplug (a dry run only warns).
 #[allow(clippy::too_many_arguments)]
 fn pending_gate(
     store: &pending::PendingStore,
-    sha: &str,
     to: dm32_codeplug::Family,
     why: &str,
     quiet: Option<&str>,
@@ -1504,72 +1517,87 @@ fn pending_gate(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<Migration, Box<Flashed>> {
-    let (n, what) = match store.find(sha, None) {
-        Ok(None) => {
-            if let Some(line) = quiet {
-                let _ = writeln!(err, "{line}");
-            }
-            return Ok(Migration::default());
-        }
-        Ok(Some(p)) => (
-            Some(p.class_a.len()),
-            format!(
-                "a dry run of it ({}) found {} ({}), recorded in {}",
-                p.created,
-                plural(p.class_a.len(), "class (a) hit", "class (a) hits"),
-                p.class_a.join(", "),
-                store.path().display()
-            ),
-        ),
-        Err(e) => (
-            None,
-            format!(
-                "the record of the class (a) hits dry runs found can't be read ({e}), so it is taken as naming it"
-            ),
-        ),
+    let base = Migration {
+        to: Some(to),
+        ..Migration::default()
     };
-    let risk = format!(
-        "migration check: not run: {why}; {what}: once the radio runs {} those channels may transmit in the clear",
-        family_title(to)
-    );
-    let _ = writeln!(out, "{risk}");
     let refuse = |err: &mut dyn Write, more: &str| -> Box<Flashed> {
         Box::new(refused(
             err,
             &format!("{more}. Nothing was sent past the probe (no loader was sent)"),
         ))
     };
-    let line = |state: String| Migration {
+    let p = match store.find(to, None) {
+        Ok(None) => {
+            if let Some(line) = quiet {
+                let _ = writeln!(err, "{line}");
+            }
+            return Ok(base);
+        }
+        Ok(Some(p)) => p,
+        Err(e) => {
+            let what = format!(
+                "the migration check can't run ({why}), and the record of class (a) hits dry runs found, {}, can't \
+                 be read ({e}): delete it after checking the radio's codeplug (`codeplug read`, then `codeplug \
+                 migrate-check`)",
+                store.path().display()
+            );
+            if how.dry_run {
+                let _ = writeln!(err, "warning: {what}");
+                return Ok(base);
+            }
+            return Err(refuse(err, &what));
+        }
+    };
+    let n = p.class_a.len();
+    let _ = writeln!(
+        out,
+        "migration check: not run: {why}; a dry run ({}) found {} ({}) in {} codeplug, recorded in {}: once the radio \
+         runs {} those channels may transmit in the clear",
+        p.created,
+        plural(n, "class (a) hit", "class (a) hits"),
+        p.class_a.join(", "),
+        match &p.radio_uid {
+            Some(u) => format!("the radio with chip UID {u}'s"),
+            None => "a radio's (its chip UID not known)".to_string(),
+        },
+        store.path().display(),
+        family_title(to)
+    );
+    let line = |state: String, forget: bool| Migration {
         lines: vec![format!(
             "migration check (above): not run (the codeplug can't be read now); the dry run's {state}"
         )],
-        ..Migration::default()
+        forget,
+        ..base
     };
-    let n_text = n.map_or("the".to_string(), |n| n.to_string());
     if how.flag {
-        if !how.dry_run {
-            forget_pending(store, sha, None, err);
-        }
-        return Ok(line(format!(
-            "{n_text} class (a) accepted (--accept-clear-transmit): these channels may transmit in the clear"
-        )));
+        return Ok(line(
+            format!(
+                "{n} class (a) accepted (--accept-clear-transmit): these channels may transmit in the clear"
+            ),
+            !how.dry_run,
+        ));
     }
     if how.dry_run {
-        let need = match n {
-            Some(n) if how.by_typing => format!("the typed `clear {n}`"),
-            _ => "--accept-clear-transmit".to_string(),
+        let need = if how.by_typing {
+            format!("the typed `clear {n}`")
+        } else {
+            "--accept-clear-transmit".to_string()
         };
-        return Ok(line(format!(
-            "{n_text} class (a), not accepted: these channels may transmit in the clear, and the write will need {need}"
-        )));
+        return Ok(line(
+            format!(
+                "{n} class (a), not accepted: these channels may transmit in the clear, and the write will need {need}"
+            ),
+            false,
+        ));
     }
-    let Some(n) = n.filter(|_| how.by_typing && !how.yes) else {
+    if !how.by_typing || how.yes {
         return Err(refuse(
             err,
-            "the class (a) hits a dry run of this image found were not accepted; give --accept-clear-transmit to \
-             write anyway",
+            "the class (a) hits a dry run found were not accepted; give --accept-clear-transmit to write anyway",
         ));
-    };
+    }
     let _ = write!(
         err,
         "Type `clear {n}` ({n} = the number of class (a) hits) to write anyway, anything else to stop: "
@@ -1582,29 +1610,45 @@ fn pending_gate(
     if answer.trim() != format!("clear {n}") {
         return Err(refuse(err, "the class (a) hits were not accepted"));
     }
-    forget_pending(store, sha, None, err);
-    Ok(line(format!(
-        "{n} class (a) accepted (typed `clear N`): these channels may transmit in the clear"
-    )))
+    Ok(line(
+        format!(
+            "{n} class (a) accepted (typed `clear N`): these channels may transmit in the clear"
+        ),
+        true,
+    ))
 }
 
-/// A write or restore of `sha` completed (written and verified, or nothing to write): its pending record goes.
-fn pending_done(env: &FlashEnv, sha: &str, uid: Option<&str>, err: &mut dyn Write) {
-    forget_pending(&pending::PendingStore::new(&env.data_dir), sha, uid, err);
+/// A write or restore to family `to` completed (written and verified, or nothing to write): this radio's records of
+/// that family go (`uid`: the connection's).
+fn pending_done(
+    env: &FlashEnv,
+    to: Option<dm32_codeplug::Family>,
+    uid: Option<&str>,
+    err: &mut dyn Write,
+) {
+    if let Some(to) = to {
+        forget_pending(&pending::PendingStore::new(&env.data_dir), to, uid, err);
+    }
 }
 
-/// After the loader told the chip UID: a dry run's pending record ([`Migration::recorded`]) recorded again with it.
-fn record_uid(m: &Migration, env: &FlashEnv, sha: &str, uid: Option<&str>, err: &mut dyn Write) {
-    if let (Some(ids), Some(uid)) = (&m.recorded, uid) {
-        let store = pending::PendingStore::new(&env.data_dir);
-        if let Err(e) = store.record(sha, Some(uid), ids) {
-            let _ = writeln!(
-                err,
-                "warning: the chip UID could not be added to the migration check's pending record in {} ({e}); \
-                 the record stands for any radio",
-                store.path().display()
-            );
-        }
+/// After the loader told the connection's UID (`None`: it has none): a dry run's record ([`Migration::recorded`])
+/// gets it; a write that accepted class (a) hits ([`Migration::forget`]) drops this radio's records of the family.
+fn after_connect(m: &Migration, env: &FlashEnv, uid: Option<&str>, err: &mut dyn Write) {
+    let store = pending::PendingStore::new(&env.data_dir);
+    if let (Some(id), Some(uid)) = (&m.recorded, uid)
+        && let Err(e) = store.set_uid(id, uid)
+    {
+        let _ = writeln!(
+            err,
+            "warning: the chip UID could not be added to the migration check's pending record in {} ({e}); the \
+             record stands for any radio",
+            store.path().display()
+        );
+    }
+    if m.forget
+        && let Some(to) = m.to
+    {
+        forget_pending(&store, to, uid, err);
     }
 }
 
@@ -1756,7 +1800,6 @@ pub fn run_flash_write<T: Transport + Simulated>(
     let checked = migration_gate(
         &mut *t,
         image_family,
-        &image_sha,
         req.entry,
         &port,
         env,
@@ -1783,7 +1826,7 @@ pub fn run_flash_write<T: Transport + Simulated>(
     };
     let uid_words = link.origin().chip_uid;
     let uid = uid_words.as_ref().map(ops::uid_string);
-    record_uid(&migration, env, &image_sha, uid.as_deref(), err);
+    after_connect(&migration, env, uid.as_deref(), err);
     if let Err(why) = journal_radio(journal.as_ref(), uid.as_deref(), &store) {
         stop!(link, err, refused(err, &why));
     }
@@ -1915,7 +1958,7 @@ pub fn run_flash_write<T: Transport + Simulated>(
             if let Err(c) = finished(journal.as_ref(), "write", &image_sha, &store, err) {
                 stop!(link, err, with(Flashed::code(c)));
             }
-            pending_done(env, &image_sha, uid.as_deref(), err);
+            pending_done(env, migration.to, uid.as_deref(), err);
             restart(link, err);
             let (code, after) = finish(t, Done::NothingWritten, plan.git.as_deref(), env, out, err);
             return with(Flashed {
@@ -1936,7 +1979,7 @@ pub fn run_flash_write<T: Transport + Simulated>(
         Ok(r) => r,
         Err(f) => return with(*f),
     };
-    pending_done(env, &entry.image_sha256, entry.chip_uid.as_deref(), err);
+    pending_done(env, migration.to, entry.chip_uid.as_deref(), err);
     let (code, after) = finish(t, Done::Wrote, plan.git.as_deref(), env, out, err);
     with(Flashed {
         code,
@@ -2048,7 +2091,6 @@ pub fn run_flash_restore<T: Transport + Simulated>(
     let checked = migration_gate(
         &mut *t,
         image_family,
-        &pm_sha,
         req.entry,
         &port,
         env,
@@ -2083,7 +2125,7 @@ pub fn run_flash_restore<T: Transport + Simulated>(
     };
     let uid_words = link.origin().chip_uid;
     let uid = uid_words.as_ref().map(ops::uid_string);
-    record_uid(&migration, env, &pm_sha, uid.as_deref(), err);
+    after_connect(&migration, env, uid.as_deref(), err);
     let proven = match (&bundle.meta.radio.chip, &uid) {
         (Some(b), Some(u)) if b == u => true,
         (Some(b), Some(u)) => stop!(
@@ -2272,7 +2314,7 @@ pub fn run_flash_restore<T: Transport + Simulated>(
             if let Err(c) = finished(journal.as_ref(), "restore", &pm_sha, &store, err) {
                 stop!(link, err, with(Flashed::code(c)));
             }
-            pending_done(env, &pm_sha, uid.as_deref(), err);
+            pending_done(env, migration.to, uid.as_deref(), err);
             restart(link, err);
             let (code, after) = finish(t, Done::NothingWritten, plan.git.as_deref(), env, out, err);
             return with(Flashed {
@@ -2290,7 +2332,7 @@ pub fn run_flash_restore<T: Transport + Simulated>(
         Ok(r) => r,
         Err(f) => return with(*f),
     };
-    pending_done(env, &entry.image_sha256, entry.chip_uid.as_deref(), err);
+    pending_done(env, migration.to, entry.chip_uid.as_deref(), err);
     let (code, after) = finish(t, Done::Wrote, plan.git.as_deref(), env, out, err);
     with(Flashed {
         code,

@@ -1,32 +1,41 @@
-//! The migration check's pending class (a) hits (R3 final review, ruling R9): `<data_dir>/migration-pending.json`.
+//! The migration check's pending class (a) hits (R3 final review, rulings R9 and R12): `<data_dir>/migration-pending.json`.
 //!
 //! A cross-family dry run (or restore dry run) that found class (a) hits in the radio's codeplug records them here,
-//! keyed by the SHA-256 of what would be put on the radio (the image; for a restore, the bundle's program memory) and
-//! the radio's chip UID once the loader told it. The dry run sends the loader; when the radio's restart after it fails,
-//! the loader stays running, and the next write of that image cannot read the codeplug (a real port's identify hears
-//! nothing, so the radio's family is unknown; the simulator answers the loader-left-running probe). Such a write,
-//! restore or recover of a recorded image refuses unless the hits are accepted (`--accept-clear-transmit`, or the typed
-//! `clear N`). An entry goes when a write of its image accepts the hits or completes.
+//! keyed by what the hazard is about: the radio (its chip UID once the loader told it) and the family its codeplug
+//! would be read as (the target family). Not by the image: any image of that family reads the codeplug the same way.
+//! The dry run sends the loader; when the radio's restart after it fails, the loader stays running, and the next
+//! install cannot read the codeplug (a real port's identify hears nothing, so the radio's family is unknown; the
+//! simulator answers the loader-left-running probe). Such a write, restore or recover to that family refuses while a
+//! record matches (the same target family and the same UID, or either UID unknown: fail closed) unless the hits are
+//! accepted (`--accept-clear-transmit`, or the typed `clear N`). A record goes only after the loader told the radio's
+//! UID: those with that UID (UID-less ones only when the connection has none either), once a write to that family
+//! accepts the hits or completes.
 //!
-//! Written atomically (`.partial`, mode 0600, synced, renamed over), as the flash journal is. A file that is there but
-//! can't be read counts as recording every image (fail closed).
+//! Written atomically (a partial of this writer's own, mode 0600, synced, renamed over, the directory synced), as the
+//! flash journal is. A file that is there but can't be read refuses every install that can't run the check, naming
+//! the file to delete after checking the radio's codeplug.
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+use dm32_codeplug::Family;
 use serde::{Deserialize, Serialize};
 
 const FILE: &str = "migration-pending.json";
-const FORMAT: &str = "rftui-migration-pending/1";
+const FORMAT: &str = "rftui-migration-pending/2";
 
-/// One image's pending hits.
+/// One dry run's pending hits.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Pending {
-    pub(crate) image_sha256: String,
+    /// This record's own id (which dry run made it), so adding the UID later replaces only it.
+    pub(crate) id: String,
     /// The radio's chip UID, when the dry run's loader told it.
     pub(crate) radio_uid: Option<String>,
-    /// The class (a) hits' row ids (`A1`, `U2`, ...), one per hit: their number is the `N` of `clear N`.
+    /// The family the codeplug would be read as (`Family::name`: `fork`, `upstream`).
+    pub(crate) to: String,
+    /// The class (a) hits' row ids (`A1`, `U2`, ...), one per hit, for the message; their number is the `N` of
+    /// `clear N`.
     pub(crate) class_a: Vec<String>,
     pub(crate) created: String,
 }
@@ -42,13 +51,14 @@ pub(crate) struct PendingStore {
     dir: PathBuf,
 }
 
-/// An entry for `sha` that may be this radio's: the same image, and the same UID or one side not knowing it.
-fn matches(p: &Pending, sha: &str, uid: Option<&str>) -> bool {
-    p.image_sha256 == sha
-        && match (p.radio_uid.as_deref(), uid) {
-            (Some(a), Some(b)) => a == b,
-            _ => true,
-        }
+/// A unique name for this process and call (records' ids, partial files).
+fn unique() -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let t = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    format!("{}-{t}-{n}", std::process::id())
 }
 
 impl PendingStore {
@@ -68,16 +78,12 @@ impl PendingStore {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(File::default()),
             Err(e) => return Err(e),
         };
-        let f: File = serde_json::from_slice(&bytes).map_err(|e| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("{} is damaged ({e})", self.path().display()),
-            )
-        })?;
+        let f: File = serde_json::from_slice(&bytes)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("damaged: {e}")))?;
         if f.format != FORMAT {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("{}: unknown format {:?}", self.path().display(), f.format),
+                format!("unknown format {:?}", f.format),
             ));
         }
         Ok(f)
@@ -87,12 +93,12 @@ impl PendingStore {
         if f.pending.is_empty() {
             return match fs::remove_file(self.path()) {
                 Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-                _ => Ok(()),
+                _ => sync_dir(&self.dir),
             };
         }
         fs::create_dir_all(&self.dir)?;
-        let partial = self.dir.join(format!("{FILE}.partial"));
-        let _ = fs::remove_file(&partial);
+        // this writer's own partial: two runs on one machine never write into each other's
+        let partial = self.dir.join(format!("{FILE}.{}.partial", unique()));
         let mut o = OpenOptions::new();
         o.write(true).create_new(true);
         #[cfg(unix)]
@@ -102,52 +108,86 @@ impl PendingStore {
         let r = file
             .write_all(&body)
             .and_then(|()| file.sync_all())
-            .and_then(|()| fs::rename(&partial, self.path()));
+            .and_then(|()| fs::rename(&partial, self.path()))
+            .and_then(|()| sync_dir(&self.dir));
         if r.is_err() {
             let _ = fs::remove_file(&partial);
         }
         r
     }
 
-    /// The entry recorded for `sha` that may be this radio's (`uid` `None`: not known yet). `Err`: the file is there
-    /// but can't be read, which the caller treats as a record (fail closed).
-    pub(crate) fn find(&self, sha: &str, uid: Option<&str>) -> io::Result<Option<Pending>> {
-        Ok(self
-            .load()?
-            .pending
-            .into_iter()
-            .find(|p| matches(p, sha, uid)))
+    /// A record that may be about this install: target family `to`, and the same UID or either side not knowing it
+    /// (`uid` `None`: not known yet). `Err`: the file is there but can't be read (the caller refuses).
+    pub(crate) fn find(&self, to: Family, uid: Option<&str>) -> io::Result<Option<Pending>> {
+        Ok(self.load()?.pending.into_iter().find(|p| {
+            p.to == to.name()
+                && match (p.radio_uid.as_deref(), uid) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => true,
+                }
+        }))
     }
 
-    /// Record `class_a` for `sha` (and `uid`): replaces what was recorded for that image and radio, and an entry for
-    /// the image whose UID was not known.
-    pub(crate) fn record(&self, sha: &str, uid: Option<&str>, class_a: &[&str]) -> io::Result<()> {
+    /// Record a dry run's class (a) hits for target family `to` (UID not known yet); every other record stays. The
+    /// new record's id, for [`Self::set_uid`].
+    pub(crate) fn record(&self, to: Family, class_a: &[&str]) -> io::Result<String> {
         let mut f = self.load()?;
         f.format = FORMAT.to_string();
-        f.pending.retain(|p| {
-            !(p.image_sha256 == sha && (p.radio_uid.is_none() || p.radio_uid.as_deref() == uid))
-        });
+        let id = unique();
         f.pending.push(Pending {
-            image_sha256: sha.to_string(),
-            radio_uid: uid.map(str::to_string),
+            id: id.clone(),
+            radio_uid: None,
+            to: to.name().to_string(),
             class_a: class_a.iter().map(|s| s.to_string()).collect(),
             created: dm32_flash::bundle::now_iso(),
         });
+        self.save(&f)?;
+        Ok(id)
+    }
+
+    /// The loader told the radio's UID: record `id` (this run's) gets it, and an older record of the same radio and
+    /// target family is replaced by it. Other radios' records, and UID-less ones, stay.
+    pub(crate) fn set_uid(&self, id: &str, uid: &str) -> io::Result<()> {
+        let mut f = self.load()?;
+        let Some(to) = f.pending.iter().find(|p| p.id == id).map(|p| p.to.clone()) else {
+            return Ok(());
+        };
+        f.pending
+            .retain(|p| p.id == id || !(p.to == to && p.radio_uid.as_deref() == Some(uid)));
+        for p in f.pending.iter_mut().filter(|p| p.id == id) {
+            p.radio_uid = Some(uid.to_string());
+        }
         self.save(&f)
     }
 
-    /// Drop every entry for `sha` that may be this radio's (accepted, or the write completed). None there is fine.
-    pub(crate) fn clear(&self, sha: &str, uid: Option<&str>) -> io::Result<()> {
+    /// After the loader told the connection's UID (`None`: it has none, the boot ROM path): drop the records of target
+    /// family `to` that are this radio's: with that UID, or, only when the connection has none, the UID-less ones.
+    /// None there is fine.
+    pub(crate) fn clear(&self, to: Family, uid: Option<&str>) -> io::Result<()> {
         if !self.path().exists() {
             return Ok(());
         }
         let mut f = self.load()?;
         let before = f.pending.len();
-        f.pending.retain(|p| !matches(p, sha, uid));
+        f.pending
+            .retain(|p| !(p.to == to.name() && p.radio_uid.as_deref() == uid));
         if f.pending.len() == before {
             return Ok(());
         }
         self.save(&f)
+    }
+}
+
+/// The directory's entry for the renamed file made durable.
+fn sync_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        fs::File::open(dir)?.sync_all()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        Ok(())
     }
 }
 
@@ -161,40 +201,114 @@ mod tests {
         d
     }
 
+    fn uids(s: &PendingStore) -> Vec<(Option<String>, String)> {
+        s.load()
+            .unwrap()
+            .pending
+            .into_iter()
+            .map(|p| (p.radio_uid, p.to))
+            .collect()
+    }
+
     #[test]
-    fn record_find_clear() {
-        let d = scratch("rfc");
+    fn keyed_by_radio_and_target_family() {
+        let d = scratch("keys");
         let s = PendingStore::new(&d);
-        assert_eq!(s.find("aa", None).unwrap(), None);
-        s.record("aa", None, &["A1", "A2"]).unwrap();
-        // the UID once the loader told it replaces the UID-less entry
-        s.record("aa", Some("1-2-3"), &["A1", "A2"]).unwrap();
-        s.record("bb", Some("9-9-9"), &["U2"]).unwrap();
-        let p = s.find("aa", None).unwrap().unwrap();
+        assert_eq!(s.find(Family::Upstream, None).unwrap(), None);
+        let x = s.record(Family::Upstream, &["A1", "A2"]).unwrap();
+        s.set_uid(&x, "1-2-3").unwrap();
+        let p = s.find(Family::Upstream, None).unwrap().unwrap();
         assert_eq!(p.radio_uid.as_deref(), Some("1-2-3"));
         assert_eq!(p.class_a, vec!["A1", "A2"]);
-        assert_eq!(s.find("aa", Some("4-5-6")).unwrap(), None, "another radio");
-        assert!(s.find("bb", None).unwrap().is_some());
+        assert!(s.find(Family::Upstream, Some("1-2-3")).unwrap().is_some());
+        assert_eq!(
+            s.find(Family::Upstream, Some("4-5-6")).unwrap(),
+            None,
+            "another radio"
+        );
+        assert_eq!(s.find(Family::Fork, None).unwrap(), None, "another family");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let mode = fs::metadata(s.path()).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
         }
-        s.clear("aa", Some("1-2-3")).unwrap();
-        assert_eq!(s.find("aa", None).unwrap(), None);
-        s.clear("bb", None).unwrap();
-        assert!(!s.path().exists(), "the last entry gone: the file gone");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// Ruling R12 (c): a record without a UID drops nothing; adding the UID replaces only this radio's older one.
+    #[test]
+    fn records_never_drop_other_radios() {
+        let d = scratch("keep");
+        let s = PendingStore::new(&d);
+        let y = s.record(Family::Upstream, &["A1"]).unwrap();
+        s.set_uid(&y, "Y").unwrap();
+        let unknown = s.record(Family::Upstream, &["A2"]).unwrap();
+        let x1 = s.record(Family::Upstream, &["A1"]).unwrap();
+        s.set_uid(&x1, "X").unwrap();
+        let x2 = s.record(Family::Upstream, &["A1", "A2"]).unwrap();
+        s.set_uid(&x2, "X").unwrap();
+        let mut got = uids(&s);
+        got.sort();
+        assert_eq!(
+            got,
+            vec![
+                (None, "upstream".to_string()),
+                (Some("X".to_string()), "upstream".to_string()),
+                (Some("Y".to_string()), "upstream".to_string()),
+            ]
+        );
+        let _ = unknown;
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// Ruling R12 (b): clearing for X keeps Y's and the UID-less record; clearing with no UID drops only UID-less ones.
+    #[test]
+    fn clear_only_this_radios() {
+        let d = scratch("clear");
+        let s = PendingStore::new(&d);
+        for who in ["X", "Y"] {
+            let id = s.record(Family::Upstream, &["A1"]).unwrap();
+            s.set_uid(&id, who).unwrap();
+        }
+        s.record(Family::Upstream, &["A1"]).unwrap();
+        s.clear(Family::Upstream, Some("X")).unwrap();
+        let mut got = uids(&s);
+        got.sort();
+        assert_eq!(
+            got,
+            vec![
+                (None, "upstream".to_string()),
+                (Some("Y".to_string()), "upstream".to_string())
+            ]
+        );
+        s.clear(Family::Fork, Some("Y")).unwrap();
+        assert_eq!(uids(&s).len(), 2, "another family's clear");
+        s.clear(Family::Upstream, None).unwrap();
+        assert_eq!(
+            uids(&s),
+            vec![(Some("Y".to_string()), "upstream".to_string())]
+        );
+        s.clear(Family::Upstream, Some("Y")).unwrap();
+        assert!(!s.path().exists(), "the last record gone: the file gone");
+        let leftovers = fs::read_dir(&d).map_or(0, |r| r.count());
+        assert_eq!(leftovers, 0, "no partial left");
         let _ = fs::remove_dir_all(&d);
     }
 
     #[test]
-    fn damaged_file_is_an_error() {
+    fn damaged_or_unknown_file_is_an_error() {
         let d = scratch("damaged");
         fs::create_dir_all(&d).unwrap();
         let s = PendingStore::new(&d);
         fs::write(s.path(), b"{not json").unwrap();
-        assert!(s.find("aa", None).is_err());
+        assert!(s.find(Family::Upstream, None).is_err());
+        fs::write(
+            s.path(),
+            br#"{"format":"rftui-migration-pending/1","pending":[]}"#,
+        )
+        .unwrap();
+        assert!(s.find(Family::Upstream, None).is_err());
         let _ = fs::remove_dir_all(&d);
     }
 }
