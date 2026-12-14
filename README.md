@@ -544,8 +544,10 @@ The real-radio ladder (stage 7a): every rung, 1 to 7, passed on a real DM-32UV o
   UID) and the family the codeplug would be read as, not for the image: if the radio's restart after the dry run
   fails, the loader keeps running and the next run can't read the codeplug, so any write, restore or recover to that
   family then refuses (exit 3) unless the hits are accepted (this radio's record, or one whose radio is not known).
-  A radio's records go when a write to that family accepts them or completes. A record file that can't be read
-  refuses such a run, naming the file: delete it after checking the radio's codeplug.
+  Completing an install does not clear records: a radio's records go only when a write to that family accepts the
+  hits or reads and checks its codeplug itself (records of no known radio only when the hits are accepted on a
+  connection with no chip UID). A record file that can't be read refuses such a run, naming the file: delete it
+  after checking the radio's codeplug.
 - `restore` puts a bundle's application and codec slot back, with the same backup gate. A bundle that can't prove it
   came from this radio (no chip UID: the web flasher's, or the boot ROM path) needs the typed `restore NAME`, or
   `--accept-unproven` with `--yes`. A bundle with no RadioFoundry application is refused: restore to stock comes in a

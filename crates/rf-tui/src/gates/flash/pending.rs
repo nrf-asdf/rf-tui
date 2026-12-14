@@ -1,4 +1,5 @@
-//! The migration check's pending class (a) hits (R3 final review, rulings R9 and R12): `<data_dir>/migration-pending.json`.
+//! The migration check's pending class (a) hits (R3 final review, rulings R9, R12, R14):
+//! `<data_dir>/migration-pending.json`.
 //!
 //! A cross-family dry run (or restore dry run) that found class (a) hits in the radio's codeplug records them here,
 //! keyed by what the hazard is about: the radio (its chip UID once the loader told it) and the family its codeplug
@@ -7,12 +8,14 @@
 //! install cannot read the codeplug (a real port's identify hears nothing, so the radio's family is unknown; the
 //! simulator answers the loader-left-running probe). Such a write, restore or recover to that family refuses while a
 //! record matches (the same target family and the same UID, or either UID unknown: fail closed) unless the hits are
-//! accepted (`--accept-clear-transmit`, or the typed `clear N`). A record goes only after the loader told the radio's
-//! UID: those with that UID (UID-less ones only when the connection has none either), once a write to that family
-//! accepts the hits or completes.
+//! accepted (`--accept-clear-transmit`, or the typed `clear N`). Completing an install never clears a record (ruling
+//! R14). After the loader told the connection's UID, a write to that family that accepted the hits, or that read and
+//! checked this radio's codeplug itself, drops the records with that UID; UID-less records go only when the write
+//! accepted the hits and the connection has no UID either (the boot ROM path, a loader left running).
 //!
 //! Written atomically (a partial of this writer's own, mode 0600, synced, renamed over, the directory synced), as the
-//! flash journal is. A file that is there but can't be read refuses every install that can't run the check, naming
+//! flash journal is; every load-modify-save holds an exclusive advisory lock on `migration-pending.lock` beside it, so
+//! two runs at once never lose a record (a lock not had within [`LOCK_WAIT`] is an error: the caller fails closed). A file that is there but can't be read refuses every install that can't run the check, naming
 //! the file to delete after checking the radio's codeplug.
 
 use std::fs::{self, OpenOptions};
@@ -24,6 +27,9 @@ use serde::{Deserialize, Serialize};
 
 const FILE: &str = "migration-pending.json";
 const FORMAT: &str = "rftui-migration-pending/2";
+const LOCK: &str = "migration-pending.lock";
+/// How long a run waits for another's lock on the record file.
+pub(crate) const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// One dry run's pending hits.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -116,6 +122,40 @@ impl PendingStore {
         r
     }
 
+    /// `f` with the exclusive lock on [`LOCK`] held (created, 0600, if missing): waited for up to [`LOCK_WAIT`], then
+    /// an error.
+    fn locked<R>(&self, f: impl FnOnce() -> io::Result<R>) -> io::Result<R> {
+        fs::create_dir_all(&self.dir)?;
+        let path = self.dir.join(LOCK);
+        let mut o = OpenOptions::new();
+        o.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+        let lock = o.open(&path)?;
+        let until = std::time::Instant::now() + LOCK_WAIT;
+        loop {
+            match lock.try_lock() {
+                Ok(()) => break,
+                Err(fs::TryLockError::WouldBlock) if std::time::Instant::now() < until => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(fs::TryLockError::WouldBlock) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!(
+                            "{} is held by another run for over {} s",
+                            path.display(),
+                            LOCK_WAIT.as_secs()
+                        ),
+                    ));
+                }
+                Err(fs::TryLockError::Error(e)) => return Err(e),
+            }
+        }
+        // the lock goes with the file handle, also on an early return or a panic
+        f()
+    }
+
     /// A record that may be about this install: target family `to`, and the same UID or either side not knowing it
     /// (`uid` `None`: not known yet). `Err`: the file is there but can't be read (the caller refuses).
     pub(crate) fn find(&self, to: Family, uid: Option<&str>) -> io::Result<Option<Pending>> {
@@ -131,6 +171,10 @@ impl PendingStore {
     /// Record a dry run's class (a) hits for target family `to` (UID not known yet); every other record stays. The
     /// new record's id, for [`Self::set_uid`].
     pub(crate) fn record(&self, to: Family, class_a: &[&str]) -> io::Result<String> {
+        self.locked(|| self.record_locked(to, class_a))
+    }
+
+    fn record_locked(&self, to: Family, class_a: &[&str]) -> io::Result<String> {
         let mut f = self.load()?;
         f.format = FORMAT.to_string();
         let id = unique();
@@ -148,6 +192,10 @@ impl PendingStore {
     /// The loader told the radio's UID: record `id` (this run's) gets it, and an older record of the same radio and
     /// target family is replaced by it. Other radios' records, and UID-less ones, stay.
     pub(crate) fn set_uid(&self, id: &str, uid: &str) -> io::Result<()> {
+        self.locked(|| self.set_uid_locked(id, uid))
+    }
+
+    fn set_uid_locked(&self, id: &str, uid: &str) -> io::Result<()> {
         let mut f = self.load()?;
         let Some(to) = f.pending.iter().find(|p| p.id == id).map(|p| p.to.clone()) else {
             return Ok(());
@@ -160,13 +208,16 @@ impl PendingStore {
         self.save(&f)
     }
 
-    /// After the loader told the connection's UID (`None`: it has none, the boot ROM path): drop the records of target
-    /// family `to` that are this radio's: with that UID, or, only when the connection has none, the UID-less ones.
-    /// None there is fine.
+    /// Drop the records of target family `to` whose UID is exactly `uid` (`None`: the UID-less ones). Which a run may
+    /// drop is the caller's rule (ruling R14). None there is fine.
     pub(crate) fn clear(&self, to: Family, uid: Option<&str>) -> io::Result<()> {
         if !self.path().exists() {
             return Ok(());
         }
+        self.locked(|| self.clear_locked(to, uid))
+    }
+
+    fn clear_locked(&self, to: Family, uid: Option<&str>) -> io::Result<()> {
         let mut f = self.load()?;
         let before = f.pending.len();
         f.pending
@@ -291,8 +342,50 @@ mod tests {
         );
         s.clear(Family::Upstream, Some("Y")).unwrap();
         assert!(!s.path().exists(), "the last record gone: the file gone");
-        let leftovers = fs::read_dir(&d).map_or(0, |r| r.count());
-        assert_eq!(leftovers, 0, "no partial left");
+        let leftovers: Vec<_> = fs::read_dir(&d)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n != LOCK)
+            .collect();
+        assert!(leftovers.is_empty(), "no partial left: {leftovers:?}");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// Ruling R14: two runs recording at once lose nothing (each load-modify-save holds the lock).
+    #[test]
+    fn concurrent_records_all_kept() {
+        let d = scratch("concurrent");
+        let per = 25;
+        std::thread::scope(|sc| {
+            for _ in 0..4 {
+                sc.spawn(|| {
+                    let s = PendingStore::new(&d);
+                    for _ in 0..per {
+                        s.record(Family::Upstream, &["A1"]).unwrap();
+                    }
+                });
+            }
+        });
+        assert_eq!(uids(&PendingStore::new(&d)).len(), 4 * per);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// A lock held by another run past [`LOCK_WAIT`]: an error, nothing changed (the caller fails closed).
+    #[test]
+    fn lock_held_elsewhere_is_an_error() {
+        let d = scratch("held");
+        fs::create_dir_all(&d).unwrap();
+        let s = PendingStore::new(&d);
+        let other = fs::File::create(d.join(LOCK)).unwrap();
+        other.lock().unwrap();
+        let t0 = std::time::Instant::now();
+        let e = s.record(Family::Upstream, &["A1"]).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::TimedOut, "{e}");
+        assert!(t0.elapsed() >= LOCK_WAIT);
+        assert!(!s.path().exists(), "nothing recorded");
+        drop(other);
+        s.record(Family::Upstream, &["A1"]).unwrap();
         let _ = fs::remove_dir_all(&d);
     }
 

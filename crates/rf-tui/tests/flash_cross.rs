@@ -1548,3 +1548,102 @@ fn unreadable_record_refuses_naming_it() {
         r.text()
     );
 }
+
+// --- ruling R14: only an accepting or checking run clears a record ---
+
+/// The reviewer's route: radio Y's boot ROM recover dry run records its hits without a UID (the boot ROM path has
+/// none); radio Z then completes a boot ROM recover to the same family (its own codeplug checked, nothing to accept).
+/// Y's record stays, and Y's next install that can't read the codeplug is still refused without the acceptance.
+#[test]
+fn unrelated_completion_keeps_uidless_record() {
+    let made = scratch("r14-bundle");
+    let bundle = fork_bundle(&made);
+    let d = scratch("r14-route");
+    let e = env(&d, Some(RadioFamily::Fork));
+    let marker = d.join("migration-pending.json");
+    let y = write_on(
+        fork_radio(&fork_class_a()),
+        &dry(&recover_req(&image(UPSTREAM_GIT), &bundle)),
+        &e,
+        "",
+        |_| {},
+    );
+    assert_eq!(y.f.code, 0, "{}", y.text());
+    let rec = std::fs::read_to_string(&marker).expect("Y's dry run recorded");
+    assert!(rec.contains("\"radio_uid\": null"), "{rec}");
+    let z = write_on(
+        fork_radio(&neutral()),
+        &recover_req(&image(UPSTREAM_GIT), &bundle),
+        &e,
+        "",
+        |_| {},
+    );
+    z.assert_written(UPSTREAM_GIT);
+    assert!(z.out.contains("through the boot ROM"), "{}", z.text());
+    assert!(
+        marker.exists(),
+        "Z's completion clears nothing: {}",
+        z.text()
+    );
+    // Y, silent now (its family not known): refused without the acceptance
+    let r = write(
+        fork_radio(&fork_class_a()),
+        &write_req(&image(UPSTREAM_GIT)),
+        &env(&d, None),
+        "",
+    );
+    assert_eq!(r.f.code, EXIT_REFUSED, "{}", r.text());
+    assert!(r.h.stub_frames().is_empty(), "{}", r.text());
+    assert!(
+        r.out.contains("a radio's (its chip UID not known)"),
+        "{}",
+        r.text()
+    );
+}
+
+/// A same-family install that completes (the radio already runs upstream: nothing checked, nothing accepted) leaves
+/// the radio's record of upstream; a write of the same radio that reads and checks its codeplug and accepts the hits
+/// clears it.
+#[test]
+fn only_an_accepting_or_checking_write_clears() {
+    let d = scratch("r14-same");
+    let marker = d.join("migration-pending.json");
+    let r = write(
+        fork_radio(&fork_class_a()),
+        &dry(&write_req(&image(UPSTREAM_GIT))),
+        &env(&d, Some(RadioFamily::Fork)),
+        "",
+    );
+    assert_eq!(r.f.code, 0, "{}", r.text());
+    assert!(
+        std::fs::read_to_string(&marker)
+            .unwrap()
+            .contains("11111111-22222222-33333333")
+    );
+    // the same radio (same UID) running upstream, an upstream image: same family, completed
+    let r = write(
+        upstream_radio(UPSTREAM),
+        &write_req(&image(UPSTREAM_GIT)),
+        &env(&d, Some(RadioFamily::Upstream)),
+        "",
+    );
+    r.assert_written(UPSTREAM_GIT);
+    assert_eq!(r.codeplug_reads(), 0, "{}", r.text());
+    assert!(
+        marker.exists(),
+        "a plain completion clears nothing: {}",
+        r.text()
+    );
+    // the fork radio again: checked, accepted with the flag, written: its own UID's record goes
+    let r = write(
+        fork_radio(&fork_class_a()),
+        &FlashWriteRequest {
+            accept_clear_transmit: true,
+            ..write_req(&image(UPSTREAM_GIT))
+        },
+        &env(&d, Some(RadioFamily::Fork)),
+        "",
+    );
+    r.assert_written(UPSTREAM_GIT);
+    assert!(!marker.exists(), "{}", r.text());
+}

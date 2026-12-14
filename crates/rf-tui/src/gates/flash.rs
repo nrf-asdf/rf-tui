@@ -44,8 +44,9 @@
 //!    listed class (a) hits records them for the radio's chip UID and the target family, not the image, in case its
 //!    restart fails and leaves the loader running) of the same target family, this radio's or one of unknown radio,
 //!    must be accepted as the hits themselves (refused otherwise, exit 3, nothing sent past the probe); with no record,
-//!    as before; an unreadable record file refuses a write, naming it. Records go only after the loader told the UID,
-//!    those of that radio and family, once a write to that family accepts the hits or completes.
+//!    as before; an unreadable record file refuses a write, naming it. Completion never clears a record (ruling R14):
+//!    after the loader told the UID, a write to that family that accepted the hits or read and checked this radio's
+//!    codeplug drops the records with that UID; UID-less ones go only when it accepted them on a UID-less connection.
 //! 2. **The journal and the backup gate's route**, before anything is sent. A journal holding a recorded failure (a
 //!    changed bootloader) refuses everything until a person removes it. With no journal: a backup made now
 //!    (`--backup`, not through the boot ROM nor on a radio gate 0's identify could not place, either of which may be
@@ -1618,22 +1619,18 @@ fn pending_gate(
     ))
 }
 
-/// A write or restore to family `to` completed (written and verified, or nothing to write): this radio's records of
-/// that family go (`uid`: the connection's).
-fn pending_done(
+/// After the loader told the connection's UID (`None`: it has none): a dry run's record ([`Migration::recorded`])
+/// gets it. Ruling R14: completing a run never clears a record; a write (not a dry run) clears this radio's records of
+/// the family only when it accepted class (a) hits ([`Migration::forget`]) or read and checked this radio's codeplug
+/// itself ([`Migration::checked`]): those with the connected UID; UID-less ones only when it accepted the hits and the
+/// connection has no UID either (they may be another radio's otherwise).
+fn after_connect(
+    m: &Migration,
     env: &FlashEnv,
-    to: Option<dm32_codeplug::Family>,
     uid: Option<&str>,
+    dry_run: bool,
     err: &mut dyn Write,
 ) {
-    if let Some(to) = to {
-        forget_pending(&pending::PendingStore::new(&env.data_dir), to, uid, err);
-    }
-}
-
-/// After the loader told the connection's UID (`None`: it has none): a dry run's record ([`Migration::recorded`])
-/// gets it; a write that accepted class (a) hits ([`Migration::forget`]) drops this radio's records of the family.
-fn after_connect(m: &Migration, env: &FlashEnv, uid: Option<&str>, err: &mut dyn Write) {
     let store = pending::PendingStore::new(&env.data_dir);
     if let (Some(id), Some(uid)) = (&m.recorded, uid)
         && let Err(e) = store.set_uid(id, uid)
@@ -1645,9 +1642,14 @@ fn after_connect(m: &Migration, env: &FlashEnv, uid: Option<&str>, err: &mut dyn
             store.path().display()
         );
     }
-    if m.forget
-        && let Some(to) = m.to
-    {
+    let Some(to) = m.to else {
+        return;
+    };
+    let clears = match uid {
+        Some(_) => !dry_run && (m.forget || m.checked),
+        None => m.forget,
+    };
+    if clears {
         forget_pending(&store, to, uid, err);
     }
 }
@@ -1826,7 +1828,7 @@ pub fn run_flash_write<T: Transport + Simulated>(
     };
     let uid_words = link.origin().chip_uid;
     let uid = uid_words.as_ref().map(ops::uid_string);
-    after_connect(&migration, env, uid.as_deref(), err);
+    after_connect(&migration, env, uid.as_deref(), req.dry_run, err);
     if let Err(why) = journal_radio(journal.as_ref(), uid.as_deref(), &store) {
         stop!(link, err, refused(err, &why));
     }
@@ -1958,7 +1960,6 @@ pub fn run_flash_write<T: Transport + Simulated>(
             if let Err(c) = finished(journal.as_ref(), "write", &image_sha, &store, err) {
                 stop!(link, err, with(Flashed::code(c)));
             }
-            pending_done(env, migration.to, uid.as_deref(), err);
             restart(link, err);
             let (code, after) = finish(t, Done::NothingWritten, plan.git.as_deref(), env, out, err);
             return with(Flashed {
@@ -1979,7 +1980,6 @@ pub fn run_flash_write<T: Transport + Simulated>(
         Ok(r) => r,
         Err(f) => return with(*f),
     };
-    pending_done(env, migration.to, entry.chip_uid.as_deref(), err);
     let (code, after) = finish(t, Done::Wrote, plan.git.as_deref(), env, out, err);
     with(Flashed {
         code,
@@ -2125,7 +2125,7 @@ pub fn run_flash_restore<T: Transport + Simulated>(
     };
     let uid_words = link.origin().chip_uid;
     let uid = uid_words.as_ref().map(ops::uid_string);
-    after_connect(&migration, env, uid.as_deref(), err);
+    after_connect(&migration, env, uid.as_deref(), req.dry_run, err);
     let proven = match (&bundle.meta.radio.chip, &uid) {
         (Some(b), Some(u)) if b == u => true,
         (Some(b), Some(u)) => stop!(
@@ -2314,7 +2314,6 @@ pub fn run_flash_restore<T: Transport + Simulated>(
             if let Err(c) = finished(journal.as_ref(), "restore", &pm_sha, &store, err) {
                 stop!(link, err, with(Flashed::code(c)));
             }
-            pending_done(env, migration.to, uid.as_deref(), err);
             restart(link, err);
             let (code, after) = finish(t, Done::NothingWritten, plan.git.as_deref(), env, out, err);
             return with(Flashed {
@@ -2332,7 +2331,6 @@ pub fn run_flash_restore<T: Transport + Simulated>(
         Ok(r) => r,
         Err(f) => return with(*f),
     };
-    pending_done(env, migration.to, entry.chip_uid.as_deref(), err);
     let (code, after) = finish(t, Done::Wrote, plan.git.as_deref(), env, out, err);
     with(Flashed {
         code,
