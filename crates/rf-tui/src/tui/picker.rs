@@ -151,9 +151,13 @@ pub fn family_label(app: &App) -> Option<String> {
 }
 
 /// Ruling R23, before the Run that would install a release: the release is for one family and the radio runs the
-/// other ([`crate::compat::cross_family_warning`]). A warning only; nothing is blocked.
+/// other ([`crate::compat::cross_family_warning`]): the install runs the migration check itself (before the loader).
 pub fn family_warning(app: &App) -> Option<String> {
-    crate::compat::cross_family_warning(Some(app.release_source().family()), radio_family_of(app))
+    crate::compat::cross_family_warning(
+        Some(app.release_source().family()),
+        radio_family_of(app),
+        crate::compat::FamilyCheck::OnRun,
+    )
 }
 
 /// `<data_dir>/firmware`, or `<data_dir>/sim/firmware` on a simulated session (as the sim backups).

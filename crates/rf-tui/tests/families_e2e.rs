@@ -643,14 +643,12 @@ fn flash_write_plan_warns_across_families() {
                 continue;
             }
             assert_eq!(warned.len(), 1, "{out}");
+            // the dry run read the codeplug and ran the migration check itself (R3), so the line points at it
             let want = format!(
                 "warning: this firmware is for {}, the radio runs {}: once installed, its codeplug will be read with \
-                 the other family's meanings; read it (codeplug read) and run `codeplug migrate-check --file FILE \
-                 --family {} --to {}` first",
+                 the other family's meanings; the migration check below reads it first",
                 title(image),
                 title(radio),
-                radio.name(),
-                image.name()
             );
             assert_eq!(warned[0], want);
             let at = |p: &str| out.lines().position(|l| l.starts_with(p)).unwrap();

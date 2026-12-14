@@ -114,24 +114,45 @@ pub fn firmware_family(git: Option<&str>, features: Option<&str>) -> Option<Radi
     }
 }
 
+/// Where ruling R23's warning stands, which decides its advice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FamilyCheck {
+    /// In a flash plan whose migration check read the radio's codeplug: the check's line follows.
+    Below,
+    /// Before a TUI install runs: the install reads the codeplug and runs the check before the loader.
+    OnRun,
+    /// Where no check runs (the codeplug could not be read): read it and run `codeplug migrate-check` first.
+    NotRun,
+}
+
 /// Ruling R23: a firmware for one family going to a radio that runs the other (both known), in one line: the
-/// radio's codeplug will be read with the other family's meanings once it runs it. A warning only: nothing is
-/// blocked (R3 designs the check). `None`: the same family, or either not known.
+/// radio's codeplug will be read with the other family's meanings once it runs it. `check`: whether the migration
+/// check reads the codeplug itself (then the line says so) or the operator should (`codeplug migrate-check`). `None`:
+/// the same family, or either not known.
 pub fn cross_family_warning(
     firmware: Option<RadioFamily>,
     radio: Option<RadioFamily>,
+    check: FamilyCheck,
 ) -> Option<String> {
     let fw = codeplug_family(firmware)?;
     let r = codeplug_family(radio)?;
     (fw != r).then(|| {
+        let advice = match check {
+            FamilyCheck::Below => "the migration check below reads it first".to_string(),
+            FamilyCheck::OnRun => {
+                "the install reads it and runs the migration check before the loader is sent".to_string()
+            }
+            FamilyCheck::NotRun => format!(
+                "read it (codeplug read) and run `codeplug migrate-check --file FILE --family {} --to {}` first",
+                r.name(),
+                fw.name()
+            ),
+        };
         format!(
             "warning: this firmware is for {}, the radio runs {}: once installed, its codeplug will be read with the \
-             other family's meanings; read it (codeplug read) and run `codeplug migrate-check --file FILE --family {} \
-             --to {}` first",
+             other family's meanings; {advice}",
             crate::codeplug_cmd::family_title(fw),
             crate::codeplug_cmd::family_title(r),
-            r.name(),
-            fw.name()
         )
     })
 }
@@ -229,18 +250,39 @@ mod tests {
         assert_eq!(firmware_family(None, Some("YSF,DMR_AES")), None);
     }
 
-    /// Ruling R23: warned only when both families are known and differ.
+    /// Ruling R23: warned only when both families are known and differ; the advice names `codeplug migrate-check`
+    /// only where no check runs (R3 final review).
     #[test]
     fn cross_family_warning_only_across_known_families() {
-        let w = cross_family_warning(Some(RadioFamily::Fork), Some(RadioFamily::Upstream)).unwrap();
+        let (f, u) = (Some(RadioFamily::Fork), Some(RadioFamily::Upstream));
         assert_eq!(
-            w,
+            cross_family_warning(f, u, FamilyCheck::NotRun).unwrap(),
             "warning: this firmware is for the DM32-nxdn-p25 fork, the radio runs upstream RadioFoundry: once \
              installed, its codeplug will be read with the other family's meanings; read it (codeplug read) and run \
              `codeplug migrate-check --file FILE --family upstream --to fork` first"
         );
+        assert_eq!(
+            cross_family_warning(f, u, FamilyCheck::Below).unwrap(),
+            "warning: this firmware is for the DM32-nxdn-p25 fork, the radio runs upstream RadioFoundry: once \
+             installed, its codeplug will be read with the other family's meanings; the migration check below reads \
+             it first"
+        );
+        let on_run = cross_family_warning(f, u, FamilyCheck::OnRun).unwrap();
         assert!(
-            cross_family_warning(Some(RadioFamily::Upstream), Some(RadioFamily::Fork))
+            on_run.ends_with(
+                "the install reads it and runs the migration check before the loader is sent"
+            ),
+            "{on_run}"
+        );
+        for check in [FamilyCheck::Below, FamilyCheck::OnRun] {
+            assert!(
+                !cross_family_warning(f, u, check)
+                    .unwrap()
+                    .contains("migrate-check")
+            );
+        }
+        assert!(
+            cross_family_warning(u, f, FamilyCheck::NotRun)
                 .unwrap()
                 .contains("--family fork --to upstream")
         );
@@ -251,7 +293,11 @@ mod tests {
             (Some(RadioFamily::Fork), None),
             (None, Some(RadioFamily::Upstream)),
         ] {
-            assert_eq!(cross_family_warning(fw, r), None, "{fw:?} on {r:?}");
+            assert_eq!(
+                cross_family_warning(fw, r, FamilyCheck::Below),
+                None,
+                "{fw:?} on {r:?}"
+            );
         }
     }
 }

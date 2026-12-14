@@ -214,6 +214,10 @@ pub const BAD_AREA_WARNING: &str = "the radio's settings area is unreadable and 
 /// here (`SerialTransport`, false) and in the tests' shared sim ports.
 pub trait Simulated {
     const SIMULATED: bool;
+    /// The simulated operator switches the radio on at the boot ROM path's first read; `held` puts that off while the
+    /// tool still talks to the running firmware (the migration check's codeplug read before `flash recover`'s boot ROM
+    /// prompts), and `false` gives it back. A real port: nothing (the operator is real).
+    fn hold_switch_on(&mut self, _held: bool) {}
 }
 
 impl Simulated for SerialTransport {

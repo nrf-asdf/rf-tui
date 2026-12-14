@@ -511,7 +511,7 @@ Scripted writes take `--yes --expect-plan` and `RFTUI_ALLOW_SCRIPTED_WRITE=1` ex
     rf-tui flash backup  --port sim [--data-flash] [--out FILE]
     rf-tui flash write   --port sim IMAGE [--manifest M] [--backup | --use-backup BUNDLE] [--dry-run] [--accept-clear-transmit] [--yes --expect-plan SHA256]
     rf-tui flash restore --port sim BUNDLE [--backup | --use-backup BUNDLE] [--dry-run] [--accept-clear-transmit] [--yes --expect-plan SHA256 [--accept-unproven]]
-    rf-tui flash recover --port sim FILE [--manifest M] [--use-backup BUNDLE] [--dry-run] [--yes --expect-plan SHA256 [--accept-unproven]]
+    rf-tui flash recover --port sim FILE [--manifest M] [--use-backup BUNDLE] [--dry-run] [--accept-clear-transmit] [--yes --expect-plan SHA256 [--accept-unproven]]
     rf-tui flash verify  --port sim IMAGE [--manifest M]
 
 **Stage 6 built and proved the flasher against the simulator; stage 7a lets it take a real port.** Every `flash`
@@ -532,13 +532,18 @@ The real-radio ladder (stage 7a): every rung, 1 to 7, passed on a real DM-32UV o
   never written; the radio's codec is kept; the flash is verified sector by sector and the radio's `git=` is compared
   with the image's. When the image is for the other firmware family than the radio runs (its git in the known list,
   else its manifest's feature switches), the plan says so in one `warning: this firmware is for ...` line: the
-  radio's codeplug will then be read with the other family's meanings, so read it and run `codeplug migrate-check`
-  first. Before the loader is sent, such a write (and a `restore` of a bundle of the other family) reads the radio's
-  codeplug into memory and runs the migration check on it (both families known, the debug link only): a channel
+  radio's codeplug will then be read with the other family's meanings, and the migration check below it reads it
+  first. Before the loader is sent, such a write (and a `restore` of a bundle of the other family, and a `recover` of a
+  radio whose firmware still answers identify, before the boot ROM's prompts) reads the radio's codeplug into memory
+  and runs the migration check on it (both families known): a channel
   that may transmit in the clear on the other family (class (a)) refuses the write (exit 3, nothing sent, no backup)
   unless `--accept-clear-transmit` is given (in the TUI, the typed `clear N`), and a dry run lists the hits without
   refusing, its plan hash binding them. On a radio without the fast protocol that read adds about 13 s, not counted
   in the plan's estimate.
+  A dry run that lists class (a) hits records them in `<data_dir>/migration-pending.json` (keyed by the image's
+  SHA-256 and the chip UID): if the radio's restart after the dry run fails, the loader keeps running and the next
+  run can't read the codeplug, so a write, restore or recover of that image then refuses (exit 3) unless the hits are
+  accepted. The record goes when a write of the image accepts them or completes.
 - `restore` puts a bundle's application and codec slot back, with the same backup gate. A bundle that can't prove it
   came from this radio (no chip UID: the web flasher's, or the boot ROM path) needs the typed `restore NAME`, or
   `--accept-unproven` with `--yes`. A bundle with no RadioFoundry application is refused: restore to stock comes in a

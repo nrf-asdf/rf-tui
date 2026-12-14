@@ -818,6 +818,7 @@ mod tests {
                 yes: true,
                 expect_plan: Some("ef".repeat(32)),
                 accept_unproven: true,
+                accept_clear_transmit: true,
             }),
             FlashCmd::Verify(VerifyArgs {
                 port: "sim".into(),

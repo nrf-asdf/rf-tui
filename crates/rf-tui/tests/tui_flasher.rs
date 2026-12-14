@@ -1384,8 +1384,9 @@ fn release_for_other_family_warned() {
         .position(|l| l.contains(FORM))
         .unwrap_or_else(|| panic!("the warning: {}", all.join("\n")));
     assert!(
-        all[warned]
-            .contains("`codeplug migrate-check --file FILE --family upstream --to fork` first"),
+        all[warned].contains(
+            "the install reads it and runs the migration check before the loader is sent"
+        ),
         "{}",
         all[warned]
     );
@@ -1778,6 +1779,10 @@ fn other_family_rows_warn() {
     let all = screen_w(&app, 400);
     assert!(row_with(&all, UP_TAG).contains(ROW), "{}", all.join("\n"));
     assert!(!row_with(&all, UP_TAG).contains("(144fc773)"));
+    // the row's git is upstream's pin, known to this build as upstream's (the labels follow the source's family)
+    let row = row_with(&all, UP_TAG);
+    assert!(row.contains(&format!("  {UP_GIT}  ")), "{row}");
+    assert!(row.contains("known to this rf-tui"), "{row}");
 }
 
 /// A fork sim radio whose codeplug is `fork_class_a()`, an upstream release picked and Run: the form is on the
@@ -1847,6 +1852,26 @@ fn install_cross_family_asks_clear_n() {
     wait_done(&mut app);
     assert!(s.handle().program_flash() == before, "nothing written");
     assert!(app.last_done.is_some());
+
+    // a wrong count (`clear 1` for two hits): refused, nothing written, no loader sent
+    let (mut app, _dir) = cross_family_run("up-clear-wrong");
+    let s = app.session.clone().unwrap();
+    let before = s.handle().program_flash();
+    let frames = s.handle().stub_frames().len();
+    go_to(&mut app, Field::Run);
+    act(&mut app, Action::Select);
+    wait_for_input(&mut app);
+    assert_eq!(asked_word(&app), "clear 2");
+    answer(&mut app, "clear 1");
+    wait_done(&mut app);
+    assert!(s.handle().program_flash() == before, "nothing written");
+    assert_eq!(s.handle().stub_frames().len(), frames, "no loader sent");
+    let log: Vec<&str> = app.log.iter().map(|l| l.text.as_str()).collect();
+    assert!(
+        log.iter()
+            .any(|l| l.contains("the class (a) hits were not accepted")),
+        "{log:#?}"
+    );
 }
 
 /// Ruling 8.2: Plan only lists the hits and shows the plan, asking nothing.

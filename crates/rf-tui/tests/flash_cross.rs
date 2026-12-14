@@ -255,7 +255,8 @@ fn write_on(
     typed: &str,
     tweak: impl FnOnce(&SimHandle),
 ) -> Run {
-    let mut port = SimPort::new(cfg, false);
+    // the boot ROM path: the radio is switched on at the first read the tool makes waiting for its greeting
+    let mut port = SimPort::new(cfg, req.entry == Entry::BootRom);
     let h = port.handle();
     tweak(&h);
     let before = h.program_flash();
@@ -515,7 +516,15 @@ fn upstream_marked_codeplug_to_upstream_unchecked() {
     );
     r.assert_written(UPSTREAM_GIT);
     assert!(r.codeplug_reads() > 0, "{}", r.text());
-    assert!(!r.out.contains("migration check"), "{}", r.text());
+    // no hits section and no counts line; R23's line points at the check, whose line says it is made for upstream
+    assert!(!r.out.contains("migration check:"), "{}", r.text());
+    assert!(!r.out.contains("migration check (above)"), "{}", r.text());
+    assert!(
+        r.out
+            .contains("codeplug: made for upstream RadioFoundry already"),
+        "{}",
+        r.text()
+    );
     assert_eq!(accepted_ids(&r), Vec::<&str>::new());
 }
 
@@ -1033,6 +1042,8 @@ fn rerun_after_failed_cross_family_write_attaches_without_read() {
     );
     assert!(!r.out.contains("migration check"), "{}", r.text());
     assert!(!d.join("flash-journal.json").exists());
+    // no dry run recorded anything: the R4 path is as it was (ruling R9 adds nothing here)
+    assert!(!d.join("migration-pending.json").exists());
 }
 
 /// A codeplug read that holds no records (an erased codeplug): the same warning `codeplug read` gives, then the
@@ -1054,4 +1065,379 @@ fn empty_codeplug_read_warns() {
     );
     r.assert_written(UPSTREAM_GIT);
     assert_eq!(accepted_ids(&r), Vec::<&str>::new());
+}
+
+// --- R3 final review: `flash recover` of a healthy radio (ruling R8) ---
+
+/// A boot ROM request (`flash recover`) of the upstream image, with this radio's bundle named.
+fn recover_req(image: &[u8], bundle: &Path) -> FlashWriteRequest {
+    FlashWriteRequest {
+        entry: Entry::BootRom,
+        backup: BackupChoice::Use(bundle.to_path_buf()),
+        ..write_req(image)
+    }
+}
+
+/// The reviewer's reproduction: `flash recover` (the boot ROM entry) of a fork radio whose firmware answers (its family
+/// known) and whose codeplug holds per-channel AES and Basic privacy, the upstream image, this radio's bundle named,
+/// `--yes`: refused (exit 3) after the codeplug read, before the boot ROM's prompts; nothing sent, no backup.
+#[test]
+fn recover_of_healthy_radio_runs_the_check() {
+    let made = scratch("recover-bundle");
+    let bundle = fork_bundle(&made);
+    let d = scratch("recover-refused");
+    let req = recover_req(&image(UPSTREAM_GIT), &bundle);
+    let r = write_on(
+        fork_radio(&fork_class_a()),
+        &req,
+        &env(&d, Some(RadioFamily::Fork)),
+        "",
+        |_| {},
+    );
+    r.assert_refused_nothing_sent(&d);
+    assert!(
+        r.codeplug_reads() > 0,
+        "the codeplug was read: {}",
+        r.text()
+    );
+    for id in ["A1", "A2"] {
+        assert!(
+            r.out.contains(&format!("  {id} channel ")),
+            "{id}:\n{}",
+            r.text()
+        );
+    }
+    assert!(
+        r.err.contains("before the boot ROM's prompts"),
+        "{}",
+        r.text()
+    );
+    assert!(
+        !r.err.contains("Switch the radio off"),
+        "no boot ROM prompt: {}",
+        r.text()
+    );
+    assert!(r.err.contains("--accept-clear-transmit"), "{}", r.text());
+}
+
+/// The same with `--accept-clear-transmit`: written through the boot ROM, the hits bound into the plan hash.
+#[test]
+fn recover_of_healthy_radio_accepted_with_flag() {
+    let made = scratch("recover-bundle-ok");
+    let bundle = fork_bundle(&made);
+    let d = scratch("recover-accepted");
+    let req = FlashWriteRequest {
+        accept_clear_transmit: true,
+        ..recover_req(&image(UPSTREAM_GIT), &bundle)
+    };
+    let r = write_on(
+        fork_radio(&fork_class_a()),
+        &req,
+        &env(&d, Some(RadioFamily::Fork)),
+        "",
+        |_| {},
+    );
+    r.assert_written(UPSTREAM_GIT);
+    assert_eq!(accepted_ids(&r), vec!["A1", "A2"]);
+    assert!(r.out.contains("through the boot ROM"), "{}", r.text());
+}
+
+/// A truly silent radio (the radio's family not known: identify heard nothing): recover is unchanged, no codeplug
+/// read, R23's warning not given either (no family), written.
+#[test]
+fn recover_of_silent_radio_unchanged() {
+    let made = scratch("recover-bundle-silent");
+    let bundle = fork_bundle(&made);
+    let d = scratch("recover-silent");
+    let r = write_on(
+        fork_radio(&fork_class_a()),
+        &recover_req(&image(UPSTREAM_GIT), &bundle),
+        &env(&d, None),
+        "",
+        |_| {},
+    );
+    r.assert_written(UPSTREAM_GIT);
+    assert_eq!(r.codeplug_reads(), 0, "{}", r.text());
+    assert!(!r.out.contains("migration check"), "{}", r.text());
+    assert_eq!(accepted_ids(&r), Vec::<&str>::new());
+}
+
+// --- R3 final review: a dry run whose restart fails (ruling R9) ---
+
+/// A cross-family dry run lists class (a) hits and records them; its restart fails (the sim refuses the restart's
+/// POKEs), so the loader keeps running. The write after it can't read the codeplug (the probe meets the loader): it
+/// refuses without the acceptance (exit 3, nothing sent past the probe's HELLO, no backup), and with
+/// `--accept-clear-transmit` writes, the record gone.
+#[test]
+fn dry_run_restart_failed_then_write_needs_acceptance() {
+    let d = scratch("pending");
+    let e = env(&d, Some(RadioFamily::Fork));
+    let marker = d.join("migration-pending.json");
+    let mut port = SimPort::new(fork_radio(&fork_class_a()), false);
+    let h = port.handle();
+    let old = h.program_flash();
+    let mut run = |req: &FlashWriteRequest| {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let f = run_flash_write(
+            &mut port,
+            Gate0::Simulator,
+            req,
+            &e,
+            &mut Cursor::new(Vec::new()),
+            &mut out,
+            &mut err,
+        );
+        Run {
+            f,
+            out: String::from_utf8(out).unwrap(),
+            err: String::from_utf8(err).unwrap(),
+            h: h.clone(),
+            before: old.clone(),
+        }
+    };
+    h.configure(|c| c.faults.refuse_poke = true);
+    let req = FlashWriteRequest {
+        backup: BackupChoice::Neither,
+        ..write_req(&image(UPSTREAM_GIT))
+    };
+    let first = run(&FlashWriteRequest {
+        backup: BackupChoice::Fresh,
+        ..dry(&req)
+    });
+    assert_eq!(first.f.code, 0, "{}", first.text());
+    assert!(
+        first.out.contains("dry run: nothing was written"),
+        "{}",
+        first.text()
+    );
+    assert!(
+        first.err.contains("could not be restarted"),
+        "{}",
+        first.text()
+    );
+    assert_eq!(h.line(), Line::Stub, "the loader still runs");
+    let recorded = std::fs::read_to_string(&marker).expect("the dry run recorded its hits");
+    assert!(
+        recorded.contains("\"A1\"") && recorded.contains("\"A2\""),
+        "{recorded}"
+    );
+    assert!(recorded.contains(&format!(
+        "{:x}",
+        <sha2::Sha256 as sha2::Digest>::digest(image(UPSTREAM_GIT))
+    )));
+    assert!(
+        recorded.contains("11111111-22222222-33333333"),
+        "the chip UID: {recorded}"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&marker).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    h.configure(|c| c.faults.refuse_poke = false);
+    let bundles_before = bundles(&d);
+
+    // the write without the acceptance: refused at the probe
+    let frames = h.stub_frames().len();
+    let r = run(&FlashWriteRequest {
+        backup: BackupChoice::Fresh,
+        ..req.clone()
+    });
+    assert_eq!(r.f.code, EXIT_REFUSED, "{}", r.text());
+    assert_eq!(
+        h.stub_frames().len(),
+        frames + 1,
+        "only the probe's HELLO: {}",
+        r.text()
+    );
+    assert_eq!(h.program_flash(), old, "nothing written");
+    assert!(r.f.bundle.is_none(), "{}", r.text());
+    assert_eq!(bundles(&d), bundles_before, "no backup made");
+    assert!(r.out.contains("migration check: not run"), "{}", r.text());
+    assert!(
+        r.out.contains("found 2 class (a) hits (A1, A2)"),
+        "{}",
+        r.text()
+    );
+    assert!(r.err.contains("--accept-clear-transmit"), "{}", r.text());
+    assert!(marker.exists(), "the record stays");
+
+    // with the acceptance: written through the loader left running, the record gone
+    let r = run(&FlashWriteRequest {
+        backup: BackupChoice::Fresh,
+        accept_clear_transmit: true,
+        ..req
+    });
+    r.assert_written(UPSTREAM_GIT);
+    assert!(
+        r.out.contains("through a loader left running"),
+        "{}",
+        r.text()
+    );
+    assert!(
+        r.out
+            .contains("the dry run's 2 class (a) accepted (--accept-clear-transmit)"),
+        "{}",
+        r.text()
+    );
+    assert!(!marker.exists(), "the record is gone");
+}
+
+/// The same refusal where the radio's family is not known (a real port whose identify heard nothing while the
+/// loader stays running, or a silent radio for `flash recover`): a record for the image refuses without the
+/// acceptance; the typed `clear N` (the TUI) accepts it; with no record nothing changes (R23's warning only).
+#[test]
+fn unknown_family_with_record_needs_acceptance() {
+    let d = scratch("pending-unknown");
+    let marker = d.join("migration-pending.json");
+    // the record a dry run left (its restart failed)
+    let e = env(&d, Some(RadioFamily::Fork));
+    let first = write_on(
+        fork_radio(&fork_class_a()),
+        &dry(&write_req(&image(UPSTREAM_GIT))),
+        &e,
+        "",
+        |h| h.configure(|c| c.faults.refuse_poke = true),
+    );
+    assert_eq!(first.f.code, 0, "{}", first.text());
+    assert!(marker.exists(), "{}", first.text());
+    let silent = env(&d, None);
+    let made = bundles(&d);
+    // refused before the loader: exit 3, no stub frame, nothing written, no backup beyond the dry run's
+    let refused = |r: &Run| {
+        assert_eq!(r.f.code, EXIT_REFUSED, "{}", r.text());
+        assert!(r.h.stub_frames().is_empty(), "{}", r.text());
+        assert_eq!(r.h.program_flash(), r.before);
+        assert!(r.f.bundle.is_none(), "{}", r.text());
+        assert_eq!(bundles(&d), made, "no backup made");
+    };
+    let r = write(
+        fork_radio(&fork_class_a()),
+        &write_req(&image(UPSTREAM_GIT)),
+        &silent,
+        "",
+    );
+    refused(&r);
+    assert_eq!(r.codeplug_reads(), 0, "{}", r.text());
+    assert!(
+        r.out.contains("firmware did not answer identify"),
+        "{}",
+        r.text()
+    );
+    // the TUI: a wrong count refuses, `clear 2` writes and drops the record
+    let tui = FlashWriteRequest {
+        yes: false,
+        clear_by_typing: true,
+        ..write_req(&image(UPSTREAM_GIT))
+    };
+    let r = write(fork_radio(&fork_class_a()), &tui, &silent, "clear 1\n");
+    refused(&r);
+    assert!(marker.exists());
+    let r = write(
+        fork_radio(&fork_class_a()),
+        &tui,
+        &silent,
+        "clear 2\nwrite 8\n",
+    );
+    r.assert_written(UPSTREAM_GIT);
+    assert!(!marker.exists(), "{}", r.text());
+    // no record: as before (no check, no refusal)
+    let r = write(
+        fork_radio(&fork_class_a()),
+        &write_req(&image(UPSTREAM_GIT)),
+        &silent,
+        "",
+    );
+    r.assert_written(UPSTREAM_GIT);
+    assert!(!r.out.contains("migration check"), "{}", r.text());
+}
+
+/// The TUI's Recover (`run_with_session`, whose class (a) hits are accepted by the typed `clear N`) of a healthy fork
+/// radio holding the two hits, with the upstream image: a wrong count refuses with nothing sent; `clear 2` (then the
+/// override's `use NAME` and `write N`) recovers through the boot ROM.
+#[test]
+fn tui_recover_asks_typed_clear() {
+    use rf_tui::flash_cmd::{
+        BackupArgs, FlashIo, RecoverArgs, run_with_session, sim_session_cfg,
+    };
+    let s = sim_session_cfg("sim", |c| c.with_codeplug(&fork_class_a())).unwrap();
+    let files = scratch("tui-recover");
+    let img = files.join("up.bin");
+    std::fs::write(&img, image(UPSTREAM_GIT)).unwrap();
+    let go = |cmd: FlashCmd, typed: &str| {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let mut confirm = Cursor::new(typed.as_bytes().to_vec());
+        let f = run_with_session(
+            cmd,
+            FlashIo {
+                confirm: &mut confirm,
+                out: &mut out,
+                err: &mut err,
+                rom_countdown: false,
+            },
+            &s,
+        );
+        (
+            f,
+            String::from_utf8(out).unwrap()
+                + "\n--- stderr ---\n"
+                + &String::from_utf8(err).unwrap(),
+        )
+    };
+    let (b, text) = go(
+        FlashCmd::Backup(BackupArgs {
+            port: "sim".into(),
+            any_cable: false,
+            data_flash: false,
+            via_rom: false,
+            slow_cable: false,
+            out: None,
+        }),
+        "",
+    );
+    assert_eq!(b.code, 0, "{text}");
+    let bundle = b.bundle.unwrap();
+    let rec = RecoverArgs {
+        port: "sim".into(),
+        any_cable: false,
+        file: img.clone(),
+        slow_cable: false,
+        manifest: None,
+        use_backup: Some(bundle.clone()),
+        dry_run: false,
+        yes: false,
+        expect_plan: None,
+        accept_unproven: false,
+        accept_clear_transmit: false,
+    };
+    let before = s.handle().program_flash();
+    let frames = s.handle().stub_frames().len();
+    let (f, text) = go(FlashCmd::Recover(rec.clone()), "clear 1\n");
+    assert_eq!(f.code, EXIT_REFUSED, "{text}");
+    assert!(text.contains("Type `clear 2`"), "{text}");
+    assert!(!text.contains("Switch the radio off"), "{text}");
+    assert_eq!(
+        s.handle().stub_frames().len(),
+        frames,
+        "no loader sent: {text}"
+    );
+    assert_eq!(s.handle().program_flash(), before);
+    let name = bundle.file_name().unwrap().to_string_lossy().into_owned();
+    let (f, text) = go(
+        FlashCmd::Recover(rec),
+        &format!("clear 2\nuse {name}\nwrite 8\n"),
+    );
+    assert!(f.report.is_some(), "{text}");
+    assert_eq!(
+        f.plan
+            .as_ref()
+            .map(|p| p.accepted.iter().map(|h| h.id).collect::<Vec<_>>()),
+        Some(vec!["A1", "A2"]),
+        "{text}"
+    );
+    assert!(text.contains("through the boot ROM"), "{text}");
+    let pm = s.handle().program_flash();
+    let want = image(UPSTREAM_GIT);
+    assert_eq!(&pm[0xC000..0xC000 + want.len()], &want[..], "{text}");
 }

@@ -331,6 +331,8 @@ impl Forms {
                     yes: false,
                     expect_plan: None,
                     accept_unproven: false,
+                    // class (a) hits are accepted by the typed `clear N` (the TUI runs with clear_by_typing)
+                    accept_clear_transmit: false,
                 }))
             }
             Step::Verify => {

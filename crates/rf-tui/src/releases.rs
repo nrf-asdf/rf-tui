@@ -179,6 +179,13 @@ fn http_get(url: &str, accept: Option<&str>) -> Result<Vec<u8>, String> {
         .map_err(|e| e.to_string())
 }
 
+/// `list.json.<pid>-<n>.partial`: a partial list file no other writer (thread or process) uses at the same time.
+fn list_partial_name() -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("list.json.{}-{n}.partial", std::process::id())
+}
+
 /// Page `n` (from 1) of the release list of `repo`.
 fn page_url_of(repo: &str, n: u32) -> Result<String, String> {
     Ok(format!("{}&page={n}", api_url(repo)?))
@@ -710,9 +717,12 @@ impl Cache {
                         releases: releases.clone(),
                     };
                     if let Ok(b) = serde_json::to_vec(&f) {
-                        let p = root.join("list.json.partial");
-                        if fs::write(&p, b).is_ok()
-                            && fs::rename(&p, self.list_path(family)).is_err()
+                        // a name of this writer's own: two list workers for one source (a re-switch in the
+                        // TUI) never write into each other's partial; the rename keeps the list whole
+                        let p = root.join(list_partial_name());
+                        if fs::write(&p, b)
+                            .and_then(|()| fs::rename(&p, self.list_path(family)))
+                            .is_err()
                         {
                             let _ = fs::remove_file(&p);
                         }
@@ -1277,6 +1287,26 @@ mod tests {
         let e = c.get(&f, &fw).unwrap_err();
         assert!(e.contains("flash check"), "{e}");
         assert!(!d.path().join(TAG).join(format!("{STEM}.bin")).exists());
+    }
+
+    /// R3 final review: two list writers for one source each write their own partial (a fixed name let two list
+    /// workers of a TUI re-switch write into one file); the rename keeps the list whole.
+    #[test]
+    fn list_partials_are_per_writer() {
+        let names: Vec<String> = std::thread::scope(|s| {
+            let hs: Vec<_> = (0..4).map(|_| s.spawn(list_partial_name)).collect();
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let mut uniq = names.clone();
+        uniq.sort();
+        uniq.dedup();
+        assert_eq!(uniq.len(), names.len(), "{names:?}");
+        for n in &names {
+            assert!(
+                n.starts_with("list.json.") && n.ends_with(".partial"),
+                "{n}"
+            );
+        }
     }
 
     #[test]

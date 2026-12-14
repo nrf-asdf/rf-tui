@@ -103,7 +103,12 @@ upstream RadioFoundry; both must be known) first has the radio's codeplug read, 
 other family (class (a)) refuses the write, exit 3, before the loader is sent and before the backup, unless
 --accept-clear-transmit is given (in the TUI: the typed `clear N`, N the number of them). A dry run is not refused:
 it lists them, shows the plan, and says what the write will need; its plan hash binds them, so --yes --expect-plan
-HASH needs --accept-clear-transmit too. A codeplug read that fails refuses, exit 3.";
+HASH needs --accept-clear-transmit too. A codeplug read that fails refuses, exit 3.
+A dry run that found class (a) channels records them (migration-pending.json in the data dir, keyed by the image's
+SHA-256 and the radio's chip UID). If the radio's restart after it fails, the loader stays running and the next run
+can't read the codeplug (nor can one whose radio answers nothing): a write, restore or recover of that image then
+refuses, exit 3, nothing sent past the probe, unless --accept-clear-transmit (the typed `clear N`) accepts them. The
+record goes once a write of the image accepts them or completes.";
 
 const BACKUP_MANDATORY: &str = "\
 The backup is mandatory: --backup backs the radio up now (program flash and calibration, every sector checked,
@@ -165,6 +170,11 @@ run needs another power cycle.
 With no journal (lost, or the write ran on another machine), the backup gate needs the typed override:
 --use-backup BUNDLE and `use NAME` (FILE is then taken as a bundle to restore if it is one, else as an image).
 --accept-unproven goes with --yes when FILE is a bundle (the boot ROM path has no chip UID to prove it).
+On a radio whose firmware still answers identify, FILE of the other firmware family has the migration check first:
+the radio's codeplug is read over the debug link before the boot ROM's prompts, and channels that may transmit in the
+clear (class (a)) refuse, exit 3, before anything else is sent, unless --accept-clear-transmit (in the TUI the typed
+`clear N`). A radio that answers nothing gets the family warning only, unless a dry run of FILE recorded class (a)
+channels (then they need the acceptance).
 Exit codes: as `flash write`, and
   3  also: no journal is recorded and no --use-backup, or FILE is not what the journal recorded";
 
@@ -364,6 +374,10 @@ pub struct RecoverArgs {
     /// With --yes, when FILE is a bundle: go on although it can't prove it came from this radio.
     #[arg(long)]
     pub accept_unproven: bool,
+    /// FILE of the other firmware family: go on although the migration check found channels in the radio's codeplug
+    /// that may transmit in the clear once it runs FILE's firmware (class (a)), or a dry run of FILE recorded some.
+    #[arg(long)]
+    pub accept_clear_transmit: bool,
 }
 
 #[derive(Args, Clone, Debug, PartialEq, Eq)]
@@ -514,6 +528,7 @@ impl FlashCmd {
                 l.flag("yes", a.yes);
                 l.value("expect-plan", a.expect_plan.clone());
                 l.flag("accept-unproven", a.accept_unproven);
+                l.flag("accept-clear-transmit", a.accept_clear_transmit);
                 "recover"
             }
             FlashCmd::Verify(a) => {
@@ -1026,15 +1041,16 @@ impl SimSession {
     }
 
     /// Run `f` on one command's port over the session's radio, holding it for the command: the operator's step
-    /// between commands first (not on the boot ROM path, whose radio is switched on at the first read).
+    /// between commands first (on the boot ROM path too; its radio is switched on again at the port's first read).
     pub(crate) fn with_port<R>(&self, boot_rom: bool, f: impl FnOnce(SessionPort<'_>) -> R) -> R {
         let mut radio = self
             .radio
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !boot_rom {
-            session_operator(&mut radio, &self.handle);
-        }
+        // the boot ROM path too: `flash recover` of a radio whose firmware answers reads its codeplug first (the
+        // migration check), so a silent one is switched off and on as before any command; the boot ROM's own
+        // switch-on comes at the port's first read after that
+        session_operator(&mut radio, &self.handle);
         f(SessionPort::new(&mut radio, &self.handle, boot_rom))
     }
 }
@@ -1316,9 +1332,9 @@ fn run_gated<T: Transport + Simulated>(
                         allow_scripted,
                         expect_plan: a.expect_plan.clone(),
                         accept_unproven: a.accept_unproven,
-                        // the boot ROM path: no family, no migration check (gate 1b)
-                        accept_clear_transmit: false,
-                        clear_by_typing: false,
+                        // gate 1b runs on the boot ROM path too when identify heard the firmware (its family known)
+                        accept_clear_transmit: a.accept_clear_transmit,
+                        clear_by_typing,
                     },
                     env,
                     confirm,
@@ -1343,8 +1359,9 @@ fn run_gated<T: Transport + Simulated>(
                         yes: a.yes,
                         allow_scripted,
                         expect_plan: a.expect_plan.clone(),
-                        accept_clear_transmit: false,
-                        clear_by_typing: false,
+                        // as for the restore above: gate 1b when the radio's family is known
+                        accept_clear_transmit: a.accept_clear_transmit,
+                        clear_by_typing,
                     },
                     env,
                     confirm,

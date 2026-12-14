@@ -1022,7 +1022,7 @@ impl Sim {
                 Some(OK)
             }
             0x03 => {
-                if p.len() < 8 || !(p.len() - 4).is_multiple_of(4) {
+                if p.len() < 8 || !(p.len() - 4).is_multiple_of(4) || self.cfg.faults.refuse_poke {
                     return bad(self);
                 }
                 let a = be32(p);
