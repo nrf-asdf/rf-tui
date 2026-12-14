@@ -19,7 +19,7 @@ use dm32_sim::SimConfig;
 use rf_tui::codeplug_cmd::{
     CodeplugCmd, CodeplugDone, CodeplugIo, ReadArgs, Source, What, run_show_with, run_with_session,
 };
-use rf_tui::compat::radio_family;
+use rf_tui::compat::{codeplug_family, radio_family};
 use rf_tui::flash_cmd::{
     FlashCmd, FlashIo, SimSession, VerifyArgs, WriteArgs, run_with_session as flash_with_session,
     sim_session_cfg,
@@ -360,6 +360,12 @@ fn upstream_release_to_install_on_sim() {
 
     // the radio runs upstream already, a different build of it: a same-family install
     let s = session(Family::Upstream, &upstream_image());
+    let before = s.handle().program_flash();
+    assert_ne!(
+        &before[0xC000..0xC000 + img.len()],
+        &img[..],
+        "the image is not on the radio yet"
+    );
     let dry = flash(write_cmd(&bin, &man, true, false), "", &s);
     assert_eq!(dry.done.code, 0, "{}", dry.text());
     assert!(dry.out.contains("plan hash "), "{}", dry.text());
@@ -375,6 +381,9 @@ fn upstream_release_to_install_on_sim() {
         &s,
     );
     assert_written(&w);
+    let after = s.handle().program_flash();
+    assert_ne!(after, before, "the write changed the program flash");
+    assert_eq!(&after[0xC000..0xC000 + img.len()], &img[..]);
     let v = flash(verify_cmd(&bin, &man), "", &s);
     assert_eq!(v.done.code, 0, "{}", v.text());
     assert_eq!(
@@ -429,18 +438,21 @@ fn fork_to_upstream_whole_path() {
         "a plain codeplug has no class (a) hit"
     );
 
+    let (now, git) = family_now(&s);
     assert_eq!(
-        family_now(&s),
-        (Some(RadioFamily::Upstream), UPSTREAM_GIT.into())
+        (now, git.as_str()),
+        (Some(RadioFamily::Upstream), UPSTREAM_GIT)
     );
     let v = flash(verify_cmd(&bin, &man), "", &s);
     assert_eq!(v.done.code, 0, "{}", v.text());
 
     // the same codeplug bytes, now read with upstream's meanings (the radio's family decides)
     let image = s.handle().image();
-    let (code, up_view) = read_and_show(&s, &h, Family::Upstream);
+    let radio_family = codeplug_family(now).expect("a known family");
+    assert_eq!(radio_family, Family::Upstream);
+    let (code, up_view) = read_and_show(&s, &h, radio_family);
     assert_eq!(code, 0);
-    assert_eq!(up_view, decoded(&image, Family::Upstream));
+    assert_eq!(up_view, decoded(&image, radio_family));
     assert_eq!(fork_view.1, decoded(&image, Family::Fork));
     // a plain FM/DMR codeplug reads alike in both families: nothing in it changes meaning (no class (a) hit)
     assert_eq!(up_view, fork_view.1);
