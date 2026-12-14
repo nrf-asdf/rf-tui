@@ -81,7 +81,8 @@ arrows move, Enter picks or runs, Esc goes back, `r` refreshes, PgUp/PgDn scroll
   row labelled with its radio (the last four hex digits of its chip UID, as `...XXXX`) or `unsorted` (Enter on a
   backup takes it to Restore). Each step's form shows the exact `rf-tui flash …` command it runs; the command runs the same code as the
   CLI, its output streams into the log, and its result is shown above the log.
-- **Install** takes its firmware from one of two sources (Enter on `source` switches):
+- **Install** takes its firmware from one of three sources (Enter on `source` switches; the first Enter goes to the
+  radio's family's releases, then it cycles; the form opens on custom file so nothing is fetched until a release source is picked):
   - **release**: the fork's GitHub releases (`UPSTREAM.lock` `[firmware] repo`), fetched when you pick this source
     or press `r`, never on a timer: pages of 100 until one holds a release this rf-tui knows, at most ten. Each
     release shows its tag, date, git and labels (on the radio, known to this rf-tui, newer or older than this
@@ -94,6 +95,14 @@ arrows move, Enter picks or runs, Esc goes back, `r` refreshes, PgUp/PgDn scroll
     before Run says the radio's codeplug will be read with the other family's meanings once it runs it (run
     `codeplug migrate-check` first); it warns, it does not block. A release or firmware that can't be used is listed with
     the reason and can't be picked.
+  - **upstream release**: upstream RadioFoundry's GitHub releases (`UPSTREAM.lock` `[radiofoundry] repo`), listed and
+    downloaded as the fork's are, into `<data_dir>/firmware/RadioFoundry-RadioFoundry/<tag>/`. Only `vYY.M[.N]`
+    releases are offered (a `bN` pre-release never is), and only `rfoundry-dm32-*` assets whose manifest says format
+    `rfoundry-release/1` and board `dm32`; another board's asset is never offered or downloaded. A release that is not
+    there yet shows `no upstream RadioFoundry release yet (custom file works)`. Until one is published, build the
+    image yourself with `tools/build-upstream.sh` (below) and use it as a custom file. Installing a firmware of the
+    other family than the radio's shows the same family warning, and Run reads the radio's codeplug first and asks
+    the migration check's typed `clear N` for any class (a) hit (Plan only lists the hits without asking).
   - **custom file**: type (or paste) the `.bin`'s path and, optionally, its manifest's.
 - **Writes still need the typed word.** Run on Install runs `flash check`, then `flash write --backup` (a fresh
   backup, then the plan); the log asks for `write N` and nothing is written until you type it in the input line.
@@ -500,8 +509,8 @@ Scripted writes take `--yes --expect-plan` and `RFTUI_ALLOW_SCRIPTED_WRITE=1` ex
 
     rf-tui flash check IMAGE [--manifest M]
     rf-tui flash backup  --port sim [--data-flash] [--out FILE]
-    rf-tui flash write   --port sim IMAGE [--manifest M] [--backup | --use-backup BUNDLE] [--dry-run] [--yes --expect-plan SHA256]
-    rf-tui flash restore --port sim BUNDLE [--backup | --use-backup BUNDLE] [--dry-run] [--yes --expect-plan SHA256 [--accept-unproven]]
+    rf-tui flash write   --port sim IMAGE [--manifest M] [--backup | --use-backup BUNDLE] [--dry-run] [--accept-clear-transmit] [--yes --expect-plan SHA256]
+    rf-tui flash restore --port sim BUNDLE [--backup | --use-backup BUNDLE] [--dry-run] [--accept-clear-transmit] [--yes --expect-plan SHA256 [--accept-unproven]]
     rf-tui flash recover --port sim FILE [--manifest M] [--use-backup BUNDLE] [--dry-run] [--yes --expect-plan SHA256 [--accept-unproven]]
     rf-tui flash verify  --port sim IMAGE [--manifest M]
 
