@@ -1,10 +1,12 @@
-# Release builds on every push to main: the five targets, checked by tools/check-dist.sh and kept as workflow
-# artifacts for 30 days. Nothing here creates a release or a tag. Signing and notarisation come later.
+# Release builds of the five targets, checked by tools/check-dist.sh and kept as workflow artifacts for 30 days.
+# Runs on every push to main, by hand, and from release.yml (which publishes). Signing and notarisation come later.
+# Where it runs: the maintainer's own machines when the repository variable SELF_HOSTED is "true" (a Linux machine for Linux and Windows, a Mac for macOS), GitHub's machines otherwise. It never runs for a pull request.
 name: Dist
 on:
   push:
     branches: [main]
   workflow_dispatch:
+  workflow_call:
 permissions:
   contents: read
 env:
@@ -13,7 +15,7 @@ env:
   ZIG_SHA256_X86_64: "24aeeec8af16c381934a6cd7d95c807a8cb2cf7df9fa40d359aa884195c4716c"
 jobs:
   linux-windows:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.SELF_HOSTED == 'true' && fromJSON('["self-hosted", "rf-tui-linux"]') || 'ubuntu-latest' }}
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
@@ -21,11 +23,15 @@ jobs:
         run: rustup toolchain install
       - name: zig, pinned and checksum-verified
         run: |
+          if command -v zig >/dev/null 2>&1 && [ "$(zig version)" = "$ZIG_VERSION" ]; then
+            echo "zig $ZIG_VERSION already installed"
+            exit 0
+          fi
           zname="zig-x86_64-linux-${ZIG_VERSION}"
           curl -fsSL -o /tmp/zig.tar.xz "https://ziglang.org/download/${ZIG_VERSION}/${zname}.tar.xz"
           echo "${ZIG_SHA256_X86_64}  /tmp/zig.tar.xz" | sha256sum -c -
           sudo tar -xJf /tmp/zig.tar.xz -C /opt
-          sudo ln -s "/opt/${zname}/zig" /usr/local/bin/zig
+          sudo ln -sf "/opt/${zname}/zig" /usr/local/bin/zig
           zig version
       - run: command -v cargo-zigbuild || cargo install --locked cargo-zigbuild
       - run: rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl x86_64-pc-windows-gnu
@@ -37,7 +43,7 @@ jobs:
           path: dist/
           retention-days: 30
   macos:
-    runs-on: macos-latest
+    runs-on: ${{ vars.SELF_HOSTED == 'true' && fromJSON('["self-hosted", "rf-tui-mac"]') || 'macos-latest' }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4

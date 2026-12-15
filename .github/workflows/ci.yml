@@ -1,5 +1,10 @@
 # The checks every push (any branch) and every pull request must pass, on Linux and macOS (the club's machines). The
 # same commands CONTRIBUTING.md asks for. The Rust version comes from rust-toolchain.toml.
+#
+# Where it runs: pull requests always run on GitHub's own machines, because a pull request can carry anyone's code.
+# Pushes (only people with write access can push) run on the maintainer's own machines when the repository
+# variable SELF_HOSTED is "true", and on GitHub's machines otherwise. Setting SELF_HOSTED to anything else is the
+# off switch.
 name: CI
 on:
   push:
@@ -14,20 +19,29 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+        include:
+          - name: linux
+            hosted: ubuntu-latest
+            own: '["self-hosted", "rf-tui-linux"]'
+          - name: macos
+            hosted: macos-latest
+            own: '["self-hosted", "rf-tui-mac"]'
+    name: test (${{ matrix.name }})
+    runs-on: ${{ (github.event_name != 'pull_request' && vars.SELF_HOSTED == 'true') && fromJSON(matrix.own) || matrix.hosted }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - name: Toolchain
         run: rustup toolchain install && rustup component add rustfmt clippy
+      # own machines keep their target dir between runs; the cache is for GitHub's fresh machines
       - uses: actions/cache@v4
+        if: runner.environment == 'github-hosted'
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ matrix.os }}-cargo-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          key: ${{ matrix.name }}-cargo-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
       - run: cargo fmt --check
       # the shipped binary as a release build: no dev-dependencies, so no tests-only feature can leak into it
       - run: cargo check -p rf-tui --release

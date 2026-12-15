@@ -1,0 +1,104 @@
+# Publishes a GitHub Release when a version tag is pushed: `git tag v0.1.0 && git push origin v0.1.0`.
+# The tag must match the version in Cargo.toml. The five builds come from dist.yml; nothing is published unless all
+# five built and passed tools/check-dist.sh, so a release is never half there.
+# Run by hand (Actions → Release → Run workflow) it is a rehearsal: it builds and packages, and publishes nothing.
+name: Release
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: release-${{ github.ref }}
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        name: The tag matches Cargo.toml
+        run: |
+          version="$(awk -F'"' '/^version[[:space:]]*=/ {print $2; exit}' Cargo.toml)"
+          [ -n "$version" ] || { echo "::error::cannot read the version from Cargo.toml"; exit 1; }
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match Cargo.toml version $version (expected v$version)"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  dist:
+    needs: version
+    uses: ./.github/workflows/dist.yml
+
+  package:
+    needs: [version, dist]
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist-linux-windows
+          path: in/linux-windows
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist-macos
+          path: in/macos
+      - name: Check the builds arrived intact
+        run: |
+          (cd in/linux-windows && sha256sum -c SHA256SUMS)
+          (cd in/macos && sha256sum -c SHA256SUMS)
+      - name: Package
+        run: |
+          mkdir -p stage pkg
+          for t in aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-musl aarch64-unknown-linux-musl x86_64-pc-windows-gnu; do
+            name="rf-tui-$VERSION-$t"
+            case "$t" in *windows*) ext=.exe ;; *) ext= ;; esac
+            bin=
+            for c in in/linux-windows/"$name$ext" in/macos/"$name$ext"; do [ -f "$c" ] && bin="$c"; done
+            [ -n "$bin" ] || { echo "::error::missing build $name$ext"; exit 1; }
+            mkdir "stage/$name"
+            cp "$bin" "stage/$name/rf-tui$ext"
+            chmod 755 "stage/$name/rf-tui$ext"
+            cp LICENSE NOTICE README.md "stage/$name/"
+            case "$t" in
+              *windows*) (cd stage && zip -qr "../pkg/$name.zip" "$name") ;;
+              *)         tar -C stage -czf "pkg/$name.tar.gz" "$name" ;;
+            esac
+          done
+          (cd pkg && sha256sum -- * > SHA256SUMS && cat SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-packages
+          path: pkg/
+          retention-days: 30
+
+  publish:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [version, package]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-packages
+          path: pkg
+      - name: Publish the release
+        run: |
+          cat > notes.md <<'NOTES'
+          rf-tui is an independent, unofficial tool for radios running RadioFoundry firmware; it is not part of, and not endorsed by, the RadioFoundry project.
+
+          **Downloads:** pick the archive for your system and check it against `SHA256SUMS` (`sha256sum -c SHA256SUMS --ignore-missing`). Linux builds are static (musl); Windows is `rf-tui.exe`.
+
+          **macOS:** these builds are not signed or notarised yet. If macOS refuses to open `rf-tui`, allow it under System Settings → Privacy & Security, or run `xattr -d com.apple.quarantine rf-tui` once.
+          NOTES
+          gh release create "$GITHUB_REF_NAME" pkg/* --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "rf-tui $VERSION" --notes-file notes.md --generate-notes

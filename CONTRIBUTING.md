@@ -93,6 +93,17 @@ Much of the codeplug and flashing logic is ported from the MIT-licensed DM32 Web
 - Secrets of any kind: keys, tokens, passwords.
 - Generated build output (`target/`).
 
+## Where CI runs, and releases
+
+Pull requests always run on GitHub's own machines. Pushes to this repository (only the maintainer can push) may run
+on the maintainer's own machines instead. Workflow runs for a pull request from anyone outside the repository
+wait for the maintainer's approval, and a pull request that changes `.github/workflows/` is read before that
+approval is given.
+
+A release is published by pushing a version tag that matches `Cargo.toml` (`v0.1.0`). `.github/workflows/release.yml`
+builds the five targets, packages them with `LICENSE`, `NOTICE` and the README, and publishes the release with a
+`SHA256SUMS` file. It publishes nothing unless all five built.
+
 ## Licence
 
 rf-tui is MIT licensed (see `LICENSE`). By sending a pull request you confirm that the work is yours, or
