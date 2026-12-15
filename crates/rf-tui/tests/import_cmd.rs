@@ -841,3 +841,43 @@ fn export_csv_leftover_partial_says_delete_it() {
     );
     assert!(!e.contains("rename it"), "{e}");
 }
+
+/// Ruling F-a, the CLI's edit path: CSV rows whose channels need a mode stored in the settings area, imported into an
+/// image whose area cannot be read, are refused by the encoder (exit 4, nothing written), never given a fresh area
+/// that would replace the radio's and any keys it holds.
+#[test]
+fn import_needing_an_unreadable_area_is_refused() {
+    use dm32_codeplug::kv::{AreaState, KV_ADDR, KV_SIZE, parse_area};
+    let d = scratch("bad-area");
+    let mut bad = MODES.to_vec();
+    bad[KV_ADDR..KV_ADDR + KV_SIZE].fill(0);
+    assert_eq!(
+        parse_area(bad[KV_ADDR..KV_ADDR + KV_SIZE].try_into().unwrap()).state,
+        AreaState::Bad
+    );
+    let img = file(&d, "bad.bin", &bad);
+    // the image's own CSV (every channel plain: the modes are in the unreadable area) with channel 1 made NXDN
+    let csv = export(&img);
+    let ch = csv.join("channels.csv");
+    let text = std::fs::read_to_string(&ch).unwrap();
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    let mut cells: Vec<&str> = lines[1].splitn(4, ',').collect();
+    assert_eq!(cells[2], "FM", "{}", lines[1]);
+    cells[2] = "NXDN";
+    lines[1] = cells.join(",");
+    std::fs::write(&ch, lines.join("\n") + "\n").unwrap();
+    let out = d.join("out.bin");
+    let (c, o, e) = run(&[
+        "codeplug",
+        "import-csv",
+        "--file",
+        s(&img),
+        "--csv",
+        s(&csv),
+        "--out",
+        s(&out),
+    ]);
+    assert_eq!(c, EXIT_ENCODE_REFUSED, "{o}\n{e}");
+    assert!(e.contains("settings area can't be read"), "{o}\n{e}");
+    assert!(!out.exists(), "nothing written");
+}

@@ -2571,3 +2571,108 @@ fn picker_ctrl_c_asks_quit() {
         "the picker's unsaved add dropped"
     );
 }
+
+/// The corpus with a channel number no channel holds kept dangling at the end of zone 0, as an image (the radio stores
+/// members as numbers, so it survives the encode), and that number.
+fn corpus_with_dangling_member() -> (Image, u16) {
+    use dm32_codeplug::raw;
+    use dm32_codeplug::records::Channel;
+    let mut cp = dm32_codeplug::model::decode(&Image::from_bytes(CORPUS), Family::Fork);
+    let n = cp.add_channel(Channel::new_js()).unwrap();
+    cp.remove_channel(n).unwrap();
+    let t = raw::tables(&mut cp);
+    let z = &mut t.zones[0];
+    let at = z.channels().len();
+    raw::zone_channels_mut(z).push(n);
+    let marks = raw::zone_dangling_mut(z);
+    marks.resize(at, false);
+    marks.push(true);
+    (cp.encode_in_place().expect("encodes"), n)
+}
+
+/// Final review T4 (a): the picker shows a dangling member as `missing #n (kept)`, and a save (with another change)
+/// keeps it, every step a key press.
+#[test]
+fn picker_shows_and_keeps_a_dangling_member() {
+    let (img, n) = corpus_with_dangling_member();
+    let (mut app, _) = app_on("picker-dangling", img);
+    let t = CsvTable::Zones;
+    let before = zone_members(&app, 0);
+    assert_eq!(before.last(), Some(&Member::Kept(n)), "opened dangling");
+    open_picker(&mut app, t, 0);
+    let all = words(&app, 120, 40);
+    assert!(all.contains(&format!("missing #{n} (kept)")), "{all}");
+    // add the first available channel (left side, Space), then save with Enter
+    ch(&mut app, ' ');
+    key(&mut app, KeyCode::Enter);
+    assert!(app.codeplug.picker.is_none(), "Enter saves and closes");
+    let after = zone_members(&app, 0);
+    assert_eq!(after.len(), before.len() + 1);
+    assert!(
+        after.contains(&Member::Kept(n)),
+        "the dangling member is kept"
+    );
+    assert!(ed(&app).dirty());
+    // and it is still shown so when the picker opens again
+    open_picker(&mut app, t, 0);
+    let all = words(&app, 120, 40);
+    assert!(all.contains(&format!("missing #{n} (kept)")), "{all}");
+    key(&mut app, KeyCode::Esc);
+}
+
+/// Final review T4 (b): Space on the right removes the selected member, Enter saves it into the model, `u` undoes it;
+/// every step a key press.
+#[test]
+fn picker_remove_save_and_undo() {
+    let (mut app, _) = app("picker-remove");
+    let t = CsvTable::Zones;
+    let before = zone_members(&app, 0);
+    let first = cell(&app, t, 0, "Channels")
+        .split('|')
+        .next()
+        .unwrap()
+        .to_string();
+    open_picker(&mut app, t, 0);
+    key(&mut app, KeyCode::Tab);
+    ch(&mut app, ' ');
+    let all = words(&app, 120, 40);
+    assert!(
+        all.contains(&format!("In the zone {}/80", before.len() - 1)),
+        "{all}"
+    );
+    assert_eq!(zone_members(&app, 0), before, "nothing saved before Enter");
+    key(&mut app, KeyCode::Enter);
+    assert!(app.codeplug.picker.is_none(), "Enter saves and closes");
+    let after = zone_members(&app, 0);
+    assert_eq!(after.as_slice(), &before[1..], "the first member is gone");
+    assert!(ed(&app).dirty());
+    assert!(
+        !cell(&app, t, 0, "Channels").split('|').any(|m| m == first),
+        "the form no longer lists {first}"
+    );
+    ch(&mut app, 'u');
+    assert_eq!(zone_members(&app, 0), before);
+    assert!(words(&app, 120, 40).contains("undone"));
+}
+
+/// Ruling F-a in the TUI: on a codeplug whose settings area cannot be read, typing NXDN into a channel's Mode is
+/// refused with the plain reason, and the model is unchanged.
+#[test]
+fn mode_needing_an_unreadable_area_is_refused_on_screen() {
+    let mut img = Image::from_bytes(MODES_CORPUS);
+    img.bytes_mut()[KV_ADDR..KV_ADDR + KV_SIZE].fill(0);
+    let (mut app, _) = app_on("mode-bad-area", img);
+    let t = CsvTable::Channels;
+    let before = cell(&app, t, 0, "Mode");
+    assert_eq!(before, "FM");
+    open_record(&mut app, t, 0);
+    go_to_field(&mut app, t, "Mode");
+    edit_field(&mut app, "NXDN");
+    let msg = app.codeplug.message.clone().unwrap_or_default();
+    assert!(msg.contains("settings area can't be read"), "{msg}");
+    assert_eq!(cell(&app, t, 0, "Mode"), before);
+    assert!(!ed(&app).dirty());
+    let all = words(&app, 160, 40);
+    assert!(all.contains("settings area can't be read"), "{all}");
+    key(&mut app, KeyCode::Esc);
+}

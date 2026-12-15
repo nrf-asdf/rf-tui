@@ -658,10 +658,9 @@ fn draft_with_unknown_family_is_offered_with_its_problem() {
 /// Stands for a secret entry in a settings area `without_secrets` cannot parse: found nowhere else in the corpus.
 const AREA_PAYLOAD: [u8; 16] = [0xA5; 16];
 
-/// The corpus with its settings area replaced by `sector`, which holds [`AREA_PAYLOAD`] at 0x100.
-fn with_area(mut sector: Vec<u8>) -> Image {
+/// `img` with its settings area replaced by `sector`, which holds [`AREA_PAYLOAD`] at 0x100.
+fn with_area_on(mut img: Image, mut sector: Vec<u8>) -> Image {
     sector[0x100..0x110].copy_from_slice(&AREA_PAYLOAD);
-    let mut img = corpus();
     img.bytes_mut()[KV_ADDR..KV_ADDR + KV_SIZE].copy_from_slice(&sector);
     assert_eq!(
         contains(img.bytes(), &AREA_PAYLOAD),
@@ -673,17 +672,25 @@ fn with_area(mut sector: Vec<u8>) -> Image {
 
 /// A sector whose first four bytes are not the area's magic: `Bad`.
 fn with_bad_area() -> Image {
-    let img = with_area(vec![0u8; KV_SIZE]);
+    bad_area_on(corpus())
+}
+
+fn bad_area_on(base: Image) -> Image {
+    let img = with_area_on(base, vec![0u8; KV_SIZE]);
     assert_eq!(area_state(&img), AreaState::Bad);
     img
 }
 
 /// The area's magic with a version above this build's: `Newer`.
 fn with_newer_area() -> Image {
+    newer_area_on(corpus())
+}
+
+fn newer_area_on(base: Image) -> Image {
     let mut s = vec![0u8; KV_SIZE];
     s[..4].copy_from_slice(b"RFKV");
     s[4] = KV_VERSION + 1;
-    let img = with_area(s);
+    let img = with_area_on(base, s);
     assert_eq!(area_state(&img), AreaState::Newer);
     img
 }
@@ -946,6 +953,199 @@ fn no_edit_path_changes_a_non_valid_area() {
             }
         }
     }
+}
+
+const MEMBERS_CORPUS: &[u8] = include_bytes!("../../../conformance/codeplug/corpus.bin");
+
+/// Every Mode word the importer takes, by its canonical spelling (csv.js `MODE_WORDS` and the NXDN rate words).
+const MODE_WORDS: [&str; 14] = [
+    "FM",
+    "DMR",
+    "NXDN",
+    "NXDN48",
+    "NXDN96",
+    "NXDN Scrambler",
+    "NXDN 4800 Scrambler",
+    "YSF",
+    "P25",
+    "P25T",
+    "T3",
+    "AM",
+    "M17",
+    "D-STAR",
+];
+
+/// The values the widened sweep tries in column `c` of table `t`: every value any row of either corpus shows in
+/// that column (Valid areas, so kind parameters appear), a blank, and for Mode every mode word.
+fn sweep_values(t: CsvTable, c: usize) -> Vec<String> {
+    let mut v: Vec<String> = vec![String::new()];
+    for img in [corpus(), Image::from_bytes(MEMBERS_CORPUS)] {
+        let cp = decode(&img, Family::Fork);
+        for r in 0..rows(&cp, t) {
+            v.push(dm32_codeplug::csv::cell(&cp, t, r, c));
+        }
+    }
+    if columns(t, Family::Fork)[c] == "Mode" {
+        v.extend(MODE_WORDS.iter().map(|m| m.to_string()));
+    }
+    v.sort();
+    v.dedup();
+    v
+}
+
+/// The refusal's text when `r` is the settings-area refusal; any other outcome is `None`.
+fn area_refusal<T>(r: Result<T, dm32_codeplug::model::EditError>) -> Option<String> {
+    match r {
+        Err(e @ dm32_codeplug::model::EditError::SettingsAreaUnreadable) => Some(e.to_string()),
+        _ => None,
+    }
+}
+
+/// Spec 8a2 §5.3 (Ruling F-a), widened: every editable column of the six tables with every value the corpora show
+/// (Mode with every mode word; on channels each column also after the channel is set to each mode first), every
+/// row operation, and `set_members` on zones and RX lists, on a Bad-area and a Newer-area codeplug: the encoded
+/// settings area is the source's, byte for byte, or the edit is refused. An edit refused on a Bad area is refused
+/// with the plain message naming the unreadable area.
+#[test]
+fn no_edit_rewrites_a_non_valid_area_widened() {
+    use dm32_codeplug::csv;
+    use dm32_codeplug::model::{Codeplug, Member};
+    let mut refused: std::collections::BTreeSet<String> = Default::default();
+    let mut cases = 0usize;
+    let mode_c = col(CsvTable::Channels, "Mode");
+    for (base_name, base) in [
+        ("modes", corpus()),
+        ("members", Image::from_bytes(MEMBERS_CORPUS)),
+    ] {
+        for (what, img) in [
+            ("bad", bad_area_on(base.clone())),
+            ("newer", newer_area_on(base.clone())),
+        ] {
+            // the model as opened, with at least one row in every table (a row added on an empty table)
+            let mut opened = decode(&img, Family::Fork);
+            for t in SIX {
+                if rows(&opened, t) == 0 {
+                    csv::add_row(&mut opened, t).unwrap();
+                }
+            }
+            let mut check = |cp: &Codeplug, op: &str, refusal: Option<String>| {
+                cases += 1;
+                let have = encode(cp).unwrap_or_else(|e| {
+                    panic!("{base_name}/{what}: {op}: accepted, then encode refused: {e}")
+                });
+                assert!(
+                    area(&have) == area(&img),
+                    "{base_name}/{what}: {op} rewrote the settings area"
+                );
+                if let Some(text) = refusal {
+                    assert_eq!(
+                        what, "bad",
+                        "{base_name}: {op}: a Newer area refuses nothing"
+                    );
+                    assert!(
+                        text.contains("settings area can't be read"),
+                        "{base_name}/{what}: {op}: {text}"
+                    );
+                    refused.insert(format!("{base_name}/{what}: {op}"));
+                }
+            };
+            let pre_modes: Vec<Option<&str>> = std::iter::once(None)
+                .chain(MODE_WORDS.iter().map(|m| Some(*m)))
+                .collect();
+            for t in SIX {
+                let headers = columns(t, Family::Fork);
+                for (c, &header) in headers.iter().enumerate() {
+                    if header == "Number" {
+                        continue;
+                    }
+                    let values = sweep_values(t, c);
+                    // on channels every column is also tried after the channel is set to each mode first
+                    let modes: &[Option<&str>] = if t == CsvTable::Channels && header != "Mode" {
+                        &pre_modes
+                    } else {
+                        &[None]
+                    };
+                    for m in modes {
+                        let mut start = opened.clone();
+                        if let Some(m) = m {
+                            // a mode refused here is checked in the Mode column's own pass
+                            if csv::set_cell(&mut start, CsvTable::Channels, 0, mode_c, m).is_err()
+                            {
+                                continue;
+                            }
+                        }
+                        for v in &values {
+                            let mut cp = start.clone();
+                            let op = format!("{t:?} {header}={v:?} (mode first: {m:?})");
+                            match csv::set_cell(&mut cp, t, 0, c, v) {
+                                Err(e) if e.key == "area_unreadable" => {
+                                    assert!(
+                                        tables(&cp) == tables(&start),
+                                        "{op}: a refused edit changed the model"
+                                    );
+                                    check(&cp, &op, Some(e.text))
+                                }
+                                _ => check(&cp, &op, None),
+                            }
+                        }
+                    }
+                }
+                // the row operations, on every table
+                let mut cp = opened.clone();
+                let r = csv::add_row(&mut cp, t).map(|_| ());
+                check(&cp, &format!("{t:?} add_row"), area_refusal(r));
+                let mut cp = opened.clone();
+                let r = csv::duplicate_row(&mut cp, t, 0).map(|_| ());
+                check(&cp, &format!("{t:?} duplicate_row"), area_refusal(r));
+                let mut cp = opened.clone();
+                let r = csv::remove_row(&mut cp, t, 0);
+                check(&cp, &format!("{t:?} remove_row"), area_refusal(r));
+                let mut cp = opened.clone();
+                let r = csv::renumber_table(&mut cp, t);
+                check(&cp, &format!("{t:?} renumber_table"), area_refusal(r));
+            }
+            // Editor::set_members on zones (channels) and RX lists (contacts): the first members of the pool, and none
+            let numbers = |t: CsvTable| -> Vec<u16> {
+                let nc = col(t, "Number");
+                (0..rows(&opened, t).min(3))
+                    .filter_map(|r| csv::cell(&opened, t, r, nc).parse().ok())
+                    .collect()
+            };
+            let pools = [
+                (CsvTable::Zones, numbers(CsvTable::Channels)),
+                (CsvTable::RxLists, numbers(CsvTable::Contacts)),
+            ];
+            for (t, pool) in pools {
+                for members in [
+                    pool.iter().map(|&n| Member::Record(n)).collect(),
+                    Vec::new(),
+                ] {
+                    let mut ed = Editor::open(
+                        img.clone(),
+                        EditorSource::File("a.bin".into()),
+                        Family::Fork,
+                    );
+                    if rows(ed.cp(), t) == 0 {
+                        ed.add_row(t).unwrap();
+                    }
+                    let op = format!("Editor::set_members {t:?} {members:?}");
+                    let r = ed.set_members(t, 0, members);
+                    check(ed.cp(), &op, area_refusal(r));
+                    let have = ed.encode().unwrap();
+                    assert!(area(&have) == area(&img), "{op} (editor encode)");
+                }
+            }
+        }
+    }
+    // the report lists what was refused (cargo test -- --nocapture)
+    println!("{cases} cases; {} refused:", refused.len());
+    for r in &refused {
+        println!("refused: {r}");
+    }
+    assert!(
+        refused.iter().any(|r| r.contains("Mode=\"NXDN\"")),
+        "the reviewer's counterexample is refused"
+    );
 }
 
 /// The corpus with zones and RX lists (the modes corpus has none).

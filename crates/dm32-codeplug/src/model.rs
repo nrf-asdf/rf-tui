@@ -497,6 +497,10 @@ pub enum EncodeError {
     Redacted,
     /// An upstream traffic key cannot be written (JS throws with this message: a bad key, or no free slot).
     TrafficKey(&'static str),
+    /// The model needs the settings area rewritten (a channel's mode, a system, a key or a kind setting stored there),
+    /// but the source's area is not a valid one (`Bad`): writing a fresh area would replace it and any keys it holds,
+    /// so the encoder refuses (ruling F-a; the edit layer refuses such an edit first).
+    SettingsAreaUnreadable,
 }
 
 impl std::fmt::Display for EncodeError {
@@ -509,6 +513,10 @@ impl std::fmt::Display for EncodeError {
                 "this model is redacted (its secrets are taken out); encode the live model",
             ),
             EncodeError::TrafficKey(m) => f.write_str(m),
+            EncodeError::SettingsAreaUnreadable => f.write_str(
+                "the settings area can't be read, and this codeplug needs it rewritten (a channel mode, system, \
+                 key or kind setting is stored there); writing it would replace that area and any keys it holds",
+            ),
         }
     }
 }
@@ -994,6 +1002,26 @@ impl Codeplug {
         }
         Ok(img)
     }
+
+    /// Runs the edit `f` on this model and refuses it, leaving the model as it was, when it would make the encoder
+    /// rewrite a settings area that cannot be read (ruling F-a: a channel's mode, a system, a key or a kind setting
+    /// is stored there, and a fresh area would replace the radio's and any keys in it). On a readable area (Valid,
+    /// Empty) or a newer one (never written) `f` just runs. `f` must leave the model as it was when it fails.
+    pub fn guard_area<T, E: From<EditError>>(
+        &mut self,
+        f: impl FnOnce(&mut Codeplug) -> Result<T, E>,
+    ) -> Result<T, E> {
+        if self.kv.state != AreaState::Bad {
+            return f(self);
+        }
+        let before = self.clone();
+        let out = f(self)?;
+        if matches!(encode(self), Err(EncodeError::SettingsAreaUnreadable)) {
+            *self = before;
+            return Err(EditError::SettingsAreaUnreadable.into());
+        }
+        Ok(out)
+    }
 }
 
 /// channelmodes.js `standIn` written onto a channel record: the safe stand-in (DMR, receive only)
@@ -1265,13 +1293,17 @@ fn encode_numbered(cp: &Codeplug) -> Result<(Image, Vec<Option<u16>>), EncodeErr
 
     encode_general(&cp.general, b, fam);
 
-    // The settings area: tags, and any entry the model's `kv` changed. Never over a newer area.
+    // The settings area: tags, and any entry the model's `kv` changed. Never over a newer area, and never over one
+    // that cannot be read (ruling F-a): a model that would change a Bad area is refused, not given a fresh area.
     let sector = kv_sector(b);
     let area = parse_area(&sector);
     if area.state != AreaState::Newer {
         let numbered_systems = systems::numbered(&cp.systems);
         let (out, new_slots) = mode_entries(cp, &area, &numbered, &numbered_systems, false)?;
         slots = new_slots;
+        if out.changed && area.state == AreaState::Bad {
+            return Err(EncodeError::SettingsAreaUnreadable);
+        }
         if out.changed {
             let next = KvArea {
                 state: AreaState::Valid,
@@ -1490,6 +1522,10 @@ pub enum EditError {
     NotKept { number: u16 },
     /// More members than a zone (80) or an RX list (32) holds.
     TooMany { max: usize },
+    /// The edit needs the settings area rewritten (a channel's mode, a system, a key or a kind setting is stored
+    /// there), but the source's area cannot be read (`Bad`): storing it would replace that area and any keys it
+    /// holds (ruling F-a). See [`Codeplug::guard_area`].
+    SettingsAreaUnreadable,
 }
 
 /// A zone or RX-list member as the member setters take it: a record of the pool, or a member the list already holds
@@ -1544,6 +1580,10 @@ impl std::fmt::Display for EditError {
                 write!(f, "the list does not hold {number} as a number as read")
             }
             EditError::TooMany { max } => write!(f, "more than {max} members"),
+            EditError::SettingsAreaUnreadable => f.write_str(
+                "the settings area can't be read, so this can't be stored without replacing that area \
+                 (and any keys it holds)",
+            ),
         }
     }
 }
@@ -2835,6 +2875,10 @@ impl Codeplug {
         index: usize,
         members: Vec<Member>,
     ) -> Result<(), EditError> {
+        self.guard_area(|cp| cp.put_zone_members(index, members))
+    }
+
+    fn put_zone_members(&mut self, index: usize, members: Vec<Member>) -> Result<(), EditError> {
         let z = self.zones.get(index).ok_or(EditError::NoIndex {
             what: "zones",
             index,
@@ -2849,6 +2893,10 @@ impl Codeplug {
 
     /// Set RX list `list`'s members (at most 32), keeping the dangling ones given as `Kept`. See [`Member`].
     pub fn set_rx_members(&mut self, list: u8, members: Vec<Member>) -> Result<(), EditError> {
+        self.guard_area(|cp| cp.put_rx_members(list, members))
+    }
+
+    fn put_rx_members(&mut self, list: u8, members: Vec<Member>) -> Result<(), EditError> {
         let i = self.index_of(Table::RxLists, list.into())?;
         let l = &self.rx_lists[i];
         let (m, marks) =

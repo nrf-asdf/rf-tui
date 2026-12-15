@@ -73,7 +73,7 @@ fn help_text(app: &App) -> &'static str {
         if pv.filtering {
             "type to filter   Backspace delete   Enter keep the filter   Esc clear it"
         } else {
-            "Tab side   / filter   ↑/↓ PgUp/PgDn move   Space add/remove   [ ] move   Enter save   Esc cancel"
+            "Tab side   / filter   ↑/↓ j/k PgUp/PgDn move   Space add/remove   [ ] move   Enter save   Esc cancel"
         }
     } else if v.editing() {
         "Enter accept   Esc cancel   Ctrl-U clear"
