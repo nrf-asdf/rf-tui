@@ -7,8 +7,8 @@ use dm32_codeplug::validate::table_label;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use super::{
-    ITEMS, Item, LATER_STAGE, Pane, Question, Typing, changed, column_for, csv_table, files,
-    record_word,
+    ITEMS, Item, LATER_STAGE, MemberPicker, Pane, PickerView, Question, Side, Typing, changed,
+    column_for, csv_table, files, members_column, record_word,
 };
 use crate::app::{Action, App, InputLine, action_for, action_for_app, update};
 
@@ -43,6 +43,11 @@ pub fn key(app: &mut App, k: KeyEvent) {
     // the status bar's notice lasts until the next key, as `update` does it
     app.message = None;
     app.codeplug.message = None;
+    // the picker's keys come before the tab's own: Tab, q and o mean picker things while it is open
+    if app.codeplug.picker.is_some() {
+        picker_key(app, k, ctrl);
+        return;
+    }
     if app.codeplug.editing() {
         edit_key(app, k, ctrl);
         return;
@@ -79,6 +84,7 @@ pub fn key(app: &mut App, k: KeyEvent) {
         KeyCode::PageUp => step(app, -(PAGE as isize)),
         KeyCode::PageDown => step(app, PAGE as isize),
         KeyCode::Enter => enter(app),
+        KeyCode::Char('e') if app.codeplug.pane == Pane::Form => edit_as_text(app),
         KeyCode::Esc => back(app),
         KeyCode::Char('a') => add(app),
         KeyCode::Char('d') => duplicate(app),
@@ -164,23 +170,153 @@ fn enter(app: &mut App) {
             }
         }
         (Pane::Form, Item::Table(t)) => {
-            let (row, col) = (v.row(), v.field);
-            if csv::is_read_only(t, col, ed.cp().family()) {
-                v.message = Some(format!(
-                    "{} cannot be typed; R renumbers the table.",
-                    csv::columns(t, ed.cp().family())[col]
-                ));
-            } else if let Some(why) = csv::is_locked(ed.cp(), t, row, col) {
-                v.message = Some(why);
+            if members_column(t, ed.cp().family()) == Some(v.field) {
+                open_picker(app);
             } else {
-                app.input = InputLine {
-                    open: true,
-                    text: csv::cell(ed.cp(), t, row, col),
-                };
-                v.edit = Some(Typing::Cell(t, row, col));
+                edit_as_text(app);
             }
         }
         (Pane::Form, Item::Problems) => {}
+    }
+}
+
+/// Opens the focused field in the input line, its value pre-filled (Enter on most fields, `e` on any); a read-only
+/// or locked field says why instead.
+fn edit_as_text(app: &mut App) {
+    let Some(ed) = &app.editor else { return };
+    let v = &mut app.codeplug;
+    let (Some(t), Pane::Form) = (v.table(), v.pane) else {
+        return;
+    };
+    let (row, col) = (v.row(), v.field);
+    if let Some(why) = refusal(app, t, row, col) {
+        app.codeplug.message = Some(why);
+        return;
+    }
+    app.input = InputLine {
+        open: true,
+        text: csv::cell(ed.cp(), t, row, col),
+    };
+    app.codeplug.edit = Some(Typing::Cell(t, row, col));
+}
+
+/// Why cell `col` of `t`'s record `row` cannot be changed, if it cannot.
+fn refusal(app: &App, t: CsvTable, row: usize, col: usize) -> Option<String> {
+    let cp = app.editor.as_ref()?.cp();
+    if csv::is_read_only(t, col, cp.family()) {
+        Some(format!(
+            "{} cannot be typed; R renumbers the table.",
+            csv::columns(t, cp.family())[col]
+        ))
+    } else {
+        csv::is_locked(cp, t, row, col)
+    }
+}
+
+/// Enter on a zone's or RX list's members field: the member picker on that record.
+fn open_picker(app: &mut App) {
+    let Some(ed) = &app.editor else { return };
+    let v = &app.codeplug;
+    let (Some(t), row, col) = (v.table(), v.row(), v.field) else {
+        return;
+    };
+    if let Some(why) = refusal(app, t, row, col) {
+        app.codeplug.message = Some(why);
+        return;
+    }
+    let picker = MemberPicker::open(ed.cp(), t, row);
+    app.codeplug.picker = Some(PickerView {
+        table: t,
+        row,
+        picker,
+        filtering: false,
+    });
+}
+
+/// A key while the picker is open: `/` filters, Tab switches side, the arrows move, Space adds (left) or removes
+/// (right), `[` / `]` move the chosen member, Enter saves (one undo step), Esc cancels. Every other key is the
+/// picker's too: none reaches the tab.
+fn picker_key(app: &mut App, k: KeyEvent, ctrl: bool) {
+    let Some(pv) = app.codeplug.picker.as_mut() else {
+        return;
+    };
+    if ctrl {
+        return;
+    }
+    let p = &mut pv.picker;
+    if pv.filtering {
+        match k.code {
+            KeyCode::Char(c) if !c.is_control() => {
+                let f = format!("{}{c}", p.filter());
+                p.set_filter(&f);
+            }
+            KeyCode::Backspace => {
+                let mut f = p.filter().to_string();
+                f.pop();
+                p.set_filter(&f);
+            }
+            KeyCode::Enter => pv.filtering = false,
+            KeyCode::Esc => {
+                p.set_filter("");
+                pv.filtering = false;
+            }
+            _ => {}
+        }
+        return;
+    }
+    match k.code {
+        KeyCode::Tab | KeyCode::BackTab => p.toggle_side(),
+        KeyCode::Char('/') => {
+            if p.side() == Side::Chosen {
+                p.toggle_side();
+            }
+            pv.filtering = true;
+        }
+        KeyCode::Up | KeyCode::Char('k') => p.move_cursor(-1),
+        KeyCode::Down | KeyCode::Char('j') => p.move_cursor(1),
+        KeyCode::PageUp => p.move_cursor(-(PAGE as isize)),
+        KeyCode::PageDown => p.move_cursor(PAGE as isize),
+        KeyCode::Char(' ') => match p.side() {
+            Side::Available => {
+                if let Err(e) = p.add() {
+                    app.codeplug.message = Some(e);
+                }
+            }
+            Side::Chosen => p.remove(),
+        },
+        KeyCode::Char('[') | KeyCode::Char(']') if p.side() == Side::Available => {
+            app.codeplug.message = Some("[ and ] move a chosen member: Tab to the right".into());
+        }
+        KeyCode::Char('[') => p.move_up(),
+        KeyCode::Char(']') => p.move_down(),
+        KeyCode::Enter => save_picker(app),
+        KeyCode::Esc => {
+            app.codeplug.picker = None;
+            app.codeplug.message = Some("members unchanged".into());
+        }
+        _ => {}
+    }
+}
+
+/// Enter in the picker: its members through `Editor::set_members` (one undo step; none when nothing changed), then
+/// the Problems list and the draft as after any edit. A refusal keeps the picker open with its message.
+fn save_picker(app: &mut App) {
+    let (Some(pv), Some(ed)) = (app.codeplug.picker.as_ref(), app.editor.as_mut()) else {
+        return;
+    };
+    let rev = ed.revision();
+    match ed.set_members(pv.table, pv.row, pv.picker.result()) {
+        Ok(()) => {
+            let moved = ed.revision() != rev;
+            app.codeplug.picker = None;
+            if moved {
+                app.codeplug.message = Some("members saved".into());
+                changed(app);
+            } else {
+                app.codeplug.message = Some("members unchanged".into());
+            }
+        }
+        Err(e) => app.codeplug.message = Some(e.to_string()),
     }
 }
 

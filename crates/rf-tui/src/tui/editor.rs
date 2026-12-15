@@ -16,6 +16,13 @@
 //! the source would give exactly the model's secrets, and records `keys_restorable: false` when it would not; such a
 //! draft restores keys-missing (ruling R28).
 //!
+//! `without_secrets` leaves a settings area (the KV sector) alone when it is not Valid (unparseable, or of a newer
+//! version), secrets and all, so the draft erases such an area to `0xFF` instead and records
+//! `settings_area_blanked` (stage 8a2, spec §5.1); an Empty area is already erased and is not marked. On restore
+//! the source's sector is spliced back into the draft image before the secrets are put back, from the same source
+//! with the same SHA-256 check, and the R28 check at save tests that same splice; without the source the draft
+//! restores keys-missing, its model holding an erased area.
+//!
 //! **The draft file is marked** ([`DRAFT_MAGIC`] first): `classify_file` refuses it, so a copy of it elsewhere is
 //! never opened, shown or written as a codeplug (ruling R27).
 //!
@@ -34,7 +41,8 @@ use dm32_codeplug::Family;
 use dm32_codeplug::csv::{self, CellError, Changed, CsvTable};
 use dm32_codeplug::image::{CODEPLUG_SPAN, Image};
 use dm32_codeplug::keyring::{restore_secrets, same_secrets, without_secrets};
-use dm32_codeplug::model::{Codeplug, EditError, EncodeError, decode};
+use dm32_codeplug::kv::{AreaState, KV_ADDR, KV_SIZE, parse_area};
+use dm32_codeplug::model::{Codeplug, EditError, EncodeError, Member, decode};
 use dm32_codeplug::validate::{Level, Problem, ProblemTable, ValidateOpts, validate};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -229,6 +237,41 @@ impl Editor {
     /// `csv::add_row`: the new record's row. One undo step.
     pub fn add_row(&mut self, t: CsvTable) -> Result<usize, EditError> {
         self.step(|cp| csv::add_row(cp, t).map(|r| (r, true)))
+    }
+
+    /// Replaces the members of zone `row` (`CsvTable::Zones`) or RX list `row` (`CsvTable::RxLists`; `row` is the
+    /// table row, mapped to the list's number): dangling members given as `Kept` stay. One undo step; no step and
+    /// no dirty change when the members equal the current ones.
+    pub fn set_members(
+        &mut self,
+        t: CsvTable,
+        row: usize,
+        members: Vec<Member>,
+    ) -> Result<(), EditError> {
+        self.step(|cp| match t {
+            CsvTable::Zones => {
+                let same = cp.zone_members(row).as_ref() == Some(&members);
+                cp.set_zone_members(row, members)?;
+                Ok(((), !same))
+            }
+            CsvTable::RxLists => {
+                let number = cp
+                    .rx_lists()
+                    .get(row)
+                    .ok_or(EditError::NoIndex {
+                        what: "rx lists",
+                        index: row,
+                    })?
+                    .number();
+                let same = cp.rx_members(number).as_ref() == Some(&members);
+                cp.set_rx_members(number, members)?;
+                Ok(((), !same))
+            }
+            _ => Err(EditError::NoIndex {
+                what: "member lists",
+                index: row,
+            }),
+        })
     }
 
     /// `csv::duplicate_row`: the copy's row. One undo step.
@@ -427,6 +470,11 @@ struct Meta {
     /// (a draft from before R2, when every model was the fork's): the fork's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     family: Option<String>,
+    /// This save blanked bytes of a Bad or Newer settings area (stage 8a2): `current.bin`'s area is erased and a
+    /// restore splices the source's back in. False for a Valid or Empty area, which is not blanked. Absent (a draft
+    /// from before 8a2): false.
+    #[serde(default)]
+    settings_area_blanked: bool,
 }
 
 impl Meta {
@@ -475,12 +523,12 @@ impl Draft {
     pub fn save(&self, ed: &Editor) -> io::Result<()> {
         let image = ed.encode().map_err(io::Error::other)?;
         let family = ed.cp().family();
-        let stripped = without_secrets(&image, family);
+        let (stripped, blanked) = draft_image(&image, family);
         let keys_restorable = !ed.keys_missing
             && ed
                 .source_image
                 .as_ref()
-                .is_some_and(|src| restores_exactly(&stripped, src, &image, family));
+                .is_some_and(|src| restores_exactly(&stripped, src, &image, family, blanked));
         let (kind, path, source_at) = match ed.source.origin() {
             EditorSource::Radio { at, image } => ("radio", image, Some(at.clone())),
             EditorSource::File(p) => ("file", p, None),
@@ -494,6 +542,7 @@ impl Draft {
             source_at,
             keys_restorable,
             family: Some(family.name().into()),
+            settings_area_blanked: blanked,
         };
         let json = serde_json::to_vec_pretty(&meta).map_err(io::Error::other)?;
 
@@ -593,16 +642,67 @@ fn secrets_back(meta: &Meta, draft: &Image, family: Family) -> Option<Codeplug> 
         return None;
     }
     let src = source_image(meta)?;
-    let mut cp = decode(draft, family);
+    // an erased area where the source's is Bad or Newer, with no mark that it was blanked (a `current.json` from
+    // before 8a2, or edited): never taken as the model's area
+    if !meta.settings_area_blanked
+        && area(draft).iter().all(|&b| b == 0xFF)
+        && matches!(area_state(&src), AreaState::Bad | AreaState::Newer)
+    {
+        return None;
+    }
+    let mut cp = decode(&unblanked(draft, &src, meta.settings_area_blanked), family);
     restore_secrets(&mut cp, &src).ok()?;
     Some(cp)
 }
 
-/// `stripped` (the draft's image) with its secrets restored from `src` encodes to an image with exactly the secrets of
-/// `model` (the model's own image), all read as `family`: a restore would not put a key where the model has another,
-/// or none.
-fn restores_exactly(stripped: &Image, src: &Image, model: &Image, family: Family) -> bool {
-    let mut cp = decode(stripped, family);
+/// The draft's image of `image`: [`without_secrets`], and then a settings area that is still not Valid (Bad or
+/// Newer, which `without_secrets` leaves as it is, secrets and all) erased to `0xFF`. The bool: the erasing changed
+/// bytes (an Empty area is already erased).
+fn draft_image(image: &Image, family: Family) -> (Image, bool) {
+    let mut out = without_secrets(image, family);
+    let blanked = matches!(area_state(&out), AreaState::Bad | AreaState::Newer);
+    if blanked {
+        out.bytes_mut()[KV_ADDR..KV_ADDR + KV_SIZE].fill(0xFF);
+    }
+    (out, blanked)
+}
+
+/// The settings area (KV sector) of `img`.
+fn area(img: &Image) -> &[u8] {
+    &img.bytes()[KV_ADDR..KV_ADDR + KV_SIZE]
+}
+
+fn area_state(img: &Image) -> AreaState {
+    parse_area(area(img).try_into().expect("a sector")).state
+}
+
+/// `draft` with the settings area of `src` copied in.
+fn splice_area(draft: &Image, src: &Image) -> Image {
+    let mut out = draft.clone();
+    out.bytes_mut()[KV_ADDR..KV_ADDR + KV_SIZE].copy_from_slice(area(src));
+    out
+}
+
+/// The draft image a restore decodes: with the source's settings area back when the draft's was blanked.
+fn unblanked(draft: &Image, src: &Image, blanked: bool) -> Image {
+    if blanked {
+        splice_area(draft, src)
+    } else {
+        draft.clone()
+    }
+}
+
+/// `stripped` (the draft's image, its settings area spliced back from `src` when `blanked`) with its secrets restored
+/// from `src` encodes to an image with exactly the secrets of `model` (the model's own image), all read as `family`: a
+/// restore would not put a key where the model has another, or none.
+fn restores_exactly(
+    stripped: &Image,
+    src: &Image,
+    model: &Image,
+    family: Family,
+    blanked: bool,
+) -> bool {
+    let mut cp = decode(&unblanked(stripped, src, blanked), family);
     restore_secrets(&mut cp, src).is_ok()
         && cp
             .encode_in_place()

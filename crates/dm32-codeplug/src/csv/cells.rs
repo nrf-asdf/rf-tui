@@ -46,6 +46,20 @@ impl std::fmt::Display for CellError {
 
 impl std::error::Error for CellError {}
 
+impl From<EditError> for CellError {
+    fn from(e: EditError) -> CellError {
+        let key = match e {
+            EditError::SettingsAreaUnreadable => "area_unreadable",
+            EditError::SettingsAreaNewer => "area_newer",
+            _ => "refused",
+        };
+        CellError {
+            key,
+            text: e.to_string(),
+        }
+    }
+}
+
 impl From<Bad> for CellError {
     fn from(b: Bad) -> CellError {
         // import's text for too_many says the rest were dropped; here nothing is
@@ -87,7 +101,20 @@ pub fn is_read_only(t: CsvTable, col: usize, f: Family) -> bool {
 /// channel receive only with TX on RX, and in the low FM band plain FM (views.js `rxFreq`); a simplex channel stays
 /// simplex (TX follows RX when they were the same). A cell [`is_locked`] for its record is refused with key
 /// `read_only` and the reason. On error the codeplug is unchanged. Panics when `row` or `col` is out of range.
+///
+/// An edit that would make the encoder rewrite a settings area that cannot be read (a channel's mode stored there)
+/// is refused with key `area_unreadable`, one newer firmware wrote with key `area_newer` ([`Codeplug::guard_area`]).
 pub fn set_cell(
+    cp: &mut Codeplug,
+    t: CsvTable,
+    row: usize,
+    col: usize,
+    text: &str,
+) -> Result<Changed, CellError> {
+    cp.guard_area(|cp| put_cell(cp, t, row, col, text))
+}
+
+fn put_cell(
     cp: &mut Codeplug,
     t: CsvTable,
     row: usize,
@@ -339,6 +366,10 @@ enum Record {
 /// `DTMF <i>` with code 0, an APRS configuration `APRS` (SSID 7, path WIDE1-1). It is the last row, numbered as
 /// `assignNumbers` numbers it; returns its row.
 pub fn add_row(cp: &mut Codeplug, t: CsvTable) -> Result<usize, EditError> {
+    cp.guard_area(|cp| put_row(cp, t))
+}
+
+fn put_row(cp: &mut Codeplug, t: CsvTable) -> Result<usize, EditError> {
     room(cp, t)?;
     let rec = match t {
         CsvTable::Channels => {
@@ -396,6 +427,10 @@ fn copy_name(name: &str, max: usize) -> String {
 /// editor/app.js `duplicate`: a copy of row `row` appended, every column but Number the same except the name, which
 /// gains ` +` (cut to the name's limit); numbered as `assignNumbers` numbers it. Returns its row.
 pub fn duplicate_row(cp: &mut Codeplug, t: CsvTable, row: usize) -> Result<usize, EditError> {
+    cp.guard_area(|cp| put_duplicate(cp, t, row))
+}
+
+fn put_duplicate(cp: &mut Codeplug, t: CsvTable, row: usize) -> Result<usize, EditError> {
     if row >= record_count(cp, t) {
         return Err(EditError::NoIndex {
             what: t.js_name(),
@@ -538,6 +573,10 @@ pub fn references(cp: &Codeplug, t: CsvTable, row: usize) -> Vec<String> {
 /// one clears the references to the number, removing a later one clears nothing. A record with no number is removed
 /// alone (nothing refers to it).
 pub fn remove_row(cp: &mut Codeplug, t: CsvTable, row: usize) -> Result<(), EditError> {
+    cp.guard_area(|cp| take_row(cp, t, row))
+}
+
+fn take_row(cp: &mut Codeplug, t: CsvTable, row: usize) -> Result<(), EditError> {
     if row >= record_count(cp, t) {
         return Err(EditError::NoIndex {
             what: t.js_name(),
@@ -593,8 +632,8 @@ fn remove_at(cp: &mut Codeplug, t: CsvTable, row: usize) -> Result<(), EditError
 /// editor/app.js `renumber(tab)`: the table's records in number order, numbered 1..n, every reference following
 /// its record. Zones have no numbers: nothing changes.
 pub fn renumber_table(cp: &mut Codeplug, t: CsvTable) -> Result<(), EditError> {
-    match numbered(t) {
+    cp.guard_area(|cp| match numbered(t) {
         Some(table) => cp.compact_numbers(table),
         None => Ok(()),
-    }
+    })
 }

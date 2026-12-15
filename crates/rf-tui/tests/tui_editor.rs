@@ -12,6 +12,7 @@ use dm32_codeplug::csv::{self, CsvTable, columns, rows};
 use dm32_codeplug::image::Image;
 use dm32_codeplug::keyring::{KEY_BASE, is_secret_key, without_secrets};
 use dm32_codeplug::kv::{KV_ADDR, KV_SIZE, dedupe, encode_area, parse_area};
+use dm32_codeplug::model::Member;
 use dm32_codeplug::records::channel_offset;
 use dm32_codeplug::validate::{Level, ProblemTable};
 use rf_tui::app::{Action, App, FIELD_DROPPED, OP_RUNNING, Step, Tab, on_key, update};
@@ -334,7 +335,8 @@ fn zone_member_added() {
     assert!(!cell(&app, t, 0, "Channels").contains("DMR TS1"));
     open_record(&mut app, t, 0);
     go_to_field(&mut app, t, "Channels");
-    key(&mut app, KeyCode::Enter);
+    // Enter opens the member picker there (stage 8a2); `e` is the text edit
+    ch(&mut app, 'e');
     assert!(app.codeplug.editing());
     assert_eq!(app.input.text, cell(&app, t, 0, "Channels"), "pre-filled");
     type_text(&mut app, "|DMR TS1");
@@ -2258,4 +2260,440 @@ fn radio_read_keeps_a_pending_question() {
         "{:?}",
         app.codeplug.message
     );
+}
+
+// ---- stage 8a2 Task 4: the member picker, driven by keys only ----
+
+fn zone_members(app: &App, row: usize) -> Vec<Member> {
+    ed(app).cp().zone_members(row).expect("the zone")
+}
+
+fn rx_members(app: &App, row: usize) -> Vec<Member> {
+    let cp = ed(app).cp();
+    cp.rx_members(cp.rx_lists()[row].number())
+        .expect("the RX list")
+}
+
+/// The lowest number of `numbers` that `members` does not hold: the picker's first available entry.
+fn first_free(numbers: impl Iterator<Item = u16>, members: &[Member]) -> u16 {
+    let held = |n: u16| {
+        members
+            .iter()
+            .any(|m| matches!(m, Member::Record(x) | Member::Kept(x) if *x == n))
+    };
+    let mut free: Vec<u16> = numbers.filter(|n| !held(*n)).collect();
+    free.sort();
+    free[0]
+}
+
+/// Open the picker on `t`'s record `row` (its members field, Enter).
+fn open_picker(app: &mut App, t: CsvTable, row: usize) {
+    open_record(app, t, row);
+    let header = if t == CsvTable::Zones {
+        "Channels"
+    } else {
+        "Contacts"
+    };
+    go_to_field(app, t, header);
+    key(app, KeyCode::Enter);
+    assert!(app.codeplug.picker.is_some(), "Enter opens the picker");
+    assert!(!app.codeplug.editing(), "not the text edit");
+}
+
+#[test]
+fn enter_on_zone_members_opens_picker() {
+    let (mut app, _) = app("picker-open");
+    let t = CsvTable::Zones;
+    open_record(&mut app, t, 0);
+    go_to_field(&mut app, t, "Channels");
+    let all = words(&app, 120, 40);
+    assert!(
+        all.contains("Enter pick members") && all.contains("e edit as text"),
+        "the form's help line names both on a members field: {all}"
+    );
+    key(&mut app, KeyCode::Enter);
+    assert!(app.codeplug.picker.is_some());
+    let all = words(&app, 120, 40);
+    assert!(all.contains("Zone \"Local FM\" members"), "{all}");
+    assert!(all.contains("Available"), "{all}");
+    let n = zone_members(&app, 0).len();
+    assert!(all.contains(&format!("In the zone {n}/80")), "{all}");
+    assert!(all.contains("Space add/remove"), "{all}");
+}
+
+#[test]
+fn picker_add_save_updates_zone() {
+    let (mut app, _) = app("picker-add");
+    let t = CsvTable::Zones;
+    let before = zone_members(&app, 0);
+    let cp = ed(&app).cp();
+    let n = first_free(cp.channels().iter().map(|e| e.channel.number()), &before);
+    let name = cp
+        .channels()
+        .iter()
+        .find(|e| e.channel.number() == n)
+        .unwrap()
+        .channel
+        .name
+        .clone();
+    open_picker(&mut app, t, 0);
+    assert!(
+        words(&app, 120, 40).contains(&format!("> {n} {name}")),
+        "the first available is under the cursor"
+    );
+    ch(&mut app, ' ');
+    let all = words(&app, 120, 40);
+    assert!(
+        all.contains(&format!("In the zone {}/80", before.len() + 1)),
+        "{all}"
+    );
+    assert_eq!(zone_members(&app, 0), before, "nothing saved before Enter");
+    key(&mut app, KeyCode::Enter);
+    assert!(app.codeplug.picker.is_none(), "Enter saves and closes");
+    let after = zone_members(&app, 0);
+    assert_eq!(after.len(), before.len() + 1);
+    assert_eq!(after.last(), Some(&Member::Record(n)), "added at the end");
+    assert!(ed(&app).dirty());
+    assert!(
+        cell(&app, t, 0, "Channels").ends_with(&format!("|{name}")),
+        "the form shows it"
+    );
+    assert!(words(&app, 120, 40).contains(&format!("|{name}")));
+    // one undo step restores the old list
+    ch(&mut app, 'u');
+    assert_eq!(zone_members(&app, 0), before);
+    assert!(words(&app, 120, 40).contains("undone"));
+}
+
+#[test]
+fn picker_esc_cancels() {
+    let (mut app, _) = app("picker-esc");
+    let t = CsvTable::Zones;
+    let before = zone_members(&app, 0);
+    let dirty = ed(&app).dirty();
+    let rev = ed(&app).revision();
+    open_picker(&mut app, t, 0);
+    ch(&mut app, ' ');
+    key(&mut app, KeyCode::Tab);
+    ch(&mut app, ' ');
+    key(&mut app, KeyCode::Esc);
+    assert!(app.codeplug.picker.is_none(), "Esc closes the picker");
+    assert_eq!(zone_members(&app, 0), before);
+    assert_eq!(ed(&app).dirty(), dirty);
+    assert_eq!(ed(&app).revision(), rev);
+    let all = words(&app, 120, 40);
+    assert!(!all.contains("In the zone"), "{all}");
+    assert!(all.contains("members unchanged"), "{all}");
+}
+
+#[test]
+fn picker_q_does_not_quit() {
+    let (mut app, _) = app("picker-q");
+    open_picker(&mut app, CsvTable::Zones, 0);
+    ch(&mut app, 'q');
+    key(&mut app, KeyCode::Tab);
+    ch(&mut app, 'o');
+    assert!(!app.quit);
+    assert_eq!(app.tab, Tab::Codeplug, "Tab switched the picker's side");
+    assert!(app.codeplug.picker.is_some(), "the picker stays open");
+    assert!(app.codeplug.question.is_none());
+    assert!(!app.codeplug.editing(), "o did not start an open");
+    let all = words(&app, 120, 40);
+    assert!(all.contains("members"), "{all}");
+}
+
+#[test]
+fn e_edits_members_as_text() {
+    let (mut app, _) = app("picker-e");
+    let t = CsvTable::Zones;
+    let before = cell(&app, t, 0, "Channels");
+    open_record(&mut app, t, 0);
+    go_to_field(&mut app, t, "Channels");
+    ch(&mut app, 'e');
+    assert!(app.codeplug.editing(), "e opens the text edit");
+    assert!(app.codeplug.picker.is_none());
+    assert_eq!(app.input.text, before, "pre-filled");
+    assert!(words(&app, 120, 40).contains(&format!("> {before}_")));
+    type_text(&mut app, "|DMR TS1");
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(app.codeplug.message, None);
+    assert_eq!(cell(&app, t, 0, "Channels"), format!("{before}|DMR TS1"));
+    assert!(words(&app, 120, 40).contains("|DMR TS1"));
+}
+
+#[test]
+fn rx_list_picker_uses_contacts() {
+    let (mut app, _) = app("picker-rx");
+    let t = CsvTable::RxLists;
+    let before = rx_members(&app, 0);
+    let cp = ed(&app).cp();
+    let n = first_free(cp.contacts().iter().map(|c| c.number()), &before);
+    let name = cp
+        .contacts()
+        .iter()
+        .find(|c| c.number() == n)
+        .unwrap()
+        .name
+        .clone();
+    let list = cell(&app, t, 0, "Name");
+    open_picker(&mut app, t, 0);
+    let all = words(&app, 120, 40);
+    assert!(
+        all.contains(&format!("RX list \"{list}\" members")),
+        "{all}"
+    );
+    assert!(
+        all.contains(&format!("In the list {}/32", before.len())),
+        "{all}"
+    );
+    assert!(all.contains(&format!("> {n} {name}")), "{all}");
+    ch(&mut app, ' ');
+    key(&mut app, KeyCode::Enter);
+    assert!(app.codeplug.picker.is_none());
+    let after = rx_members(&app, 0);
+    assert_eq!(after.len(), before.len() + 1);
+    assert_eq!(after.last(), Some(&Member::Record(n)));
+    assert!(words(&app, 120, 40).contains(&name));
+}
+
+#[test]
+fn picker_opens_with_empty_pool() {
+    let (mut app, _) = app("picker-empty");
+    // delete every contact, by keys
+    open_item(&mut app, Item::Table(CsvTable::Contacts));
+    let mut guard = 0;
+    while rows(ed(&app).cp(), CsvTable::Contacts) > 0 {
+        ch(&mut app, 'x');
+        ch(&mut app, 'y');
+        guard += 1;
+        assert!(guard < 1000, "contacts not deleted");
+    }
+    assert!(rows(ed(&app).cp(), CsvTable::RxLists) > 0);
+    let t = CsvTable::RxLists;
+    open_picker(&mut app, t, 0);
+    let before = rx_members(&app, 0);
+    ch(&mut app, ' ');
+    assert_eq!(app.codeplug.message, None, "nothing to add, nothing said");
+    let all = words(&app, 120, 40);
+    assert!(all.contains("Available"), "{all}");
+    assert!(
+        all.contains(&format!("In the list {}/32", before.len())),
+        "{all}"
+    );
+    key(&mut app, KeyCode::Enter);
+    assert!(app.codeplug.picker.is_none(), "saved and closed");
+    assert_eq!(rx_members(&app, 0), before);
+    let all = words(&app, 120, 40);
+    assert!(!all.contains("error:"), "{all}");
+}
+
+#[test]
+fn picker_full_shows_status() {
+    let (mut app, _) = app("picker-full");
+    // enough channels for a full zone, added by keys
+    open_item(&mut app, Item::Table(CsvTable::Channels));
+    let mut guard = 0;
+    while rows(ed(&app).cp(), CsvTable::Channels) < 90 {
+        ch(&mut app, 'a');
+        guard += 1;
+        assert!(
+            guard < 200,
+            "channels not added: {:?}",
+            app.codeplug.message
+        );
+    }
+    let t = CsvTable::Zones;
+    open_picker(&mut app, t, 0);
+    let held = zone_members(&app, 0).len();
+    for _ in held..80 {
+        ch(&mut app, ' ');
+    }
+    assert!(words(&app, 120, 40).contains("In the zone 80/80"));
+    assert_eq!(app.codeplug.message, None);
+    ch(&mut app, ' ');
+    let all = words(&app, 120, 40);
+    assert!(all.contains("the zone is full (80)"), "{all}");
+    assert!(all.contains("In the zone 80/80"), "{all}");
+    assert!(app.codeplug.picker.is_some(), "the picker stays open");
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(zone_members(&app, 0).len(), 80);
+}
+
+#[test]
+fn picker_filter_and_move() {
+    let (mut app, _) = app("picker-filter");
+    let t = CsvTable::Zones;
+    let before = zone_members(&app, 0);
+    assert!(before.len() >= 2, "a zone with two members");
+    open_picker(&mut app, t, 0);
+    // a filter that matches nothing: the left column is empty, q is typed, not quit
+    ch(&mut app, '/');
+    type_text(&mut app, "zzq");
+    assert!(!app.quit);
+    let all = words(&app, 120, 40);
+    assert!(all.contains("Available (filter: zzq"), "{all}");
+    key(&mut app, KeyCode::Esc);
+    assert!(app.codeplug.picker.is_some(), "Esc in the filter clears it");
+    let all = words(&app, 120, 40);
+    assert!(!all.contains("(filter:"), "{all}");
+    // move the second member to the top
+    key(&mut app, KeyCode::Tab);
+    key(&mut app, KeyCode::Down);
+    ch(&mut app, '[');
+    key(&mut app, KeyCode::Enter);
+    let after = zone_members(&app, 0);
+    assert_eq!(after[0], before[1]);
+    assert_eq!(after[1], before[0]);
+    assert_eq!(after[2..], before[2..]);
+}
+
+/// Ctrl-C over unsaved edits while the picker is open: the quit question takes the keys, not the picker.
+#[test]
+fn picker_ctrl_c_asks_quit() {
+    let (mut app, _) = app("picker-ctrl-c");
+    open_picker(&mut app, CsvTable::Zones, 0);
+    ch(&mut app, ' ');
+    key(&mut app, KeyCode::Enter);
+    assert!(ed(&app).dirty());
+    let saved = zone_members(&app, 0);
+    open_picker(&mut app, CsvTable::Zones, 0);
+    ch(&mut app, ' ');
+    ctrl(&mut app, 'c');
+    assert_eq!(app.codeplug.question, Some(Question::Quit));
+    assert!(app.codeplug.picker.is_none(), "the picker is closed");
+    assert!(words(&app, 120, 40).contains("Quit with unsaved edits?"));
+    ch(&mut app, 'n');
+    assert!(!app.quit);
+    assert!(words(&app, 120, 40).contains("not quitting"));
+    assert_eq!(
+        zone_members(&app, 0),
+        saved,
+        "the picker's unsaved add dropped"
+    );
+}
+
+/// The corpus with a channel number no channel holds kept dangling at the end of zone 0, as an image (the radio stores
+/// members as numbers, so it survives the encode), and that number.
+fn corpus_with_dangling_member() -> (Image, u16) {
+    use dm32_codeplug::raw;
+    use dm32_codeplug::records::Channel;
+    let mut cp = dm32_codeplug::model::decode(&Image::from_bytes(CORPUS), Family::Fork);
+    let n = cp.add_channel(Channel::new_js()).unwrap();
+    cp.remove_channel(n).unwrap();
+    let t = raw::tables(&mut cp);
+    let z = &mut t.zones[0];
+    let at = z.channels().len();
+    raw::zone_channels_mut(z).push(n);
+    let marks = raw::zone_dangling_mut(z);
+    marks.resize(at, false);
+    marks.push(true);
+    (cp.encode_in_place().expect("encodes"), n)
+}
+
+/// Final review T4 (a): the picker shows a dangling member as `missing #n (kept)`, and a save (with another change)
+/// keeps it, every step a key press.
+#[test]
+fn picker_shows_and_keeps_a_dangling_member() {
+    let (img, n) = corpus_with_dangling_member();
+    let (mut app, _) = app_on("picker-dangling", img);
+    let t = CsvTable::Zones;
+    let before = zone_members(&app, 0);
+    assert_eq!(before.last(), Some(&Member::Kept(n)), "opened dangling");
+    open_picker(&mut app, t, 0);
+    let all = words(&app, 120, 40);
+    assert!(all.contains(&format!("missing #{n} (kept)")), "{all}");
+    // add the first available channel (left side, Space), then save with Enter
+    ch(&mut app, ' ');
+    key(&mut app, KeyCode::Enter);
+    assert!(app.codeplug.picker.is_none(), "Enter saves and closes");
+    let after = zone_members(&app, 0);
+    assert_eq!(after.len(), before.len() + 1);
+    assert!(
+        after.contains(&Member::Kept(n)),
+        "the dangling member is kept"
+    );
+    assert!(ed(&app).dirty());
+    // and it is still shown so when the picker opens again
+    open_picker(&mut app, t, 0);
+    let all = words(&app, 120, 40);
+    assert!(all.contains(&format!("missing #{n} (kept)")), "{all}");
+    key(&mut app, KeyCode::Esc);
+}
+
+/// Final review T4 (b): Space on the right removes the selected member, Enter saves it into the model, `u` undoes it;
+/// every step a key press.
+#[test]
+fn picker_remove_save_and_undo() {
+    let (mut app, _) = app("picker-remove");
+    let t = CsvTable::Zones;
+    let before = zone_members(&app, 0);
+    let first = cell(&app, t, 0, "Channels")
+        .split('|')
+        .next()
+        .unwrap()
+        .to_string();
+    open_picker(&mut app, t, 0);
+    key(&mut app, KeyCode::Tab);
+    ch(&mut app, ' ');
+    let all = words(&app, 120, 40);
+    assert!(
+        all.contains(&format!("In the zone {}/80", before.len() - 1)),
+        "{all}"
+    );
+    assert_eq!(zone_members(&app, 0), before, "nothing saved before Enter");
+    key(&mut app, KeyCode::Enter);
+    assert!(app.codeplug.picker.is_none(), "Enter saves and closes");
+    let after = zone_members(&app, 0);
+    assert_eq!(after.as_slice(), &before[1..], "the first member is gone");
+    assert!(ed(&app).dirty());
+    assert!(
+        !cell(&app, t, 0, "Channels").split('|').any(|m| m == first),
+        "the form no longer lists {first}"
+    );
+    ch(&mut app, 'u');
+    assert_eq!(zone_members(&app, 0), before);
+    assert!(words(&app, 120, 40).contains("undone"));
+}
+
+/// Ruling F-a in the TUI: on a codeplug whose settings area cannot be read, typing NXDN into a channel's Mode is
+/// refused with the plain reason, and the model is unchanged.
+#[test]
+fn mode_needing_an_unreadable_area_is_refused_on_screen() {
+    let mut img = Image::from_bytes(MODES_CORPUS);
+    img.bytes_mut()[KV_ADDR..KV_ADDR + KV_SIZE].fill(0);
+    let (mut app, _) = app_on("mode-bad-area", img);
+    let t = CsvTable::Channels;
+    let before = cell(&app, t, 0, "Mode");
+    assert_eq!(before, "FM");
+    open_record(&mut app, t, 0);
+    go_to_field(&mut app, t, "Mode");
+    edit_field(&mut app, "NXDN");
+    let msg = app.codeplug.message.clone().unwrap_or_default();
+    assert!(msg.contains("settings area can't be read"), "{msg}");
+    assert_eq!(cell(&app, t, 0, "Mode"), before);
+    assert!(!ed(&app).dirty());
+    let all = words(&app, 160, 40);
+    assert!(all.contains("settings area can't be read"), "{all}");
+    key(&mut app, KeyCode::Esc);
+}
+
+/// As above for an area newer firmware wrote: the NXDN Mode edit is refused on screen, saying why.
+#[test]
+fn mode_needing_a_newer_area_is_refused_on_screen() {
+    let mut img = Image::from_bytes(MODES_CORPUS);
+    let sector = &mut img.bytes_mut()[KV_ADDR..KV_ADDR + KV_SIZE];
+    sector.fill(0);
+    sector[..4].copy_from_slice(b"RFKV");
+    sector[4] = dm32_codeplug::kv::KV_VERSION + 1;
+    let (mut app, _) = app_on("mode-newer-area", img);
+    let t = CsvTable::Channels;
+    let before = cell(&app, t, 0, "Mode");
+    open_record(&mut app, t, 0);
+    go_to_field(&mut app, t, "Mode");
+    edit_field(&mut app, "NXDN");
+    let msg = app.codeplug.message.clone().unwrap_or_default();
+    assert!(msg.contains("newer firmware than this app knows"), "{msg}");
+    assert_eq!(cell(&app, t, 0, "Mode"), before);
+    assert!(!ed(&app).dirty());
+    key(&mut app, KeyCode::Esc);
 }

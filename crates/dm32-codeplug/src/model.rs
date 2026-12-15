@@ -497,6 +497,14 @@ pub enum EncodeError {
     Redacted,
     /// An upstream traffic key cannot be written (JS throws with this message: a bad key, or no free slot).
     TrafficKey(&'static str),
+    /// The model needs the settings area rewritten (a channel's mode, a system, a key or a kind setting stored there),
+    /// but the source's area is not a valid one (`Bad`): writing a fresh area would replace it and any keys it holds,
+    /// so the encoder refuses (ruling F-a; the edit layer refuses such an edit first).
+    SettingsAreaUnreadable,
+    /// The model needs a change in a settings area newer firmware wrote (`Newer`), which is never written. Only the
+    /// edit layer's check ([`Codeplug::guard_area`]) raises it; `encode` itself carries such an area unchanged and
+    /// drops the change, as the web app does (its validate warns `mode_area_newer`).
+    SettingsAreaNewer,
 }
 
 impl std::fmt::Display for EncodeError {
@@ -509,6 +517,14 @@ impl std::fmt::Display for EncodeError {
                 "this model is redacted (its secrets are taken out); encode the live model",
             ),
             EncodeError::TrafficKey(m) => f.write_str(m),
+            EncodeError::SettingsAreaUnreadable => f.write_str(
+                "the settings area can't be read, and this codeplug needs it rewritten (a channel mode, system, \
+                 key or kind setting is stored there); writing it would replace that area and any keys it holds",
+            ),
+            EncodeError::SettingsAreaNewer => f.write_str(
+                "the settings area was written by newer firmware than this app knows, and this codeplug needs a \
+                 channel mode, system, key or kind setting stored in it, which this app can't do",
+            ),
         }
     }
 }
@@ -988,11 +1004,34 @@ impl Codeplug {
         for (slot, z) in self.zones.iter_mut().take(MAX_ZONES).enumerate() {
             z.slot = Some(slot as u8);
         }
-        let (img, slots) = encode_numbered(self)?;
+        let (img, slots) = encode_numbered(self, NewerArea::Carry)?;
         for (k, s) in self.keyring.keys.iter_mut().zip(slots) {
             k.slot = s;
         }
         Ok(img)
+    }
+
+    /// Runs the edit `f` on this model and refuses it, leaving the model as it was, when it would need the settings
+    /// area changed (a channel's mode, a system, a key or a kind setting is stored there) and that area cannot be read
+    /// (ruling F-a: a fresh area would replace the radio's and any keys in it) or newer firmware wrote it (it is
+    /// never written, so the edit would be silently lost). On a Valid or Empty area `f` just runs. `f` must leave the
+    /// model as it was when it fails.
+    pub fn guard_area<T, E: From<EditError>>(
+        &mut self,
+        f: impl FnOnce(&mut Codeplug) -> Result<T, E>,
+    ) -> Result<T, E> {
+        if !matches!(self.kv.state, AreaState::Bad | AreaState::Newer) {
+            return f(self);
+        }
+        let before = self.clone();
+        let out = f(self)?;
+        let refused = match encode_with_slots_as(self, NewerArea::Refuse) {
+            Err(EncodeError::SettingsAreaUnreadable) => EditError::SettingsAreaUnreadable,
+            Err(EncodeError::SettingsAreaNewer) => EditError::SettingsAreaNewer,
+            _ => return Ok(out),
+        };
+        *self = before;
+        Err(refused.into())
     }
 }
 
@@ -1020,18 +1059,38 @@ fn stand_in(c: &mut Channel, t: &TagState, systems: &[System]) {
 // Encode follows `cp.family()`: the kind and system-type registries, the NXDN/P25 blocks, the key store (the fork's
 // keyring, upstream's per-system traffic keys), the record extras and the name codec.
 fn encode_with_slots(cp: &Codeplug) -> Result<(Image, Vec<Option<u16>>), EncodeError> {
+    encode_with_slots_as(cp, NewerArea::Carry)
+}
+
+/// What the encoder does when the model needs a change in a settings area newer firmware wrote.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NewerArea {
+    /// Carry the area unchanged and drop the change, as the web app does (its validate warns `mode_area_newer`:
+    /// "Systems and channel modes are not saved"). The encoder's behaviour, pinned by the web app's goldens.
+    Carry,
+    /// Refuse with [`EncodeError::SettingsAreaNewer`]: the edit layer's check ([`Codeplug::guard_area`]).
+    Refuse,
+}
+
+fn encode_with_slots_as(
+    cp: &Codeplug,
+    newer: NewerArea,
+) -> Result<(Image, Vec<Option<u16>>), EncodeError> {
     if cp.redacted {
         return Err(EncodeError::Redacted);
     }
     if cp.needs_numbers() {
         let mut owned = cp.clone();
         owned.assign_numbers();
-        return encode_numbered(&owned);
+        return encode_numbered(&owned, newer);
     }
-    encode_numbered(cp)
+    encode_numbered(cp, newer)
 }
 
-fn encode_numbered(cp: &Codeplug) -> Result<(Image, Vec<Option<u16>>), EncodeError> {
+fn encode_numbered(
+    cp: &Codeplug,
+    newer: NewerArea,
+) -> Result<(Image, Vec<Option<u16>>), EncodeError> {
     let fam = cp.family;
     let mut slots: Vec<Option<u16>> = cp.keyring.keys.iter().map(|k| k.slot).collect();
     let mut img = cp.base.clone();
@@ -1265,13 +1324,21 @@ fn encode_numbered(cp: &Codeplug) -> Result<(Image, Vec<Option<u16>>), EncodeErr
 
     encode_general(&cp.general, b, fam);
 
-    // The settings area: tags, and any entry the model's `kv` changed. Never over a newer area.
+    // The settings area: tags, and any entry the model's `kv` changed. Never over an area this build cannot read
+    // (ruling F-a: a model that would change it is refused, not given a fresh area). Never over one newer firmware
+    // wrote: carried unchanged, as the web app does (its validate warns that modes are not saved), or, for the edit
+    // layer's check, refused (the operator's ruling, 2026-12-15).
     let sector = kv_sector(b);
     let area = parse_area(&sector);
-    if area.state != AreaState::Newer {
+    if area.state != AreaState::Newer || newer == NewerArea::Refuse {
         let numbered_systems = systems::numbered(&cp.systems);
         let (out, new_slots) = mode_entries(cp, &area, &numbered, &numbered_systems, false)?;
-        slots = new_slots;
+        match (out.changed, area.state) {
+            (true, AreaState::Bad) => return Err(EncodeError::SettingsAreaUnreadable),
+            (true, AreaState::Newer) => return Err(EncodeError::SettingsAreaNewer),
+            (_, AreaState::Newer) => {}
+            _ => slots = new_slots,
+        }
         if out.changed {
             let next = KvArea {
                 state: AreaState::Valid,
@@ -1486,6 +1553,25 @@ pub enum EditError {
     KeyIdRange { alg: KeyAlg, id: u16 },
     /// Another key of this algorithm has this ID (the editor's `editor.problem.key_duplicate`).
     KeyIdTaken { alg: KeyAlg, id: u16 },
+    /// A `Member::Kept` the list does not hold as a number as read (a dangling member cannot be invented).
+    NotKept { number: u16 },
+    /// More members than a zone (80) or an RX list (32) holds.
+    TooMany { max: usize },
+    /// The edit needs the settings area rewritten (a channel's mode, a system, a key or a kind setting is stored
+    /// there), but the source's area cannot be read (`Bad`): storing it would replace that area and any keys it
+    /// holds (ruling F-a). See [`Codeplug::guard_area`].
+    SettingsAreaUnreadable,
+    /// As [`EditError::SettingsAreaUnreadable`] for an area newer firmware wrote (`Newer`), which this build never
+    /// writes: the edit would be silently lost, so it is refused (the operator's ruling, 2026-12-15).
+    SettingsAreaNewer,
+}
+
+/// A zone or RX-list member as the member setters take it: a record of the pool, or a member the list already holds
+/// as a number as read (naming no record), kept as it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Member {
+    Record(u16),
+    Kept(u16),
 }
 
 impl std::fmt::Display for EditError {
@@ -1528,6 +1614,17 @@ impl std::fmt::Display for EditError {
             EditError::KeyIdTaken { alg, id } => {
                 write!(f, "another {} key has ID {id}", alg.token())
             }
+            EditError::NotKept { number } => {
+                write!(f, "the list does not hold {number} as a number as read")
+            }
+            EditError::TooMany { max } => write!(f, "more than {max} members"),
+            EditError::SettingsAreaUnreadable => f.write_str(
+                "the settings area can't be read, so this can't be stored without replacing that area \
+                 (and any keys it holds)",
+            ),
+            EditError::SettingsAreaNewer => f.write_str(
+                "the settings area was written by newer firmware than this app knows, so this can't be stored in it",
+            ),
         }
     }
 }
@@ -2737,6 +2834,117 @@ impl Codeplug {
         let z = &mut self.zones[index];
         z.channels = channels;
         z.dangling = Vec::new();
+        Ok(())
+    }
+
+    /// Zone `index`'s members as stored: a number as read (dangling mark set) is `Kept`, unless a channel now has
+    /// its number, when it reads as `Record`.
+    pub fn zone_members(&self, index: usize) -> Option<Vec<Member>> {
+        let z = self.zones.get(index)?;
+        Some(self.read_members(Table::Channels, &z.channels, &z.dangling))
+    }
+
+    /// RX list `list`'s members as stored (see [`Codeplug::zone_members`]; contacts).
+    pub fn rx_members(&self, list: u8) -> Option<Vec<Member>> {
+        let l = self.rx_lists.iter().find(|l| l.number == list)?;
+        Some(self.read_members(Table::Contacts, &l.members, &l.dangling))
+    }
+
+    fn read_members(&self, t: Table, members: &[u16], marks: &[bool]) -> Vec<Member> {
+        members
+            .iter()
+            .enumerate()
+            .map(|(i, &n)| {
+                if member_dangling(marks, i) && !self.has(t, n) {
+                    Member::Kept(n)
+                } else {
+                    Member::Record(n)
+                }
+            })
+            .collect()
+    }
+
+    /// Check `members` against pool `t` and the list's current `members`/`marks`; the new members and marks.
+    fn build_members(
+        &self,
+        t: Table,
+        max: usize,
+        cur: &[u16],
+        marks: &[bool],
+        members: &[Member],
+    ) -> Result<(Vec<u16>, Vec<bool>), EditError> {
+        if members.len() > max {
+            return Err(EditError::TooMany { max });
+        }
+        let mut out = Vec::with_capacity(members.len());
+        let mut loose = Vec::with_capacity(members.len());
+        // how many times each number is held with its mark set: a `Kept` uses one up
+        let mut held: Vec<u16> = cur
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| member_dangling(marks, i))
+            .map(|(_, &c)| c)
+            .collect();
+        for &m in members {
+            match m {
+                Member::Record(n) => {
+                    if !self.has(t, n) {
+                        return Err(EditError::NoRecord {
+                            table: t,
+                            number: n,
+                        });
+                    }
+                    out.push(n);
+                    loose.push(false);
+                }
+                Member::Kept(n) => {
+                    let Some(at) = held.iter().position(|&c| c == n) else {
+                        return Err(EditError::NotKept { number: n });
+                    };
+                    held.swap_remove(at);
+                    out.push(n);
+                    loose.push(true);
+                }
+            }
+        }
+        Ok((out, loose))
+    }
+
+    /// Set zone `index`'s members (at most 80), keeping the dangling ones given as `Kept`. See [`Member`].
+    pub fn set_zone_members(
+        &mut self,
+        index: usize,
+        members: Vec<Member>,
+    ) -> Result<(), EditError> {
+        self.guard_area(|cp| cp.put_zone_members(index, members))
+    }
+
+    fn put_zone_members(&mut self, index: usize, members: Vec<Member>) -> Result<(), EditError> {
+        let z = self.zones.get(index).ok_or(EditError::NoIndex {
+            what: "zones",
+            index,
+        })?;
+        let (ch, marks) =
+            self.build_members(Table::Channels, 80, &z.channels, &z.dangling, &members)?;
+        let z = &mut self.zones[index];
+        z.channels = ch;
+        z.dangling = marks;
+        Ok(())
+    }
+
+    /// Set RX list `list`'s members (at most 32), keeping the dangling ones given as `Kept`. See [`Member`].
+    pub fn set_rx_members(&mut self, list: u8, members: Vec<Member>) -> Result<(), EditError> {
+        self.guard_area(|cp| cp.put_rx_members(list, members))
+    }
+
+    fn put_rx_members(&mut self, list: u8, members: Vec<Member>) -> Result<(), EditError> {
+        let i = self.index_of(Table::RxLists, list.into())?;
+        let l = &self.rx_lists[i];
+        let (m, marks) =
+            self.build_members(Table::Contacts, 32, &l.members, &l.dangling, &members)?;
+        let l = &mut self.rx_lists[i];
+        l.members = m;
+        l.dangling = marks;
         Ok(())
     }
 

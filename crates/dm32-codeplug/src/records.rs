@@ -525,7 +525,8 @@ pub struct Zone {
     /// Sealed: `encode_in_place` sets it.
     pub(crate) slot: Option<u8>,
     pub name: String,
-    /// Sealed: set with `Codeplug::set_zone_channels`, which checks every member is a channel.
+    /// Sealed: set with `Codeplug::set_zone_channels` (every member a channel) or `Codeplug::set_zone_members`
+    /// (which can keep a dangling member).
     pub(crate) channels: Vec<u16>,
     /// Parallel to `channels`: the members that are numbers as read, naming no channel (see [`Dangling`]). A
     /// missing entry is false. Not serialised.
@@ -703,7 +704,8 @@ pub struct RxList {
     /// `assign_numbers`, `remove_*`), so a record never shares or loses a number behind the references' back.
     pub(crate) number: u8,
     pub name: String,
-    /// Sealed: set with `Codeplug::set_members`, which checks every member is a contact.
+    /// Sealed: set with `Codeplug::set_members` (every member a contact) or `Codeplug::set_rx_members`
+    /// (which can keep a dangling member).
     pub(crate) members: Vec<u16>,
     /// Parallel to `members`: the members that are numbers as read, naming no contact (see [`Dangling`]). A
     /// missing entry is false. Not serialised.

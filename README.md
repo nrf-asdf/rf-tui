@@ -112,10 +112,22 @@ arrows move, Enter picks or runs, Esc goes back, `r` refreshes, PgUp/PgDn scroll
 - **Codeplug**: an editor for the six tables a ham changes day to day: channels, zones, contacts, RX group lists,
   DTMF contacts and APRS, plus the Problems list (`validate`, live after every edit; Enter goes to the record). A
   record's form shows every CSV column as `Header: value`; Enter edits one in the input line, and the value goes
-  through the same parser as `import-csv` (a refused value shows its message and changes nothing). Zones' members are
-  their `Channels` field (names or numbers joined by `|`). Keys (the help line shows them): `a` add, `d` duplicate,
-  `x`/Del delete (asks, naming what the removal clears), `R` renumber the table, `u` undo, Ctrl-R redo, `p`
-  Problems, and:
+  through the same parser as `import-csv` (a refused value shows its message and changes nothing). While the
+  codeplug's settings area cannot be read or was written by newer firmware (`bad` or `newer` in `codeplug show`), a
+  channel's Mode cannot be set to a mode stored there (NXDN, P25, P25T, T3, YSF, AM, M17, D-STAR): the edit is
+  refused and says why (storing it would replace an unreadable area and any keys it holds; a newer area is never
+  rewritten, so the mode would be lost). Keys (the help
+  line shows them): `a` add, `d` duplicate, `x`/Del delete (asks, naming what the removal clears), `R` renumber the
+  table, `u` undo, Ctrl-R redo, `p` Problems, and:
+  - **Members.** Enter on a zone's `Channels` field or an RX list's `Contacts` field opens the member picker: on the
+    left the channels (or contacts) not yet in it, as `number name` in number order; on the right its members in
+    order with the count against the most it holds (`n/80` for a zone, `n/32` for an RX list). A member that names
+    no record shows as `missing #n (kept)` and stays until you remove it. Keys while it is open (every key is the
+    picker's: `q`, `o` and Tab never reach the tab): Tab switch side; `/` filter the left column (case-insensitive;
+    Enter keeps the filter, Esc clears it); ↑/↓ (or `k`/`j`) PgUp/PgDn move; Space add the selected one to the end
+    (left; refused with a message when full) or remove it (right); `[` / `]` move the selected member up / down
+    (right); Enter save (one undo step, then Problems and the draft as after any edit); Esc cancel. `e` on the field
+    edits the members as text instead (names or numbers joined by `|`), as before.
   - `o` **open**: type `radio` (runs `codeplug read` on the picked port into
     `<data_dir>/codeplugs/<YYYYMMDDTHHMMSSZ>-from-radio.bin`, then opens it) or a file's path (anything
     `codeplug --file` takes). Unsaved edits ask y/n first. The codeplug is read with one firmware family's meanings
@@ -148,7 +160,10 @@ arrows move, Enter picks or runs, Esc goes back, `r` refreshes, PgUp/PgDn scroll
     starts with a `DM32-TUI DRAFT, NO KEY BYTES` line: every `codeplug --file` command (and `o`) refuses a copy of it
     wherever it is. Quitting with unsaved edits asks y/n (the question says whether the draft was saved; when it
     could not be, quitting loses the edits; a second Ctrl-C quits). Edits made in the last second before the TUI is
-    killed by a signal may not reach the draft.
+    killed by a signal may not reach the draft. When the codeplug's settings area cannot be read or is from a newer
+    build, the draft holds that area erased and a restore puts it back from the image it was opened from; if that
+    file is gone or changed, the draft restores with its whole settings area erased, not just without its keys (so
+    it cannot be saved or written either).
   - **Key bytes on disk.** The images under `<data_dir>/codeplugs/` (`-from-radio.bin` read by `o`, `-to-radio.bin`
     written by `w`, and your saves) hold the radio's full key bytes. They are mode 0600 and are never removed: they
     accumulate, so delete the ones you no longer need.
@@ -160,7 +175,7 @@ arrows move, Enter picks or runs, Esc goes back, `r` refreshes, PgUp/PgDn scroll
 | 0 | ok (`validate`: no errors; warnings do not count) |
 | 2 | `identify` and `info`: the radio gave no answer (also clap usage errors, such as bad flags); `codeplug`: no `--family` where the firmware family cannot be told (a file with signs of both families, a radio of a family this build cannot tell; `migrate-check` also a file with signs of neither) |
 | 3 | the port could not be opened, or an I/O, debug-link or dump error occurred; `validate` and `import-csv`: the codeplug has error-level problems; a refusal to overwrite |
-| 4 | `migrate-check`: a class (a) hit (a channel that may transmit in the clear on the other family); `import-csv`: validation passed but a safety check or the encoder refused the codeplug: an integrity problem (a reference to a record that is not there, two records with one number, a key slot out of range or shared), a redacted model, settings area full, or fields of another type |
+| 4 | `migrate-check`: a class (a) hit (a channel that may transmit in the clear on the other family); `import-csv`: validation passed but a safety check or the encoder refused the codeplug: an integrity problem (a reference to a record that is not there, two records with one number, a key slot out of range or shared), a redacted model, settings area full, a channel mode that needs an unreadable settings area rewritten, or fields of another type |
 
 `codeplug write` has its own codes (0 and 2-7): see [`codeplug write`](#codeplug-write).
 
@@ -281,7 +296,11 @@ fork radio, unless you edit the channel. `migrate-check --to upstream` lists suc
   - with any error-level problem it prints them, writes **nothing** (not even `.partial`) and exits 3;
   - if the integrity pass finds a state only a direct write to the model's fields can make (a reference
     to a record that is not there, two records with one number, a key slot of 0x400 or more or shared by two
-    keys), or the encoder refuses (settings area full, fields of another type), it writes nothing and exits 4;
+    keys), or the encoder refuses (settings area full, fields of another type, or a channel mode that would have to
+    be stored in a settings area that cannot be read, replacing it and any keys it holds), it writes nothing and
+    exits 4;
+  - into a settings area newer firmware wrote, it writes the image with that area unchanged and warns that
+    systems and channel modes are not saved, as the web app does (exit 0);
     a redacted model is never encoded either (it would lack its secrets), and exits 4 too;
   - otherwise it prints warnings (they never block) and writes the **complete** image, keys
     included, with the safe writer (never overwrites, `NEW.bin.partial`, 0600, fsync). Treat
@@ -797,6 +816,19 @@ from the working directory, so `cargo test --manifest-path ...` from elsewhere i
 
 Never drive a real radio through `cargo run`: it runs with the test home under `target/`, so a backup or flash
 journal written there would be lost on `cargo clean`. Use the installed binary.
+
+### End-to-end tests (the real binary in a terminal)
+
+    cargo test -p rf-tui --test e2e_pty
+
+`crates/rf-tui/tests/e2e_pty.rs` starts the built `rf-tui --sim` in a pseudo-terminal
+(160×45, `TERM=xterm-256color`, `HOME` a fresh dir under `target/tmp/e2e-pty/<test>`), sends the keys a terminal
+sends (arrows, Enter, Esc, Tab, typed text) and reads the screen back through a terminal parser (`vt100`): open
+from the simulated radio, edit a channel, the zone member picker, write and read back, a draft surviving a kill.
+The harness is `tests/support/pty.rs`. Every wait times out (10 s by default) and a failure prints the last screen.
+Unix only: on Windows the file is `#![cfg(unix)]` and compiles to no tests at all; on Unix they need a
+pseudo-terminal (`/dev/ptmx`) and fail, rather than skip, without one. The in-process
+tests (`tests/tui_editor.rs`) check the state behind the same flows.
 
 ## Release builds
 

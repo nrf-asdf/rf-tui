@@ -13,12 +13,14 @@
 mod draw;
 mod files;
 mod keys;
+mod members;
 
 pub use draw::draw;
 pub use files::{
     CODEPLUG_BUSY, NO_KEYS_SAVE, OPEN_RADIO, ask_quit, codeplugs_dir, offer_draft, op_done,
 };
 pub use keys::key;
+pub use members::{MemberPicker, Side};
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -179,6 +181,16 @@ pub struct WriteForm {
     pub replace_keys: bool,
 }
 
+/// The member picker on zone or RX list `row` of `table` (stage 8a2, spec §5.2).
+#[derive(Debug)]
+pub struct PickerView {
+    pub table: CsvTable,
+    pub row: usize,
+    pub picker: MemberPicker,
+    /// `/` was pressed: keys type into the filter until Enter (keeps it) or Esc (clears it).
+    pub filtering: bool,
+}
+
 /// What the Codeplug tab's running operation will do when it ends.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CodeplugJob {
@@ -208,6 +220,8 @@ pub struct CodeplugView {
     pub question: Option<Question>,
     /// The write's options, while they are shown before Run.
     pub write: Option<WriteForm>,
+    /// The member picker, while it is open (it gets every key before the tab's own).
+    pub picker: Option<PickerView>,
     /// A one-line notice until the next key.
     pub message: Option<String>,
     /// The last draft save's error, until one succeeds.
@@ -300,6 +314,16 @@ fn column_for(t: CsvTable, field: Option<&str>, f: Family) -> usize {
         .iter()
         .position(|h| *h == header)
         .unwrap_or(0)
+}
+
+/// The members column of `t` (a zone's `Channels`, an RX list's `Contacts`); `None` for the other tables.
+fn members_column(t: CsvTable, f: Family) -> Option<usize> {
+    let header = match t {
+        CsvTable::Zones => "Channels",
+        CsvTable::RxLists => "Contacts",
+        _ => return None,
+    };
+    csv::columns(t, f).iter().position(|h| *h == header)
 }
 
 /// The data dir the editor's files go under: `<data_dir>`, or `<data_dir>/sim` on a simulated session.

@@ -841,3 +841,131 @@ fn export_csv_leftover_partial_says_delete_it() {
     );
     assert!(!e.contains("rename it"), "{e}");
 }
+
+/// Ruling F-a, the CLI's edit path: CSV rows whose channels need a mode stored in the settings area, imported into
+/// an image whose area cannot be read (Bad), are refused by the encoder (exit 4, nothing written, not even the
+/// partial): never given a fresh area that would replace the radio's and any keys it holds.
+#[test]
+fn import_needing_an_unreadable_area_is_refused() {
+    import_needing_area_is_refused(AreaKind::Bad);
+}
+
+/// The same rows into an image whose area newer firmware wrote: the encoder keeps the web app's behaviour (its
+/// goldens pin it): the area is carried unchanged, the mode is not saved, and validate's `mode_area_newer` warning
+/// says so on the way. Not silent; the editor's own edit is refused instead (`guard_area`).
+#[test]
+fn import_needing_a_newer_area_warns_and_carries_the_area() {
+    let (d, img, csv) = area_image(AreaKind::Newer, true);
+    let out = d.join("out.bin");
+    let (c, o, e) = run(&[
+        "codeplug",
+        "import-csv",
+        "--file",
+        s(&img),
+        "--csv",
+        s(&csv),
+        "--out",
+        s(&out),
+    ]);
+    assert_eq!(c, 0, "{o}\n{e}");
+    assert!(
+        format!("{o}{e}").contains("Systems and channel modes are not saved"),
+        "{o}\n{e}"
+    );
+    let (kv, size) = (dm32_codeplug::kv::KV_ADDR, dm32_codeplug::kv::KV_SIZE);
+    let got = std::fs::read(&out).unwrap();
+    let was = std::fs::read(&img).unwrap();
+    assert!(
+        got[kv..kv + size] == was[kv..kv + size],
+        "the Newer area is carried as it is"
+    );
+}
+
+/// An unchanged import into a Newer-area image still works: the area is carried as it is.
+#[test]
+fn unchanged_import_into_a_newer_area_still_writes() {
+    let (d, img, csv) = area_image(AreaKind::Newer, false);
+    let out = d.join("out.bin");
+    let (c, o, e) = run(&[
+        "codeplug",
+        "import-csv",
+        "--file",
+        s(&img),
+        "--csv",
+        s(&csv),
+        "--out",
+        s(&out),
+    ]);
+    assert_eq!(c, 0, "{o}\n{e}");
+    let (kv, size) = (dm32_codeplug::kv::KV_ADDR, dm32_codeplug::kv::KV_SIZE);
+    let got = std::fs::read(&out).unwrap();
+    let was = std::fs::read(&img).unwrap();
+    assert!(
+        got[kv..kv + size] == was[kv..kv + size],
+        "the Newer area is carried as it is"
+    );
+}
+
+#[derive(Clone, Copy)]
+enum AreaKind {
+    Bad,
+    Newer,
+}
+
+/// The modes corpus with a Bad or Newer settings area, written to a scratch dir, and its own CSV (every channel
+/// plain: the modes are in the area this build does not decode), with channel 1 made NXDN when `nxdn`.
+fn area_image(kind: AreaKind, nxdn: bool) -> (PathBuf, PathBuf, PathBuf) {
+    use dm32_codeplug::kv::{AreaState, KV_ADDR, KV_SIZE, KV_VERSION, parse_area};
+    let d = scratch("area");
+    let mut bytes = MODES.to_vec();
+    let sector = &mut bytes[KV_ADDR..KV_ADDR + KV_SIZE];
+    sector.fill(0);
+    let want = match kind {
+        AreaKind::Bad => AreaState::Bad,
+        AreaKind::Newer => {
+            sector[..4].copy_from_slice(b"RFKV");
+            sector[4] = KV_VERSION + 1;
+            AreaState::Newer
+        }
+    };
+    assert_eq!(
+        parse_area(bytes[KV_ADDR..KV_ADDR + KV_SIZE].try_into().unwrap()).state,
+        want
+    );
+    let img = file(&d, "area.bin", &bytes);
+    let csv = export(&img);
+    if nxdn {
+        let ch = csv.join("channels.csv");
+        let text = std::fs::read_to_string(&ch).unwrap();
+        let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+        let mut cells: Vec<&str> = lines[1].splitn(4, ',').collect();
+        assert_eq!(cells[2], "FM", "{}", lines[1]);
+        cells[2] = "NXDN";
+        lines[1] = cells.join(",");
+        std::fs::write(&ch, lines.join("\n") + "\n").unwrap();
+    }
+    (d, img, csv)
+}
+
+fn import_needing_area_is_refused(kind: AreaKind) {
+    let (d, img, csv) = area_image(kind, true);
+    let out = d.join("out.bin");
+    let (c, o, e) = run(&[
+        "codeplug",
+        "import-csv",
+        "--file",
+        s(&img),
+        "--csv",
+        s(&csv),
+        "--out",
+        s(&out),
+    ]);
+    assert_eq!(c, EXIT_ENCODE_REFUSED, "{o}\n{e}");
+    assert!(matches!(kind, AreaKind::Bad));
+    assert!(e.contains("settings area can't be read"), "{o}\n{e}");
+    assert!(!out.exists(), "nothing written");
+    assert!(
+        !out.with_extension("bin.partial").exists(),
+        "not even the partial"
+    );
+}

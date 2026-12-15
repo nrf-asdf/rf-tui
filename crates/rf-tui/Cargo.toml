@@ -45,4 +45,9 @@ toml = "0.8"
 
 [dev-dependencies]
 tempfile = "3"
+# `raw`: the unchecked tables, to build a dangling member in tests
+dm32-codeplug = { path = "../dm32-codeplug", features = ["test-util"] }
 dm32-proto = { path = "../dm32-proto", features = ["test-util"] }
+# the end-to-end tests (tests/e2e_pty.rs): parses what the binary draws in its pseudo-terminal into a screen. The
+# pseudo-terminal itself is libc's openpty (a unix dependency above)
+vt100 = "0.16"

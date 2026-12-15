@@ -663,6 +663,8 @@ pub fn ask_quit(app: &mut App) -> bool {
         app.input = InputLine::default();
     }
     app.codeplug.write = None;
+    // the picker would take the answer's keys; its unsaved choice is dropped as a field being typed is
+    app.codeplug.picker = None;
     app.tab = Tab::Codeplug;
     app.codeplug.question = Some(Question::Quit);
     true

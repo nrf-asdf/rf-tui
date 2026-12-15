@@ -7,7 +7,7 @@ use std::path::Path;
 use dm32_codeplug::csv::{Changed, CsvTable, columns, rows};
 use dm32_codeplug::image::Image;
 use dm32_codeplug::keyring::{is_secret_key, restore_secrets, without_secrets};
-use dm32_codeplug::kv::{KV_ADDR, KV_SIZE, dedupe, parse_area};
+use dm32_codeplug::kv::{AreaState, KV_ADDR, KV_SIZE, KV_VERSION, dedupe, parse_area};
 use dm32_codeplug::model::{decode, encode};
 use dm32_codeplug::records::{CH_SIZE, MAX_CHANNELS, PrivacyKind, channel_offset};
 use dm32_codeplug::validate::{Level, ProblemTable};
@@ -651,4 +651,569 @@ fn draft_with_unknown_family_is_offered_with_its_problem() {
     let e = draft.restore().err().expect("not restored");
     assert!(e.contains("unknown family"), "{e}");
     assert!(json.exists() && draft.dir.join("current.bin").exists());
+}
+
+// ---- stage 8a2 §5.1: a settings area the draft cannot strip is blanked ----
+
+/// Stands for a secret entry in a settings area `without_secrets` cannot parse: found nowhere else in the corpus.
+const AREA_PAYLOAD: [u8; 16] = [0xA5; 16];
+
+/// `img` with its settings area replaced by `sector`, which holds [`AREA_PAYLOAD`] at 0x100.
+fn with_area_on(mut img: Image, mut sector: Vec<u8>) -> Image {
+    sector[0x100..0x110].copy_from_slice(&AREA_PAYLOAD);
+    img.bytes_mut()[KV_ADDR..KV_ADDR + KV_SIZE].copy_from_slice(&sector);
+    assert_eq!(
+        contains(img.bytes(), &AREA_PAYLOAD),
+        1,
+        "the payload is in the area only"
+    );
+    img
+}
+
+/// A sector whose first four bytes are not the area's magic: `Bad`.
+fn with_bad_area() -> Image {
+    bad_area_on(corpus())
+}
+
+fn bad_area_on(base: Image) -> Image {
+    let img = with_area_on(base, vec![0u8; KV_SIZE]);
+    assert_eq!(area_state(&img), AreaState::Bad);
+    img
+}
+
+/// The area's magic with a version above this build's: `Newer`.
+fn with_newer_area() -> Image {
+    newer_area_on(corpus())
+}
+
+fn newer_area_on(base: Image) -> Image {
+    let mut s = vec![0u8; KV_SIZE];
+    s[..4].copy_from_slice(b"RFKV");
+    s[4] = KV_VERSION + 1;
+    let img = with_area_on(base, s);
+    assert_eq!(area_state(&img), AreaState::Newer);
+    img
+}
+
+fn area_state(img: &Image) -> AreaState {
+    parse_area(img.bytes()[KV_ADDR..KV_ADDR + KV_SIZE].try_into().unwrap()).state
+}
+
+fn area(img: &Image) -> &[u8] {
+    &img.bytes()[KV_ADDR..KV_ADDR + KV_SIZE]
+}
+
+/// How many times `needle` occurs in `hay`.
+fn contains(hay: &[u8], needle: &[u8]) -> usize {
+    hay.windows(needle.len()).filter(|w| *w == needle).count()
+}
+
+/// `img` written as the source file `dir/source.bin`, opened from it, one channel name edited, and the draft saved.
+fn saved_area_draft(dir: &Path, img: &Image) -> (std::path::PathBuf, Draft, Editor) {
+    let src = dir.join("source.bin");
+    std::fs::write(&src, img.bytes()).unwrap();
+    let (opened, _) = classify_file(&std::fs::read(&src).unwrap()).unwrap();
+    assert!(opened == *img, "the source opens as the image written");
+    let draft = Draft {
+        dir: dir.join("drafts"),
+    };
+    let mut ed = Editor::open(opened, EditorSource::File(src.clone()), Family::Fork);
+    ed.set_cell(CsvTable::Channels, 0, name_col(), "AreaEdit")
+        .unwrap();
+    draft.save(&ed).unwrap();
+    (src, draft, ed)
+}
+
+fn draft_bin(draft: &Draft) -> Vec<u8> {
+    let bin = std::fs::read(draft.dir.join("current.bin")).unwrap();
+    bin.strip_prefix(DRAFT_MAGIC)
+        .expect("the draft starts with its marker")
+        .to_vec()
+}
+
+fn draft_meta(draft: &Draft) -> serde_json::Value {
+    serde_json::from_slice(&std::fs::read(draft.dir.join("current.json")).unwrap()).unwrap()
+}
+
+/// Every cell of the six editable tables.
+fn tables(cp: &dm32_codeplug::model::Codeplug) -> Vec<Vec<String>> {
+    SIX.iter()
+        .map(|&t| {
+            let n = columns(t, Family::Fork).len();
+            (0..rows(cp, t))
+                .flat_map(|r| (0..n).map(move |c| dm32_codeplug::csv::cell(cp, t, r, c)))
+                .collect()
+        })
+        .collect()
+}
+
+const SIX: [CsvTable; 6] = [
+    CsvTable::Channels,
+    CsvTable::Zones,
+    CsvTable::Contacts,
+    CsvTable::RxLists,
+    CsvTable::DtmfContacts,
+    CsvTable::Aprs,
+];
+
+fn assert_area_blanked(img: &Image, what: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, draft, ed) = saved_area_draft(dir.path(), img);
+    let bin = draft_bin(&draft);
+    assert!(
+        bin[KV_ADDR..KV_ADDR + KV_SIZE].iter().all(|&b| b == 0xFF),
+        "{what}: the draft's settings area is not erased"
+    );
+    let file = std::fs::read(draft.dir.join("current.bin")).unwrap();
+    assert_eq!(
+        contains(&file, &AREA_PAYLOAD),
+        0,
+        "{what}: the area's payload is in current.bin"
+    );
+    assert_eq!(
+        draft_meta(&draft)["settings_area_blanked"],
+        serde_json::Value::Bool(true),
+        "{what}"
+    );
+    // the decoder takes an erased area: the six tables read as the editor's
+    let have = decode(&Image::from_bytes(&bin), Family::Fork);
+    assert!(
+        tables(&have) == tables(ed.cp()),
+        "{what}: the blanked draft decodes to other tables"
+    );
+}
+
+#[test]
+fn bad_area_draft_holds_no_area_bytes() {
+    assert_area_blanked(&with_bad_area(), "bad");
+}
+
+#[test]
+fn newer_area_draft_holds_no_area_bytes() {
+    assert_area_blanked(&with_newer_area(), "newer");
+}
+
+#[test]
+fn blanked_draft_restores_area_from_source() {
+    for (what, img) in [("bad", with_bad_area()), ("newer", with_newer_area())] {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, draft, ed) = saved_area_draft(dir.path(), &img);
+        assert!(draft.offer().unwrap().keys_ok, "{what}");
+        let r = draft.restore().unwrap();
+        assert!(!r.keys_missing(), "{what}");
+        assert_eq!(name(&r, 0), "AreaEdit", "{what}");
+        let have = r
+            .encode_for_write()
+            .expect("a restored model may be written");
+        assert!(
+            area(&have) == area(&img),
+            "{what}: the restored area is not the source's"
+        );
+        assert!(
+            have == ed.encode().unwrap(),
+            "{what}: the restored model encodes to the edited model"
+        );
+    }
+}
+
+#[test]
+fn blanked_draft_with_changed_source_is_keys_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (src, draft, _) = saved_area_draft(dir.path(), &with_bad_area());
+    let mut b = std::fs::read(&src).unwrap();
+    b[KV_ADDR + 0x100] ^= 0xFF;
+    std::fs::write(&src, b).unwrap();
+    assert!(!draft.offer().unwrap().keys_ok);
+    let r = draft.restore().unwrap();
+    assert!(r.keys_missing());
+    assert_eq!(name(&r, 0), "AreaEdit");
+    assert!(matches!(
+        r.encode_for_write(),
+        Err(WriteImageError::KeysMissing)
+    ));
+}
+
+#[test]
+fn blanked_draft_with_missing_source_is_keys_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (src, draft, _) = saved_area_draft(dir.path(), &with_newer_area());
+    std::fs::remove_file(&src).unwrap();
+    let r = draft.restore().unwrap();
+    assert!(r.keys_missing());
+    assert!(matches!(
+        r.encode_for_write(),
+        Err(WriteImageError::KeysMissing)
+    ));
+}
+
+/// A Valid area (the corpus's) or an Empty one: the draft is exactly the stripped model, as before 8a2.
+fn assert_area_not_blanked(img: &Image, what: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, draft, ed) = saved_area_draft(dir.path(), img);
+    let want = without_secrets(&ed.encode().unwrap(), Family::Fork);
+    assert!(
+        draft_bin(&draft) == want.bytes(),
+        "{what}: the draft is not the stripped model"
+    );
+    assert_eq!(
+        draft_meta(&draft)["settings_area_blanked"],
+        serde_json::Value::Bool(false),
+        "{what}"
+    );
+    assert!(!draft.restore().unwrap().keys_missing(), "{what}");
+}
+
+#[test]
+fn valid_area_draft_unchanged_by_8a2() {
+    let img = corpus();
+    assert_eq!(area_state(&img), AreaState::Valid);
+    assert_area_not_blanked(&img, "valid");
+}
+
+#[test]
+fn empty_area_is_not_blanked() {
+    let mut img = corpus();
+    img.bytes_mut()[KV_ADDR..KV_ADDR + KV_SIZE].fill(0xFF);
+    assert_eq!(area_state(&img), AreaState::Empty);
+    assert_area_not_blanked(&img, "empty");
+}
+
+/// A `current.json` from before 8a2 (no `settings_area_blanked`) over a blanked `current.bin`: restored, without a
+/// panic, and keys-missing: an erased area where the source's is Bad or Newer is never taken as the model's.
+#[test]
+fn pre_8a2_draft_json_restores_as_before() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, draft, _) = saved_area_draft(dir.path(), &with_bad_area());
+    let mut meta = draft_meta(&draft);
+    meta.as_object_mut()
+        .unwrap()
+        .remove("settings_area_blanked")
+        .expect("the field was written");
+    std::fs::write(
+        draft.dir.join("current.json"),
+        serde_json::to_vec(&meta).unwrap(),
+    )
+    .unwrap();
+    assert!(draft.offer().is_some());
+    assert!(!draft.offer().unwrap().keys_ok);
+    let r = draft.restore().expect("restored");
+    assert_eq!(name(&r, 0), "AreaEdit");
+    assert!(r.keys_missing());
+    assert!(matches!(
+        r.encode_for_write(),
+        Err(WriteImageError::KeysMissing)
+    ));
+}
+
+/// Spec 8a2 §5.3: no edit of the six tables rewrites a settings area that is not Valid.
+#[test]
+fn no_edit_path_changes_a_non_valid_area() {
+    for (what, img) in [("bad", with_bad_area()), ("newer", with_newer_area())] {
+        for t in SIX {
+            let check = |ed: &Editor, op: &str| {
+                let have = ed.encode().unwrap();
+                assert!(
+                    area(&have) == area(&img),
+                    "{what}: {t:?} {op} rewrote the settings area"
+                );
+            };
+            let open = || {
+                Editor::open(
+                    img.clone(),
+                    EditorSource::File("a.bin".into()),
+                    Family::Fork,
+                )
+            };
+            let name_c = columns(t, Family::Fork)
+                .iter()
+                .position(|h| h.contains("Name"))
+                .unwrap_or_else(|| panic!("{t:?}: no name column"));
+
+            let mut ed = open();
+            if rows(ed.cp(), t) == 0 {
+                ed.add_row(t).unwrap();
+            }
+            ed.set_cell(t, 0, name_c, "Sweep").unwrap();
+            check(&ed, "set_cell");
+
+            let mut ed = open();
+            ed.add_row(t).unwrap();
+            check(&ed, "add_row");
+
+            let mut ed = open();
+            if rows(ed.cp(), t) > 0 {
+                ed.duplicate_row(t, 0).unwrap();
+                check(&ed, "duplicate_row");
+                let mut ed = open();
+                ed.remove_row(t, 0).unwrap();
+                check(&ed, "remove_row");
+                let mut ed = open();
+                ed.renumber_table(t).unwrap();
+                check(&ed, "renumber_table");
+            }
+        }
+    }
+}
+
+const MEMBERS_CORPUS: &[u8] = include_bytes!("../../../conformance/codeplug/corpus.bin");
+
+/// Every Mode word the importer takes, by its canonical spelling (csv.js `MODE_WORDS` and the NXDN rate words).
+const MODE_WORDS: [&str; 14] = [
+    "FM",
+    "DMR",
+    "NXDN",
+    "NXDN48",
+    "NXDN96",
+    "NXDN Scrambler",
+    "NXDN 4800 Scrambler",
+    "YSF",
+    "P25",
+    "P25T",
+    "T3",
+    "AM",
+    "M17",
+    "D-STAR",
+];
+
+/// The values the widened sweep tries in column `c` of table `t`: every value any row of either corpus shows in
+/// that column (Valid areas, so kind parameters appear), a blank, and for Mode every mode word.
+fn sweep_values(t: CsvTable, c: usize) -> Vec<String> {
+    let mut v: Vec<String> = vec![String::new()];
+    for img in [corpus(), Image::from_bytes(MEMBERS_CORPUS)] {
+        let cp = decode(&img, Family::Fork);
+        for r in 0..rows(&cp, t) {
+            v.push(dm32_codeplug::csv::cell(&cp, t, r, c));
+        }
+    }
+    if columns(t, Family::Fork)[c] == "Mode" {
+        v.extend(MODE_WORDS.iter().map(|m| m.to_string()));
+    }
+    v.sort();
+    v.dedup();
+    v
+}
+
+/// The refusal's text when `r` is a settings-area refusal (Bad or Newer); any other outcome is `None`.
+fn area_refusal<T>(r: Result<T, dm32_codeplug::model::EditError>) -> Option<String> {
+    match r {
+        Err(e) if e.to_string().starts_with("the settings area") => Some(e.to_string()),
+        _ => None,
+    }
+}
+
+/// The words a settings-area refusal must carry on an area of state `what` ("bad" or "newer").
+fn refusal_words(what: &str) -> &'static str {
+    match what {
+        "bad" => "settings area can't be read",
+        _ => "written by newer firmware than this app knows",
+    }
+}
+
+/// Spec 8a2 §5.3 (Ruling F-a), widened: every editable column of the six tables with every value the corpora show
+/// (Mode with every mode word; on channels each column also after the channel is set to each mode first), every
+/// row operation, and `set_members` on zones and RX lists, on a Bad-area and a Newer-area codeplug: the encoded
+/// settings area is the source's, byte for byte, or the edit is refused with the plain message for that area (Bad:
+/// unreadable; Newer: newer firmware). The refused set is exactly the 14 kind Mode words, on Bad and Newer alike.
+#[test]
+fn no_edit_rewrites_a_non_valid_area_widened() {
+    use dm32_codeplug::csv;
+    use dm32_codeplug::model::{Codeplug, Member};
+    let mut refused: std::collections::BTreeSet<String> = Default::default();
+    let mut cases = 0usize;
+    let mode_c = col(CsvTable::Channels, "Mode");
+    for (base_name, base) in [
+        ("modes", corpus()),
+        ("members", Image::from_bytes(MEMBERS_CORPUS)),
+    ] {
+        for (what, img) in [
+            ("bad", bad_area_on(base.clone())),
+            ("newer", newer_area_on(base.clone())),
+        ] {
+            // the model as opened, with at least one row in every table (a row added on an empty table)
+            let mut opened = decode(&img, Family::Fork);
+            for t in SIX {
+                if rows(&opened, t) == 0 {
+                    csv::add_row(&mut opened, t).unwrap();
+                }
+            }
+            let mut check = |cp: &Codeplug, op: &str, refusal: Option<String>| {
+                cases += 1;
+                let have = encode(cp).unwrap_or_else(|e| {
+                    panic!("{base_name}/{what}: {op}: accepted, then encode refused: {e}")
+                });
+                assert!(
+                    area(&have) == area(&img),
+                    "{base_name}/{what}: {op} rewrote the settings area"
+                );
+                if let Some(text) = refusal {
+                    assert!(
+                        text.contains(refusal_words(what)),
+                        "{base_name}/{what}: {op}: {text}"
+                    );
+                    refused.insert(format!("{base_name}/{what}: {op}"));
+                }
+            };
+            let pre_modes: Vec<Option<&str>> = std::iter::once(None)
+                .chain(MODE_WORDS.iter().map(|m| Some(*m)))
+                .collect();
+            for t in SIX {
+                let headers = columns(t, Family::Fork);
+                for (c, &header) in headers.iter().enumerate() {
+                    if header == "Number" {
+                        continue;
+                    }
+                    let values = sweep_values(t, c);
+                    // on channels every column is also tried after the channel is set to each mode first
+                    let modes: &[Option<&str>] = if t == CsvTable::Channels && header != "Mode" {
+                        &pre_modes
+                    } else {
+                        &[None]
+                    };
+                    for m in modes {
+                        let mut start = opened.clone();
+                        if let Some(m) = m {
+                            // a mode refused here is checked in the Mode column's own pass
+                            if csv::set_cell(&mut start, CsvTable::Channels, 0, mode_c, m).is_err()
+                            {
+                                continue;
+                            }
+                        }
+                        for v in &values {
+                            let mut cp = start.clone();
+                            let op = format!("{t:?} {header}={v:?} (mode first: {m:?})");
+                            match csv::set_cell(&mut cp, t, 0, c, v) {
+                                Err(e) if e.key.starts_with("area_") => {
+                                    assert!(
+                                        tables(&cp) == tables(&start),
+                                        "{op}: a refused edit changed the model"
+                                    );
+                                    check(&cp, &op, Some(e.text))
+                                }
+                                _ => check(&cp, &op, None),
+                            }
+                        }
+                    }
+                }
+                // the row operations, on every table
+                let mut cp = opened.clone();
+                let r = csv::add_row(&mut cp, t).map(|_| ());
+                check(&cp, &format!("{t:?} add_row"), area_refusal(r));
+                let mut cp = opened.clone();
+                let r = csv::duplicate_row(&mut cp, t, 0).map(|_| ());
+                check(&cp, &format!("{t:?} duplicate_row"), area_refusal(r));
+                let mut cp = opened.clone();
+                let r = csv::remove_row(&mut cp, t, 0);
+                check(&cp, &format!("{t:?} remove_row"), area_refusal(r));
+                let mut cp = opened.clone();
+                let r = csv::renumber_table(&mut cp, t);
+                check(&cp, &format!("{t:?} renumber_table"), area_refusal(r));
+            }
+            // Editor::set_members on zones (channels) and RX lists (contacts): the first members of the pool, and none
+            let numbers = |t: CsvTable| -> Vec<u16> {
+                let nc = col(t, "Number");
+                (0..rows(&opened, t).min(3))
+                    .filter_map(|r| csv::cell(&opened, t, r, nc).parse().ok())
+                    .collect()
+            };
+            let pools = [
+                (CsvTable::Zones, numbers(CsvTable::Channels)),
+                (CsvTable::RxLists, numbers(CsvTable::Contacts)),
+            ];
+            for (t, pool) in pools {
+                for members in [
+                    pool.iter().map(|&n| Member::Record(n)).collect(),
+                    Vec::new(),
+                ] {
+                    let mut ed = Editor::open(
+                        img.clone(),
+                        EditorSource::File("a.bin".into()),
+                        Family::Fork,
+                    );
+                    if rows(ed.cp(), t) == 0 {
+                        ed.add_row(t).unwrap();
+                    }
+                    let op = format!("Editor::set_members {t:?} {members:?}");
+                    let r = ed.set_members(t, 0, members);
+                    check(ed.cp(), &op, area_refusal(r));
+                    let have = ed.encode().unwrap();
+                    assert!(area(&have) == area(&img), "{op} (editor encode)");
+                }
+            }
+        }
+    }
+    // the report lists what was refused (cargo test -- --nocapture)
+    println!("{cases} cases; {} refused:", refused.len());
+    for r in &refused {
+        println!("refused: {r}");
+    }
+    // the kind modes are refused on Bad and on Newer alike (Ruling F-a, and the operator's ruling for Newer), and nothing
+    // else is: the same set on both
+    for base in ["modes", "members"] {
+        for what in ["bad", "newer"] {
+            let set: Vec<&str> = refused
+                .iter()
+                .filter_map(|r| r.strip_prefix(&format!("{base}/{what}: ")))
+                .collect();
+            assert!(
+                set.iter().any(|r| r.contains("Mode=\"NXDN\"")),
+                "{base}/{what}: the NXDN Mode edit is refused; refused: {set:?}"
+            );
+            assert!(
+                set.iter().all(|r| r.starts_with("Channels Mode=")),
+                "{base}/{what}: only Mode edits are refused: {set:?}"
+            );
+            assert_eq!(
+                set.len(),
+                14,
+                "{base}/{what}: the 14 kind mode words: {set:?}"
+            );
+        }
+    }
+}
+
+/// The corpus with zones and RX lists (the modes corpus has none).
+fn members_editor() -> Editor {
+    Editor::open(
+        Image::from_bytes(include_bytes!("../../../conformance/codeplug/corpus.bin")),
+        EditorSource::File("corpus.bin".into()),
+        Family::Fork,
+    )
+}
+
+#[test]
+fn set_members_is_one_undo_step() {
+    use dm32_codeplug::model::Member;
+    let mut ed = members_editor();
+    let old = ed.cp().zone_members(0).unwrap();
+    let mut new = old.clone();
+    new.pop();
+    assert_ne!(new, old);
+    ed.set_members(CsvTable::Zones, 0, new.clone()).unwrap();
+    assert!(ed.dirty());
+    assert_eq!(ed.cp().zone_members(0).unwrap(), new);
+    assert!(ed.undo());
+    assert_eq!(ed.cp().zone_members(0).unwrap(), old);
+    // an RX list too: the row is mapped to the list's number
+    let n = ed.cp().rx_lists()[0].number();
+    let old = ed.cp().rx_members(n).unwrap();
+    let new: Vec<Member> = Vec::new();
+    ed.set_members(CsvTable::RxLists, 0, new).unwrap();
+    assert!(ed.cp().rx_members(n).unwrap().is_empty());
+    assert!(ed.undo());
+    assert_eq!(ed.cp().rx_members(n).unwrap(), old);
+}
+
+#[test]
+fn set_members_unchanged_is_no_step() {
+    let mut ed = members_editor();
+    let rev = ed.revision();
+    let dirty = ed.dirty();
+    let m = ed.cp().zone_members(0).unwrap();
+    ed.set_members(CsvTable::Zones, 0, m).unwrap();
+    let n = ed.cp().rx_lists()[0].number();
+    let m = ed.cp().rx_members(n).unwrap();
+    ed.set_members(CsvTable::RxLists, 0, m).unwrap();
+    assert_eq!(ed.revision(), rev);
+    assert_eq!(ed.dirty(), dirty);
+    assert!(!ed.undo());
 }
