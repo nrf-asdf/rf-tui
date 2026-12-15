@@ -170,13 +170,9 @@ fn no_old_name_in_sources() {
             .unwrap()
             .to_string_lossy()
             .replace('\\', "/");
-        // build_upstream.rs tests tools/build-upstream.sh, which names the old data folder
         let name_kept = matches!(
             rel.as_str(),
-            "rf-tui/src/data_dir.rs"
-                | "rf-tui/tests/data_dir.rs"
-                | "rf-tui/tests/rename.rs"
-                | "rf-tui/tests/build_upstream.rs"
+            "rf-tui/src/data_dir.rs" | "rf-tui/tests/data_dir.rs" | "rf-tui/tests/rename.rs"
         );
         let dm32_kept = name_kept;
         for (i, line) in std::fs::read_to_string(&f).unwrap().lines().enumerate() {

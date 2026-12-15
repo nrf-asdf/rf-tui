@@ -165,18 +165,32 @@ fn build_upstream_clone_without_the_pin_exits_3() {
     assert!(!t.path().join("o").exists());
 }
 
+/// Either old data dir (and no new one) refuses the default `--out`: the binary moves the old dir on its first start,
+/// so the script must not create the new one ahead of that.
 #[test]
 fn build_upstream_old_data_dir_refuses_the_default_out() {
-    let home = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(home.path().join(".local/share/dm32-tui")).unwrap();
-    let res = Command::new("sh")
-        .arg(script())
-        .env("HOME", home.path())
-        .output()
-        .unwrap();
-    assert_eq!(res.status.code(), Some(3));
-    assert!(String::from_utf8_lossy(&res.stderr).contains("run rf-tui once"));
-    assert!(!home.path().join(".local/share/rf-tui").exists());
+    for old in rf_tui::data_dir::OLD_NAMES {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join(".local/share").join(old)).unwrap();
+        let res = Command::new("sh")
+            .arg(script())
+            .env("HOME", home.path())
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&res.stderr);
+        assert_eq!(res.status.code(), Some(3), "{old}: {err}");
+        assert!(err.contains(old), "{old}: {err}");
+        assert!(err.contains("run rf-tui once"), "{old}: {err}");
+        assert!(err.contains("--out"), "{old}: {err}");
+        assert!(
+            !home
+                .path()
+                .join(".local/share")
+                .join(rf_tui::data_dir::NAME)
+                .exists(),
+            "{old}"
+        );
+    }
 }
 
 /// A build that fails (git submodule stubbed to fail, so no network) leaves the clone, OUT and the temp dir as they were.

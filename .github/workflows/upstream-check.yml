@@ -1,0 +1,31 @@
+# Weekly: what the upstreams pinned in UPSTREAM.lock have done since the pins (tools/upstream-check.sh).
+# Exit 10 (something rf-tui depends on changed) is a warning, not a failure; any other non-zero exit fails.
+name: Upstream check
+on:
+  schedule:
+    - cron: "0 4 * * 1"   # Mondays, 04:00 UTC
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  upstream-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check the upstreams
+        run: |
+          rc=0
+          tools/upstream-check.sh --cache .upstream-cache --out upstream-report.md || rc=$?
+          if [ "$rc" -eq 10 ]; then
+            echo "::warning::upstream changed something rf-tui depends on; see the upstream-report artifact"
+          elif [ "$rc" -ne 0 ]; then
+            exit "$rc"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: upstream-report
+          path: upstream-report.md
+          retention-days: 90
+          if-no-files-found: warn

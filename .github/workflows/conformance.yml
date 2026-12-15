@@ -1,0 +1,23 @@
+# Re-records the web app's FakeCpsRadio trace and fails if it differs from the committed golden.
+name: Conformance
+on:
+  schedule:
+    - cron: "0 3 * * 1"   # Mondays, 03:00 UTC
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  conformance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Re-record and compare
+        run: |
+          commit="$(awk -F'"' '/^\[/{s=($0=="[web_app]")} s && /^commit *=/{print $2}' UPSTREAM.lock)"
+          git clone https://github.com/donttellmeimcute/dm32-web-cps-flasher.git /tmp/webapp
+          git -C /tmp/webapp checkout "$commit"
+          DM32_WEBAPP_DIR=/tmp/webapp conformance/regen.sh --check

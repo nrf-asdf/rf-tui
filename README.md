@@ -1,10 +1,10 @@
 # rf-tui
 
-**rf-tui is an independent, unofficial tool. It is not part of, and not endorsed by, the RadioFoundry project.** It supports the Baofeng DM-32UV running RadioFoundry firmware and the DM32-nxdn-p25 fork.
+**rf-tui is an independent, unofficial tool for radios running RadioFoundry firmware. It is not part of, and not endorsed by, the RadioFoundry project.** It supports the Baofeng DM-32UV running RadioFoundry firmware and the DM32-nxdn-p25 fork.
 
 A Rust terminal UI for programming and flashing the Baofeng DM-32UV radio.
 
-This tool was renamed, and its earlier command no longer exists: install and run `rf-tui`. The scripted-write switch was renamed too: `DM32_ALLOW_SCRIPTED_WRITE` is now `RFTUI_ALLOW_SCRIPTED_WRITE`, and the old name is refused (exit 2, nothing sent) even if the new one is set. The refusal applies only to `--yes` on a real port without `--dry-run`; no other command reads the old name. The data dir moved as well: see [The data dir](#the-data-dir).
+This tool was renamed, and its earlier commands no longer exist: install and run `rf-tui` (`cargo install --locked --path crates/rf-tui`). The scripted-write switch was renamed too: `DM32_ALLOW_SCRIPTED_WRITE` is now `RFTUI_ALLOW_SCRIPTED_WRITE`, and the old name is refused (exit 2, nothing sent) even if the new one is set. The refusal applies only to `--yes` on a real port without `--dry-run`; no other command reads the old name. The data dir moved as well: see [The data dir](#the-data-dir).
 
 Upstream revisions are pinned in `UPSTREAM.lock`.
 
@@ -48,10 +48,12 @@ reports). Nothing extra is read from the radio to file one. A flash backup throu
 in `unsorted/backups/`. The TUI's Backups list shows every radio's folder and `unsorted`; using a backup still checks
 the bundle's chip UID against the radio's, so another radio's bundle is refused as before.
 
-On the first start after the rename, the data folder left by the tool's earlier name is moved here once (with a notice on stderr),
-and its `backups/` sorted: flash bundles by the chip UID in their `backup.json` into `radios/<UID>/backups/`,
-everything else into `unsorted/backups/`; nothing is overwritten. While the old dir holds a flash journal it is not
-moved and stays the data dir: finish the pending write or recovery first, and it moves on a later start. A
+On the first start after the rename, a data folder left by an earlier name of this tool (in `~/.local/share`, or
+`%LOCALAPPDATA%` on Windows) is moved here once, with a notice on stderr. If there is more than one, the one holding a
+flash journal is chosen, else the most recent name's. Its `backups/` are sorted: flash bundles by the chip UID in their
+`backup.json` into `radios/<UID>/backups/`, everything else into `unsorted/backups/`; nothing is overwritten. While the
+chosen old dir holds a flash journal it is not moved and stays the data dir: finish the pending write or recovery first,
+and it moves on a later start. Any other old dir is left alone, and a notice names it. A
 `backups/` left in the data dir (a sort that was interrupted) is sorted on every start, except while a flash journal
 is recorded.
 
@@ -797,7 +799,7 @@ manifest). It prints the image's SHA-256.
 `--clone` defaults to `~/Projects/github.com/RadioFoundry/RadioFoundry`; `--toolchain` is the csky-elf cross
 toolchain's `bin` directory (default `$RFOUNDRY_CROSS_BIN`, else `csky-elf-gcc` on `PATH`); `--out` defaults to
 `$HOME/.local/share/rf-tui/images/upstream-<git8>/` on macOS and Linux (elsewhere pass `--out`; the
-default is refused while only the data folder left by the tool's earlier name exists: run rf-tui once first) and must be absent
+default is refused while only a data folder left by an earlier name of this tool exists: run rf-tui once first, it moves the folder) and must be absent
 or empty. Nothing reaches it unless the build verified, so a failure leaves it untouched. `RFTUI_BIN` names the rf-tui used for the
 check. It needs the network for the submodules. Exit codes: 0 built and verified, 1 build or verification failed (or
 `--out` is not empty), 2 usage, 3 the clone, the pinned commit, the toolchain, python, git, make, shasum or rf-tui (`RFTUI_BIN`)

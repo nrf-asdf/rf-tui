@@ -42,11 +42,13 @@ esac
 git8=$(printf '%s' "$commit" | cut -c1-8)
 
 if [ -z "$out" ]; then
-	# the binary moves an old dm32-tui data dir on its first start: never create the new one ahead of that
-	if [ -d "$HOME/.local/share/dm32-tui" ] && [ ! -e "$HOME/.local/share/rf-tui" ]; then
-		echo "$HOME/.local/share/dm32-tui is the old data dir: run rf-tui once (it moves the old data dir), or pass --out" >&2
-		exit 3
-	fi
+	# the binary moves an old data dir on its first start: never create the new one ahead of that
+	for old in radiofoundry-tui dm32-tui; do
+		if [ -d "$HOME/.local/share/$old" ] && [ ! -e "$HOME/.local/share/rf-tui" ]; then
+			echo "$HOME/.local/share/$old is the old data dir: run rf-tui once (it moves the old data dir), or pass --out" >&2
+			exit 3
+		fi
+	done
 	out="$HOME/.local/share/rf-tui/images/upstream-$git8"
 fi
 case "$out" in /*) ;; *) out="$PWD/$out" ;; esac

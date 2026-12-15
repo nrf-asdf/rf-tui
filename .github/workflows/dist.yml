@@ -1,0 +1,53 @@
+# Release builds on every push to main: the five targets, checked by tools/check-dist.sh and kept as workflow
+# artifacts for 30 days. Nothing here creates a release or a tag. Signing and notarisation come later.
+name: Dist
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: always
+  ZIG_VERSION: "0.14.1"
+  ZIG_SHA256_X86_64: "24aeeec8af16c381934a6cd7d95c807a8cb2cf7df9fa40d359aa884195c4716c"
+jobs:
+  linux-windows:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: rustup show active-toolchain
+      - name: zig, pinned and checksum-verified
+        run: |
+          zname="zig-x86_64-linux-${ZIG_VERSION}"
+          curl -fsSL -o /tmp/zig.tar.xz "https://ziglang.org/download/${ZIG_VERSION}/${zname}.tar.xz"
+          echo "${ZIG_SHA256_X86_64}  /tmp/zig.tar.xz" | sha256sum -c -
+          sudo tar -xJf /tmp/zig.tar.xz -C /opt
+          sudo ln -s "/opt/${zname}/zig" /usr/local/bin/zig
+          zig version
+      - run: command -v cargo-zigbuild || cargo install --locked cargo-zigbuild
+      - run: rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl x86_64-pc-windows-gnu
+      - run: tools/dist.sh
+      - run: tools/check-dist.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-linux-windows
+          path: dist/
+          retention-days: 30
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: rustup show active-toolchain
+      - run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - run: tools/dist.sh --targets aarch64-apple-darwin,x86_64-apple-darwin
+      - run: tools/check-dist.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-macos
+          path: dist/
+          retention-days: 30
