@@ -17,6 +17,7 @@ fn cfg(start: &Path) -> PickerConfig {
     PickerConfig {
         title: "Open a file".into(),
         start: start.to_path_buf(),
+        what: "widgets".into(),
         fallback: vec![],
         shortcuts: vec![],
         show: Box::new(|_, _| true),
@@ -234,8 +235,8 @@ fn missing_start_falls_back() {
     let p = FilePicker::open(c);
     assert_eq!(p.dir(), d.path());
     let note = p.note().expect("a note");
-    assert!(note.contains("not-there"), "{note}");
-    assert!(note.contains("saved yet"), "{note}");
+    assert!(!note.contains("not-there"), "{note}");
+    assert!(note.contains("no widgets saved yet"), "{note}");
     assert!(!note.contains("can't be opened"), "{note}");
 }
 

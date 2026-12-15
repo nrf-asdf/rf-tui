@@ -14,10 +14,13 @@ use dm32_proto::identify::Firmware;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use rf_tui::app::{Action, App, LogLine, Screen, Tab, action_for_app, update};
+use rf_tui::app::{
+    Action, App, LogLine, Modal, PickTarget, Screen, Tab, action_for_app, on_key, update,
+};
 use rf_tui::flash_cmd::{BackupArgs, FlashCmd, SIM_DIR};
 use rf_tui::gates::flash::{EXIT_NOT_CONFIRMED_AFTER, Flashed, PlanShown};
 use rf_tui::releases::{Asset, Release, ReleaseSource, git_of_tag};
+use rf_tui::tui::file_picker::FilePicker;
 use rf_tui::tui::flasher::{
     ALREADY_HELD, Field, Focus, LOG_CAP, NO_PORT, RUN_RECOVER, Source, Step, result_for,
 };
@@ -139,22 +142,56 @@ fn go_to(app: &mut App, field: Field) {
     panic!("no {field:?} on {:?}", app.flasher.step);
 }
 
-/// Type `text` into a path field (Enter, the text, Enter).
-fn type_path(app: &mut App, field: Field, text: &str) {
+fn key(app: &mut App, code: KeyCode, mods: KeyModifiers) {
+    assert_eq!(on_key(app, KeyEvent::new(code, mods), false), None);
+}
+
+/// The text a path field holds.
+fn field_text(app: &App, step: Step, field: Field) -> String {
+    let f = &app.flasher.forms;
+    match (step, field) {
+        (Step::Install, Field::Image) => &f.install.image,
+        (Step::Install, Field::Manifest) => &f.install.manifest,
+        (Step::Recover, Field::File) => &f.recover.file,
+        (Step::Recover, Field::Manifest) => &f.recover.manifest,
+        (Step::Verify, Field::Image) => &f.verify.image,
+        (Step::Verify, Field::Manifest) => &f.verify.manifest,
+        _ => panic!("{field:?} is no path field of {step:?}"),
+    }
+    .clone()
+}
+
+/// The open modal's file picker, opened for `step`'s `field` (fails when there is none).
+fn picker(app: &App, step: Step, field: Field) -> &FilePicker {
+    match &app.modal {
+        Some(Modal::File { picker, target }) => {
+            assert_eq!(*target, PickTarget::Flasher(step, field));
+            picker
+        }
+        _ => panic!("no file picker: {:?}", app.message),
+    }
+}
+
+/// Enter on `field` of the current step: the picker opens.
+fn open_picker(app: &mut App, field: Field) {
     go_to(app, field);
     act(app, Action::Select);
-    assert!(app.flasher.edit.is_some(), "Enter opens the field");
-    while app
-        .flasher
-        .edit
-        .as_ref()
-        .is_some_and(|e| !e.text.is_empty())
-    {
-        act(app, Action::Backspace);
+    picker(app, app.flasher.step, field);
+}
+
+/// Type `text` into a path field: Enter opens the picker, the old text is backspaced away, `text` is typed (an
+/// absolute path: the picker's path mode), Enter chooses it.
+fn type_path(app: &mut App, field: Field, text: &str) {
+    let step = app.flasher.step;
+    open_picker(app, field);
+    for _ in 0..field_text(app, step, field).chars().count() {
+        key(app, KeyCode::Backspace, KeyModifiers::NONE);
     }
-    app.paste(text);
-    act(app, Action::Select);
-    assert!(app.flasher.edit.is_none());
+    for c in text.chars() {
+        key(app, KeyCode::Char(c), KeyModifiers::NONE);
+    }
+    key(app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(app.modal.is_none(), "{:?}", app.message);
 }
 
 fn run(app: &mut App) {
@@ -782,8 +819,9 @@ fn form_takes_no_keys_while_op_runs() {
     open_step(&mut app, Step::Install);
     go_to(&mut app, Field::Image);
     act(&mut app, Action::Select);
-    app.paste("half");
-    assert!(app.flasher.edit.is_some());
+    assert!(app.modal.is_some());
+    key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    assert!(app.modal.is_none());
     let backup = FlashCmd::Backup(BackupArgs {
         port: sim::SIM_PORT.into(),
         any_cable: false,
@@ -793,7 +831,6 @@ fn form_takes_no_keys_while_op_runs() {
         out: None,
     });
     app.start_op(Step::Backup, backup).unwrap();
-    assert!(app.flasher.edit.is_none(), "the hidden edit is closed");
     let (step, focus, field) = (app.flasher.step, app.flasher.focus, app.flasher.field);
     let forms = app.flasher.forms.clone();
     for a in [
@@ -810,7 +847,7 @@ fn form_takes_no_keys_while_op_runs() {
             "{a:?}"
         );
         assert_eq!(app.flasher.forms, forms, "{a:?}");
-        assert!(app.flasher.edit.is_none(), "{a:?}");
+        assert!(app.modal.is_none(), "{a:?}");
     }
     // `q` is quit, refused with the message: it neither quits nor types
     let q = KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE);
@@ -1946,4 +1983,138 @@ fn source_switch_mid_load_discards_old_list() {
     assert_eq!(app.message.as_deref(), Some(DOWNLOADING));
     let _ = gtx.send(());
     wait_net(&mut app);
+}
+
+// ---- the path fields use the file picker ----
+
+fn sim_images(dir: &Path) -> PathBuf {
+    let d = dir.join(SIM_DIR).join("images");
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn sim_firmware(dir: &Path) -> PathBuf {
+    let d = dir.join(SIM_DIR).join("firmware");
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+#[test]
+fn enter_on_image_opens_picker_and_fills_field() {
+    let (mut app, dir) = sim_app("pick-image");
+    let images = sim_images(&dir);
+    std::fs::write(images.join("fw.bin"), [0u8; 16]).unwrap();
+    open_step(&mut app, Step::Install);
+    open_picker(&mut app, Field::Image);
+    let p = picker(&app, Step::Install, Field::Image);
+    assert_eq!(p.dir(), images);
+    let row = p.rows().iter().position(|r| r.contains("fw.bin")).unwrap();
+    for _ in 0..row {
+        key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+    }
+    key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(app.modal.is_none());
+    assert_eq!(
+        app.flasher.forms.install.image,
+        images.join("fw.bin").display().to_string()
+    );
+}
+
+#[test]
+fn manifest_shows_json_only() {
+    let (mut app, dir) = sim_app("pick-manifest");
+    let fw = sim_firmware(&dir);
+    std::fs::write(fw.join("m.json"), "{}").unwrap();
+    std::fs::write(fw.join("fw.bin"), [0u8; 16]).unwrap();
+    open_step(&mut app, Step::Verify);
+    open_picker(&mut app, Field::Manifest);
+    let p = picker(&app, Step::Verify, Field::Manifest);
+    assert_eq!(p.dir(), fw);
+    assert!(p.rows().iter().any(|r| r.contains("m.json")));
+    assert!(!p.rows().iter().any(|r| r.contains("fw.bin")));
+    key(&mut app, KeyCode::Char('a'), KeyModifiers::CONTROL);
+    let p = picker(&app, Step::Verify, Field::Manifest);
+    assert!(p.rows().iter().any(|r| r.contains("fw.bin")));
+}
+
+#[test]
+fn recover_file_accepts_bin_and_zip() {
+    let (mut app, dir) = sim_app("pick-recover");
+    let images = sim_images(&dir);
+    for n in ["a.bin", "b.zip", "c.json", "d.txt"] {
+        std::fs::write(images.join(n), [0u8; 16]).unwrap();
+    }
+    open_step(&mut app, Step::Recover);
+    open_picker(&mut app, Field::File);
+    let p = picker(&app, Step::Recover, Field::File);
+    let rows = p.rows();
+    assert!(rows.iter().any(|r| r.contains("a.bin")), "{rows:?}");
+    assert!(rows.iter().any(|r| r.contains("b.zip")), "{rows:?}");
+    assert!(!rows.iter().any(|r| r.contains("c.json")), "{rows:?}");
+    assert!(!rows.iter().any(|r| r.contains("d.txt")), "{rows:?}");
+    assert!(
+        rows.iter().any(|r| r.contains("backups (by radio)")),
+        "{rows:?}"
+    );
+    // an image field takes no .zip, and offers no backups shortcut
+    key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    open_step(&mut app, Step::Verify);
+    open_picker(&mut app, Field::Image);
+    let rows = picker(&app, Step::Verify, Field::Image).rows();
+    assert!(!rows.iter().any(|r| r.contains("b.zip")), "{rows:?}");
+    assert!(
+        !rows.iter().any(|r| r.contains("backups (by radio)")),
+        "{rows:?}"
+    );
+}
+
+#[test]
+fn existing_value_prefilled_in_path_mode() {
+    let (mut app, dir) = sim_app("pick-prefill");
+    let img = test_image(&dir, "deadbee1", 11);
+    install(&mut app, &img);
+    answer_all(&mut app);
+    open_step(&mut app, Step::Verify);
+    let shown = img.display().to_string();
+    assert_eq!(app.flasher.forms.verify.image, shown);
+    open_picker(&mut app, Field::Image);
+    // path mode lists no rows; the typed path is on screen
+    assert!(picker(&app, Step::Verify, Field::Image).rows().is_empty());
+    let on_screen = screen_w(&app, 400).join("\n");
+    assert!(on_screen.contains(&shown), "{on_screen}");
+}
+
+#[test]
+fn esc_leaves_field_unchanged() {
+    let (mut app, dir) = sim_app("pick-esc");
+    let img = test_image(&dir, "deadbee1", 11);
+    open_step(&mut app, Step::Install);
+    type_path(&mut app, Field::Image, &img.display().to_string());
+    let before = app.flasher.forms.clone();
+    open_picker(&mut app, Field::Image);
+    key(&mut app, KeyCode::Backspace, KeyModifiers::NONE);
+    key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    assert!(app.modal.is_none());
+    assert_eq!(app.flasher.forms, before);
+}
+
+#[test]
+fn missing_images_folder_note_names_firmware_images() {
+    let (mut app, dir) = sim_app("pick-note");
+    // the data dir exists (the fallback), its `images` and `firmware` were never made
+    std::fs::create_dir_all(dir.join(SIM_DIR)).unwrap();
+    open_step(&mut app, Step::Install);
+    open_picker(&mut app, Field::Image);
+    let note = picker(&app, Step::Install, Field::Image)
+        .note()
+        .unwrap()
+        .to_string();
+    assert!(note.contains("no firmware images saved yet"), "{note}");
+    key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    open_picker(&mut app, Field::Manifest);
+    let note = picker(&app, Step::Install, Field::Manifest)
+        .note()
+        .unwrap()
+        .to_string();
+    assert!(note.contains("no downloaded releases saved yet"), "{note}");
 }

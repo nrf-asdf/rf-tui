@@ -231,11 +231,10 @@ pub fn action_for(key: KeyEvent) -> Option<Action> {
     }
 }
 
-/// [`action_for`] for the running app: while the input line is open, or a Flasher path is being typed, every character
+/// [`action_for`] for the running app: while the input line is open, every character
 /// is text (so `q` and `j` type), otherwise the navigation keys apply. Ctrl-C always means quit.
 pub fn action_for_app(app: &App, key: KeyEvent) -> Option<Action> {
-    let typing = app.input.open
-        || (app.tab == Tab::Flasher && app.op.is_none() && app.flasher.edit.is_some());
+    let typing = app.input.open;
     if key.kind == KeyEventKind::Press
         && typing
         && !key.modifiers.contains(KeyModifiers::CONTROL)
@@ -313,8 +312,9 @@ fn modal_key(app: &mut App, key: KeyEvent) {
                     app.modal = None;
                     match target {
                         PickTarget::EditorOpen => editor_ui::file_picked(app, &path),
-                        // the Flasher's path fields take the picker in a later change
-                        PickTarget::Flasher(..) => {}
+                        PickTarget::Flasher(step, field) => {
+                            flasher::picked(app, step, field, &path);
+                        }
                     }
                 }
             }
@@ -448,8 +448,6 @@ impl App {
         self.not_busy()?;
         self.flasher.result = None;
         self.flasher.scroll = 0;
-        // the form is hidden while it runs: a path half typed is dropped, so no key goes to it unseen
-        self.flasher.edit = None;
         self.launch(step, cmd, then);
         Ok(())
     }
@@ -477,7 +475,6 @@ impl App {
         self.not_busy()?;
         self.flasher.result = None;
         self.flasher.scroll = 0;
-        self.flasher.edit = None;
         let line = crate::codeplug_cmd::command_line(&cmd).unwrap_or_default();
         self.start_job(line, OpCmd::Codeplug(cmd), Job::Codeplug(job));
         Ok(())
@@ -776,9 +773,6 @@ impl App {
             return;
         }
         if !self.input.open {
-            if self.tab == Tab::Flasher {
-                flasher::paste(self, text);
-            }
             return;
         }
         let first = text.split(['\n', '\r']).next().unwrap_or("");
@@ -824,8 +818,6 @@ pub fn update(
         Action::NextTab | Action::PrevTab => {
             if app.input.open {
                 app.message = Some("answer the question or press Esc first".into());
-            } else if app.flasher.edit.is_some() {
-                app.message = Some("Enter keeps the path, Esc drops it".into());
             } else {
                 let by = if action == Action::NextTab {
                     1

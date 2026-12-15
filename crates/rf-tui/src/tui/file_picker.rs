@@ -33,6 +33,9 @@ pub struct PickerConfig {
     pub title: String,
     /// The folder to open in.
     pub start: PathBuf,
+    /// What the start folder holds, as the note names it when that folder was never made ("codeplugs":
+    /// "no codeplugs saved yet; showing ...").
+    pub what: String,
     /// Folders tried in order when `start` cannot be opened.
     pub fallback: Vec<PathBuf>,
     pub shortcuts: Vec<Shortcut>,
@@ -162,11 +165,7 @@ impl FilePicker {
         let fell_back = (dir != cfg.start || !failed.is_empty()).then(|| {
             if missing && dir != cfg.start {
                 // A folder that was never made (a fresh install) is not an error.
-                let what = cfg
-                    .start
-                    .file_name()
-                    .map_or_else(|| "files".into(), |n| n.to_string_lossy().into_owned());
-                format!("no {what} saved yet; showing {}", tilde(&dir))
+                format!("no {} saved yet; showing {}", cfg.what, tilde(&dir))
             } else {
                 format!(
                     "{} can't be opened ({}); showing {}",

@@ -83,6 +83,14 @@ arrows move, Enter picks or runs, Esc goes back, `r` refreshes, PgUp/PgDn scroll
   row labelled with its radio (the last four hex digits of its chip UID, as `...XXXX`) or `unsorted` (Enter on a
   backup takes it to Restore). Each step's form shows the exact `rf-tui flash …` command it runs; the command runs the same code as the
   CLI, its output streams into the log, and its result is shown above the log.
+  **Path fields** (Install's `file` and `manifest`, Recover's `file` and `manifest`, Verify's `file` and `manifest`):
+  Enter opens the same file picker the Codeplug tab's `f` uses (keys as there). It starts in `<data_dir>/images/`
+  for a firmware image or a recovery file, and in `<data_dir>/firmware/` for a manifest (the data dir, else home,
+  when that folder isn't there yet), with rows for `images`, `downloaded releases` and `home` (and `backups (by
+  radio)` on Recover's `file`). It lists `.bin` files for an image, `.json` for a manifest, `.bin` and `.zip` for
+  Recover's `file` (Ctrl+A shows every file). A field that already holds a path opens with it typed (the picker's
+  path mode: Backspace edits it, Enter chooses it). Enter on a file puts its path in the field; Esc
+  leaves the field as it was. Restore's `bundle`, and the `backup` fields, still cycle the saved backups.
 - **Install** takes its firmware from one of three sources (Enter on `source` switches; the first Enter goes to the
   radio's family's releases, then it cycles; the form opens on custom file so nothing is fetched until a release source is picked):
   - **release**: the fork's GitHub releases (`UPSTREAM.lock` `[firmware] repo`), fetched when you pick this source

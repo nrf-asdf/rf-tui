@@ -326,7 +326,7 @@ fn members_column(t: CsvTable, f: Family) -> Option<usize> {
 }
 
 /// The data dir the editor's files go under: `<data_dir>`, or `<data_dir>/sim` on a simulated session.
-fn data_base(app: &App) -> Option<PathBuf> {
+pub(crate) fn data_base(app: &App) -> Option<PathBuf> {
     let base = app.data_dir.clone().or_else(default_data_dir)?;
     Some(if app.session.is_some() {
         base.join(SIM_DIR)

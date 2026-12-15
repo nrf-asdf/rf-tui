@@ -215,6 +215,7 @@ pub fn codeplug_picker(app: &App, note: Option<String>) -> PickerConfig {
     PickerConfig {
         title: "Open a codeplug".into(),
         start: codeplugs_dir(app).unwrap_or_else(|| PathBuf::from(".")),
+        what: "codeplugs".into(),
         fallback: base.into_iter().chain(home).collect(),
         shortcuts,
         show: Box::new(|_, len| codeplug_size_ok(len)),

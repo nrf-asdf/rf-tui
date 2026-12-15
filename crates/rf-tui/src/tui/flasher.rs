@@ -10,13 +10,15 @@ use std::time::SystemTime;
 use dm32_flash::bundle::{Calibration, open_bundle};
 use serde_json::Value;
 
-use crate::app::{Action, App};
+use crate::app::{Action, App, Modal, PickTarget};
 use crate::data_dir::{radio_backups, unsorted_backups};
 use crate::flash_cmd::{
     BackupArgs, CheckArgs, FlashCmd, RecoverArgs, RestoreArgs, SIM_DIR, VerifyArgs, WriteArgs,
 };
 use crate::gates::flash::{EXIT_NOT_CONFIRMED_AFTER, Flashed, default_data_dir};
 use crate::gates::{EXIT_NOT_CONFIRMED, EXIT_REFUSED, EXIT_USAGE, EXIT_WRITE_FAILED};
+use crate::tui::editor_ui::data_base;
+use crate::tui::file_picker::{FilePicker, PickerConfig, Shortcut};
 use crate::tui::op::EXIT_PANICKED;
 use crate::tui::paths::typed_path;
 use crate::tui::picker::{self, Picked, Picker};
@@ -261,7 +263,7 @@ impl Forms {
             Step::Install => {
                 let i = &self.install;
                 let image = typed_path(&i.image).ok_or(match i.source {
-                    Source::CustomFile => "type the image's path first (Enter on `file`)",
+                    Source::CustomFile => "pick the image first (Enter on `file`)",
                     Source::ForkRelease | Source::UpstreamRelease => {
                         "pick a release first (Enter on `release`)"
                     }
@@ -307,8 +309,9 @@ impl Forms {
             }
             Step::Recover => {
                 let r = &self.recover;
-                let file = typed_path(&r.file)
-                    .ok_or("type the path of the image or bundle the write or restore used (Enter on `file`)")?;
+                let file = typed_path(&r.file).ok_or(
+                    "pick the image or bundle the write or restore used (Enter on `file`)",
+                )?;
                 Ok(FlashCmd::Recover(RecoverArgs {
                     port,
                     any_cable: false,
@@ -326,8 +329,7 @@ impl Forms {
             }
             Step::Verify => {
                 let v = &self.verify;
-                let image =
-                    typed_path(&v.image).ok_or("type the image's path first (Enter on `file`)")?;
+                let image = typed_path(&v.image).ok_or("pick the image first (Enter on `file`)")?;
                 Ok(FlashCmd::Verify(VerifyArgs {
                     port,
                     any_cable: false,
@@ -354,6 +356,19 @@ impl Forms {
     }
 
     /// The text of a path field of `step`.
+    fn text(&self, step: Step, field: Field) -> Option<&str> {
+        match (step, field) {
+            (Step::Install, Field::Image) => Some(&self.install.image),
+            (Step::Install, Field::Manifest) => Some(&self.install.manifest),
+            (Step::Recover, Field::File) => Some(&self.recover.file),
+            (Step::Recover, Field::Manifest) => Some(&self.recover.manifest),
+            (Step::Verify, Field::Image) => Some(&self.verify.image),
+            (Step::Verify, Field::Manifest) => Some(&self.verify.manifest),
+            _ => None,
+        }
+    }
+
+    /// The text of a path field of `step`, to write.
     fn text_mut(&mut self, step: Step, field: Field) -> Option<&mut String> {
         match (step, field) {
             (Step::Install, Field::Image) => Some(&mut self.install.image),
@@ -448,13 +463,6 @@ pub struct StepResult {
     pub ok: bool,
 }
 
-/// A path field being typed.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Edit {
-    pub field: Field,
-    pub text: String,
-}
-
 /// The Flasher tab's state.
 #[derive(Debug, Clone, Default)]
 pub struct Flasher {
@@ -463,7 +471,6 @@ pub struct Flasher {
     /// The selected row of the form (an index into [`Forms::fields`]).
     pub field: usize,
     pub forms: Forms,
-    pub edit: Option<Edit>,
     /// The saved backups, newest first.
     pub backups: Vec<BackupRow>,
     /// The selected backup on the Backups step.
@@ -600,10 +607,6 @@ pub fn refresh_backups(app: &mut App) {
 
 /// The Flasher tab's keys (the input line's are the app's; it is closed here).
 pub fn update(app: &mut App, action: Action) {
-    if app.flasher.edit.is_some() {
-        edit(app, action);
-        return;
-    }
     if app.flasher.step == Step::Install
         && app.flasher.focus == Focus::Form
         && app.flasher.picker.open
@@ -650,33 +653,86 @@ pub fn update(app: &mut App, action: Action) {
     }
 }
 
-/// Typing a path field: Enter keeps the text, Esc drops it.
-fn edit(app: &mut App, action: Action) {
-    let step = app.flasher.step;
-    let Some(e) = app.flasher.edit.as_mut() else {
-        return;
+/// The file picker for a path field of `step`: the Flasher's own folders (`images`, `firmware`, the backups by
+/// radio) under the data dir, the files the field takes, and the field's current text typed in.
+pub fn flasher_picker(app: &App, step: Step, field: Field) -> PickerConfig {
+    let base = data_base(app);
+    let home = std::env::home_dir();
+    let manifest = field == Field::Manifest;
+    let (title, start, what) = match (step, field) {
+        (_, Field::Manifest) => (
+            "Choose a manifest (.json)",
+            "firmware",
+            "downloaded releases",
+        ),
+        (Step::Recover, _) => (
+            "Choose a file to recover from (.bin or .zip)",
+            "images",
+            "firmware images",
+        ),
+        _ => (
+            "Choose a firmware image (.bin)",
+            "images",
+            "firmware images",
+        ),
     };
-    match action {
-        Action::Char(c) if !c.is_control() => e.text.push(c),
-        Action::Backspace => {
-            e.text.pop();
+    let mut shortcuts = Vec::new();
+    if let Some(b) = &base {
+        shortcuts.push(Shortcut {
+            label: "images".into(),
+            path: b.join("images"),
+        });
+        shortcuts.push(Shortcut {
+            label: "downloaded releases".into(),
+            path: b.join("firmware"),
+        });
+        if step == Step::Recover && field == Field::File {
+            shortcuts.push(Shortcut {
+                label: "backups (by radio)".into(),
+                path: b.join("radios"),
+            });
         }
-        Action::Select => {
-            let e = app.flasher.edit.take().expect("editing");
-            if let Some(t) = app.flasher.forms.text_mut(step, e.field) {
-                *t = e.text;
+    }
+    if let Some(h) = &home {
+        shortcuts.push(Shortcut {
+            label: "home".into(),
+            path: h.clone(),
+        });
+    }
+    let has_ext = |p: &Path, ext: &str| p.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext));
+    let accepts_zip = field == Field::File;
+    let typed = app
+        .flasher
+        .forms
+        .text(step, field)
+        .map(str::to_string)
+        .unwrap_or_default();
+    PickerConfig {
+        title: title.into(),
+        start: base
+            .as_ref()
+            .map_or_else(|| PathBuf::from("."), |b| b.join(start)),
+        what: what.into(),
+        fallback: base.into_iter().chain(home).collect(),
+        shortcuts,
+        show: Box::new(move |p, _| {
+            if manifest {
+                has_ext(p, "json")
+            } else {
+                has_ext(p, "bin") || (accepts_zip && has_ext(p, "zip"))
             }
-        }
-        Action::Back => app.flasher.edit = None,
-        _ => {}
+        }),
+        label_file: Box::new(|_| None),
+        label_dir: Box::new(|_| None),
+        typed,
+        note: None,
     }
 }
 
-/// Pasted text for a path field being typed: its first line.
-pub fn paste(app: &mut App, text: &str) {
-    if let Some(e) = app.flasher.edit.as_mut() {
-        let first = text.split(['\n', '\r']).next().unwrap_or("");
-        e.text.extend(first.chars().filter(|c| !c.is_control()));
+/// The file picker chose `path` for a path field of `step`: the field holds its text.
+pub fn picked(app: &mut App, step: Step, field: Field, path: &Path) {
+    if let Some(t) = app.flasher.forms.text_mut(step, field) {
+        *t = path.display().to_string();
     }
 }
 
@@ -710,12 +766,11 @@ fn activate(app: &mut App, field: Field) {
         }
         Field::Release => picker::open(app),
         Field::Image | Field::Manifest | Field::File => {
-            let text = f
-                .forms
-                .text_mut(step, field)
-                .map(|t| t.clone())
-                .unwrap_or_default();
-            f.edit = Some(Edit { field, text });
+            let picker = FilePicker::open(flasher_picker(app, step, field));
+            app.modal = Some(Modal::File {
+                picker,
+                target: PickTarget::Flasher(step, field),
+            });
         }
         Field::Backup | Field::Bundle | Field::UseBackup => {
             refresh_backups(app);

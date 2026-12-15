@@ -273,11 +273,6 @@ fn form_lines(app: &App) -> Vec<Line<'static>> {
     };
     let mut lines = Vec::new();
     for (i, field) in forms.fields(f.step).into_iter().enumerate() {
-        let editing = f.edit.as_ref().filter(|e| e.field == field);
-        let text = |value: &str, hint: &str| match editing {
-            Some(e) => format!("{}_", e.text),
-            None => or_hint(value, hint),
-        };
         let row = match (f.step, field) {
             (_, Field::DataFlash) => format!(
                 "{} --data-flash  also read the 16 MB data flash",
@@ -304,11 +299,11 @@ fn form_lines(app: &App) -> Vec<Line<'static>> {
             },
             (Step::Install, Field::Image) => format!(
                 "file:     {}",
-                text(&forms.install.image, "(Enter, then type the .bin's path)")
+                or_hint(&forms.install.image, "(Enter to pick the .bin)")
             ),
             (Step::Install, Field::Manifest) => format!(
                 "manifest: {}",
-                text(&forms.install.manifest, "none (optional)")
+                or_hint(&forms.install.manifest, "none (optional)")
             ),
             (Step::Install, Field::Backup) => {
                 format!("backup:   {}", choice(&forms.install.backup, "new backup"))
@@ -327,14 +322,11 @@ fn form_lines(app: &App) -> Vec<Line<'static>> {
             }
             (Step::Recover, Field::File) => format!(
                 "file:     {}",
-                text(
-                    &forms.recover.file,
-                    "(Enter, then type the image's or bundle's path)"
-                )
+                or_hint(&forms.recover.file, "(Enter to pick the image or bundle)")
             ),
             (Step::Recover, Field::Manifest) => format!(
                 "manifest: {}",
-                text(&forms.recover.manifest, "none (optional)")
+                or_hint(&forms.recover.manifest, "none (optional)")
             ),
             (Step::Recover, Field::UseBackup) => format!(
                 "--use-backup: {}",
@@ -342,11 +334,11 @@ fn form_lines(app: &App) -> Vec<Line<'static>> {
             ),
             (Step::Verify, Field::Image) => format!(
                 "file:     {}",
-                text(&forms.verify.image, "(Enter, then type the .bin's path)")
+                or_hint(&forms.verify.image, "(Enter to pick the .bin)")
             ),
             (Step::Verify, Field::Manifest) => format!(
                 "manifest: {}",
-                text(&forms.verify.manifest, "none (optional)")
+                or_hint(&forms.verify.manifest, "none (optional)")
             ),
             (_, Field::Run) => "[ Run ]".into(),
             (_, Field::PlanOnly) => {
