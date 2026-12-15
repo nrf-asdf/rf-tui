@@ -202,6 +202,8 @@ pub enum Action {
     /// A typed character for the input line (ignored unless it is open).
     Char(char),
     Backspace,
+    /// Delete: clears the Flasher's optional path field.
+    Delete,
     /// Scroll the log up / down a page.
     PageUp,
     PageDown,
@@ -225,6 +227,7 @@ pub fn action_for(key: KeyEvent) -> Option<Action> {
         KeyCode::Tab => Some(Action::NextTab),
         KeyCode::BackTab => Some(Action::PrevTab),
         KeyCode::Backspace => Some(Action::Backspace),
+        KeyCode::Delete => Some(Action::Delete),
         KeyCode::PageUp => Some(Action::PageUp),
         KeyCode::PageDown => Some(Action::PageDown),
         _ => None,
@@ -768,8 +771,12 @@ impl App {
     /// Pasted text for the input line: only up to the first newline is kept (a paste must never submit or hold a
     /// second line); ignored unless the line is open.
     pub fn paste(&mut self, text: &str) {
-        // a modal takes only keys: nothing pasted reaches what is under it
-        if self.modal.is_some() {
+        // a modal takes only keys, except that a file picker takes a pasted path (a file dragged into the terminal
+        // arrives as one); nothing reaches what is under a modal
+        if let Some(modal) = self.modal.as_mut() {
+            if let Modal::File { picker, .. } = modal {
+                picker.paste(text);
+            }
             return;
         }
         if !self.input.open {
@@ -871,7 +878,7 @@ pub fn update(
         // while an operation runs the form is hidden: it takes no keys (PgUp/PgDn and the input line are above)
         _ if app.tab == Tab::Flasher && app.op.is_some() => {}
         _ if app.tab == Tab::Flasher => flasher::update(app, action),
-        Action::Char(_) | Action::Backspace => {}
+        Action::Char(_) | Action::Backspace | Action::Delete => {}
         Action::Up => {
             if radio && app.screen == Screen::PortPicker {
                 app.selected = app.selected.saturating_sub(1);

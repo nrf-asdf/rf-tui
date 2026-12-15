@@ -37,7 +37,7 @@ use crate::tui::editor::{
     utc_stamp,
 };
 use crate::tui::file_picker::{FilePicker, PickerConfig, Shortcut};
-use crate::tui::flasher::{NO_PORT, StepResult, radio_label};
+use crate::tui::flasher::{NO_PORT, StepResult, uid_dir_label};
 use crate::tui::paths::typed_path;
 use crate::tui::radio_choice::RadioChoice;
 
@@ -216,14 +216,12 @@ pub fn codeplug_picker(app: &App, note: Option<String>) -> PickerConfig {
         title: "Open a codeplug".into(),
         start: codeplugs_dir(app).unwrap_or_else(|| PathBuf::from(".")),
         what: "codeplugs".into(),
-        fallback: base.into_iter().chain(home).collect(),
+        fallback: base.into_iter().chain(home.clone()).collect(),
         shortcuts,
         show: Box::new(|_, len| codeplug_size_ok(len)),
         label_file: Box::new(codeplug_label),
-        label_dir: Box::new(|p| {
-            let name = p.file_name()?.to_str()?;
-            is_chip_uid(name).then(|| radio_label(name))
-        }),
+        label_dir: Box::new(uid_dir_label),
+        home,
         typed: String::new(),
         note,
     }
@@ -242,15 +240,6 @@ fn codeplug_label(p: &Path) -> Option<String> {
         return None;
     };
     Some(label.into())
-}
-
-/// `name` is a chip UID as the backups folder names it: three groups of 8 hex digits, `-` between.
-fn is_chip_uid(name: &str) -> bool {
-    let groups: Vec<&str> = name.split('-').collect();
-    groups.len() == 3
-        && groups
-            .iter()
-            .all(|g| g.len() == 8 && g.chars().all(|c| c.is_ascii_hexdigit()))
 }
 
 /// The file picker chose `path` for the Codeplug tab: opened as a typed path was.

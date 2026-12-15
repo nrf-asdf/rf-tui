@@ -1,17 +1,13 @@
 //! The shared file picker (spec G2). Temp dirs built in each test; nothing under the real home.
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use rf_tui::tui::file_picker::{FilePick, FilePicker, PickerConfig, Shortcut};
-use rf_tui::tui::paths::typed_path;
-
-/// HOME is process-wide; the tests that set or read it take this.
-static HOME: Mutex<()> = Mutex::new(());
+use rf_tui::tui::paths::typed_path_in;
 
 fn cfg(start: &Path) -> PickerConfig {
     PickerConfig {
@@ -23,6 +19,7 @@ fn cfg(start: &Path) -> PickerConfig {
         show: Box::new(|_, _| true),
         label_file: Box::new(|_| None),
         label_dir: Box::new(|_| None),
+        home: None,
         typed: String::new(),
         note: None,
     }
@@ -192,23 +189,17 @@ fn filter_narrows_and_esc_cancels() {
 
 #[test]
 fn path_mode_tilde_and_tab() {
-    let _g = HOME.lock().unwrap_or_else(|e| e.into_inner());
     let d = tmp();
     file_at(&d.path().join("codeplug-one.bin"), 4, SystemTime::now());
-    let old = std::env::var_os("HOME");
-    // SAFETY: serialised by HOME; no other thread reads the environment meanwhile in this test binary.
-    unsafe { std::env::set_var("HOME", d.path()) };
     let elsewhere = tmp();
     let mut c = cfg(elsewhere.path());
+    // the home directory is the picker's own setting: the process's HOME is never touched
+    c.home = Some(d.path().to_path_buf());
     c.typed = "~/".into();
     let mut p = FilePicker::open(c);
     type_text(&mut p, "codep");
     press(&mut p, KeyCode::Tab);
     let got = press(&mut p, KeyCode::Enter);
-    match old {
-        Some(h) => unsafe { std::env::set_var("HOME", h) },
-        None => unsafe { std::env::remove_var("HOME") },
-    }
     assert_eq!(got, FilePick::Chosen(d.path().join("codeplug-one.bin")));
 }
 
@@ -360,12 +351,15 @@ fn draws_in_tiny_terminal() {
 
 #[test]
 fn typed_path_semantics() {
-    let _g = HOME.lock().unwrap_or_else(|e| e.into_inner());
-    assert_eq!(typed_path("  "), None);
-    assert_eq!(typed_path(""), None);
-    let home = std::env::home_dir().expect("HOME set");
-    assert_eq!(typed_path("~/x"), Some(home.join("x")));
-    assert_eq!(typed_path("/a/b "), Some(PathBuf::from("/a/b")));
+    let home = Path::new("/home/someone");
+    assert_eq!(typed_path_in("  ", Some(home)), None);
+    assert_eq!(typed_path_in("", Some(home)), None);
+    assert_eq!(typed_path_in("~/x", Some(home)), Some(home.join("x")));
+    assert_eq!(typed_path_in("~/x", None), Some(PathBuf::from("~/x")));
+    assert_eq!(
+        typed_path_in("/a/b ", Some(home)),
+        Some(PathBuf::from("/a/b"))
+    );
 }
 
 fn screen(t: &Terminal<TestBackend>) -> String {
@@ -425,4 +419,139 @@ fn a_deep_folder_shows_its_own_name_at_80_columns() {
     let text = screen(&t);
     assert!(text.contains("zz-last-folder"), "{text}");
     assert!(text.contains('…'), "{text}");
+}
+
+const UID: &str = "11111111-22222222-3333ABCD";
+
+/// A picker config whose folders named like a chip UID are drawn `...ABCD`, with its home set to `home`.
+fn uid_cfg(start: &Path, home: &Path) -> PickerConfig {
+    let mut c = cfg(start);
+    c.home = Some(home.to_path_buf());
+    c.label_dir = Box::new(|p| {
+        let n = p.file_name()?.to_str()?;
+        (n == UID).then(|| "...ABCD".to_string())
+    });
+    c
+}
+
+fn drawn(p: &FilePicker) -> String {
+    let mut t = Terminal::new(TestBackend::new(100, 24)).unwrap();
+    t.draw(|f| p.draw(f, f.area())).unwrap();
+    screen(&t)
+}
+
+#[test]
+fn a_labelled_folder_is_masked_in_the_head_line_notes_and_typed_text() {
+    let d = tmp();
+    let uid = d.path().join("radios").join(UID);
+    fs::create_dir_all(&uid).unwrap();
+    fs::create_dir(uid.join("sub")).unwrap();
+    file_at(&uid.join("a.bin"), 4, SystemTime::now());
+    let mut p = FilePicker::open(uid_cfg(&d.path().join("radios"), d.path()));
+    select(&mut p, "...ABCD/");
+    assert_eq!(press(&mut p, KeyCode::Enter), FilePick::Pending);
+    assert!(p.dir().ends_with(UID), "the real path stays unmasked");
+    let s = drawn(&p);
+    assert!(s.contains("...ABCD"), "{s}");
+    assert!(!s.contains(UID) && !s.contains("11111111"), "{s}");
+    // a note about a folder in it
+    fs::remove_dir(uid.join("sub")).unwrap();
+    let mut p2 = FilePicker::open(uid_cfg(&uid, d.path()));
+    p2.paste(&format!("{}/missing.bin", uid.display()));
+    press(&mut p2, KeyCode::Enter);
+    let s = drawn(&p2);
+    assert!(!s.contains(UID), "{s}");
+    assert!(s.contains("...ABCD"), "{s}");
+    // Tab completes the UID folder; the typed line shows its label, and Enter still opens the real folder
+    let mut p3 = FilePicker::open(uid_cfg(d.path(), d.path()));
+    p3.paste(&format!("{}/radios/1111", d.path().display()));
+    press(&mut p3, KeyCode::Tab);
+    let s = drawn(&p3);
+    assert!(!s.contains(UID), "{s}");
+    assert_eq!(press(&mut p3, KeyCode::Enter), FilePick::Pending);
+    assert!(p3.dir().ends_with(UID));
+}
+
+#[test]
+fn a_fallback_note_names_a_labelled_folder_masked() {
+    let d = tmp();
+    let uid = d.path().join(UID);
+    fs::create_dir(&uid).unwrap();
+    let mut c = uid_cfg(&d.path().join("never-made"), d.path());
+    c.fallback = vec![uid.clone()];
+    let p = FilePicker::open(c);
+    let note = p.note().unwrap();
+    assert!(note.contains("...ABCD") && !note.contains(UID), "{note}");
+}
+
+#[test]
+fn prefilled_text_is_a_path_whatever_it_starts_with() {
+    let d = tmp();
+    file_at(&d.path().join("fw.bin"), 4, SystemTime::now());
+    for typed in ["fw.bin", "other\\fw.bin", "x"] {
+        let mut c = cfg(d.path());
+        c.typed = typed.into();
+        let p = FilePicker::open(c);
+        assert!(p.rows().is_empty(), "{typed} is a path, not a filter");
+    }
+    // emptied, it is a filter and a list again
+    let mut c = cfg(d.path());
+    c.typed = "ab".into();
+    let mut p = FilePicker::open(c);
+    press(&mut p, KeyCode::Backspace);
+    press(&mut p, KeyCode::Backspace);
+    assert!(!p.rows().is_empty());
+    type_text(&mut p, "fw");
+    assert_eq!(p.rows().len(), 1, "typed afresh, it filters");
+}
+
+#[test]
+fn a_drive_or_unc_prefix_starts_path_mode() {
+    let d = tmp();
+    file_at(&d.path().join("fw.bin"), 4, SystemTime::now());
+    for text in ["C:", "d:\\fw", "\\\\server\\share", "\\x", "~", "/x"] {
+        let mut p = FilePicker::open(cfg(d.path()));
+        type_text(&mut p, text);
+        assert!(p.rows().is_empty(), "{text} starts a path");
+    }
+    for text in ["ab", "c", "fw"] {
+        file_at(&d.path().join(format!("{text}.bin")), 4, SystemTime::now());
+        let mut p = FilePicker::open(cfg(d.path()));
+        type_text(&mut p, text);
+        assert!(!p.rows().is_empty(), "{text} filters");
+    }
+}
+
+#[test]
+fn typed_path_in_reads_a_backslash_home_only_on_windows() {
+    let home = Path::new("/h");
+    let got = typed_path_in("~\\x", Some(home));
+    if cfg!(windows) {
+        assert_eq!(got, Some(home.join("x")));
+    } else {
+        assert_eq!(got, Some(PathBuf::from("~\\x")));
+    }
+}
+
+#[test]
+fn a_paste_goes_into_path_mode_trimmed_and_unquoted() {
+    let d = tmp();
+    file_at(&d.path().join("my fw.bin"), 4, SystemTime::now());
+    for pasted in [
+        format!("  {}/my fw.bin \n", d.path().display()),
+        format!("\"{}/my fw.bin\"", d.path().display()),
+        format!("'{}/my fw.bin'\r\nsecond line", d.path().display()),
+    ] {
+        let mut p = FilePicker::open(cfg(d.path()));
+        type_text(&mut p, "stale");
+        p.paste(&pasted);
+        assert_eq!(
+            press(&mut p, KeyCode::Enter),
+            FilePick::Chosen(d.path().join("my fw.bin")),
+            "{pasted:?}"
+        );
+    }
+    let mut p = FilePicker::open(cfg(d.path()));
+    p.paste("  \n");
+    assert!(!p.rows().is_empty(), "an empty paste changes nothing");
 }

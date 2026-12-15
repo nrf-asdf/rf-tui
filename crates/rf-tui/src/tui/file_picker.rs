@@ -13,7 +13,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::Line;
 use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph, Wrap};
 
-use super::paths::typed_path;
+use super::paths::typed_path_in;
 
 /// How many rows PgUp / PgDn move.
 const PAGE: usize = 10;
@@ -45,7 +45,9 @@ pub struct PickerConfig {
     pub label_file: LabelFn,
     /// A label drawn in place of a folder's name (a chip UID folder is drawn as `...ABCD`).
     pub label_dir: LabelFn,
-    /// Pre-filled path-mode text ("" opens in list mode).
+    /// The home directory (`~`): the caller's, so the picker reads no environment.
+    pub home: Option<PathBuf>,
+    /// Pre-filled path-mode text, whatever it starts with ("" opens in list mode).
     pub typed: String,
     /// Why the picker was opened, shown in its foot until the first key (the caller's: "no DM-32 cable found").
     pub note: Option<String>,
@@ -87,14 +89,16 @@ pub struct FilePicker {
     dir: PathBuf,
     listed: Vec<Listed>,
     filter: String,
+    /// The text is a path whatever it starts with (it was pre-filled or pasted); cleared when it is emptied.
+    forced_path: bool,
     show_all: bool,
     cursor: usize,
     note: Option<String>,
 }
 
-/// The folder's entries, or why it cannot be read. A name that is not a file or folder (a broken link) is left out.
+/// The folder's entries, or why it cannot be read (the reason alone: the caller names the folder, masked). A name that is not a file or folder (a broken link) is left out.
 fn read(dir: &Path) -> Result<Vec<Listed>, String> {
-    let rd = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let rd = std::fs::read_dir(dir).map_err(|e| e.to_string())?;
     let mut out = Vec::new();
     for e in rd.flatten() {
         let path = e.path();
@@ -120,13 +124,35 @@ fn size_text(len: u64) -> String {
     }
 }
 
-/// `path` with the home directory as `~`.
-fn tilde(path: &Path) -> String {
-    match std::env::home_dir().and_then(|h| path.strip_prefix(&h).ok().map(Path::to_path_buf)) {
-        Some(rest) if rest.as_os_str().is_empty() => "~".into(),
-        Some(rest) => format!("~/{}", rest.display()),
-        None => path.display().to_string(),
+/// `path` as the screen shows it: the home directory as `~`, and every folder the caller labels (a chip UID
+/// folder) by its label. Everything the picker draws or says of a path goes through here, so a masked name cannot
+/// be undone by a header line or a note.
+fn shown(cfg: &PickerConfig, path: &Path) -> String {
+    let (mut out, mut cur, rest) = match cfg
+        .home
+        .as_deref()
+        .and_then(|h| path.strip_prefix(h).ok().map(|r| (h, r)))
+    {
+        Some((h, r)) => ("~".to_string(), h.to_path_buf(), r.to_path_buf()),
+        None => (String::new(), PathBuf::new(), path.to_path_buf()),
+    };
+    for c in rest.components() {
+        cur.push(c);
+        let sep = std::path::MAIN_SEPARATOR;
+        match c {
+            std::path::Component::RootDir => out.push(sep),
+            _ => {
+                if !out.is_empty() && !out.ends_with(sep) {
+                    out.push(sep);
+                }
+                match (cfg.label_dir)(&cur) {
+                    Some(l) => out.push_str(&l),
+                    None => out.push_str(&c.as_os_str().to_string_lossy()),
+                }
+            }
+        }
     }
+    out
 }
 
 /// `text` cut from the left to fit `width` columns, with `…` for what was dropped.
@@ -140,8 +166,25 @@ fn tail(text: &str, width: usize) -> String {
     format!("…{rest}")
 }
 
-fn is_path_mode(filter: &str) -> bool {
-    filter.starts_with('/') || filter.starts_with('~')
+/// Text that starts a typed path: `/`, `\` (also a Windows `\\server` share), `~`, or a drive (`C:`).
+fn looks_like_path(text: &str) -> bool {
+    let mut cs = text.chars();
+    match (cs.next(), cs.next()) {
+        (Some('/' | '\\' | '~'), _) => true,
+        (Some(d), Some(':')) => d.is_ascii_alphabetic(),
+        _ => false,
+    }
+}
+
+/// A pasted (or dropped) path: its first line, trimmed, without the quotes a terminal may put around it.
+fn pasted_path(text: &str) -> &str {
+    let t = text.split(['\n', '\r']).next().unwrap_or("").trim();
+    for q in ['"', '\''] {
+        if let Some(inner) = t.strip_prefix(q).and_then(|r| r.strip_suffix(q)) {
+            return inner.trim();
+        }
+    }
+    t
 }
 
 impl FilePicker {
@@ -165,13 +208,13 @@ impl FilePicker {
         let fell_back = (dir != cfg.start || !failed.is_empty()).then(|| {
             if missing && dir != cfg.start {
                 // A folder that was never made (a fresh install) is not an error.
-                format!("no {} saved yet; showing {}", cfg.what, tilde(&dir))
+                format!("no {} saved yet; showing {}", cfg.what, shown(&cfg, &dir))
             } else {
                 format!(
                     "{} can't be opened ({}); showing {}",
-                    tilde(&cfg.start),
+                    shown(&cfg, &cfg.start),
                     failed.first().map_or("", String::as_str),
-                    tilde(&dir)
+                    shown(&cfg, &dir)
                 )
             }
         });
@@ -181,6 +224,7 @@ impl FilePicker {
         };
         let filter = cfg.typed.clone();
         FilePicker {
+            forced_path: !filter.is_empty(),
             cfg,
             dir,
             listed,
@@ -189,6 +233,23 @@ impl FilePicker {
             cursor: 0,
             note,
         }
+    }
+
+    /// The typed text is a path (so no list and no filter).
+    fn path_mode(&self) -> bool {
+        self.forced_path || looks_like_path(&self.filter)
+    }
+
+    /// Pasted text (a path, or a file dragged into the terminal): its first line goes in as the typed path.
+    pub fn paste(&mut self, text: &str) {
+        let t = pasted_path(text);
+        if t.is_empty() {
+            return;
+        }
+        self.filter = t.to_string();
+        self.forced_path = true;
+        self.cursor = 0;
+        self.note = None;
     }
 
     /// The folder being listed.
@@ -202,7 +263,7 @@ impl FilePicker {
     }
 
     fn entries(&self) -> Vec<Entry> {
-        if is_path_mode(&self.filter) {
+        if self.path_mode() {
             return Vec::new();
         }
         let f = self.filter.to_lowercase();
@@ -279,10 +340,11 @@ impl FilePicker {
                 self.dir = dir;
                 self.listed = listed;
                 self.filter.clear();
+                self.forced_path = false;
                 self.cursor = 0;
                 self.note = None;
             }
-            Err(e) => self.note = Some(format!("can't read {e}")),
+            Err(e) => self.note = Some(format!("can't read {}: {e}", shown(&self.cfg, &dir))),
         }
     }
 
@@ -305,10 +367,12 @@ impl FilePicker {
     fn complete(&mut self) {
         // The last component is taken from the text as typed (a trailing space is part of it); only the folder
         // before it goes through `typed_path`.
-        let cut = self.filter.rfind('/').map_or(0, |i| i + 1);
-        let Some(dir) = typed_path(&self.filter[..cut]) else {
-            return;
-        };
+        let cut = self
+            .filter
+            .rfind(std::path::is_separator)
+            .map_or(0, |i| i + 1);
+        let home = self.cfg.home.as_deref();
+        let dir = typed_path_in(&self.filter[..cut], home).unwrap_or_else(|| PathBuf::from("."));
         let prefix = self.filter[cut..].to_string();
         let Ok(list) = read(&dir) else {
             return;
@@ -320,20 +384,20 @@ impl FilePicker {
             self.filter.truncate(cut);
             self.filter.push_str(&hit.name.to_string_lossy());
             if hit.dir {
-                self.filter.push('/');
+                self.filter.push(std::path::MAIN_SEPARATOR);
             }
         }
     }
 
     fn accept(&mut self) -> FilePick {
-        if is_path_mode(&self.filter) {
-            let Some(p) = typed_path(&self.filter) else {
+        if self.path_mode() {
+            let Some(p) = typed_path_in(&self.filter, self.cfg.home.as_deref()) else {
                 return FilePick::Pending;
             };
             match std::fs::metadata(&p) {
                 Ok(m) if m.is_dir() => self.enter(p),
                 Ok(_) => return FilePick::Chosen(p),
-                Err(e) => self.note = Some(format!("{}: {e}", p.display())),
+                Err(e) => self.note = Some(format!("{}: {e}", shown(&self.cfg, &p))),
             }
             return FilePick::Pending;
         }
@@ -372,9 +436,10 @@ impl FilePicker {
             KeyCode::Left | KeyCode::Backspace if self.filter.is_empty() => self.parent(),
             KeyCode::Backspace => {
                 self.filter.pop();
+                self.forced_path &= !self.filter.is_empty();
                 self.cursor = 0;
             }
-            KeyCode::Tab if is_path_mode(&self.filter) => self.complete(),
+            KeyCode::Tab if self.path_mode() => self.complete(),
             KeyCode::Char('a') if ctrl => {
                 self.show_all = !self.show_all;
                 self.cursor = 0;
@@ -388,8 +453,36 @@ impl FilePicker {
         FilePick::Pending
     }
 
+    /// The typed text as drawn: in path mode, a folder the caller labels (Tab can complete a chip UID folder's
+    /// name) is drawn by its label.
+    fn typed_shown(&self) -> String {
+        if !self.path_mode() {
+            return self.filter.clone();
+        }
+        let home = self.cfg.home.as_deref();
+        let mut out = String::new();
+        let mut start = 0;
+        for seg in self.filter.split_inclusive(std::path::is_separator) {
+            let end = start + seg.len();
+            let name = seg.trim_end_matches(std::path::is_separator);
+            let label = (!name.is_empty())
+                .then(|| typed_path_in(&self.filter[..start + name.len()], home))
+                .flatten()
+                .and_then(|p| (self.cfg.label_dir)(&p));
+            match label {
+                Some(l) => {
+                    out.push_str(&l);
+                    out.push_str(&seg[name.len()..]);
+                }
+                None => out.push_str(seg),
+            }
+            start = end;
+        }
+        out
+    }
+
     pub fn draw(&self, f: &mut Frame, area: Rect) {
-        let help = "Enter open, <- up, type to filter (/ or ~ for a path, Tab completes), Ctrl+A all files, Esc cancel";
+        let help = "Enter open, <- up, type to filter (/ or ~ for a path, Tab completes, a pasted path works), Ctrl+A all files, Esc cancel";
         let block = Block::bordered().title(self.cfg.title.as_str());
         let inner = block.inner(area);
         f.render_widget(Clear, area);
@@ -397,12 +490,12 @@ impl FilePicker {
         if inner.height == 0 || inner.width == 0 {
             return;
         }
-        let head = tail(&tilde(&self.dir), inner.width as usize);
+        let head = tail(&shown(&self.cfg, &self.dir), inner.width as usize);
         // The typed text is on its own line, and its tail is what shows when it is wider than the box.
         let typed = if self.filter.is_empty() {
             String::new()
         } else {
-            let t = format!("filter: {}_", self.filter);
+            let t = format!("filter: {}_", self.typed_shown());
             let skip = t.chars().count().saturating_sub(inner.width as usize);
             t.chars().skip(skip).collect()
         };

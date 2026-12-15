@@ -303,7 +303,7 @@ fn form_lines(app: &App) -> Vec<Line<'static>> {
             ),
             (Step::Install, Field::Manifest) => format!(
                 "manifest: {}",
-                or_hint(&forms.install.manifest, "none (optional)")
+                or_hint(&forms.install.manifest, "none (optional; Del clears)")
             ),
             (Step::Install, Field::Backup) => {
                 format!("backup:   {}", choice(&forms.install.backup, "new backup"))
@@ -326,7 +326,7 @@ fn form_lines(app: &App) -> Vec<Line<'static>> {
             ),
             (Step::Recover, Field::Manifest) => format!(
                 "manifest: {}",
-                or_hint(&forms.recover.manifest, "none (optional)")
+                or_hint(&forms.recover.manifest, "none (optional; Del clears)")
             ),
             (Step::Recover, Field::UseBackup) => format!(
                 "--use-backup: {}",
@@ -338,7 +338,7 @@ fn form_lines(app: &App) -> Vec<Line<'static>> {
             ),
             (Step::Verify, Field::Manifest) => format!(
                 "manifest: {}",
-                or_hint(&forms.verify.manifest, "none (optional)")
+                or_hint(&forms.verify.manifest, "none (optional; Del clears)")
             ),
             (_, Field::Run) => "[ Run ]".into(),
             (_, Field::PlanOnly) => {

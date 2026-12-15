@@ -2924,6 +2924,42 @@ fn two_radios_ask_which() {
     assert!(app.editor.is_some(), "{:?}", app.codeplug.message);
 }
 
+/// A pasted path (or a dropped file) is the file picker's typed path, quotes and the newline dropped; the
+/// which-radio list ignores a paste.
+#[test]
+fn paste_goes_to_the_file_picker_not_the_radio_list() {
+    let (mut app, dir) = sim_app("paste-picker");
+    std::fs::create_dir_all(codeplugs(&dir)).unwrap();
+    let f = dir.join("dropped one.bin");
+    std::fs::write(&f, CORPUS).unwrap();
+    real_ch(&mut app, 'f');
+    app.paste(&format!("\"{}\"\n", f.display()));
+    real(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(app.modal.is_none(), "{:?}", app.codeplug.message);
+    wait_idle(&mut app);
+    assert!(app.editor.is_some(), "{:?}", app.codeplug.message);
+
+    let (mut app, _dir) = sim_app_unpicked("paste-radio-list");
+    let fw = sim::connect(sim::SIM_PORT).unwrap();
+    let cand = |port: &str| rf_tui::radio_search::Candidate {
+        port: port.into(),
+        firmware: fw.clone(),
+    };
+    app.finish_find_radio(rf_tui::radio_search::Found {
+        radios: vec![cand(sim::SIM_PORT), cand("sim:second")],
+        ..Default::default()
+    });
+    assert!(matches!(app.modal, Some(Modal::Radio { .. })));
+    app.paste("sim:second\n");
+    assert!(matches!(app.modal, Some(Modal::Radio { .. })));
+    real(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(
+        app.port.as_deref(),
+        Some(sim::SIM_PORT),
+        "the paste changed nothing"
+    );
+}
+
 #[test]
 fn f_opens_picker_even_with_radio_and_choosing_opens_file() {
     let (mut app, dir) = sim_app("f-picker");
@@ -3034,6 +3070,41 @@ fn uid_folders_masked_in_picker() {
         let all = screen(&app, w, h).join("\n");
         assert!(all.contains("...ABCD"), "{all}");
         assert!(!all.contains("3333ABCD"), "{all}");
+    }
+}
+
+/// Inside a chip UID folder the picker's head line, its rows and its notes all still show `...ABCD`, and Enter
+/// opens the real folder.
+#[test]
+fn inside_a_uid_folder_no_full_uid_is_on_screen() {
+    let (mut app, dir) = sim_app("uid-inside");
+    let uid = dir.join("sim/radios/11111111-22222222-3333ABCD");
+    std::fs::create_dir_all(&uid).unwrap();
+    real_ch(&mut app, 'f');
+    real(&mut app, KeyCode::Home, KeyModifiers::NONE);
+    real(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    let at = file_picker(&app)
+        .rows()
+        .iter()
+        .position(|r| r.contains("...ABCD/"))
+        .expect("the masked row");
+    for _ in 0..at {
+        real(&mut app, KeyCode::Down, KeyModifiers::NONE);
+    }
+    real(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(file_picker(&app).dir(), uid, "the real path is unmasked");
+    // a path typed into a folder it cannot open: the note names it masked
+    for c in format!("{}/nope", uid.display()).chars() {
+        real_ch(&mut app, c);
+    }
+    real(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    for (w, h) in [(80, 24), (160, 50)] {
+        let all = screen(&app, w, h).join("\n");
+        assert!(all.contains("...ABCD"), "{all}");
+        assert!(
+            !all.contains("3333ABCD") && !all.contains("11111111"),
+            "{all}"
+        );
     }
 }
 

@@ -89,8 +89,10 @@ arrows move, Enter picks or runs, Esc goes back, `r` refreshes, PgUp/PgDn scroll
   when that folder isn't there yet), with rows for `images`, `downloaded releases` and `home` (and `backups (by
   radio)` on Recover's `file`). It lists `.bin` files for an image, `.json` for a manifest, `.bin` and `.zip` for
   Recover's `file` (Ctrl+A shows every file). A field that already holds a path opens with it typed (the picker's
-  path mode: Backspace edits it, Enter chooses it). Enter on a file puts its path in the field; Esc
-  leaves the field as it was. Restore's `bundle`, and the `backup` fields, still cycle the saved backups.
+  path mode, whatever the path starts with: Backspace edits it, Enter chooses it). Pasting a path, or dragging a file
+  into the terminal, types it there too (quotes and the line end dropped). Enter on a file puts its path in the
+  field; Esc leaves the field as it was. Delete or Backspace on a `manifest` field (they are optional) clears it.
+  Folders named by a chip UID are drawn as `...XXXX` everywhere in the picker. Restore's `bundle`, and the `backup` fields, still cycle the saved backups.
 - **Install** takes its firmware from one of three sources (Enter on `source` switches; the first Enter goes to the
   radio's family's releases, then it cycles; the form opens on custom file so nothing is fetched until a release source is picked):
   - **release**: the fork's GitHub releases (`UPSTREAM.lock` `[firmware] repo`), fetched when you pick this source
@@ -150,11 +152,12 @@ arrows move, Enter picks or runs, Esc goes back, `r` refreshes, PgUp/PgDn scroll
     other serial adapters to pick on the Radio tab).
   - `f` **open a file** from the file picker, also with a radio attached. It starts in `<data_dir>/codeplugs/` (the
     data dir, else home, when that folder isn't there yet) and lists, newest first, the files the editor can open
-    (by length, as `codeplug --file` takes them) with their time (UTC), kind (`from radio`, `to radio`,
+    (by length, as `codeplug --file` takes them) with their time (local), kind (`from radio`, `to radio`,
     `backup before write`), name and size; folders first, and rows at the top for `backups (by radio)`
     (`<data_dir>/radios/`, each radio's folder shown as `...XXXX`), `unsorted backups` and `home`. Keys: ↑/↓
     PgUp/PgDn Home/End move; Enter opens the file or enters the folder; ← or Backspace (with no filter) the parent;
-    typing filters the folder by name; `/` or `~` first types a path instead (Tab completes a name, Enter opens it);
+    typing filters the folder by name; `/`, `~` (or, on Windows, `C:` or `\\`) first types a path instead (Tab completes a
+    name, Enter opens it), and a pasted path or a file dragged into the terminal does the same;
     Ctrl+A shows every file; Esc closes it, opening nothing. Every key is the picker's while it is open.
   - For both, unsaved edits ask y/n first, before any port is searched or the picker shown. The codeplug is read
     with one firmware family's meanings (the status line says which: `fork codeplug` or `upstream codeplug`): from

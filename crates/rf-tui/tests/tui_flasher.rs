@@ -2068,6 +2068,92 @@ fn recover_file_accepts_bin_and_zip() {
     );
 }
 
+/// Recover's backups shortcut lists each radio's folder as `...ABCD`, and inside one nothing shows the full UID.
+#[test]
+fn recover_picker_masks_uid_folders() {
+    let (mut app, dir) = sim_app("pick-uid");
+    let uid = dir.join("sim/radios/11111111-22222222-3333ABCD");
+    std::fs::create_dir_all(&uid).unwrap();
+    open_step(&mut app, Step::Recover);
+    open_picker(&mut app, Field::File);
+    let rows = picker(&app, Step::Recover, Field::File).rows();
+    let at = rows
+        .iter()
+        .position(|r| r.contains("backups (by radio)"))
+        .unwrap();
+    for _ in 0..at {
+        key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+    }
+    key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    let rows = picker(&app, Step::Recover, Field::File).rows();
+    assert!(rows.iter().any(|r| r.contains("...ABCD/")), "{rows:?}");
+    let at = rows.iter().position(|r| r.contains("...ABCD/")).unwrap();
+    let before = screen(&app).join("\n");
+    assert!(!before.contains("3333ABCD"), "{before}");
+    for _ in 0..at {
+        key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+    }
+    key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(picker(&app, Step::Recover, Field::File).dir(), uid);
+    let inside = screen(&app).join("\n");
+    assert!(inside.contains("...ABCD"), "{inside}");
+    assert!(
+        !inside.contains("3333ABCD") && !inside.contains("11111111"),
+        "{inside}"
+    );
+}
+
+/// Delete (or Backspace) on a manifest field clears it; Verify's manifest filled in by an Install can go, and
+/// Verify then runs without it.
+#[test]
+fn delete_clears_a_manifest_and_verify_runs_without_it() {
+    let (mut app, dir) = sim_app("clear-manifest");
+    let img = test_image(&dir, "deadbee1", 11);
+    install(&mut app, &img);
+    answer_all(&mut app);
+    open_step(&mut app, Step::Verify);
+    // an Install's manifest is carried to Verify
+    app.flasher.forms.verify.manifest = "/some/manifest.json".into();
+    go_to(&mut app, Field::Manifest);
+    key(&mut app, KeyCode::Delete, KeyModifiers::NONE);
+    assert_eq!(field_text(&app, Step::Verify, Field::Manifest), "");
+    assert!(
+        screen(&app)
+            .join("\n")
+            .contains("none (optional; Del clears)")
+    );
+    // Backspace clears too, and a required field is left alone
+    app.flasher.forms.verify.manifest = "/some/manifest.json".into();
+    key(&mut app, KeyCode::Backspace, KeyModifiers::NONE);
+    assert_eq!(field_text(&app, Step::Verify, Field::Manifest), "");
+    go_to(&mut app, Field::Image);
+    key(&mut app, KeyCode::Delete, KeyModifiers::NONE);
+    assert_eq!(
+        field_text(&app, Step::Verify, Field::Image),
+        img.display().to_string()
+    );
+    run(&mut app);
+    wait_done(&mut app);
+    let (step, f) = app.last_done.take().unwrap();
+    assert_eq!((step, f.code), (Step::Verify, 0), "{:?}", app.log);
+}
+
+/// A path pasted (or a file dropped on the terminal) while a picker is open is that picker's typed path.
+#[test]
+fn a_paste_into_the_flasher_picker_chooses_that_file() {
+    let (mut app, dir) = sim_app("pick-paste");
+    let img = test_image(&dir, "deadbee1", 11);
+    open_step(&mut app, Step::Verify);
+    open_picker(&mut app, Field::Image);
+    app.paste(&format!("'{}'\n", img.display()));
+    key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(app.modal.is_none(), "{:?}", app.message);
+    assert_eq!(
+        field_text(&app, Step::Verify, Field::Image),
+        img.display().to_string()
+    );
+}
+
 #[test]
 fn existing_value_prefilled_in_path_mode() {
     let (mut app, dir) = sim_app("pick-prefill");

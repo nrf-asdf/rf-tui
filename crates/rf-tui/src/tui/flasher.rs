@@ -585,6 +585,22 @@ pub fn radio_label(uid: &str) -> String {
     format!("...{}", tail.to_ascii_uppercase())
 }
 
+/// `name` is a chip UID as the backups folder names it: three groups of 8 hex digits, `-` between.
+fn is_chip_uid(name: &str) -> bool {
+    let groups: Vec<&str> = name.split('-').collect();
+    groups.len() == 3
+        && groups
+            .iter()
+            .all(|g| g.len() == 8 && g.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
+/// What a file picker draws in place of a chip UID folder's name (`...ABCD`); `None` for any other folder. Both
+/// pickers use it as their `label_dir`, so no full UID reaches the screen.
+pub fn uid_dir_label(p: &Path) -> Option<String> {
+    let name = p.file_name()?.to_str()?;
+    is_chip_uid(name).then(|| radio_label(name))
+}
+
 /// The row label for `unsorted/backups/` (no chip UID known when the backup was taken).
 pub const UNSORTED: &str = "unsorted";
 
@@ -647,6 +663,15 @@ pub fn update(app: &mut App, action: Action) {
         (Focus::Form, Action::Select) => {
             if let Some(field) = f.current_field() {
                 activate(app, field);
+            }
+        }
+        // an optional path (a manifest) is cleared; the required ones are only replaced
+        (Focus::Form, Action::Backspace | Action::Delete) => {
+            if let Some(Field::Manifest) = f.current_field() {
+                let step = f.step;
+                if let Some(t) = f.forms.text_mut(step, Field::Manifest) {
+                    t.clear();
+                }
             }
         }
         _ => {}
@@ -713,7 +738,7 @@ pub fn flasher_picker(app: &App, step: Step, field: Field) -> PickerConfig {
             .as_ref()
             .map_or_else(|| PathBuf::from("."), |b| b.join(start)),
         what: what.into(),
-        fallback: base.into_iter().chain(home).collect(),
+        fallback: base.into_iter().chain(home.clone()).collect(),
         shortcuts,
         show: Box::new(move |p, _| {
             if manifest {
@@ -723,7 +748,8 @@ pub fn flasher_picker(app: &App, step: Step, field: Field) -> PickerConfig {
             }
         }),
         label_file: Box::new(|_| None),
-        label_dir: Box::new(|_| None),
+        label_dir: Box::new(uid_dir_label),
+        home,
         typed,
         note: None,
     }
