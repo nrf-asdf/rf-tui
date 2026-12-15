@@ -654,23 +654,34 @@ fn load_raw(src: Source, err: &mut dyn Write) -> Result<Image, i32> {
 /// `features` key). Read-only: identify sends only VERSION, `R 9` and, on no answer, stock `PSEARCH`.
 fn probe_features(t: &mut dyn Transport, err: &mut dyn Write) -> Result<Probe, i32> {
     match identify(t, &IdentifyTiming::default()) {
-        Ok(fw) => match &fw {
-            Firmware::OpenFw { version, .. } => Ok(Probe {
-                features: version.features.join(","),
-                family: codeplug_family(radio_family(&fw)),
-                git: version.git.clone(),
-            }),
-            Firmware::Stock { .. } => {
-                let _ = writeln!(
-                    err,
-                    "the radio runs the stock firmware: the codeplug cannot be read here"
-                );
-                Err(EXIT_FAIL)
+        Ok(fw) => {
+            if let Err(why) = codeplug_readable(&fw) {
+                let _ = writeln!(err, "{why}");
+                return Err(EXIT_FAIL);
             }
-        },
+            match &fw {
+                Firmware::OpenFw { version, .. } => Ok(Probe {
+                    features: version.features.join(","),
+                    family: codeplug_family(radio_family(&fw)),
+                    git: version.git.clone(),
+                }),
+                Firmware::Stock { .. } => unreachable!("codeplug_readable refused stock firmware"),
+            }
+        }
         Err(e) => {
             let _ = writeln!(err, "{e}");
             Err(EXIT_FAIL)
+        }
+    }
+}
+
+/// Whether the codeplug of the radio `fw` describes can be read: open firmware yes, stock no. The one decision
+/// behind a codeplug read's probe and the editor's radio search; `Err` is the sentence for a person.
+pub fn codeplug_readable(fw: &Firmware) -> Result<(), String> {
+    match fw {
+        Firmware::OpenFw { .. } => Ok(()),
+        Firmware::Stock { .. } => {
+            Err("the radio runs the stock firmware: the codeplug cannot be read here".to_string())
         }
     }
 }

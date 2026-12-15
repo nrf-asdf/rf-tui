@@ -21,6 +21,7 @@ pub mod iddb_cmd;
 pub mod live_cmd;
 pub mod onair;
 pub mod parrot;
+pub mod radio_search;
 pub mod releases;
 pub mod safe_write;
 pub mod sim;
