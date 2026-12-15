@@ -1,9 +1,8 @@
-# The checks every pull request and every push to main must pass, on Linux and macOS (the club's machines). The
+# The checks every push (any branch) and every pull request must pass, on Linux and macOS (the club's machines). The
 # same commands CONTRIBUTING.md asks for. The Rust version comes from rust-toolchain.toml.
 name: CI
 on:
   push:
-    branches: [main]
   pull_request:
 permissions:
   contents: read
@@ -21,7 +20,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Toolchain
-        run: rustup show active-toolchain && rustup component add rustfmt clippy
+        run: rustup toolchain install && rustup component add rustfmt clippy
       - uses: actions/cache@v4
         with:
           path: |

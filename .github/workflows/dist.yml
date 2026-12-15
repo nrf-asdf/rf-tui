@@ -18,7 +18,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Toolchain
-        run: rustup show active-toolchain
+        run: rustup toolchain install
       - name: zig, pinned and checksum-verified
         run: |
           zname="zig-x86_64-linux-${ZIG_VERSION}"
@@ -42,7 +42,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Toolchain
-        run: rustup show active-toolchain
+        run: rustup toolchain install
       - run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
       - run: tools/dist.sh --targets aarch64-apple-darwin,x86_64-apple-darwin
       - run: tools/check-dist.sh
