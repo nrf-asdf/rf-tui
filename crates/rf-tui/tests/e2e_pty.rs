@@ -292,9 +292,10 @@ fn e2e_draft_survives_a_kill() {
     edit_field(&mut tui, "E2E DRAFT");
     tui.expect("modified");
     tui.expect("E2E DRAFT");
-    // the draft is on disk (the debounce saves within a second)
+    // the draft is on disk (the debounce saves within a second): both files, since `Draft::save` renames
+    // current.bin into place before current.json and a kill between the two would leave no restorable draft
     let until = Instant::now() + WAIT;
-    while !draft(&home).exists() {
+    while !(draft(&home).exists() && draft(&home).with_extension("json").exists()) {
         assert!(Instant::now() < until, "no draft at {:?}", draft(&home));
         std::thread::sleep(Duration::from_millis(50));
     }

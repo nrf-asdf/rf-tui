@@ -303,7 +303,8 @@ impl Tui {
 
 impl Drop for Tui {
     fn drop(&mut self) {
-        if self.exited().is_none() {
+        // never `exited()` here: its `expect` would panic again during a test's unwind and abort the run
+        if self.status.is_none() && self.child.try_wait().ok().flatten().is_none() {
             let _ = self.child.kill();
             let _ = self.child.wait();
         }
