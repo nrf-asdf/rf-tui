@@ -16,12 +16,17 @@ use rf_tui::data_dir::{
 const UID: &str = "00000000-11111111-22222222";
 const UID2: &str = "33333333-44444444-55555555";
 
+/// The older `dm32-tui` dir beside `old` and `new`, not created.
+fn dm32_of(old: &Path) -> PathBuf {
+    old.with_file_name("dm32-tui")
+}
+
 /// `(scratch, old, new)`: `old` and `new` are siblings, neither created.
 fn dirs() -> (tempfile::TempDir, PathBuf, PathBuf) {
     let t = tempfile::tempdir().unwrap();
     let share = t.path().join(".local/share");
     fs::create_dir_all(&share).unwrap();
-    let (old, new) = (share.join("dm32-tui"), share.join("rf-tui"));
+    let (old, new) = (share.join("radiofoundry-tui"), share.join("rf-tui"));
     (t, old, new)
 }
 
@@ -101,10 +106,10 @@ fn paths_under_home() {
     let h = Path::new("/home/someone");
     if cfg!(windows) {
         assert_eq!(base(h), h.join("rf-tui"));
-        assert_eq!(old_base(h), h.join("dm32-tui"));
+        assert_eq!(old_base(h), h.join("radiofoundry-tui"));
     } else {
         assert_eq!(base(h), h.join(".local/share/rf-tui"));
-        assert_eq!(old_base(h), h.join(".local/share/dm32-tui"));
+        assert_eq!(old_base(h), h.join(".local/share/radiofoundry-tui"));
     }
     let d = Path::new("/d");
     assert_eq!(
@@ -112,6 +117,113 @@ fn paths_under_home() {
         d.join("radios").join(UID).join("backups")
     );
     assert_eq!(unsorted_backups(d), d.join("unsorted").join("backups"));
+}
+
+/// The chain's start notices: `main`'s run of `identify` at `home` (a nonexistent port, so nothing is opened).
+fn start_notices(home: &Path) -> String {
+    let o = isolated::bin_at(home)
+        .args(["identify", "--port", "/nonexistent"])
+        .output()
+        .unwrap();
+    String::from_utf8(o.stderr).unwrap()
+}
+
+#[test]
+fn chain_moves_radiofoundry_dir_and_rewrites_draft() {
+    let (t, old, new) = dirs();
+    put(&old, "radios/AAAA0000/backups/b.bin", b"backup");
+    put(&old, "codeplugs/x.bin", b"codeplug");
+    let src = old.join("codeplugs/x.bin");
+    put(
+        &old,
+        "drafts/current.json",
+        format!("{{\"source_path\":{:?}}}", src.to_string_lossy()).as_bytes(),
+    );
+    let mut before = tree(&old);
+    let m = migrate(&old_base(t.path()), &new).unwrap();
+    assert!(m.moved_dir && !old.exists());
+    let draft = String::from_utf8(before.remove("drafts/current.json").unwrap()).unwrap();
+    let after = tree(&new);
+    let moved = String::from_utf8(after["drafts/current.json"].clone()).unwrap();
+    assert!(draft.contains(&*old.to_string_lossy()));
+    let v: serde_json::Value = serde_json::from_str(&moved).unwrap();
+    assert_eq!(
+        v["source_path"].as_str().unwrap(),
+        new.join("codeplugs/x.bin").to_string_lossy()
+    );
+    let mut rest = after;
+    rest.remove("drafts/current.json");
+    assert_eq!(rest, before, "the rest of the tree is identical");
+}
+
+#[test]
+fn chain_moves_dm32_dir_when_alone() {
+    let (t, old, new) = dirs();
+    let dm = dm32_of(&old);
+    populate_old(&dm);
+    let before = tree(&dm);
+    let home = t.path();
+    assert_eq!(old_base(home), dm, "the only old dir is chosen");
+    let m = migrate(&old_base(home), &new).unwrap();
+    assert!(m.moved_dir && !dm.exists());
+    assert_eq!(tree(&new), before);
+}
+
+#[test]
+fn chain_prefers_radiofoundry_when_both() {
+    let (t, old, new) = dirs();
+    let dm = dm32_of(&old);
+    populate_old(&old);
+    put(&dm, "bench.jsonl", b"dm32\n");
+    let before_dm = tree(&dm);
+    let before_old = tree(&old);
+    let home = t.path();
+    assert_eq!(old_base(home), old);
+    assert_eq!(rf_tui::data_dir::other_old(home, &old), Some(dm.clone()));
+    assert_eq!(rf_tui::data_dir::other_old(home, &dm), Some(old.clone()));
+    let err = start_notices(home);
+    assert!(!old.exists());
+    assert_eq!(tree(&new), before_old);
+    assert_eq!(tree(&dm), before_dm, "dm32-tui is untouched");
+    assert!(
+        err.contains(&format!(
+            "{} (an older data folder) was left as it is",
+            dm.display()
+        )) && err.contains(&format!("{} is in use", new.display())),
+        "{err}"
+    );
+}
+
+#[test]
+fn journal_in_dm32_dir_keeps_it_in_use_beside_radiofoundry() {
+    let (t, old, new) = dirs();
+    let dm = dm32_of(&old);
+    populate_old(&old);
+    populate_old(&dm);
+    put(&dm, "flash-journal.json", b"{}");
+    let (bo, bd) = (tree(&old), tree(&dm));
+    let home = t.path();
+    assert_eq!(old_base(home), dm);
+    let m = migrate(&old_base(home), &new).unwrap();
+    assert!(!m.moved_dir && !new.exists());
+    assert_eq!(in_use(&old_base(home), &new), dm);
+    assert_eq!((tree(&old), tree(&dm)), (bo, bd), "nothing is touched");
+}
+
+#[test]
+fn new_exists_olds_untouched() {
+    let (t, old, new) = dirs();
+    let dm = dm32_of(&old);
+    populate_old(&old);
+    populate_old(&dm);
+    put(&new, "bench.jsonl", b"new\n");
+    let (bo, bd, bn) = (tree(&old), tree(&dm), tree(&new));
+    let err = start_notices(t.path());
+    assert_eq!((tree(&old), tree(&dm), tree(&new)), (bo, bd, bn));
+    assert!(
+        err.contains(&*old.to_string_lossy()) && err.contains(&*dm.to_string_lossy()),
+        "{err}"
+    );
 }
 
 #[test]
@@ -545,7 +657,7 @@ fn interrupted_copy_leaves_old() {
         .collect();
     assert_eq!(
         left,
-        vec![std::ffi::OsString::from("dm32-tui")],
+        vec![old.file_name().unwrap().to_owned()],
         "no partial copy is left behind"
     );
     assert_eq!(

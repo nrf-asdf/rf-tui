@@ -1,9 +1,14 @@
-//! The data dir: where it is, and the one-time move of the old `dm32-tui` dir into it (spec §5.2, rulings §8.2 and
-//! §8.6).
+//! The data dir: where it is, and the one-time move of an old dir (`radiofoundry-tui`, or the older `dm32-tui`) into
+//! it (spec §5.2, rulings §8.2 and §8.6).
 //!
 //! `$HOME/.local/share/rf-tui` (`%LOCALAPPDATA%\rf-tui` on Windows). Layout: `radios/<UID>/backups/`,
 //! `unsorted/backups/`, and shared `codeplugs/`, `firmware/`, `images/`, `drafts/`, `sim/`, `bench.jsonl`,
 //! `flash-journal.json`.
+//!
+//! The chain: of the old dirs ([`OLD_NAMES`], newest name first), [`old_base`] picks the one to migrate from: the
+//! first holding a flash journal (R1's rule: a pending write or recovery keeps its dir), else the first that is a dir,
+//! else the first name. Only that one is moved or kept in use; the other old dir, if there is one, is left as it is
+//! with a notice ([`other_old`]).
 //!
 //! [`migrate_at_start`] runs once, from `main`, before anything reads the dir, and fixes the dir for the rest of the
 //! process ([`data_dir`]). Old only: the dir is moved (one rename; across filesystems a copy into a staging dir, every
@@ -25,8 +30,8 @@ use std::sync::OnceLock;
 
 /// The tool's data dir name.
 pub const NAME: &str = "rf-tui";
-/// The data dir's name before R1.
-pub const OLD_NAME: &str = "dm32-tui";
+/// The data dir's earlier names, newest first: the one to migrate from is picked among them ([`old_base`]).
+pub const OLD_NAMES: [&str; 2] = ["radiofoundry-tui", "dm32-tui"];
 /// The flash journal, at the top of the data dir (and of its `sim/`).
 pub const JOURNAL: &str = "flash-journal.json";
 /// Where a cross-filesystem copy is built before it is renamed into place (a sibling of the new dir).
@@ -67,9 +72,23 @@ pub fn base(home: &Path) -> PathBuf {
     under(home, NAME)
 }
 
-/// The old data dir under `home`, as [`base`]: `home/.local/share/dm32-tui`.
+/// The old data dir under `home` to migrate from, as [`base`] is placed: the first of [`OLD_NAMES`] holding a flash
+/// journal, else the first that is a dir, else `OLD_NAMES[0]` (none there).
 pub fn old_base(home: &Path) -> PathBuf {
-    under(home, OLD_NAME)
+    let all: Vec<PathBuf> = OLD_NAMES.iter().map(|n| under(home, n)).collect();
+    all.iter()
+        .find(|d| journal_in(d).is_some())
+        .or_else(|| all.iter().find(|d| d.is_dir()))
+        .unwrap_or(&all[0])
+        .clone()
+}
+
+/// The old dir under `home` other than `chosen` (what [`old_base`] returned), if it exists: left as it is.
+pub fn other_old(home: &Path, chosen: &Path) -> Option<PathBuf> {
+    OLD_NAMES
+        .iter()
+        .map(|n| under(home, n))
+        .find(|d| d != chosen && fs::symlink_metadata(d).is_ok())
 }
 
 /// The flash journal `dir` holds (`flash-journal.json` or `sim/flash-journal.json`), if any.
@@ -150,7 +169,15 @@ pub fn migrate_at_start() -> Result<Migration, String> {
         return Ok(Migration::default());
     };
     let (old, new) = (old_base(&r), base(&r));
-    let result = migrate(&old, &new);
+    let other = other_old(&r, &old);
+    let mut result = migrate(&old, &new);
+    if let (Ok(m), Some(o)) = (&mut result, other) {
+        m.notices.push(format!(
+            "{} (an older data folder) was left as it is; {} is in use",
+            o.display(),
+            in_use(&old, &new).display()
+        ));
+    }
     let _ = RESOLVED.set(in_use(&old, &new));
     result
 }
