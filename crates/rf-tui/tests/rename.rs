@@ -23,10 +23,8 @@ fn bin(args: &[&str], env: &[(&str, &str)]) -> (i32, String, String) {
 fn help_says_rf_tui() {
     let (code, out, _) = bin(&["--help"], &[]);
     assert_eq!(code, 0);
-    assert!(
-        out.lines().next().unwrap().contains("rf-tui"),
-        "{out}"
-    );
+    assert!(out.lines().next().unwrap().contains("rf-tui"), "{out}");
+    assert!(!out.contains("radiofoundry-tui"), "{out}");
     assert!(!out.contains("dm32-tui"), "{out}");
 }
 
@@ -118,6 +116,14 @@ fn format_ids_unchanged() {
     for (src, want) in [
         (include_str!("../src/gates.rs"), "b\"dm32-tui plan v1\\n\""),
         (
+            include_str!("../src/gates.rs"),
+            "b\"dm32-tui plan v1 accepted\\n\"",
+        ),
+        (
+            include_str!("../src/codeplug_cmd.rs"),
+            "b\"DM32-TUI DRAFT, NO KEY BYTES\\n\"",
+        ),
+        (
             include_str!("../../dm32-flash/src/plan.rs"),
             "b\"dm32-tui flash plan v1\\n\"",
         ),
@@ -128,4 +134,59 @@ fn format_ids_unchanged() {
     ] {
         assert!(src.contains(want), "{want} missing");
     }
+}
+
+/// Every `*.rs` under `dir`, recursively (skipping `target`).
+fn rust_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+    for e in std::fs::read_dir(dir).unwrap() {
+        let p = e.unwrap().path();
+        if p.is_dir() {
+            if p.file_name().is_some_and(|n| n != "target") {
+                rust_files(&p, out);
+            }
+        } else if p.extension().is_some_and(|x| x == "rs") {
+            out.push(p);
+        }
+    }
+}
+
+#[test]
+fn no_old_name_in_sources() {
+    // the bytes that must not change carry the old name by design
+    const FROZEN: [&str; 4] = [
+        "dm32-tui-flash-journal/1",
+        "dm32-tui plan v1",
+        "dm32-tui flash plan v1",
+        "dm32-tui iddb plan v1",
+    ];
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let mut files = Vec::new();
+    rust_files(&root, &mut files);
+    assert!(files.len() > 50, "walk found only {} files", files.len());
+    let mut bad = Vec::new();
+    for f in files {
+        let rel = f
+            .strip_prefix(&root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        // build_upstream.rs tests tools/build-upstream.sh, which names the old data folder
+        let name_kept = matches!(
+            rel.as_str(),
+            "rf-tui/src/data_dir.rs"
+                | "rf-tui/tests/data_dir.rs"
+                | "rf-tui/tests/rename.rs"
+                | "rf-tui/tests/build_upstream.rs"
+        );
+        let dm32_kept = name_kept;
+        for (i, line) in std::fs::read_to_string(&f).unwrap().lines().enumerate() {
+            let rf = line.contains("radiofoundry-tui") || line.contains("radiofoundry_tui");
+            let dm = (line.contains("dm32-tui") || line.contains("dm32_tui"))
+                && !FROZEN.iter().any(|z| line.contains(z));
+            if (rf && !name_kept) || (dm && !dm32_kept) {
+                bad.push(format!("{rel}:{}: {}", i + 1, line.trim()));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "old name left:\n{}", bad.join("\n"));
 }

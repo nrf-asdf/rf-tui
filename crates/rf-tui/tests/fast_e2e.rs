@@ -1801,18 +1801,15 @@ fn eta_matches_measured_fast_one_block() {
     let s = rf_tui::fast_path::write_secs(1, &[440]);
     assert!((0.2..=1.0).contains(&s), "{s:.2} s (the radio: 0.4 s)");
     // a page of names that compresses to 3 KB: 50 DATA frames, about 0.36 s of 115200-baud wire on its own
-    let dense = rf_tui::fast_path::write_secs(1, &[3_000])
-        - rf_tui::fast_path::write_secs(1, &[]);
-    let sparse = rf_tui::fast_path::write_secs(1, &[440])
-        - rf_tui::fast_path::write_secs(1, &[]);
+    let dense = rf_tui::fast_path::write_secs(1, &[3_000]) - rf_tui::fast_path::write_secs(1, &[]);
+    let sparse = rf_tui::fast_path::write_secs(1, &[440]) - rf_tui::fast_path::write_secs(1, &[]);
     assert!(
         dense >= 0.6,
         "{dense:.2} s a dense block (the old flat rate: 0.35 s)"
     );
     assert!(dense - sparse >= 0.25, "{dense:.2} s vs {sparse:.2} s");
     // a blank block (page 0's erase) sends no stream
-    let blank = rf_tui::fast_path::write_secs(1, &[0])
-        - rf_tui::fast_path::write_secs(1, &[]);
+    let blank = rf_tui::fast_path::write_secs(1, &[0]) - rf_tui::fast_path::write_secs(1, &[]);
     assert!(blank < sparse);
 }
 

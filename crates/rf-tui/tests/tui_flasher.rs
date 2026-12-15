@@ -11,6 +11,9 @@ use std::time::{Duration, Instant};
 
 use dm32_flash::ops::After;
 use dm32_proto::identify::Firmware;
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use rf_tui::app::{Action, App, LogLine, Screen, Tab, action_for_app, update};
 use rf_tui::flash_cmd::{BackupArgs, FlashCmd, SIM_DIR};
 use rf_tui::gates::flash::{EXIT_NOT_CONFIRMED_AFTER, Flashed, PlanShown};
@@ -18,14 +21,9 @@ use rf_tui::releases::{Asset, Release, ReleaseSource, git_of_tag};
 use rf_tui::tui::flasher::{
     ALREADY_HELD, Field, Focus, LOG_CAP, NO_PORT, RUN_RECOVER, Source, Step, result_for,
 };
-use rf_tui::tui::op::{
-    EXIT_PANICKED, IDENTIFY_THREAD, NET_THREAD, WORKER_THREAD, is_quiet_worker,
-};
+use rf_tui::tui::op::{EXIT_PANICKED, IDENTIFY_THREAD, NET_THREAD, WORKER_THREAD, is_quiet_worker};
 use rf_tui::tui::picker::{DOWNLOADING, WORKER_GONE};
 use rf_tui::{sim, ui};
-use ratatui::Terminal;
-use ratatui::backend::TestBackend;
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 const WAIT: Duration = Duration::from_secs(120);
 /// The sim radio's chip UID (`SimConfig::firmware_dm32`), as `chip UID` prints it: synthetic.
@@ -773,10 +771,7 @@ fn radio_esc_keeps_the_port_while_busy() {
     app.identifying = Some(rx);
     app.tab = Tab::Radio;
     act(&mut app, Action::Back);
-    assert_eq!(
-        app.message.as_deref(),
-        Some(rf_tui::app::IDENTIFYING)
-    );
+    assert_eq!(app.message.as_deref(), Some(rf_tui::app::IDENTIFYING));
     assert_eq!(app.port.as_deref(), Some(sim::SIM_PORT));
     assert!(app.firmware.is_some());
 }
@@ -1187,16 +1182,10 @@ fn release_list_shows_labels() {
     assert!(known.contains("known to this rf-tui"), "{known}");
     let newer = row_with(&all, NEW_TAG);
     assert!(newer.contains("2026-12-03"), "{newer}");
-    assert!(
-        newer.contains("newer than this rf-tui knows"),
-        "{newer}"
-    );
+    assert!(newer.contains("newer than this rf-tui knows"), "{newer}");
     assert!(!newer.contains("on the radio"), "{newer}");
     let older = row_with(&all, OLD_TAG);
-    assert!(
-        older.contains("older than this rf-tui knows"),
-        "{older}"
-    );
+    assert!(older.contains("older than this rf-tui knows"), "{older}");
     // newest first
     let at = |t: &str| all.iter().position(|l| l.contains(t)).unwrap();
     assert!(at(NEW_TAG) < at(KNOWN_TAG) && at(KNOWN_TAG) < at(OLD_TAG));
@@ -1790,8 +1779,7 @@ fn other_family_rows_warn() {
 fn cross_family_run(name: &str) -> (App, PathBuf) {
     let (mut app, dir) = sim_app_two(name, fake_releases(), fake_upstream());
     app.session = Some(
-        rf_tui::flash_cmd::sim_session_cfg("sim", |c| c.with_codeplug(&fork_class_a()))
-            .unwrap(),
+        rf_tui::flash_cmd::sim_session_cfg("sim", |c| c.with_codeplug(&fork_class_a())).unwrap(),
     );
     update(&mut app, Action::Select, &mut sim::connect);
     app.tab = Tab::Flasher;

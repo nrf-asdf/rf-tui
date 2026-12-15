@@ -187,8 +187,11 @@ fn run_with_eof_at_typed_word_writes_nothing() {
         "{r:?}"
     );
     assert!(
-        !h.join(".local/share/rf-tui/flash-journal.json")
-            .exists()
+        !h.join(format!(
+            ".local/share/{}/flash-journal.json",
+            rf_tui::data_dir::NAME
+        ))
+        .exists()
     );
 }
 
@@ -278,7 +281,7 @@ fn session_uses_its_own_data_dir() {
         r.f.bundle
             .clone()
             .unwrap_or_else(|| panic!("no bundle: {r:?}"));
-    let sim_dir = h.join(".local/share/rf-tui/sim");
+    let sim_dir = h.join(format!(".local/share/{}/sim", rf_tui::data_dir::NAME));
     assert!(
         b.starts_with(&sim_dir),
         "{} not under {}",
@@ -297,19 +300,21 @@ fn session_uses_its_own_data_dir() {
     a.yes = true;
     a.expect_plan = Some(r.f.plan.unwrap().hash);
     let r = go_session(FlashCmd::Write(a), &s);
-    assert_eq!(
-        r.f.code,
-        rf_tui::gates::EXIT_WRITE_FAILED,
+    assert_eq!(r.f.code, rf_tui::gates::EXIT_WRITE_FAILED, "{r:?}");
+    assert!(
+        h.join(format!(
+            ".local/share/{}/sim/flash-journal.json",
+            rf_tui::data_dir::NAME
+        ))
+        .is_file(),
         "{r:?}"
     );
     assert!(
-        h.join(".local/share/rf-tui/sim/flash-journal.json")
-            .is_file(),
-        "{r:?}"
-    );
-    assert!(
-        !h.join(".local/share/rf-tui/flash-journal.json")
-            .exists(),
+        !h.join(format!(
+            ".local/share/{}/flash-journal.json",
+            rf_tui::data_dir::NAME
+        ))
+        .exists(),
         "{r:?}"
     );
 }
@@ -353,7 +358,7 @@ const SIM_UID: &str = "11111111-22222222-33333333";
 #[test]
 fn flash_backup_in_radio_folder() {
     let (_g, h) = home("radio-folder");
-    let data = h.join(".local/share/rf-tui");
+    let data = h.join(format!(".local/share/{}", rf_tui::data_dir::NAME));
     let r = go(FlashCmd::Backup(backup_args()), "", false);
     assert_eq!(r.f.code, 0, "{r:?}");
     let b =
@@ -395,12 +400,18 @@ fn no_uid_goes_unsorted() {
             .unwrap_or_else(|| panic!("no bundle: {r:?}"));
     assert_eq!(
         b.parent().unwrap(),
-        h.join(".local/share/rf-tui/unsorted/backups"),
+        h.join(format!(
+            ".local/share/{}/unsorted/backups",
+            rf_tui::data_dir::NAME
+        )),
         "{r:?}"
     );
     let meta = dm32_flash::bundle::open_bundle(&b).unwrap().meta;
     assert_eq!(meta.radio.chip, None, "the bundle carries no UID either");
-    assert!(!h.join(".local/share/rf-tui/radios").exists());
+    assert!(
+        !h.join(format!(".local/share/{}/radios", rf_tui::data_dir::NAME))
+            .exists()
+    );
 }
 
 /// The fork's modes corpus without its AM channel: on its way to upstream, two class (a) hits (A1, A2).

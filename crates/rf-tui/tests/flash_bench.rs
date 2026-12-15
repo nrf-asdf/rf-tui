@@ -247,7 +247,7 @@ fn flash_bench_cli_prints_summary() {
     assert_eq!(code, 0, "{err}");
     assert!(out.contains("no bench log yet"), "{out}");
 
-    let data = d.join(".local/share/rf-tui");
+    let data = d.join(format!(".local/share/{}", rf_tui::data_dir::NAME));
     std::fs::create_dir_all(&data).unwrap();
     append(&data.join("bench.jsonl"), &line("WRITE", 10, 4200)).unwrap();
     let (code, out, err) = bin(&d, &["flash", "bench"]);

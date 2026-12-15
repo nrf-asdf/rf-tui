@@ -1007,12 +1007,7 @@ fn rerun_after_failed_cross_family_write_attaches_without_read() {
         ..write_req(&image(UPSTREAM_GIT))
     };
     let (reads, r) = run(&first);
-    assert_eq!(
-        r.f.code,
-        rf_tui::gates::EXIT_WRITE_FAILED,
-        "{}",
-        r.text()
-    );
+    assert_eq!(r.f.code, rf_tui::gates::EXIT_WRITE_FAILED, "{}", r.text());
     assert!(reads > 0, "the first run read the codeplug: {}", r.text());
     assert_eq!(h.line(), Line::Stub, "the loader still runs");
     assert!(r.err.contains("run the same command again"), "{}", r.text());

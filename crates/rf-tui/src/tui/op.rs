@@ -842,9 +842,6 @@ mod tests {
         }
         // the order clap prints them: options as declared, the positional last
         let line = FlashCmd::Write(write_args(&p("fw.bin"))).command_line();
-        assert_eq!(
-            line,
-            "rf-tui flash write --port sim --backup fw.bin"
-        );
+        assert_eq!(line, "rf-tui flash write --port sim --backup fw.bin");
     }
 }

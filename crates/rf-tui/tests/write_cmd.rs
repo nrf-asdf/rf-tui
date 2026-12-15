@@ -119,11 +119,7 @@ impl Done {
 }
 
 /// Runs the command over `t` with `answer` typed at the prompt.
-fn run_on<T: Transport + rf_tui::gates::Simulated>(
-    t: T,
-    r: &WriteRequest,
-    answer: &str,
-) -> Done {
+fn run_on<T: Transport + rf_tui::gates::Simulated>(t: T, r: &WriteRequest, answer: &str) -> Done {
     let (mut o, mut e) = (Vec::new(), Vec::new());
     let mut confirm = Cursor::new(answer.as_bytes().to_vec());
     let code = run_write_with(
@@ -426,9 +422,7 @@ fn a_failed_write_says_the_radio_loads_what_it_holds() {
     );
     assert!(!done.err.contains("unchanged"), "{}", done.text());
     assert!(
-        !done
-            .err
-            .contains(rf_tui::gates::NOTHING_COMMITTED),
+        !done.err.contains(rf_tui::gates::NOTHING_COMMITTED),
         "{}",
         done.text()
     );
@@ -478,8 +472,7 @@ fn a_write_stopped_at_its_first_x1_says_nothing_was_committed() {
         done.text()
     );
     assert!(
-        done.err
-            .contains(rf_tui::gates::NOTHING_COMMITTED),
+        done.err.contains(rf_tui::gates::NOTHING_COMMITTED),
         "{}",
         done.text()
     );
@@ -548,8 +541,7 @@ fn three_refused_x1s_stop_with_nothing_written() {
     );
     assert!(done.err.contains("the radio refused"), "{}", done.text());
     assert!(
-        done.err
-            .contains(rf_tui::gates::NOTHING_COMMITTED),
+        done.err.contains(rf_tui::gates::NOTHING_COMMITTED),
         "{}",
         done.text()
     );
@@ -835,8 +827,7 @@ fn gate_5_a_bad_radio_area_is_replaced_only_with_replace_keys() {
     let (done, h) = run(SimConfig::firmware_dm32().with_codeplug(&radio), &r);
     assert_eq!(done.code, EXIT_REFUSED, "{}", done.text());
     assert!(
-        done.err
-            .contains(rf_tui::gates::BAD_AREA_NEEDS_FLAG),
+        done.err.contains(rf_tui::gates::BAD_AREA_NEEDS_FLAG),
         "{}",
         done.text()
     );
@@ -1246,8 +1237,7 @@ fn changed_at_prompt(cfg: SimConfig, r: &WriteRequest, change: impl Fn(&SimHandl
     let done = run_on(t, r, "");
     assert_eq!(done.code, EXIT_REFUSED, "{}", done.text());
     assert!(
-        done.err
-            .contains(rf_tui::gates::CHANGED_AT_PROMPT),
+        done.err.contains(rf_tui::gates::CHANGED_AT_PROMPT),
         "{}",
         done.text()
     );
@@ -1460,8 +1450,7 @@ fn a_lock_at_the_first_x1_says_nothing_was_committed() {
             done.text()
         );
         assert!(
-            done.err
-                .contains(rf_tui::gates::NOTHING_COMMITTED),
+            done.err.contains(rf_tui::gates::NOTHING_COMMITTED),
             "touch={touch}\n{}",
             done.text()
         );

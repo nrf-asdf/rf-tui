@@ -87,7 +87,9 @@ pub fn scratch_home(name: &str) -> PathBuf {
 /// The data dir the binary uses under `home`.
 #[allow(dead_code)]
 pub fn data_dir(home: &Path) -> PathBuf {
-    home.join(".local").join("share").join("rf-tui")
+    home.join(".local")
+        .join("share")
+        .join(rf_tui::data_dir::NAME)
 }
 
 pub struct Tui {

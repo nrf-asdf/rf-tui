@@ -1335,9 +1335,7 @@ fn probe_refused_ptt_needs_the_word() {
 mod frame {
     use super::*;
     use rf_tui::control::ControlSession;
-    use rf_tui::onair::{
-        Audio, Evidence, OnAirError, OperatorOk, PlanFence, key_up, run_onair,
-    };
+    use rf_tui::onair::{Audio, Evidence, OnAirError, OperatorOk, PlanFence, key_up, run_onair};
     use std::cell::RefCell;
 
     fn session<'a>(r: &'a mut SimRadio) -> ControlSession<Line<'a>> {

@@ -354,11 +354,7 @@ fn exit_leaves_fence_blocking_and_says_how_to_clear() {
     let o = run(r, &["channel", "2"]);
     assert_eq!(o.code, 0, "{}", o.err);
     assert!(h.fence().block, "still blocking after the command");
-    assert!(
-        o.err.contains("rf-tui live tx-fence off"),
-        "{}",
-        o.err
-    );
+    assert!(o.err.contains("rf-tui live tx-fence off"), "{}", o.err);
     assert!(o.err.contains("power"), "{}", o.err);
 }
 
@@ -892,10 +888,7 @@ fn answer_after_the_delay_is_accepted() {
     assert!(matches!(at(999), Err(ConfirmError::TooSoon(_))));
     assert!(at(1000).is_ok());
     assert!(at(4000).is_ok());
-    assert_eq!(
-        rf_tui::confirm::MIN_ANSWER,
-        Duration::from_secs(1)
-    );
+    assert_eq!(rf_tui::confirm::MIN_ANSWER, Duration::from_secs(1));
 }
 
 static DISCARDED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);

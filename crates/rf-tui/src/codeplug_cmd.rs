@@ -337,7 +337,8 @@ const TFTP_SIZE: usize = 0xAEE60;
 pub const DRAFT_MAGIC: &[u8] = b"DM32-TUI DRAFT, NO KEY BYTES\n";
 
 /// [`classify_file`]'s refusal of a draft.
-pub const DRAFT_REFUSED: &str = "this is rf-tui's autosaved draft, which holds no key bytes: restore it in the TUI instead";
+pub const DRAFT_REFUSED: &str =
+    "this is rf-tui's autosaved draft, which holds no key bytes: restore it in the TUI instead";
 
 /// Classifies a file by length, as editor/files.js `openFile` does, and returns the codeplug image plus a
 /// warning (several are joined with `; `). Never refuses a file that has a recognised length: a file with no

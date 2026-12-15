@@ -19,9 +19,7 @@ use rf_tui::codeplug_cmd::{
     WriteArgs, WriteOutcome, run_with, run_with_session,
 };
 use rf_tui::flash_cmd::{SimSession, sim_session, sim_session_with_codeplug};
-use rf_tui::gates::{
-    EXIT_CLOSE_FAILED, EXIT_NOT_CONFIRMED, EXIT_USAGE, NOTHING_TO_WRITE,
-};
+use rf_tui::gates::{EXIT_CLOSE_FAILED, EXIT_NOT_CONFIRMED, EXIT_USAGE, NOTHING_TO_WRITE};
 
 const CORPUS: &[u8] = include_bytes!("../../../conformance/codeplug/corpus.bin");
 const MODES_CORPUS: &[u8] = include_bytes!("../../../conformance/codeplug/modes-corpus.bin");
@@ -316,7 +314,8 @@ fn end_of_input_is_dry_run() {
     assert!(r.out.contains("nothing was sent"), "{r:?}");
     assert!(s.handle().image() == before, "the radio changed: {r:?}");
     let dir = h.join(format!(
-        ".local/share/rf-tui/sim/radios/{SIM_UID}/backups"
+        ".local/share/{}/sim/radios/{SIM_UID}/backups",
+        rf_tui::data_dir::NAME
     ));
     let saved: Vec<_> = std::fs::read_dir(&dir)
         .unwrap_or_else(|e| panic!("{}: {e}: {r:?}", dir.display()))
@@ -326,7 +325,10 @@ fn end_of_input_is_dry_run() {
         saved.len() == 1 && saved[0].starts_with("codeplug-before-write-"),
         "{saved:?}"
     );
-    assert!(!h.join(".local/share/rf-tui/backups").exists());
+    assert!(
+        !h.join(format!(".local/share/{}/backups", rf_tui::data_dir::NAME))
+            .exists()
+    );
 }
 
 /// Spec §8.1: the write gate files its default backup under the radio it read the chip UID of, never in a shared
@@ -334,7 +336,7 @@ fn end_of_input_is_dry_run() {
 #[test]
 fn codeplug_backup_in_radio_folder() {
     let (_g, h) = home("radio-folder");
-    let data = h.join(".local/share/rf-tui/sim");
+    let data = h.join(format!(".local/share/{}/sim", rf_tui::data_dir::NAME));
     let s = seeded();
     let f = file(&h, "renamed.bin", &renamed("RENAMED"));
     let r = go(CodeplugCmd::Write(write_args(&f)), "", &s);

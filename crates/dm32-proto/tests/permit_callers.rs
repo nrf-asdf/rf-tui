@@ -465,8 +465,7 @@ fn the_operator_test_token_stays_out_of_shipped_code() {
     }
     // the rule has something to check: the on-air tests use it
     assert!(
-        u.iter()
-            .any(|f| f.starts_with("crates/rf-tui/tests/")),
+        u.iter().any(|f| f.starts_with("crates/rf-tui/tests/")),
         "no test uses {OPERATOR_TEST_TOKEN}: {u:?}"
     );
     // and it exists only with the test-util feature

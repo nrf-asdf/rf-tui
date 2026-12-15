@@ -97,7 +97,7 @@ fn plan_hash(text: &str) -> String {
 }
 
 fn data_dir(home: &Path) -> PathBuf {
-    home.join(".local/share/rf-tui")
+    home.join(format!(".local/share/{}", rf_tui::data_dir::NAME))
 }
 
 // --- the binary ---
@@ -501,9 +501,8 @@ fn recover_after_a_cut_through_the_binary() {
     assert_eq!(r.code, EXIT_WRITE_FAILED, "{r:?}");
     assert!(data_dir(&home).join("flash-journal.json").exists());
     assert!(
-        r.err.contains(&format!(
-            "rf-tui flash recover --port sim:cut=2 {img}"
-        )),
+        r.err
+            .contains(&format!("rf-tui flash recover --port sim:cut=2 {img}")),
         "the real next command: {r:?}"
     );
     let dry = bin(
@@ -809,10 +808,7 @@ fn silent_radio_write_power_cycle_then_verify() {
     w.yes = true;
     let r = run_lib(&sh, &FlashCmd::Write(w), &data, "", false);
     assert_eq!(r.code, EXIT_NOT_CONFIRMED_AFTER, "{r:?}");
-    assert!(
-        r.err.contains("rf-tui flash verify --port"),
-        "{r:?}"
-    );
+    assert!(r.err.contains("rf-tui flash verify --port"), "{r:?}");
     assert_eq!(sh.h.program_flash(), want_after(&old, &img_bytes));
     sh.h.power_cycle();
     let v = FlashCmd::Verify(VerifyArgs {

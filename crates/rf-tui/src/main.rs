@@ -7,15 +7,15 @@ use std::time::Duration;
 use clap::error::ErrorKind;
 use clap::{CommandFactory, Parser};
 use dm32_proto::identify::Firmware;
+use ratatui::DefaultTerminal;
+use ratatui::crossterm::event::{self, DisableBracketedPaste, EnableBracketedPaste, Event};
+use ratatui::crossterm::execute;
 use rf_tui::app::{Action, App, Screen, connect_port, on_key, update};
 use rf_tui::cli::{self, Command};
 use rf_tui::releases::GitHub;
 use rf_tui::tui::editor_ui;
 use rf_tui::tui::op::quiet_worker_panics;
 use rf_tui::ui;
-use ratatui::DefaultTerminal;
-use ratatui::crossterm::event::{self, DisableBracketedPaste, EnableBracketedPaste, Event};
-use ratatui::crossterm::execute;
 
 /// rf-tui: terminal programmer and flasher for the Baofeng DM-32UV (unofficial; not part of RadioFoundry).
 #[derive(Parser)]
@@ -48,10 +48,7 @@ fn main() {
     // once, before anything reads the data dir (CLI and TUI alike), and the data dir fixed for the process; a failure
     // has moved nothing, keeps the old dir as the data dir, and does not stop the tool
     match rf_tui::data_dir::migrate_at_start() {
-        Ok(m) => m
-            .notices
-            .iter()
-            .for_each(|n| eprintln!("rf-tui: {n}")),
+        Ok(m) => m.notices.iter().for_each(|n| eprintln!("rf-tui: {n}")),
         Err(e) => eprintln!("rf-tui: {e}; the old data dir stays in use for now"),
     }
     match cli.command {

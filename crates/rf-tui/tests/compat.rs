@@ -1,9 +1,7 @@
 use dm32_proto::cps::RadioInfo;
 use dm32_proto::identify::{Firmware, Link};
 use dm32_proto::version::{RadioFamily, VersionInfo};
-use rf_tui::compat::{
-    Access, ReadOnlyReason, access_for, describe, known_gits, radio_family,
-};
+use rf_tui::compat::{Access, ReadOnlyReason, access_for, describe, known_gits, radio_family};
 
 /// A debug-link answer from the fork (a fork-only token in `features=`, as every fork build sends).
 fn openfw(git: &str, locked: bool) -> Firmware {
@@ -187,8 +185,7 @@ fn unknown_family_read_only_and_no_live() {
     cfg.version_text =
         "proto=1\ngit=144fc773\nboard=DM-32UV\nfeatures=FM,DMR,CPS_FAST,DEBUGLINK\n".into();
     let mut t = dm32_proto::guard::ReadOnlyGuard::new(dm32_sim::SimRadio::new(cfg));
-    let Err(e) =
-        rf_tui::control::identify_live(&mut t, &dm32_proto::identify::Timing::default())
+    let Err(e) = rf_tui::control::identify_live(&mut t, &dm32_proto::identify::Timing::default())
     else {
         panic!("live control identified a radio of an unknown family");
     };

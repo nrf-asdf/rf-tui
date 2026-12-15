@@ -2,15 +2,15 @@ use dm32_proto::cps::RadioInfo;
 use dm32_proto::identify::{Firmware, Link};
 use dm32_proto::ports::PortInfo;
 use dm32_proto::version::VersionInfo;
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use rf_tui::app::{
     Action, App, Screen, Step, Tab, action_for, action_for_app, identify_settled, update,
 };
 use rf_tui::flash_cmd::{BackupArgs, FlashCmd, WriteArgs};
 use rf_tui::releases::{Release, ReleaseSource};
 use rf_tui::{sim, ui};
-use ratatui::Terminal;
-use ratatui::backend::TestBackend;
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 /// A release source that is never reached: these tests open no release list.
 struct NoNet;

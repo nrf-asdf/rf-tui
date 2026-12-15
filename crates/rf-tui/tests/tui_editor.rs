@@ -15,6 +15,9 @@ use dm32_codeplug::kv::{KV_ADDR, KV_SIZE, dedupe, encode_area, parse_area};
 use dm32_codeplug::model::Member;
 use dm32_codeplug::records::channel_offset;
 use dm32_codeplug::validate::{Level, ProblemTable};
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use rf_tui::app::{Action, App, FIELD_DROPPED, OP_RUNNING, Step, Tab, on_key, update};
 use rf_tui::codeplug_cmd::DRAFT_MAGIC;
 use rf_tui::compat::Access;
@@ -25,9 +28,6 @@ use rf_tui::sim;
 use rf_tui::tui::editor::{Draft, Editor, EditorSource};
 use rf_tui::tui::editor_ui::{self, DIRTY, Item, LATER_STAGE, Pane, Question, Typing};
 use rf_tui::ui;
-use ratatui::Terminal;
-use ratatui::backend::TestBackend;
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 /// The main corpus: zones, contacts referenced by channels and RX lists.
 const CORPUS: &[u8] = include_bytes!("../../../conformance/codeplug/corpus.bin");
