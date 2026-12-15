@@ -43,7 +43,9 @@ jobs:
           path: dist/
           retention-days: 30
   macos:
-    runs-on: ${{ vars.SELF_HOSTED == 'true' && fromJSON('["self-hosted", "rf-tui-mac"]') || 'macos-latest' }}
+    # GitHub's Intel Macs: the Apple-chip pool (macos-latest) kept cancelling jobs for capacity in 2026-12. One Intel
+    # Mac builds both targets; check-dist runs the x86_64 one and checks the arm64 one's format.
+    runs-on: ${{ vars.SELF_HOSTED == 'true' && fromJSON('["self-hosted", "rf-tui-mac"]') || 'macos-15-intel' }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
