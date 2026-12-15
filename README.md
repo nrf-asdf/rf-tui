@@ -806,6 +806,18 @@ from the working directory, so `cargo test --manifest-path ...` from elsewhere i
 Never drive a real radio through `cargo run`: it runs with the test home under `target/`, so a backup or flash
 journal written there would be lost on `cargo clean`. Use the installed binary.
 
+### End-to-end tests (the real binary in a terminal)
+
+    cargo test -p rf-tui --test e2e_pty
+
+`crates/rf-tui/tests/e2e_pty.rs` starts the built `rf-tui --sim` in a pseudo-terminal
+(160×45, `TERM=xterm-256color`, `HOME` a fresh dir under `target/tmp/e2e-pty/<test>`), sends the keys a terminal
+sends (arrows, Enter, Esc, Tab, typed text) and reads the screen back through a terminal parser (`vt100`): open
+from the simulated radio, edit a channel, the zone member picker, write and read back, a draft surviving a kill.
+The harness is `tests/support/pty.rs`. Every wait times out (10 s by default) and a failure prints the last screen.
+Unix only; they need a pseudo-terminal (`/dev/ptmx`) and fail, rather than skip, without one. The in-process
+tests (`tests/tui_editor.rs`) check the state behind the same flows.
+
 ## Release builds
 
     tools/dist.sh [--targets t1,t2]   # writes dist/rf-tui-<version>-<target>[.exe] and dist/SHA256SUMS
