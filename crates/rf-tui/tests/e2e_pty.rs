@@ -50,20 +50,63 @@ fn reopen_from_radio(tui: &mut Tui) {
     assert!(words(&s).contains("0 errors"), "{s}");
 }
 
-/// From anywhere on the Codeplug tab: Esc back to the left pane, Up to the top, Down to `item`, Enter into its list.
-fn go_to_table(tui: &mut Tui, item: &str) {
-    tui.keys(&[Key::Esc, Key::Esc, Key::Esc]);
-    for _ in 0..7 {
-        tui.keys(&[Key::Up]);
+/// Which pane has the focus, from what the binary drew: the form's title, or the record list's title hint.
+fn pane(screen: &str) -> &'static str {
+    let w = words(screen);
+    if w.contains("Esc back to the list") {
+        "form"
+    } else if w.contains("Enter opens") {
+        "list"
+    } else if w.contains("Enter to pick") {
+        "tables"
+    } else {
+        "?"
     }
-    let mut n = 0;
+}
+
+/// Press `key` and wait until `look` of the screen differs from what it was before the key: one key, one confirmed
+/// move. A move that does not happen (the cursor at an end) fails with the screen instead of being retried.
+fn step(tui: &mut Tui, key: Key, what: &str, look: impl Fn(&str) -> String) -> String {
+    let before = look(&tui.screen());
+    tui.keys(&[key]);
+    let s = tui
+        .wait_until(&format!("{what} to move on {key:?}"), WAIT, |s| {
+            look(s) != before
+        })
+        .unwrap_or_else(|e| panic!("{e}"));
+    look(&s)
+}
+
+/// From anywhere on the Codeplug tab: Esc back to the left pane, Up to the top, Down to `item`, Enter into its list;
+/// every key waits for the screen to show its effect.
+fn go_to_table(tui: &mut Tui, item: &str) {
+    // an open codeplug's panes drawn (not a question or an earlier frame)
+    tui.wait_until("the Codeplug tab's panes", WAIT, |s| pane(s) != "?")
+        .unwrap_or_else(|e| panic!("{e}"));
+    while pane(&tui.screen()) != "tables" {
+        step(tui, Key::Esc, "the pane", |s| pane(s).to_string());
+    }
+    while !selected_line(&tui.screen()).contains("Channels") {
+        step(tui, Key::Up, "the left pane's selection", selected_line);
+    }
     while !selected_line(&tui.screen()).contains(item) {
-        assert!(n < 7, "no {item:?} in the left pane:\n{}", tui.screen());
-        tui.keys(&[Key::Down]);
-        std::thread::sleep(Duration::from_millis(30));
-        n += 1;
+        step(tui, Key::Down, "the left pane's selection", selected_line);
     }
     tui.keys(&[Key::Enter]);
+    tui.wait_until(&format!("the {item} list"), WAIT, |s| {
+        pane(s) == "list" && words(s).contains(&format!("{item} ("))
+    })
+    .unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// In a record list: Down `downs` times (each confirmed), Enter, wait for the record's form.
+fn open_record(tui: &mut Tui, downs: usize) {
+    for _ in 0..downs {
+        step(tui, Key::Down, "the list's selection", right_focus);
+    }
+    tui.keys(&[Key::Enter]);
+    tui.wait_until("the record's form", WAIT, |s| pane(s) == "form")
+        .unwrap_or_else(|e| panic!("{e}"));
 }
 
 /// The left pane's selected entry (the `>` line, left of the panes' shared border).
@@ -76,16 +119,28 @@ fn selected_line(screen: &str) -> String {
         .to_string()
 }
 
-/// In an open form: Down until the focused field's line names `field`.
+/// The right pane's focused line (the list's selected row, or the form's focused field).
+fn right_focus(screen: &str) -> String {
+    screen
+        .lines()
+        .filter_map(|l| l.split("\u{2502}\u{2502}").nth(1))
+        .find(|l| l.starts_with('>'))
+        .unwrap_or("")
+        .to_string()
+}
+
+/// In an open form: Down (each confirmed) until the focused field's label is `field`.
 fn go_to_field(tui: &mut Tui, field: &str) {
-    for _ in 0..80 {
-        if focused_field(&tui.screen(), field).is_some() {
-            return;
-        }
-        tui.keys(&[Key::Down]);
-        std::thread::sleep(Duration::from_millis(30));
+    tui.wait_until("a form", WAIT, |s| pane(s) == "form")
+        .unwrap_or_else(|e| panic!("{e}"));
+    while focused_field(&tui.screen(), field).is_none() {
+        step(
+            tui,
+            Key::Down,
+            &format!("the form's focus (looking for {field:?})"),
+            right_focus,
+        );
     }
-    panic!("no field {field:?}:\n{}", tui.screen());
 }
 
 /// Enter on the focused field, clear it, type `text`, Enter.
@@ -154,7 +209,7 @@ fn e2e_edit_channel_and_write_to_sim_radio() {
     let s = tui.expect("CTCSS Rpt");
     assert!(!row(&s, "CTCSS Rpt").contains(NEW_FREQ), "{s}");
     // channel 2, its RX frequency
-    tui.keys(&[Key::Down, Key::Enter]);
+    open_record(&mut tui, 1);
     tui.expect("channel 2 \"CTCSS Rpt\"");
     go_to_field(&mut tui, "RX Frequency (MHz)");
     edit_field(&mut tui, NEW_FREQ);
@@ -186,7 +241,7 @@ fn e2e_zone_picker_add_and_write() {
     let mut tui = Tui::start(&home);
     open_from_radio(&mut tui);
     go_to_table(&mut tui, "Zones");
-    tui.keys(&[Key::Enter]);
+    open_record(&mut tui, 0);
     go_to_field(&mut tui, "Channels");
     let s = tui.screen();
     assert!(!field_line(&s, "Channels").contains("Pos Skip"), "{s}");
@@ -211,7 +266,7 @@ fn e2e_zone_picker_add_and_write() {
     reopen_from_radio(&mut tui);
     tui.expect("unchanged");
     go_to_table(&mut tui, "Zones");
-    tui.keys(&[Key::Enter]);
+    open_record(&mut tui, 0);
     tui.expect("zone 1 \"Local FM\"");
     go_to_field(&mut tui, "Channels");
     let s = tui.screen();
@@ -232,7 +287,7 @@ fn e2e_draft_survives_a_kill() {
     let mut tui = Tui::start(&home);
     open_from_radio(&mut tui);
     go_to_table(&mut tui, "Channels");
-    tui.keys(&[Key::Enter]);
+    open_record(&mut tui, 0);
     go_to_field(&mut tui, "Name");
     edit_field(&mut tui, "E2E DRAFT");
     tui.expect("modified");
@@ -248,6 +303,10 @@ fn e2e_draft_survives_a_kill() {
     let mut tui = Tui::start(&home);
     tui.expect("Restore the draft from");
     tui.keys(&[Key::Char('y')]);
+    tui.wait_until("the restored codeplug", WAIT, |s| {
+        !s.contains("Restore the draft from")
+    })
+    .unwrap_or_else(|e| panic!("{e}"));
     go_to_table(&mut tui, "Channels");
     tui.expect("E2E DRAFT");
     tui.expect("modified");
@@ -260,7 +319,7 @@ fn e2e_picker_esc_changes_nothing() {
     let mut tui = Tui::start(&home);
     open_from_radio(&mut tui);
     go_to_table(&mut tui, "Zones");
-    tui.keys(&[Key::Enter]);
+    open_record(&mut tui, 0);
     go_to_field(&mut tui, "Channels");
     let before = field_line(&tui.screen(), "Channels");
     tui.keys(&[Key::Enter]);
