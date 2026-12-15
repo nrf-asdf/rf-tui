@@ -18,6 +18,7 @@ use crate::flash_cmd::{
 use crate::gates::flash::{EXIT_NOT_CONFIRMED_AFTER, Flashed, default_data_dir};
 use crate::gates::{EXIT_NOT_CONFIRMED, EXIT_REFUSED, EXIT_USAGE, EXIT_WRITE_FAILED};
 use crate::tui::op::EXIT_PANICKED;
+use crate::tui::paths::typed_path;
 use crate::tui::picker::{self, Picked, Picker};
 use dm32_proto::version::RadioFamily;
 
@@ -213,18 +214,6 @@ pub struct Forms {
     pub restore: RestoreForm,
     pub recover: RecoverForm,
     pub verify: VerifyForm,
-}
-
-/// A path as typed: trimmed, `~/` for the home directory; `None` when empty.
-pub fn typed_path(s: &str) -> Option<PathBuf> {
-    let t = s.trim();
-    if t.is_empty() {
-        return None;
-    }
-    match (t.strip_prefix("~/"), std::env::home_dir()) {
-        (Some(rest), Some(home)) => Some(home.join(rest)),
-        _ => Some(PathBuf::from(t)),
-    }
 }
 
 impl Forms {

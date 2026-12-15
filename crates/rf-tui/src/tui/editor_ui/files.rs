@@ -34,6 +34,7 @@ use crate::tui::editor::{
     utc_stamp,
 };
 use crate::tui::flasher::{NO_PORT, StepResult};
+use crate::tui::paths::typed_path;
 
 use super::{CodeplugJob, CodeplugView, Question, Typing, WriteForm, data_base, drafts_dir, flush};
 
@@ -59,15 +60,6 @@ fn codeplug_op_running(app: &App) -> bool {
     app.op
         .as_ref()
         .is_some_and(|r| matches!(r.job, crate::app::Job::Codeplug(_)))
-}
-
-/// `~/` at the start is the home directory.
-fn typed_path(text: &str) -> PathBuf {
-    let t = text.trim();
-    match (t.strip_prefix("~/"), std::env::var_os("HOME")) {
-        (Some(rest), Some(home)) => PathBuf::from(home).join(rest),
-        _ => PathBuf::from(t),
-    }
 }
 
 /// `dir`, made if missing (0700): the codeplugs directory before a file is put in it.
@@ -160,7 +152,7 @@ pub(super) fn open_entered(app: &mut App) {
     } else if text.trim() == OPEN_RADIO {
         open_radio(app);
     } else {
-        open_file(app, &typed_path(&text));
+        open_file(app, &typed_path(&text).unwrap_or_default());
     }
 }
 
@@ -374,7 +366,7 @@ pub(super) fn save_entered(app: &mut App) {
     }
     app.input = InputLine::default();
     app.codeplug.edit = None;
-    let path = typed_path(&text);
+    let path = typed_path(&text).unwrap_or_default();
     if std::fs::symlink_metadata(&path).is_ok() {
         app.codeplug.question = Some(Question::Overwrite(path));
     } else {
