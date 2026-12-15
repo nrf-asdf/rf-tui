@@ -297,10 +297,10 @@ fork radio, unless you edit the channel. `migrate-check --to upstream` lists suc
   - if the integrity pass finds a state only a direct write to the model's fields can make (a reference
     to a record that is not there, two records with one number, a key slot of 0x400 or more or shared by two
     keys), or the encoder refuses (settings area full, fields of another type, or a channel mode that would have to
-    be stored in a settings area that cannot be read, replacing it and any keys it holds; into an area newer firmware
-    wrote it writes the image with that area unchanged and warns that systems and channel modes are not saved, as
-    the web app does), it writes nothing and
+    be stored in a settings area that cannot be read, replacing it and any keys it holds), it writes nothing and
     exits 4;
+  - into a settings area newer firmware wrote, it writes the image with that area unchanged and warns that
+    systems and channel modes are not saved, as the web app does (exit 0);
     a redacted model is never encoded either (it would lack its secrets), and exits 4 too;
   - otherwise it prints warnings (they never block) and writes the **complete** image, keys
     included, with the safe writer (never overwrites, `NEW.bin.partial`, 0600, fsync). Treat
