@@ -33,13 +33,34 @@ fn open_from_radio(tui: &mut Tui) {
 
 /// On the Codeplug tab with nothing unsaved: `o`, `radio`, Enter, wait for the read.
 fn reopen_from_radio(tui: &mut Tui) {
-    tui.keys(&[Key::Char('o')]);
-    tui.expect("Open:");
-    tui.keys(&[Key::Ctrl('u')]);
-    tui.text("radio");
-    tui.keys(&[Key::Enter]);
-    // the read's own messages, not the status line: after a write the status line already shows what the read will
-    tui.expect("reading the codeplug from the radio");
+    // Straight after a write the app identifies the radio again and refuses an open until it is done ("the radio
+    // is being identified after the operation"); how long that takes depends on the machine, so try again until
+    // the read starts, within the time a radio operation gets.
+    let deadline = std::time::Instant::now() + OP;
+    loop {
+        tui.keys(&[Key::Char('o')]);
+        let started = tui.wait_for("Open:", Duration::from_secs(3)).is_ok() && {
+            tui.keys(&[Key::Ctrl('u')]);
+            tui.text("radio");
+            tui.keys(&[Key::Enter]);
+            // the read's own messages, not the status line: after a write the status line already shows what the
+            // read will
+            tui.wait_for(
+                "reading the codeplug from the radio",
+                Duration::from_secs(3),
+            )
+            .is_ok()
+        };
+        if started {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the read from the radio never started:\n{}",
+            tui.screen()
+        );
+        tui.keys(&[Key::Esc]);
+    }
     let s = tui
         .wait_until("the read's end", OP, |s| {
             let w = words(s);
