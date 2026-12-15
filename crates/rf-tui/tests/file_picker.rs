@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use rf_tui::tui::file_picker::{FilePicker, Picked, PickerConfig, Shortcut};
+use rf_tui::tui::file_picker::{FilePick, FilePicker, PickerConfig, Shortcut};
 use rf_tui::tui::paths::typed_path;
 
 /// HOME is process-wide; the tests that set or read it take this.
@@ -26,8 +26,12 @@ fn cfg(start: &Path) -> PickerConfig {
     }
 }
 
-fn press(p: &mut FilePicker, code: KeyCode) -> Picked {
+fn press(p: &mut FilePicker, code: KeyCode) -> FilePick {
     p.key(KeyEvent::new(code, KeyModifiers::NONE))
+}
+
+fn ctrl_a(p: &mut FilePicker) {
+    p.key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
 }
 
 fn type_text(p: &mut FilePicker, text: &str) {
@@ -85,6 +89,7 @@ fn lists_folders_then_files_newest_first() {
     );
     assert!(rows[5].contains("old.bin"), "{rows:?}");
     // `YYYY-MM-DD HH:MM` first
+    assert!(rows[4].contains(" UTC"), "{}", rows[4]);
     let b = rows[4].as_bytes();
     assert!(
         b[4] == b'-' && b[7] == b'-' && b[10] == b' ' && b[13] == b':',
@@ -104,10 +109,13 @@ fn show_hides_and_a_shows_all() {
     let files = |p: &FilePicker| p.rows().into_iter().filter(|r| r.contains(".bin")).count();
     assert_eq!(files(&p), 1);
     assert!(p.rows().iter().any(|r| r.contains("four.bin")));
-    press(&mut p, KeyCode::Char('a'));
+    ctrl_a(&mut p);
     assert_eq!(files(&p), 2);
-    press(&mut p, KeyCode::Char('a'));
+    ctrl_a(&mut p);
     assert_eq!(files(&p), 1);
+    // a plain `a` is filter text now
+    press(&mut p, KeyCode::Char('a'));
+    assert!(p.rows().is_empty(), "{:?}", p.rows());
 }
 
 #[test]
@@ -145,14 +153,14 @@ fn enter_folder_parent_and_choose() {
     file_at(&d.path().join("new.bin"), 4, SystemTime::now());
     let mut p = FilePicker::open(cfg(d.path()));
     select(&mut p, "a/");
-    assert_eq!(press(&mut p, KeyCode::Enter), Picked::Pending);
+    assert_eq!(press(&mut p, KeyCode::Enter), FilePick::Pending);
     assert!(p.dir().ends_with("a"));
-    assert_eq!(press(&mut p, KeyCode::Left), Picked::Pending);
+    assert_eq!(press(&mut p, KeyCode::Left), FilePick::Pending);
     assert_eq!(p.dir(), d.path());
     select(&mut p, "new.bin");
     assert_eq!(
         press(&mut p, KeyCode::Enter),
-        Picked::Chosen(d.path().join("new.bin"))
+        FilePick::Chosen(d.path().join("new.bin"))
     );
 }
 
@@ -170,7 +178,7 @@ fn filter_narrows_and_esc_cancels() {
     press(&mut p, KeyCode::Backspace);
     press(&mut p, KeyCode::Backspace);
     assert!(p.rows().len() > 2);
-    assert_eq!(press(&mut p, KeyCode::Esc), Picked::Cancelled);
+    assert_eq!(press(&mut p, KeyCode::Esc), FilePick::Cancelled);
 }
 
 #[test]
@@ -192,7 +200,7 @@ fn path_mode_tilde_and_tab() {
         Some(h) => unsafe { std::env::set_var("HOME", h) },
         None => unsafe { std::env::remove_var("HOME") },
     }
-    assert_eq!(got, Picked::Chosen(d.path().join("codeplug-one.bin")));
+    assert_eq!(got, FilePick::Chosen(d.path().join("codeplug-one.bin")));
 }
 
 #[test]
@@ -204,7 +212,7 @@ fn path_mode_enters_a_folder() {
     c.typed = format!("{}/su", d.path().display());
     let mut p = FilePicker::open(c);
     press(&mut p, KeyCode::Tab);
-    assert_eq!(press(&mut p, KeyCode::Enter), Picked::Pending);
+    assert_eq!(press(&mut p, KeyCode::Enter), FilePick::Pending);
     assert!(p.dir().ends_with("sub"));
     assert!(p.rows().iter().any(|r| r.contains("f.bin")));
 }
@@ -274,7 +282,7 @@ fn odd_names_open_by_real_path() {
         let want: PathBuf = d.path().join(n);
         let lossy = n.to_string_lossy().into_owned();
         select(&mut p, &lossy);
-        assert_eq!(press(&mut p, KeyCode::Enter), Picked::Chosen(want));
+        assert_eq!(press(&mut p, KeyCode::Enter), FilePick::Chosen(want));
     }
 }
 
@@ -308,4 +316,45 @@ fn typed_path_semantics() {
     let home = std::env::home_dir().expect("HOME set");
     assert_eq!(typed_path("~/x"), Some(home.join("x")));
     assert_eq!(typed_path("/a/b "), Some(PathBuf::from("/a/b")));
+}
+
+fn screen(t: &Terminal<TestBackend>) -> String {
+    let buf = t.backend().buffer();
+    let w = buf.area.width as usize;
+    buf.content()
+        .chunks(w)
+        .map(|r| r.iter().map(|c| c.symbol()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn tab_completes_a_name_with_a_trailing_space() {
+    let d = tmp();
+    file_at(&d.path().join("with space.bin"), 4, SystemTime::now());
+    let mut c = cfg(d.path());
+    c.typed = format!("{}/with ", d.path().display());
+    let mut p = FilePicker::open(c);
+    press(&mut p, KeyCode::Tab);
+    assert_eq!(
+        press(&mut p, KeyCode::Enter),
+        FilePick::Chosen(d.path().join("with space.bin"))
+    );
+}
+
+#[test]
+fn typed_path_stays_visible_under_a_long_folder() {
+    let d = tmp();
+    let long = d
+        .path()
+        .join("a-rather-long-folder-name")
+        .join("and-another-quite-long-one");
+    fs::create_dir_all(&long).unwrap();
+    assert!(long.display().to_string().len() > 60);
+    let mut c = cfg(&long);
+    c.typed = "~/typed-marker".into();
+    let p = FilePicker::open(c);
+    let mut t = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    t.draw(|f| p.draw(f, f.area())).unwrap();
+    assert!(screen(&t).contains("~/typed-marker_"), "{}", screen(&t));
 }

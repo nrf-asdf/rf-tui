@@ -1,6 +1,6 @@
 //! A modal file picker (spec G2): a folder's shortcuts, `..`, folders and the files the caller wants, newest
 //! first, with a filter and a typed-path mode. It knows nothing of codeplugs, radios or the data dir: the caller
-//! passes everything in [`PickerConfig`] and gets a path back in [`Picked::Chosen`].
+//! passes everything in [`PickerConfig`] and gets a path back in [`FilePick::Chosen`].
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -48,7 +48,7 @@ pub struct PickerConfig {
 
 /// What a key did.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Picked {
+pub enum FilePick {
     Pending,
     Chosen(PathBuf),
     Cancelled,
@@ -230,7 +230,7 @@ impl FilePicker {
         for l in files {
             let name = l.name.to_string_lossy();
             let label = (self.cfg.label_file)(&l.path);
-            let mut text = format!("{}  ", time_text(l.modified));
+            let mut text = format!("{} UTC  ", time_text(l.modified));
             if let Some(label) = &label {
                 text.push_str(&format!("{label}  "));
             }
@@ -283,21 +283,13 @@ impl FilePicker {
 
     /// Tab in path mode: completes the last component when exactly one name in its folder starts with it.
     fn complete(&mut self) {
-        let Some(full) = typed_path(&self.filter) else {
+        // The last component is taken from the text as typed (a trailing space is part of it); only the folder
+        // before it goes through `typed_path`.
+        let cut = self.filter.rfind('/').map_or(0, |i| i + 1);
+        let Some(dir) = typed_path(&self.filter[..cut]) else {
             return;
         };
-        let (dir, prefix) = if self.filter.ends_with('/') {
-            (full, String::new())
-        } else {
-            let prefix = full
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            (
-                full.parent().map(Path::to_path_buf).unwrap_or_default(),
-                prefix,
-            )
-        };
+        let prefix = self.filter[cut..].to_string();
         let Ok(list) = read(&dir) else {
             return;
         };
@@ -305,8 +297,7 @@ impl FilePicker {
             .iter()
             .filter(|l| l.name.to_str().is_some_and(|n| n.starts_with(&prefix)));
         if let (Some(hit), None) = (hits.next(), hits.next()) {
-            let keep = self.filter.len() - prefix.len();
-            self.filter.truncate(keep);
+            self.filter.truncate(cut);
             self.filter.push_str(&hit.name.to_string_lossy());
             if hit.dir {
                 self.filter.push('/');
@@ -314,27 +305,27 @@ impl FilePicker {
         }
     }
 
-    fn accept(&mut self) -> Picked {
+    fn accept(&mut self) -> FilePick {
         if is_path_mode(&self.filter) {
             let Some(p) = typed_path(&self.filter) else {
-                return Picked::Pending;
+                return FilePick::Pending;
             };
             match std::fs::metadata(&p) {
                 Ok(m) if m.is_dir() => self.enter(p),
-                Ok(_) => return Picked::Chosen(p),
+                Ok(_) => return FilePick::Chosen(p),
                 Err(e) => self.note = Some(format!("{}: {e}", p.display())),
             }
-            return Picked::Pending;
+            return FilePick::Pending;
         }
         let Some(e) = self.entries().into_iter().nth(self.cursor) else {
-            return Picked::Pending;
+            return FilePick::Pending;
         };
         match e.kind {
-            Kind::File(p) => return Picked::Chosen(p),
+            Kind::File(p) => return FilePick::Chosen(p),
             Kind::Dir(p) | Kind::Shortcut(p) => self.enter(p),
             Kind::Parent => self.parent(),
         }
-        Picked::Pending
+        FilePick::Pending
     }
 
     fn step(&mut self, delta: isize) {
@@ -343,14 +334,14 @@ impl FilePicker {
     }
 
     /// Handles one key.
-    pub fn key(&mut self, k: KeyEvent) -> Picked {
+    pub fn key(&mut self, k: KeyEvent) -> FilePick {
         if k.kind != KeyEventKind::Press {
-            return Picked::Pending;
+            return FilePick::Pending;
         }
         self.note = None;
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         match k.code {
-            KeyCode::Esc => return Picked::Cancelled,
+            KeyCode::Esc => return FilePick::Cancelled,
             KeyCode::Enter => return self.accept(),
             KeyCode::Up => self.step(-1),
             KeyCode::Down => self.step(1),
@@ -364,7 +355,7 @@ impl FilePicker {
                 self.cursor = 0;
             }
             KeyCode::Tab if is_path_mode(&self.filter) => self.complete(),
-            KeyCode::Char('a') if self.filter.is_empty() && !ctrl => {
+            KeyCode::Char('a') if ctrl => {
                 self.show_all = !self.show_all;
                 self.cursor = 0;
             }
@@ -374,11 +365,11 @@ impl FilePicker {
             }
             _ => {}
         }
-        Picked::Pending
+        FilePick::Pending
     }
 
     pub fn draw(&self, f: &mut Frame, area: Rect) {
-        let help = "Enter open, <- up, type to filter (/ or ~ for a path, Tab completes), a all files, Esc cancel";
+        let help = "Enter open, <- up, type to filter (/ or ~ for a path, Tab completes), Ctrl+A all files, Esc cancel";
         let block = Block::bordered().title(self.cfg.title.as_str());
         let inner = block.inner(area);
         f.render_widget(Clear, area);
@@ -386,19 +377,25 @@ impl FilePicker {
         if inner.height == 0 || inner.width == 0 {
             return;
         }
-        let head = if self.filter.is_empty() {
-            format!("{}", self.dir.display())
+        let head = self.dir.display().to_string();
+        // The typed text is on its own line, and its tail is what shows when it is wider than the box.
+        let typed = if self.filter.is_empty() {
+            String::new()
         } else {
-            format!("{}  filter: {}_", self.dir.display(), self.filter)
+            let t = format!("filter: {}_", self.filter);
+            let skip = t.chars().count().saturating_sub(inner.width as usize);
+            t.chars().skip(skip).collect()
         };
         let foot = self.note.as_deref().unwrap_or(help);
-        let [top, mid, bottom] = ratatui::layout::Layout::vertical([
+        let [top, typed_area, mid, bottom] = ratatui::layout::Layout::vertical([
+            ratatui::layout::Constraint::Length(1),
             ratatui::layout::Constraint::Length(1),
             ratatui::layout::Constraint::Min(0),
             ratatui::layout::Constraint::Length(1),
         ])
         .areas(inner);
         f.render_widget(Paragraph::new(head), top);
+        f.render_widget(Paragraph::new(typed), typed_area);
         f.render_widget(Paragraph::new(foot), bottom);
         let rows = self.rows();
         let mut state = ListState::default();
