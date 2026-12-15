@@ -85,7 +85,9 @@ impl EditorSource {
     /// One line for the user: the file's path, or "radio at <time>".
     pub fn describe(&self) -> String {
         match self {
-            EditorSource::Radio { at, .. } => format!("radio at {at}"),
+            EditorSource::Radio { at, .. } => {
+                format!("radio at {}", super::local_time::from_utc_stamp(at))
+            }
             EditorSource::File(p) => p.display().to_string(),
             EditorSource::Draft { from } => format!("draft of {}", from.describe()),
         }
@@ -580,7 +582,7 @@ impl Draft {
             Err(e) => (false, Some(e)),
         };
         Some(DraftInfo {
-            at: meta.at,
+            at: super::local_time::from_utc_stamp(&meta.at),
             source: source.describe(),
             keys_ok,
             problem,

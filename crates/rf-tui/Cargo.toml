@@ -26,6 +26,8 @@ dm32-codeplug = { path = "../dm32-codeplug" }
 dm32-flash = { path = "../dm32-flash" }
 dm32-proto = { path = "../dm32-proto" }
 dm32-sim = { path = "../dm32-sim" }
+# local time for the file picker's modified column (reads the system zone database; MIT / Unlicense)
+jiff = "1.1.1"
 ratatui = { version = "0.30.2", features = ["unstable-rendered-line-info"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

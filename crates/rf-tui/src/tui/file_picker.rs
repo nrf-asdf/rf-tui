@@ -117,19 +117,24 @@ fn size_text(len: u64) -> String {
     }
 }
 
-/// `YYYY-MM-DD HH:MM`, in UTC: the crate has no local-time source, and `localtime_r` would need `unsafe` (denied
-/// crate-wide, lib.rs) or a new crate.
-fn time_text(t: SystemTime) -> String {
-    // `YYYYMMDDTHHMMSSZ`, in UTC.
-    let s = super::editor::file_stamp(t);
-    format!(
-        "{}-{}-{} {}:{}",
-        &s[0..4],
-        &s[4..6],
-        &s[6..8],
-        &s[9..11],
-        &s[11..13]
-    )
+/// `path` with the home directory as `~`.
+fn tilde(path: &Path) -> String {
+    match std::env::home_dir().and_then(|h| path.strip_prefix(&h).ok().map(Path::to_path_buf)) {
+        Some(rest) if rest.as_os_str().is_empty() => "~".into(),
+        Some(rest) => format!("~/{}", rest.display()),
+        None => path.display().to_string(),
+    }
+}
+
+/// `text` cut from the left to fit `width` columns, with `…` for what was dropped.
+fn tail(text: &str, width: usize) -> String {
+    let n = text.chars().count();
+    if n <= width {
+        return text.to_string();
+    }
+    let keep = width.saturating_sub(1);
+    let rest: String = text.chars().skip(n - keep).collect();
+    format!("…{rest}")
 }
 
 fn is_path_mode(filter: &str) -> bool {
@@ -153,13 +158,23 @@ impl FilePicker {
         }
         // Nothing opens: an empty list of the start folder, with the reason.
         let (dir, listed) = found.unwrap_or_else(|| (cfg.start.clone(), Vec::new()));
+        let missing = !cfg.start.exists();
         let fell_back = (dir != cfg.start || !failed.is_empty()).then(|| {
-            format!(
-                "{} can't be opened ({}); showing {}",
-                cfg.start.display(),
-                failed.first().map_or("", String::as_str),
-                dir.display()
-            )
+            if missing && dir != cfg.start {
+                // A folder that was never made (a fresh install) is not an error.
+                let what = cfg
+                    .start
+                    .file_name()
+                    .map_or_else(|| "files".into(), |n| n.to_string_lossy().into_owned());
+                format!("no {what} saved yet; showing {}", tilde(&dir))
+            } else {
+                format!(
+                    "{} can't be opened ({}); showing {}",
+                    tilde(&cfg.start),
+                    failed.first().map_or("", String::as_str),
+                    tilde(&dir)
+                )
+            }
         });
         let note = match (cfg.note.clone(), fell_back) {
             (Some(n), Some(f)) => Some(format!("{n}; {f}")),
@@ -236,7 +251,7 @@ impl FilePicker {
         for l in files {
             let name = l.name.to_string_lossy();
             let label = (self.cfg.label_file)(&l.path);
-            let mut text = format!("{} UTC  ", time_text(l.modified));
+            let mut text = format!("{}  ", super::local_time::minutes(l.modified));
             if let Some(label) = &label {
                 text.push_str(&format!("{label}  "));
             }
@@ -383,7 +398,7 @@ impl FilePicker {
         if inner.height == 0 || inner.width == 0 {
             return;
         }
-        let head = self.dir.display().to_string();
+        let head = tail(&tilde(&self.dir), inner.width as usize);
         // The typed text is on its own line, and its tail is what shows when it is wider than the box.
         let typed = if self.filter.is_empty() {
             String::new()

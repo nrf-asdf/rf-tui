@@ -474,7 +474,10 @@ fn draft_of_a_radio_read_names_the_radio() {
         .unwrap();
     draft.save(&ed).unwrap();
     let info = draft.offer().unwrap();
-    assert_eq!(info.source, "radio at 2026-12-04 10:00:00 UTC");
+    // shown in local time (the stored stamp stays UTC), whatever the machine's zone
+    let local = rf_tui::tui::local_time::from_utc_stamp("2026-12-04 10:00:00 UTC");
+    assert_eq!(info.source, format!("radio at {local}"));
+    assert!(!info.source.contains("UTC"), "{}", info.source);
     let r = draft.restore().unwrap();
     assert!(matches!(r.source(), EditorSource::Draft { from } if **from == source));
     assert!(!r.keys_missing());

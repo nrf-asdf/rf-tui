@@ -8,6 +8,7 @@ pub mod editor_ui;
 pub mod file_picker;
 pub mod flasher;
 pub mod flasher_ui;
+pub mod local_time;
 pub mod op;
 pub mod paths;
 pub mod picker;

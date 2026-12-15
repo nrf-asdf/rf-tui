@@ -90,7 +90,14 @@ fn lists_folders_then_files_newest_first() {
     );
     assert!(rows[5].contains("old.bin"), "{rows:?}");
     // `YYYY-MM-DD HH:MM` first
-    assert!(rows[4].contains(" UTC"), "{}", rows[4]);
+    // local time, whatever the machine's zone: the same conversion the picker uses, on the file's own mtime
+    let mtime = fs::metadata(d.path().join("new.bin"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    let want = rf_tui::tui::local_time::minutes(mtime);
+    assert!(rows[4].starts_with(&want), "{} vs {want}", rows[4]);
+    assert!(!rows[4].contains("UTC"), "{}", rows[4]);
     let b = rows[4].as_bytes();
     assert!(
         b[4] == b'-' && b[7] == b'-' && b[10] == b' ' && b[13] == b':',
@@ -228,6 +235,47 @@ fn missing_start_falls_back() {
     assert_eq!(p.dir(), d.path());
     let note = p.note().expect("a note");
     assert!(note.contains("not-there"), "{note}");
+    assert!(note.contains("saved yet"), "{note}");
+    assert!(!note.contains("can't be opened"), "{note}");
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_start_still_says_cant_be_opened() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = tmp();
+    let locked = d.path().join("locked");
+    fs::create_dir(&locked).unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    let readable = fs::read_dir(&locked).is_ok();
+    let mut c = cfg(&locked);
+    c.fallback = vec![d.path().to_path_buf()];
+    let p = FilePicker::open(c);
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+    if readable {
+        return; // root
+    }
+    assert!(
+        p.note().unwrap().contains("can't be opened"),
+        "{:?}",
+        p.note()
+    );
+}
+
+#[test]
+fn local_time_helpers_use_the_zone_given() {
+    use jiff::tz::{Offset, TimeZone};
+    use rf_tui::tui::local_time::{from_utc_stamp_in, in_zone};
+    let plus5 = TimeZone::fixed(Offset::constant(5));
+    assert_eq!(
+        from_utc_stamp_in("2026-12-04 10:00:00 UTC", &plus5),
+        "2026-12-04 15:00:00"
+    );
+    assert_eq!(from_utc_stamp_in("not a stamp", &plus5), "not a stamp");
+    // 2026-12-04 10:00:00 UTC
+    let t = std::time::UNIX_EPOCH + Duration::from_secs(1_796_378_400);
+    assert_eq!(in_zone(t, &plus5, false), "2026-12-04 15:00");
+    assert_eq!(in_zone(t, &TimeZone::UTC, true), "2026-12-04 10:00:00");
 }
 
 #[cfg(unix)]
@@ -358,4 +406,22 @@ fn typed_path_stays_visible_under_a_long_folder() {
     let mut t = Terminal::new(TestBackend::new(80, 24)).unwrap();
     t.draw(|f| p.draw(f, f.area())).unwrap();
     assert!(screen(&t).contains("~/typed-marker_"), "{}", screen(&t));
+}
+
+#[test]
+fn a_deep_folder_shows_its_own_name_at_80_columns() {
+    let d = tmp();
+    let mut deep = d.path().to_path_buf();
+    for i in 0..4 {
+        deep.push(format!("a-fairly-long-folder-name-number-{i}"));
+    }
+    deep.push("zz-last-folder");
+    fs::create_dir_all(&deep).unwrap();
+    assert!(deep.display().to_string().len() > 100);
+    let p = FilePicker::open(cfg(&deep));
+    let mut t = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    t.draw(|f| p.draw(f, f.area())).unwrap();
+    let text = screen(&t);
+    assert!(text.contains("zz-last-folder"), "{text}");
+    assert!(text.contains('…'), "{text}");
 }
