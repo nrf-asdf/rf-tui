@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: A bug in RadioFoundry firmware or its web editor
+    url: https://github.com/RadioFoundry/RadioFoundry/issues
+    about: rf-tui is unofficial. Firmware and web editor bugs belong upstream.
