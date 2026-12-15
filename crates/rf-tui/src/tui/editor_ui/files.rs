@@ -1,8 +1,10 @@
 //! Open, save and write the codeplug (spec §5.5), the draft offered at start, and the question before quitting with
 //! unsaved edits.
 //!
-//! - **Open**: `radio` runs `codeplug read` on the worker into `<codeplugs>/<stamp>-from-radio.bin` and opens that
-//!   file; a path opens that file. Either way through [`Editor::open_path`] (ruling R19).
+//! - **Open**: `o` runs `codeplug read` on the worker into `<codeplugs>/<stamp>-from-radio.bin` and opens that file:
+//!   from the port picked on the Radio tab, or with none picked the one radio a search of the DM-32 cable ports finds
+//!   (several: "which radio?"; none, or a picked radio that cannot be read: the file picker, saying why). `f` opens the
+//!   file picker; the file it chooses is opened. Either way through [`Editor::open_path`] (ruling R19).
 //! - **Save**: refused while the model is keys missing (ruling R17) or has errors in the six tables; errors elsewhere
 //!   ask first; never over a file without a y/n.
 //! - **Write**: refused while the model is keys missing or has errors in the six tables, an operation runs, no port is
@@ -23,23 +25,24 @@ use dm32_codeplug::Family;
 use dm32_codeplug::family::{ImageFamily, image_family};
 use dm32_codeplug::image::Image;
 
-use crate::app::{App, InputLine, Tab};
+use crate::app::{App, InputLine, Job, Modal, PickTarget, Tab};
 use crate::codeplug_cmd::{
     CodeplugCmd, CodeplugDone, FamilyArg, ReadArgs, WriteArgs, WriteOutcome, classify_file,
-    family_title,
+    codeplug_readable, codeplug_size_ok, family_title,
 };
 use crate::compat::{Access, codeplug_family, describe, radio_family};
+use crate::radio_search::Found;
 use crate::tui::editor::{
     Draft, Editor, EditorSource, WriteImageError, create_private_dir, file_stamp, save_image,
     utc_stamp,
 };
-use crate::tui::flasher::{NO_PORT, StepResult};
+use crate::tui::file_picker::{FilePicker, PickerConfig, Shortcut};
+use crate::tui::flasher::{NO_PORT, StepResult, radio_label};
 use crate::tui::paths::typed_path;
+use crate::tui::radio_choice::RadioChoice;
 
 use super::{CodeplugJob, CodeplugView, Question, Typing, WriteForm, data_base, drafts_dir, flush};
 
-/// What the Open line takes for a read from the radio.
-pub const OPEN_RADIO: &str = "radio";
 /// Save refused for a keys-missing model (ruling R17).
 pub const NO_KEYS_SAVE: &str = "not saved: the draft has no key bytes; open from the radio, then redo your edits (the \
                                 draft keeps them meanwhile)";
@@ -53,13 +56,6 @@ pub fn codeplugs_dir(app: &App) -> Option<PathBuf> {
 
 fn say(app: &mut App, m: impl Into<String>) {
     app.codeplug.message = Some(m.into());
-}
-
-/// The Codeplug tab's own read or write is running.
-fn codeplug_op_running(app: &App) -> bool {
-    app.op
-        .as_ref()
-        .is_some_and(|r| matches!(r.job, crate::app::Job::Codeplug(_)))
 }
 
 /// `dir`, made if missing (0700): the codeplugs directory before a file is put in it.
@@ -122,38 +118,199 @@ fn replace_editor(app: &mut App, ed: Editor, message: String, how: Replace) {
 
 // --- open ---
 
-/// `o`: what to open (a question first when the model has unsaved edits).
-pub(super) fn open(app: &mut App) {
-    if codeplug_op_running(app) {
-        say(app, CODEPLUG_BUSY);
+/// `o` or `f`, after the busy and unsaved-edits checks: what it opens from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenFrom {
+    /// `o`: the radio on the picked port, else the one a search finds, else the file picker.
+    Radio,
+    /// `f`: the file picker.
+    File,
+}
+
+/// Said while the Codeplug tab's search for a radio runs.
+pub const SEARCHING: &str = "looking for a radio: wait for it to finish";
+
+/// `o` or `f`: refused while the tab's read, write or search runs; a question first when the model has unsaved
+/// edits; then [`open_from`].
+pub(super) fn open(app: &mut App, from: OpenFrom) {
+    if let Some(why) = codeplug_busy(app) {
+        say(app, why);
     } else if app.editor.as_ref().is_some_and(|e| e.dirty()) {
-        app.codeplug.question = Some(Question::OpenDirty);
+        app.codeplug.question = Some(Question::OpenDirty(from));
     } else {
-        open_prompt(app);
+        open_from(app, from);
     }
 }
 
-pub(super) fn open_prompt(app: &mut App) {
-    open_line(app, Typing::Open, String::new());
+/// Why `o` and `f` are refused now: the tab's own read or write ([`CODEPLUG_BUSY`]) or its search ([`SEARCHING`]).
+fn codeplug_busy(app: &App) -> Option<&'static str> {
+    match app.op.as_ref().map(|r| &r.job) {
+        Some(Job::Codeplug(_)) => Some(CODEPLUG_BUSY),
+        Some(Job::FindRadio { .. }) => Some(SEARCHING),
+        _ => None,
+    }
 }
 
-/// Enter on the Open line.
-pub(super) fn open_entered(app: &mut App) {
-    let text = std::mem::take(&mut app.input.text);
-    if text.trim().is_empty() {
-        app.input.text = text;
-        say(app, format!("type {OPEN_RADIO}, or a codeplug file's path"));
+/// `o` or `f` with nothing in the way (the unsaved edits answered): `f` the file picker; `o` the picked port's
+/// radio when it can be read, the picker saying why when it cannot (no other port is searched: §5.1-4), and a search
+/// on the worker when no port is picked.
+pub(super) fn open_from(app: &mut App, from: OpenFrom) {
+    if from == OpenFrom::File {
+        return open_picker(app, None);
+    }
+    let Some(port) = app.port.clone() else {
+        return match app.start_find_radio() {
+            Ok(()) => say(app, "looking for a radio on the DM-32 cable"),
+            Err(e) => say(app, e),
+        };
+    };
+    let readable = match &app.firmware {
+        Some(fw) => codeplug_readable(fw),
+        None => Err("it was not identified".to_string()),
+    };
+    match readable {
+        Ok(()) => open_radio(app),
+        Err(why) => {
+            let m = format!(
+                "the radio on {port} can't be read: {why}; press f for a file, or pick another port on the Radio tab"
+            );
+            say(app, m.clone());
+            open_picker(app, Some(m));
+        }
+    }
+}
+
+/// The file picker over the tab, for the codeplug to open; `note` says why it opened.
+fn open_picker(app: &mut App, note: Option<String>) {
+    let picker = FilePicker::open(codeplug_picker(app, note));
+    app.modal = Some(Modal::File {
+        picker,
+        target: PickTarget::EditorOpen,
+    });
+}
+
+/// The file picker's settings for a codeplug: the codeplugs folder (else the data dir, else home), shortcuts to the
+/// backups and home, files of a length the editor opens ([`codeplug_size_ok`]; Ctrl+A shows all), the names rf-tui
+/// gives files labelled, and chip-UID folders drawn masked ([`radio_label`]).
+pub fn codeplug_picker(app: &App, note: Option<String>) -> PickerConfig {
+    let base = data_base(app);
+    let home = std::env::home_dir();
+    let mut shortcuts = Vec::new();
+    if let Some(b) = &base {
+        shortcuts.push(Shortcut {
+            label: "backups (by radio)".into(),
+            path: b.join("radios"),
+        });
+        shortcuts.push(Shortcut {
+            label: "unsorted backups".into(),
+            path: b.join("unsorted").join("backups"),
+        });
+    }
+    if let Some(h) = &home {
+        shortcuts.push(Shortcut {
+            label: "home".into(),
+            path: h.clone(),
+        });
+    }
+    PickerConfig {
+        title: "Open a codeplug".into(),
+        start: codeplugs_dir(app).unwrap_or_else(|| PathBuf::from(".")),
+        fallback: base.into_iter().chain(home).collect(),
+        shortcuts,
+        show: Box::new(|_, len| codeplug_size_ok(len)),
+        label_file: Box::new(codeplug_label),
+        label_dir: Box::new(|p| {
+            let name = p.file_name()?.to_str()?;
+            is_chip_uid(name).then(|| radio_label(name))
+        }),
+        typed: String::new(),
+        note,
+    }
+}
+
+/// The kind of file rf-tui saved, by the name it gives it.
+fn codeplug_label(p: &Path) -> Option<String> {
+    let name = p.file_name()?.to_str()?;
+    let label = if name.starts_with("codeplug-before-write-") {
+        "backup before write"
+    } else if name.ends_with("-from-radio.bin") {
+        "from radio"
+    } else if name.ends_with("-to-radio.bin") {
+        "to radio"
+    } else {
+        return None;
+    };
+    Some(label.into())
+}
+
+/// `name` is a chip UID as the backups folder names it: three groups of 8 hex digits, `-` between.
+fn is_chip_uid(name: &str) -> bool {
+    let groups: Vec<&str> = name.split('-').collect();
+    groups.len() == 3
+        && groups
+            .iter()
+            .all(|g| g.len() == 8 && g.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
+/// The file picker chose `path` for the Codeplug tab: opened as a typed path was.
+pub fn file_picked(app: &mut App, path: &Path) {
+    if let Some(why) = codeplug_busy(app) {
+        return say(app, why);
+    }
+    open_file(app, path);
+}
+
+/// "Which radio?" chose one (the app has made it the picked port): its codeplug is read.
+pub fn radio_picked(app: &mut App) {
+    open_radio(app);
+}
+
+/// The search ended (`errors`: what its worker said on stderr, when it failed): one radio is made the picked port,
+/// as the Radio tab would, and read; several ask which; none opens the file picker saying why.
+pub fn radio_found(app: &mut App, found: Found, errors: Vec<String>) {
+    let Found {
+        mut radios,
+        refused,
+        other_adapters,
+    } = found;
+    // never in place of a port picked on the Radio tab (§5.1-4; the Radio tab refuses a pick while the search runs)
+    if let Some(port) = &app.port {
+        return say(
+            app,
+            format!("the port {port} was picked meanwhile: o reads its radio"),
+        );
+    }
+    if radios.len() == 1 {
+        let c = radios.remove(0);
+        app.take_radio(c.port, c.firmware);
+        return open_radio(app);
+    }
+    if !radios.is_empty() {
+        say(app, format!("{} radios found: which one?", radios.len()));
+        app.modal = Some(Modal::Radio {
+            choice: RadioChoice::open("Which radio? Its codeplug is read".into(), radios),
+            target: PickTarget::EditorOpen,
+        });
         return;
     }
-    app.input = InputLine::default();
-    app.codeplug.edit = None;
-    if codeplug_op_running(app) {
-        say(app, CODEPLUG_BUSY);
-    } else if text.trim() == OPEN_RADIO {
-        open_radio(app);
+    let note = if !errors.is_empty() {
+        format!("the search for a radio failed: {}", errors.join("; "))
+    } else if !refused.is_empty() {
+        refused
+            .iter()
+            .map(|r| format!("{}: {}", r.port, r.why))
+            .collect::<Vec<_>>()
+            .join("; ")
+    } else if other_adapters.is_empty() {
+        "no DM-32 cable found".to_string()
     } else {
-        open_file(app, &typed_path(&text).unwrap_or_default());
-    }
+        format!(
+            "no DM-32 cable found; other serial adapters: {} — pick one on the Radio tab to use it",
+            other_adapters.join(", ")
+        )
+    };
+    say(app, note.clone());
+    open_picker(app, Some(note));
 }
 
 /// How a codeplug being opened is read: as a family, or the user is asked which (why).
@@ -540,7 +697,7 @@ fn read_done(
     if app.codeplug.question.is_some() {
         return (
             format!(
-                "read into {}, not opened: answer the question on the Codeplug tab first (o and that path opens it)",
+                "read into {}, not opened: answer the question on the Codeplug tab first (f opens it)",
                 out.display()
             ),
             true,
@@ -549,7 +706,7 @@ fn read_done(
     if app.editor.as_ref().map(Editor::revision) != rev {
         return (
             format!(
-                "read into {}, not opened: the codeplug was edited while it was read (o and that path opens it)",
+                "read into {}, not opened: the codeplug was edited while it was read (f opens it)",
                 out.display()
             ),
             true,

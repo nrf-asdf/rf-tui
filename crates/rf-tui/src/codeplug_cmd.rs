@@ -340,6 +340,12 @@ pub const DRAFT_MAGIC: &[u8] = b"DM32-TUI DRAFT, NO KEY BYTES\n";
 pub const DRAFT_REFUSED: &str =
     "this is rf-tui's autosaved draft, which holds no key bytes: restore it in the TUI instead";
 
+/// Whether a file of `len` bytes has a length [`classify_file`] accepts: exactly 16 MiB, exactly 64 KiB, or at least
+/// `TFTP_SIZE`. For listing files the editor can open, before reading any of them.
+pub fn codeplug_size_ok(len: u64) -> bool {
+    len == FLASH_16MIB as u64 || len == EEPROM_64KIB as u64 || len >= TFTP_SIZE as u64
+}
+
 /// Classifies a file by length, as editor/files.js `openFile` does, and returns the codeplug image plus a
 /// warning (several are joined with `; `). Never refuses a file that has a recognised length: a file with no
 /// codeplug records in it only draws the warning.

@@ -31,7 +31,7 @@ fn open_from_radio(tui: &mut Tui) {
     reopen_from_radio(tui);
 }
 
-/// On the Codeplug tab with nothing unsaved: `o`, `radio`, Enter, wait for the read.
+/// On the Codeplug tab with nothing unsaved and the port picked: `o`, wait for the read.
 fn reopen_from_radio(tui: &mut Tui) {
     // Straight after a write the app identifies the radio again and refuses an open until it is done ("the radio
     // is being identified after the operation"); how long that takes depends on the machine, so try again until
@@ -39,18 +39,14 @@ fn reopen_from_radio(tui: &mut Tui) {
     let deadline = std::time::Instant::now() + OP;
     loop {
         tui.keys(&[Key::Char('o')]);
-        let started = tui.wait_for("Open:", Duration::from_secs(3)).is_ok() && {
-            tui.keys(&[Key::Ctrl('u')]);
-            tui.text("radio");
-            tui.keys(&[Key::Enter]);
-            // the read's own messages, not the status line: after a write the status line already shows what the
-            // read will
-            tui.wait_for(
+        // the read's own messages, not the status line: after a write the status line already shows what the read
+        // will
+        let started = tui
+            .wait_for(
                 "reading the codeplug from the radio",
                 Duration::from_secs(3),
             )
-            .is_ok()
-        };
+            .is_ok();
         if started {
             break;
         }
@@ -59,7 +55,6 @@ fn reopen_from_radio(tui: &mut Tui) {
             "the read from the radio never started:\n{}",
             tui.screen()
         );
-        tui.keys(&[Key::Esc]);
     }
     let s = tui
         .wait_until("the read's end", OP, |s| {
@@ -373,4 +368,27 @@ fn focused_field(screen: &str, field: &str) -> Option<String> {
 /// The focused field's line for `field`.
 fn field_line(screen: &str, field: &str) -> String {
     focused_field(screen, field).unwrap_or_else(|| panic!("no focused {field:?}:\n{screen}"))
+}
+
+/// Spec G1's success: start, go to the Codeplug tab, `o`, and the radio's codeplug opens, without visiting the Radio
+/// tab or typing anything. `f` then opens the file picker over it; Esc closes it.
+#[test]
+fn e2e_o_opens_the_radio_without_the_radio_tab() {
+    let home = scratch_home("o-finds");
+    let mut tui = Tui::start(&home);
+    tui.expect(SIM_PORT);
+    tui.keys(&[Key::BackTab]);
+    tui.expect("f open a file");
+    tui.keys(&[Key::Char('o')]);
+    let s = tui
+        .wait_until("the read's end", OP, |s| {
+            words(s).contains("opened the codeplug read from the radio")
+        })
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert!(words(&s).contains(&format!("port {SIM_PORT}")), "{s}");
+    tui.keys(&[Key::Char('f')]);
+    tui.expect("Open a codeplug");
+    tui.expect("from radio");
+    tui.keys(&[Key::Esc]);
+    tui.expect("nothing opened");
 }

@@ -17,9 +17,13 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, Sender};
 
-use crate::codeplug_cmd::{self, CodeplugCmd, CodeplugDone, CodeplugIo};
+use dm32_proto::ports::PortInfo;
+
+use crate::app::connect_port;
+use crate::codeplug_cmd::{self, CodeplugCmd, CodeplugDone, CodeplugIo, codeplug_readable};
 use crate::flash_cmd::{self, FlashCmd, FlashIo, SimSession};
 use crate::gates::flash::Flashed;
+use crate::radio_search::{self, Found};
 
 /// The name of the worker thread (see [`quiet_worker_panics`]).
 pub const WORKER_THREAD: &str = "dm32-flash-op";
@@ -49,6 +53,11 @@ pub fn is_quiet_worker(name: Option<&str>) -> bool {
     matches!(name, Some(WORKER_THREAD | NET_THREAD | IDENTIFY_THREAD))
 }
 
+/// The line [`OpCmd::FindRadio`] streams before it probes `port`.
+pub fn looking_for(port: &str) -> String {
+    format!("looking for a radio on {port}")
+}
+
 /// The exit code of an operation whose worker panicked (Rust's own for a panicking process): no gate's meaning.
 pub const EXIT_PANICKED: i32 = 101;
 
@@ -65,10 +74,15 @@ pub enum OpEvent {
     Done(OpDone),
 }
 
-/// What an operation runs: a `flash` command, or `codeplug read` / `codeplug write`.
+/// What an operation runs: a `flash` command, `codeplug read` / `codeplug write`, or the search for a radio whose
+/// codeplug can be read.
 pub enum OpCmd {
     Flash(FlashCmd),
     Codeplug(CodeplugCmd),
+    /// [`radio_search::search`] over these ports, each probed with [`connect_port`] (the read-only guard and identify,
+    /// nothing else) and judged by [`codeplug_readable`]; each port tried is streamed as a stdout line,
+    /// `looking for a radio on <port>`.
+    FindRadio(Vec<PortInfo>),
 }
 
 /// How an operation ended, by its kind.
@@ -78,6 +92,8 @@ pub enum OpDone {
     Flash(Box<Flashed>),
     /// A codeplug command's: exit code and, for a write, its outcome.
     Codeplug(CodeplugDone),
+    /// The search's: the radios found, the cable ports that gave none and why, the other adapters.
+    FindRadio(Found),
 }
 
 /// One command running on its own thread. Dropping it ends the input (a pending question reads end of input);
@@ -138,6 +154,7 @@ fn work(
             outcome: matches!(c, CodeplugCmd::Write(_))
                 .then_some(crate::codeplug_cmd::WriteOutcome::Refused),
         }),
+        OpCmd::FindRadio(_) => OpDone::FindRadio(Found::default()),
     };
     let ran = catch_unwind(AssertUnwindSafe(|| match cmd {
         OpCmd::Flash(cmd) => {
@@ -162,6 +179,17 @@ fn work(
                 Some(s) => codeplug_cmd::run_with_session_in(cmd, io, s, dir),
                 None => codeplug_cmd::run_with_in(cmd, io, dir),
             })
+        }
+        OpCmd::FindRadio(ports) => {
+            let mut trying = |port: &str| {
+                let _ = writeln!(out, "{}", looking_for(port));
+            };
+            OpDone::FindRadio(radio_search::search(
+                &ports,
+                &mut |port: &str| connect_port(port),
+                &codeplug_readable,
+                &mut trying,
+            ))
         }
     }));
     // a last line with no newline is still a line
@@ -403,7 +431,7 @@ mod tests {
         fn f(&self) -> &Flashed {
             match &self.done {
                 OpDone::Flash(f) => f,
-                OpDone::Codeplug(c) => panic!("a codeplug outcome: {c:?}"),
+                other => panic!("not a flash outcome: {other:?}"),
             }
         }
 
@@ -427,6 +455,7 @@ mod tests {
             let code = match &self.done {
                 OpDone::Flash(f) => f.code,
                 OpDone::Codeplug(c) => c.code,
+                OpDone::FindRadio(_) => 0,
             };
             write!(f, "code {code}\n{}", self.log())
         }

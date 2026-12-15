@@ -67,7 +67,11 @@ pub fn key(app: &mut App, k: KeyEvent) {
         return;
     }
     if k.code == KeyCode::Char('o') && !ctrl {
-        files::open(app);
+        files::open(app, files::OpenFrom::Radio);
+        return;
+    }
+    if k.code == KeyCode::Char('f') && !ctrl {
+        files::open(app, files::OpenFrom::File);
         return;
     }
     if app.editor.is_none() {
@@ -371,7 +375,6 @@ fn edit_key(app: &mut App, k: KeyEvent, ctrl: bool) {
         }
         KeyCode::Enter => match app.codeplug.edit {
             Some(Typing::Cell(..)) => accept(app),
-            Some(Typing::Open) => files::open_entered(app),
             Some(Typing::Save) => files::save_entered(app),
             None => {}
         },
@@ -445,7 +448,7 @@ fn question_key(app: &mut App, k: KeyEvent) {
         return;
     }
     let edit = match q {
-        Question::OpenDirty => return files::open_prompt(app),
+        Question::OpenDirty(from) => return files::open_from(app, from),
         Question::SaveOtherErrors(_) => return files::save_prompt(app),
         Question::Overwrite(p) => return files::save_to(app, &p, true),
         Question::Quit => {

@@ -84,24 +84,24 @@ fn help_text(app: &App) -> &'static str {
     } else if v.write.is_some() {
         "k keep identity   r replace keys   Enter run   Esc cancel"
     } else if app.editor.is_none() {
-        "o open (radio or file)   Tab next tab   q quit"
+        "o open radio (or a file)   f open a file   Tab next tab   q quit"
     } else {
         match (v.pane, ITEMS[v.item]) {
             (_, Item::Problems) => {
-                "↑/↓ move   Enter go to the record   Esc back   u undo   Ctrl-R redo   o open   s save   w write   \
+                "↑/↓ move   Enter go to the record   Esc back   u undo   Ctrl-R redo   o open radio (or a file)   f open a file   s save   w write   \
                  Tab next tab   q quit"
             }
             (Pane::Form, Item::Table(t)) if members_column(t, family(app)) == Some(v.field) => {
                 "↑/↓ move   Enter pick members   e edit as text   Esc list   a add   d duplicate   x/Del delete   \
-                 R renumber   u undo   Ctrl-R redo   p problems   o open   s save   w write"
+                 R renumber   u undo   Ctrl-R redo   p problems   o open radio (or a file)   f open a file   s save   w write"
             }
             (Pane::Form, _) => {
                 "↑/↓ move   Enter edit   Esc list   a add   d duplicate   x/Del delete   R renumber   u undo   \
-                 Ctrl-R redo   p problems   o open   s save   w write"
+                 Ctrl-R redo   p problems   o open radio (or a file)   f open a file   s save   w write"
             }
             _ => {
                 "↑/↓ PgUp/PgDn move   Enter open   Esc back   a add   d duplicate   x/Del delete   R renumber   \
-                 u undo   Ctrl-R redo   p problems   o open   s save   w write   Tab next tab   q quit"
+                 u undo   Ctrl-R redo   p problems   o open radio (or a file)   f open a file   s save   w write   Tab next tab   q quit"
             }
         }
     }
@@ -151,9 +151,6 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App) {
                     csv::columns(*t, family(app))[*c]
                 )
             }
-            Typing::Open => {
-                "Open: radio, or a codeplug file's path  (Enter open, Esc cancel)".into()
-            }
             Typing::Save => "Save the image to  (Enter save, Esc cancel)".into(),
         };
         Some(wrapped(format!("> {}_", app.input.text)).block(Block::bordered().title(title)))
@@ -199,7 +196,7 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App) {
 
     let Some(ed) = &app.editor else {
         f.render_widget(
-            wrapped("No codeplug is open. o opens one from the radio or a file.".into())
+            wrapped("No codeplug is open. o opens the radio's (or a file), f a file.".into())
                 .block(Block::bordered().title("Codeplug")),
             main,
         );

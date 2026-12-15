@@ -17,7 +17,8 @@ mod members;
 
 pub use draw::draw;
 pub use files::{
-    CODEPLUG_BUSY, NO_KEYS_SAVE, OPEN_RADIO, ask_quit, codeplugs_dir, offer_draft, op_done,
+    CODEPLUG_BUSY, NO_KEYS_SAVE, OpenFrom, SEARCHING, ask_quit, codeplug_picker, codeplugs_dir,
+    file_picked, offer_draft, op_done, radio_found, radio_picked,
 };
 pub use keys::key;
 pub use members::{MemberPicker, Side};
@@ -83,8 +84,8 @@ pub enum Question {
         text: String,
     },
     Renumber(CsvTable),
-    /// Open another codeplug over unsaved edits.
-    OpenDirty,
+    /// Open another codeplug over unsaved edits (`o`: from the radio, `f`: a file).
+    OpenDirty(OpenFrom),
     /// Save although there are `n` errors outside the six tables (which 8a1 cannot fix).
     SaveOtherErrors(usize),
     /// Save over the file that is there.
@@ -111,7 +112,7 @@ impl Question {
             Question::Renumber(t) => {
                 format!("Renumber {} to 1..n? References move with them.", title(*t))
             }
-            Question::OpenDirty => {
+            Question::OpenDirty(_) => {
                 "The codeplug has unsaved edits (the draft holds them until the next edit). \
                                     Open another codeplug in its place?"
                     .into()
@@ -166,8 +167,6 @@ impl Question {
 pub enum Typing {
     /// A cell: table, row, column.
     Cell(CsvTable, usize, usize),
-    /// What to open: `radio`, or a file's path.
-    Open,
     /// Where to save the image.
     Save,
 }

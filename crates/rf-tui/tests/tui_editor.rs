@@ -18,7 +18,9 @@ use dm32_codeplug::validate::{Level, ProblemTable};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use rf_tui::app::{Action, App, FIELD_DROPPED, OP_RUNNING, Step, Tab, on_key, update};
+use rf_tui::app::{
+    Action, App, FIELD_DROPPED, Job, Modal, OP_RUNNING, PickTarget, Step, Tab, on_key, update,
+};
 use rf_tui::codeplug_cmd::DRAFT_MAGIC;
 use rf_tui::compat::Access;
 use rf_tui::flash_cmd::{FlashCmd, WriteArgs};
@@ -26,7 +28,8 @@ use rf_tui::gates::EXIT_NOT_CONFIRMED;
 use rf_tui::releases::{Release, ReleaseSource};
 use rf_tui::sim;
 use rf_tui::tui::editor::{Draft, Editor, EditorSource};
-use rf_tui::tui::editor_ui::{self, DIRTY, Item, LATER_STAGE, Pane, Question, Typing};
+use rf_tui::tui::editor_ui::{self, DIRTY, Item, LATER_STAGE, OpenFrom, Pane, Question, Typing};
+use rf_tui::tui::file_picker::FilePicker;
 use rf_tui::ui;
 
 /// The main corpus: zones, contacts referenced by channels and RX lists.
@@ -892,6 +895,30 @@ fn real_line(app: &mut App, text: &str) {
     real(app, KeyCode::Enter, KeyModifiers::NONE);
 }
 
+/// The open modal's file picker (fails when there is none).
+fn file_picker(app: &App) -> &FilePicker {
+    match &app.modal {
+        Some(Modal::File { picker, target }) => {
+            assert_eq!(*target, PickTarget::EditorOpen);
+            picker
+        }
+        Some(Modal::Radio { .. }) => panic!("the which-radio list, not the file picker"),
+        None => panic!("no modal: {:?}", app.codeplug.message),
+    }
+}
+
+/// In the open file picker: type `p` (an absolute path: the picker's path mode) and press Enter, through the real key
+/// path.
+fn pick_path(app: &mut App, p: &Path) {
+    file_picker(app);
+    let text = p.to_str().unwrap();
+    assert!(text.starts_with('/'), "{text}");
+    for c in text.chars() {
+        real_ch(app, c);
+    }
+    real(app, KeyCode::Enter, KeyModifiers::NONE);
+}
+
 /// Edit channel 1's name through the keys.
 fn rename_channel(app: &mut App, name: &str) {
     let t = CsvTable::Channels;
@@ -980,14 +1007,12 @@ fn mode(p: &Path) -> u32 {
 fn open_from_radio() {
     let (mut app, dir) = sim_app("open-radio");
     assert!(app.editor.is_none());
-    real_ch(&mut app, 'o');
-    assert_eq!(app.codeplug.edit, Some(Typing::Open));
-    let all = screen(&app, 80, 24).join("\n");
+    let all = words(&app, 80, 24);
     assert!(
-        all.contains("Open: radio"),
-        "the Open line is shown:\n{all}"
+        all.contains("o opens the radio's (or a file), f a file"),
+        "the empty tab says what o and f do:\n{all}"
     );
-    real_line(&mut app, editor_ui::OPEN_RADIO);
+    real_ch(&mut app, 'o');
     assert!(
         app.op.is_some(),
         "the read runs: {:?}",
@@ -1035,7 +1060,6 @@ fn open_from_radio() {
     // a field being typed when a read ends is dropped with its line: the keys after it are not an answer to nothing
     let t = CsvTable::Channels;
     real_ch(&mut app, 'o');
-    real_line(&mut app, editor_ui::OPEN_RADIO);
     assert!(app.op.is_some());
     open_record(&mut app, t, 0);
     go_to_field(&mut app, t, "Name");
@@ -1053,11 +1077,13 @@ fn open_bad_file_keeps_current() {
     let bad = dir.join("firmware.bin");
     std::fs::write(&bad, dm32_sim::synthetic_app("deadbee1", 0x8000, 7)).unwrap();
     rename_channel(&mut app, "Kept");
-    real_ch(&mut app, 'o');
-    assert_eq!(app.codeplug.question, Some(Question::OpenDirty));
+    real_ch(&mut app, 'f');
+    assert_eq!(
+        app.codeplug.question,
+        Some(Question::OpenDirty(OpenFrom::File))
+    );
     real_ch(&mut app, 'y');
-    assert_eq!(app.codeplug.edit, Some(Typing::Open));
-    real_line(&mut app, bad.to_str().unwrap());
+    pick_path(&mut app, &bad);
     let m = app.codeplug.message.clone().expect("the loader's message");
     assert!(m.contains("unrecognised codeplug file"), "{m}");
     assert_eq!(cell(&app, CsvTable::Channels, 0, "Name"), "Kept");
@@ -1071,19 +1097,22 @@ fn open_while_dirty_asks() {
     let other = dir.join("other.bin");
     std::fs::write(&other, MODES_CORPUS).unwrap();
     rename_channel(&mut app, "Unsaved");
-    real_ch(&mut app, 'o');
-    assert_eq!(app.codeplug.question, Some(Question::OpenDirty));
-    assert!(!app.input.open, "nothing is typed before the answer");
+    real_ch(&mut app, 'f');
+    assert_eq!(
+        app.codeplug.question,
+        Some(Question::OpenDirty(OpenFrom::File))
+    );
+    assert!(app.modal.is_none(), "no picker before the answer");
     let all = screen(&app, 120, 40).join("\n");
     assert!(all.contains("unsaved edits"), "{all}");
     real_ch(&mut app, 'n');
     assert_eq!(app.codeplug.question, None);
     assert!(!app.codeplug.editing());
     assert_eq!(cell(&app, CsvTable::Channels, 0, "Name"), "Unsaved");
-    // y: the Open line; the file opens in place of the model
-    real_ch(&mut app, 'o');
+    // y: the file picker; the file opens in place of the model
+    real_ch(&mut app, 'f');
     real_ch(&mut app, 'y');
-    real_line(&mut app, other.to_str().unwrap());
+    pick_path(&mut app, &other);
     assert_eq!(
         rows(ed(&app).cp(), CsvTable::Channels),
         rows(
@@ -1095,9 +1124,9 @@ fn open_while_dirty_asks() {
     let canon = std::fs::canonicalize(&other).unwrap();
     assert_eq!(ed(&app).source(), &EditorSource::File(canon));
     // a clean model opens without a question
-    real_ch(&mut app, 'o');
+    real_ch(&mut app, 'f');
     assert_eq!(app.codeplug.question, None);
-    assert_eq!(app.codeplug.edit, Some(Typing::Open));
+    file_picker(&app);
 }
 
 /// The draft is a model without its key bytes: it is not opened as a file (it would become a normal model).
@@ -1108,9 +1137,9 @@ fn open_refuses_the_draft_file() {
     editor_ui::flush(&mut app);
     let bin = drafts(&dir).join("current.bin");
     assert!(bin.exists());
-    real_ch(&mut app, 'o');
+    real_ch(&mut app, 'f');
     real_ch(&mut app, 'y');
-    real_line(&mut app, bin.to_str().unwrap());
+    pick_path(&mut app, &bin);
     let m = app.codeplug.message.clone().unwrap();
     assert!(m.contains("draft"), "{m}");
     assert_eq!(ed(&app).source(), &EditorSource::File("corpus.bin".into()));
@@ -1400,7 +1429,6 @@ fn write_refused_while_flashing() {
     // and opening from the radio is refused while the port is in use
     real_ch(&mut app, 'o');
     real_ch(&mut app, 'y');
-    real_line(&mut app, editor_ui::OPEN_RADIO);
     assert_eq!(app.codeplug.message.as_deref(), Some(OP_RUNNING));
     // end the flash: no answer, nothing written
     wait_until(&mut app, "the flash's question", |a| a.input.open);
@@ -1614,9 +1642,9 @@ fn open_over_dirty_clears_the_draft() {
     rename_channel(&mut app, "Dropped");
     editor_ui::flush(&mut app);
     assert!(drafts(&dir).join("current.bin").exists());
-    real_ch(&mut app, 'o');
+    real_ch(&mut app, 'f');
     real_ch(&mut app, 'y');
-    real_line(&mut app, other.to_str().unwrap());
+    pick_path(&mut app, &other);
     assert!(!ed(&app).dirty(), "{:?}", app.codeplug.message);
     assert!(!drafts(&dir).join("current.bin").exists());
     assert!(!drafts(&dir).join("current.json").exists());
@@ -1627,9 +1655,13 @@ fn open_over_dirty_clears_the_draft() {
     // a failed open drops nothing: the draft stays
     rename_channel(&mut app, "Kept");
     editor_ui::flush(&mut app);
-    real_ch(&mut app, 'o');
+    real_ch(&mut app, 'f');
     real_ch(&mut app, 'y');
-    real_line(&mut app, dir.join("missing.bin").to_str().unwrap());
+    pick_path(&mut app, &dir.join("missing.bin"));
+    let note = file_picker(&app).note().unwrap_or_default().to_string();
+    assert!(note.contains("missing.bin"), "the picker says why: {note}");
+    real(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    assert!(app.modal.is_none());
     assert!(ed(&app).dirty());
     assert!(drafts(&dir).join("current.bin").exists());
 }
@@ -1656,8 +1688,8 @@ fn open_refuses_either_sessions_draft() {
             let mut app = App::new(sim, Box::new(NoNet));
             app.data_dir = Some(dir.clone());
             app.tab = Tab::Codeplug;
-            real_ch(&mut app, 'o');
-            real_line(&mut app, p.to_str().unwrap());
+            real_ch(&mut app, 'f');
+            pick_path(&mut app, p);
             assert!(app.editor.is_none(), "sim {sim}: {} opened", p.display());
             let m = app.codeplug.message.clone().unwrap();
             assert!(m.contains("draft"), "sim {sim}: {m}");
@@ -1755,8 +1787,8 @@ fn open_refuses_a_renamed_copy_of_a_draft() {
     let mut other = App::new(true, Box::new(NoNet));
     other.data_dir = Some(scratch("open-draft-copy-other"));
     other.tab = Tab::Codeplug;
-    real_ch(&mut other, 'o');
-    real_line(&mut other, copy.to_str().unwrap());
+    real_ch(&mut other, 'f');
+    pick_path(&mut other, &copy);
     assert!(other.editor.is_none(), "the copy was opened");
     let m = other.codeplug.message.clone().unwrap();
     assert!(
@@ -1993,8 +2025,8 @@ fn tui_open_neutral_asks_family() {
     std::fs::write(&fork, MODES_CORPUS).unwrap();
     let open = |app: &mut App, p: &Path| {
         app.tab = Tab::Codeplug;
-        real_ch(app, 'o');
-        real_line(app, p.to_str().unwrap());
+        real_ch(app, 'f');
+        pick_path(app, p);
     };
 
     let mut app = App::new(true, Box::new(NoNet));
@@ -2049,7 +2081,10 @@ fn tui_open_neutral_asks_family() {
         "{:?}",
         app.codeplug.message
     );
+    // f outside the question is not a family answer: it opens the file picker, and Esc there opens nothing
     real_ch(&mut app, 'f');
+    file_picker(&app);
+    real(&mut app, KeyCode::Esc, KeyModifiers::NONE);
     assert_eq!(
         ed(&app).cp().family(),
         Family::Upstream,
@@ -2212,7 +2247,6 @@ fn tui_open_radio_unknown_family_asks() {
     assert!(matches!(app.access, Some(Access::ReadOnly(_))));
     for no in [KeyCode::Char('n'), KeyCode::Esc, KeyCode::Char('f')] {
         real_ch(&mut app, 'o');
-        real_line(&mut app, "radio");
         wait_idle(&mut app);
         app.tab = Tab::Codeplug;
         let Some(Question::OpenFamily { source, why }) = app.codeplug.question.clone() else {
@@ -2240,7 +2274,6 @@ fn tui_open_radio_unknown_family_asks() {
 fn radio_read_keeps_a_pending_question() {
     let (mut app, _dir) = sim_app_open("read-question", CORPUS);
     real_ch(&mut app, 'o');
-    real_line(&mut app, "radio");
     assert!(app.op.is_some(), "{:?}", app.codeplug.message);
     app.codeplug.question = Some(Question::Renumber(CsvTable::Zones));
     wait_idle(&mut app);
@@ -2696,4 +2729,374 @@ fn mode_needing_a_newer_area_is_refused_on_screen() {
     assert_eq!(cell(&app, t, 0, "Mode"), before);
     assert!(!ed(&app).dirty());
     key(&mut app, KeyCode::Esc);
+}
+
+// --- editor-open Task 3: `o` finds the radio, `f` the file picker ---
+
+/// A sim app with a scratch data dir on the Codeplug tab, no port picked, no codeplug open.
+fn sim_app_unpicked(name: &str) -> (App, PathBuf) {
+    let dir = scratch(name);
+    let mut app = App::new(true, Box::new(NoNet));
+    app.data_dir = Some(dir.clone());
+    app.tab = Tab::Codeplug;
+    (app, dir)
+}
+
+/// A real-port (not sim) app with a scratch data dir on the Codeplug tab, its ports from `ports`.
+fn port_app(name: &str, ports: fn() -> Vec<dm32_proto::ports::PortInfo>) -> (App, PathBuf) {
+    let dir = scratch(name);
+    let mut app = App::new(false, Box::new(NoNet));
+    app.port_source = ports;
+    app.data_dir = Some(dir.clone());
+    app.tab = Tab::Codeplug;
+    (app, dir)
+}
+
+/// The open picker's note (empty when none).
+fn picker_note(app: &App) -> String {
+    file_picker(app).note().unwrap_or_default().to_string()
+}
+
+fn is_find_radio(app: &App) -> bool {
+    app.op
+        .as_ref()
+        .is_some_and(|r| matches!(r.job, Job::FindRadio { .. }))
+}
+
+fn is_codeplug_read(app: &App) -> bool {
+    app.op
+        .as_ref()
+        .is_some_and(|r| matches!(r.job, Job::Codeplug(editor_ui::CodeplugJob::Read { .. })))
+}
+
+#[test]
+fn o_with_no_port_finds_the_sim_radio_and_reads() {
+    let (mut app, dir) = sim_app_unpicked("o-finds");
+    real_ch(&mut app, 'o');
+    assert!(
+        is_find_radio(&app),
+        "o searches: {:?}",
+        app.codeplug.message
+    );
+    wait_until(&mut app, "the search's end", |a| !is_find_radio(a));
+    assert!(
+        log_text(&app).contains(&format!("looking for a radio on {}", sim::SIM_PORT)),
+        "{}",
+        log_text(&app)
+    );
+    wait_idle(&mut app);
+    assert_eq!(app.port.as_deref(), Some(sim::SIM_PORT));
+    assert_eq!(app.access, Some(Access::ReadWrite));
+    let e = app
+        .editor
+        .as_ref()
+        .unwrap_or_else(|| panic!("opened: {:?}\n{}", app.codeplug.message, log_text(&app)));
+    assert!(
+        matches!(e.source(), EditorSource::Radio { .. }),
+        "{:?}",
+        e.source()
+    );
+    assert_eq!(files_ending(&codeplugs(&dir), "-from-radio.bin").len(), 1);
+    assert!(app.modal.is_none());
+}
+
+#[test]
+fn o_with_picked_readable_port_reads_without_search() {
+    let (mut app, _dir) = sim_app("o-picked");
+    real_ch(&mut app, 'o');
+    assert!(
+        is_codeplug_read(&app),
+        "the read starts at once: {:?}",
+        app.codeplug.message
+    );
+    wait_idle(&mut app);
+    assert!(
+        !log_text(&app).contains("looking for a radio"),
+        "{}",
+        log_text(&app)
+    );
+    assert!(app.editor.is_some(), "{:?}", app.codeplug.message);
+}
+
+#[test]
+fn o_with_picked_unreadable_port_says_why_and_opens_picker() {
+    let (mut app, _dir) = sim_app("o-unreadable");
+    app.firmware = Some(dm32_proto::identify::Firmware::Stock {
+        model: "DM-32UV".into(),
+    });
+    real_ch(&mut app, 'o');
+    assert!(app.op.is_none(), "nothing read, nothing searched");
+    let m = app.codeplug.message.clone().unwrap_or_default();
+    assert!(m.contains("can't be read") && m.contains("press f"), "{m}");
+    assert!(m.contains(sim::SIM_PORT), "{m}");
+    assert!(picker_note(&app).contains("can't be read"));
+    assert_eq!(app.port.as_deref(), Some(sim::SIM_PORT), "the port is kept");
+}
+
+fn ftdi_only() -> Vec<dm32_proto::ports::PortInfo> {
+    vec![dm32_proto::ports::PortInfo {
+        path: "/dev/ttyFAKE0".into(),
+        vid: Some(0x0403),
+        pid: Some(0x6001),
+        product: Some("FT232R".into()),
+        likely_cable: true,
+    }]
+}
+
+#[test]
+fn o_with_no_radio_opens_picker_with_note() {
+    let (mut app, _dir) = port_app("o-no-radio", ftdi_only);
+    real_ch(&mut app, 'o');
+    wait_until(&mut app, "the search's end", |a| a.op.is_none());
+    let note = picker_note(&app);
+    assert!(note.contains("no DM-32 cable found"), "{note}");
+    assert!(note.contains("/dev/ttyFAKE0"), "{note}");
+    assert!(
+        !log_text(&app).contains("looking for a radio on /dev/ttyFAKE0"),
+        "an FTDI port is never probed"
+    );
+    assert_eq!(app.port, None);
+    let all = words(&app, 120, 40);
+    assert!(all.contains("no DM-32 cable found"), "{all}");
+}
+
+/// A CH340 path that is not there (opening it fails before any byte is sent).
+const GONE_CABLE: &str = "/nonexistent/rf-tui-test/cu.wchusbserial-gone";
+
+fn gone_ch340() -> Vec<dm32_proto::ports::PortInfo> {
+    vec![dm32_proto::ports::PortInfo {
+        path: GONE_CABLE.into(),
+        vid: Some(0x1a86),
+        pid: Some(0x7523),
+        product: None,
+        likely_cable: true,
+    }]
+}
+
+#[test]
+fn o_with_unreachable_cable_lists_reason() {
+    let (mut app, _dir) = port_app("o-gone", gone_ch340);
+    real_ch(&mut app, 'o');
+    wait_until(&mut app, "the search's end", |a| a.op.is_none());
+    assert!(
+        log_text(&app).contains(&format!("looking for a radio on {GONE_CABLE}")),
+        "{}",
+        log_text(&app)
+    );
+    let note = picker_note(&app);
+    assert!(note.contains(&format!("{GONE_CABLE}: ")), "{note}");
+    let why = rf_tui::app::connect_port(GONE_CABLE).unwrap_err();
+    assert!(note.contains(&why), "{note} / {why}");
+    assert_eq!(app.port, None);
+}
+
+#[test]
+fn two_radios_ask_which() {
+    let (mut app, _dir) = sim_app_unpicked("two-radios");
+    let fw = sim::connect(sim::SIM_PORT).unwrap();
+    let found = rf_tui::radio_search::Found {
+        radios: vec![
+            rf_tui::radio_search::Candidate {
+                port: sim::SIM_PORT.into(),
+                firmware: fw.clone(),
+            },
+            rf_tui::radio_search::Candidate {
+                port: "sim:second".into(),
+                firmware: fw,
+            },
+        ],
+        ..Default::default()
+    };
+    app.finish_find_radio(found);
+    let Some(Modal::Radio { target, .. }) = &app.modal else {
+        panic!("no which-radio list: {:?}", app.codeplug.message)
+    };
+    assert_eq!(*target, PickTarget::EditorOpen);
+    let all = words(&app, 80, 24);
+    assert!(all.contains("sim:second"), "{all}");
+    assert_eq!(app.port, None, "nothing picked before Enter");
+    real(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(app.modal.is_none());
+    assert_eq!(app.port.as_deref(), Some(sim::SIM_PORT));
+    assert_eq!(app.access, Some(Access::ReadWrite));
+    assert!(is_codeplug_read(&app), "{:?}", app.codeplug.message);
+    wait_idle(&mut app);
+    assert!(app.editor.is_some(), "{:?}", app.codeplug.message);
+}
+
+#[test]
+fn f_opens_picker_even_with_radio_and_choosing_opens_file() {
+    let (mut app, dir) = sim_app("f-picker");
+    std::fs::create_dir_all(codeplugs(&dir)).unwrap();
+    let f = codeplugs(&dir).join("20261216T120000Z-from-radio.bin");
+    std::fs::write(&f, CORPUS).unwrap();
+    std::fs::write(codeplugs(&dir).join("notes.txt"), "not a codeplug").unwrap();
+    real_ch(&mut app, 'f');
+    assert!(app.op.is_none(), "f reads nothing");
+    let p = file_picker(&app);
+    assert_eq!(p.dir(), codeplugs(&dir));
+    let rows = p.rows().join("\n");
+    assert!(
+        rows.contains("from radio") && rows.contains("20261216T120000Z-from-radio.bin"),
+        "{rows}"
+    );
+    assert!(!rows.contains("notes.txt"), "{rows}");
+    for s in ["backups (by radio)", "unsorted backups", "home"] {
+        assert!(rows.contains(s), "{rows}");
+    }
+    let all = words(&app, 80, 24);
+    assert!(all.contains("Open a codeplug"), "{all}");
+    // the file is the last row
+    real(&mut app, KeyCode::End, KeyModifiers::NONE);
+    real(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(app.modal.is_none());
+    let canon = std::fs::canonicalize(&f).unwrap();
+    assert_eq!(
+        ed(&app).source(),
+        &EditorSource::File(canon),
+        "{:?}",
+        app.codeplug.message
+    );
+}
+
+#[test]
+fn dirty_asks_before_search() {
+    let (mut app, _dir) = app("dirty-search");
+    rename_channel(&mut app, "Unsaved");
+    real_ch(&mut app, 'o');
+    assert_eq!(
+        app.codeplug.question,
+        Some(Question::OpenDirty(OpenFrom::Radio))
+    );
+    assert!(app.op.is_none(), "no search before the answer");
+    assert!(app.modal.is_none());
+    real_ch(&mut app, 'n');
+    assert!(app.op.is_none());
+    assert_eq!(cell(&app, CsvTable::Channels, 0, "Name"), "Unsaved");
+    // y: the search, then the read in place of the edits
+    real_ch(&mut app, 'o');
+    real_ch(&mut app, 'y');
+    assert!(is_find_radio(&app), "{:?}", app.codeplug.message);
+    wait_idle(&mut app);
+    assert!(
+        matches!(ed(&app).source(), EditorSource::Radio { .. }),
+        "{:?}",
+        app.codeplug.message
+    );
+}
+
+#[test]
+fn o_while_searching_is_busy() {
+    let (mut app, dir) = sim_app_unpicked("o-busy");
+    real_ch(&mut app, 'o');
+    assert!(is_find_radio(&app));
+    real_ch(&mut app, 'o');
+    assert_eq!(app.codeplug.message.as_deref(), Some(editor_ui::SEARCHING));
+    real_ch(&mut app, 'f');
+    assert_eq!(app.codeplug.message.as_deref(), Some(editor_ui::SEARCHING));
+    assert!(app.modal.is_none());
+    wait_idle(&mut app);
+    let tried = log_text(&app).matches("looking for a radio on").count();
+    assert_eq!(tried, 1, "one search: {}", log_text(&app));
+    assert_eq!(files_ending(&codeplugs(&dir), "-from-radio.bin").len(), 1);
+}
+
+/// An edit made while the search runs: what it finds is not read over it.
+#[test]
+fn edit_during_search_opens_nothing() {
+    let (mut app, _dir) = app("edit-during-search");
+    real_ch(&mut app, 'o');
+    assert!(is_find_radio(&app));
+    rename_channel(&mut app, "Meanwhile");
+    wait_idle(&mut app);
+    assert_eq!(cell(&app, CsvTable::Channels, 0, "Name"), "Meanwhile");
+    assert!(app.modal.is_none());
+    let m = app.codeplug.message.clone().unwrap_or_default();
+    assert!(m.contains("edited while a radio was looked for"), "{m}");
+}
+
+#[test]
+fn uid_folders_masked_in_picker() {
+    let (mut app, dir) = sim_app("uid-masked");
+    std::fs::create_dir_all(dir.join("sim/radios/11111111-22222222-3333ABCD")).unwrap();
+    std::fs::create_dir_all(dir.join("sim/radios/not-a-uid")).unwrap();
+    real_ch(&mut app, 'f');
+    // "backups (by radio)" is the first row
+    real(&mut app, KeyCode::Home, KeyModifiers::NONE);
+    real(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    let p = file_picker(&app);
+    assert_eq!(p.dir(), dir.join("sim/radios"));
+    let rows = p.rows().join("\n");
+    assert!(rows.contains("...ABCD/"), "{rows}");
+    assert!(rows.contains("not-a-uid/"), "{rows}");
+    assert!(!rows.contains("3333ABCD"), "{rows}");
+    for (w, h) in [(80, 24), (160, 50)] {
+        let all = screen(&app, w, h).join("\n");
+        assert!(all.contains("...ABCD"), "{all}");
+        assert!(!all.contains("3333ABCD"), "{all}");
+    }
+}
+
+/// The picker and the which-radio list are drawn over the tab at the smallest size the app draws, and over another
+/// tab than the Codeplug tab.
+#[test]
+fn modals_draw_at_the_smallest_size() {
+    let (mut app, _dir) = sim_app("modal-small");
+    real_ch(&mut app, 'f');
+    let all = words(&app, ui::MIN_WIDTH, ui::MIN_HEIGHT);
+    assert!(all.contains("Open a codeplug"), "{all}");
+    app.tab = Tab::Radio;
+    let all = words(&app, ui::MIN_WIDTH, ui::MIN_HEIGHT);
+    assert!(all.contains("Open a codeplug"), "{all}");
+    // Esc closes it, nothing opened
+    real(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    assert!(app.modal.is_none());
+    assert!(app.editor.is_none());
+}
+
+/// Every key goes to the open modal: `q` types into the picker's filter, Tab does not switch tabs.
+#[test]
+fn modal_takes_every_key() {
+    let (mut app, _dir) = sim_app("modal-keys");
+    real_ch(&mut app, 'f');
+    real_ch(&mut app, 'q');
+    real(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+    assert!(!app.quit);
+    assert_eq!(app.tab, Tab::Codeplug);
+    file_picker(&app);
+    let all = words(&app, 80, 24);
+    assert!(all.contains("filter: q_"), "{all}");
+}
+
+/// An operation's question closes an open file picker: it would take the answer's keys and hide the question.
+#[test]
+fn an_operations_question_closes_the_picker() {
+    let (mut app, dir) = app("op-closes-picker");
+    let img = dir.join("fw.bin");
+    std::fs::write(&img, dm32_sim::synthetic_app("deadbee1", 0x8000, 7)).unwrap();
+    let w = WriteArgs {
+        port: "sim".into(),
+        any_cable: false,
+        image: img,
+        slow_cable: false,
+        manifest: None,
+        backup: true,
+        use_backup: None,
+        data_flash: false,
+        dry_run: false,
+        yes: false,
+        expect_plan: None,
+        accept_clear_transmit: false,
+    };
+    app.start_op(Step::Install, FlashCmd::Write(w)).unwrap();
+    app.tab = Tab::Codeplug;
+    real_ch(&mut app, 'f');
+    file_picker(&app);
+    wait_until(&mut app, "the flash's question", |a| a.input.open);
+    assert!(app.modal.is_none());
+    assert_eq!(app.tab, Tab::Flasher);
+    assert_eq!(app.message.as_deref(), Some(rf_tui::app::MODAL_DROPPED));
+    // the keys are the answer's again: Esc is no answer, nothing written
+    real(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    wait_idle(&mut app);
 }

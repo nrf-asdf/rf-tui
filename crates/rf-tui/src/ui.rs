@@ -2,12 +2,12 @@
 
 use dm32_proto::identify::{Firmware, Link};
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::layout::{Constraint, Layout, Margin, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::Line;
 use ratatui::widgets::{Block, List, ListItem, ListState, Paragraph, Tabs, Wrap};
 
-use crate::app::{App, Screen, Tab};
+use crate::app::{App, Modal, Screen, Tab};
 use dm32_proto::version::RadioFamily;
 
 use crate::compat::{Access, describe, known_gits, radio_family};
@@ -48,6 +48,7 @@ pub fn render(app: &App, frame: &mut Frame) {
         Tab::Radio => radio(app, frame, body),
         Tab::About => about(frame, body),
     }
+    modal(app, frame, body);
     frame.render_widget(
         Paragraph::new(match &app.message {
             Some(m) => format!(" {m}"),
@@ -56,6 +57,20 @@ pub fn render(app: &App, frame: &mut Frame) {
         .style(Style::new().add_modifier(Modifier::REVERSED)),
         status,
     );
+}
+
+/// The open modal (file picker, "which radio?"), centred over the tab: all of its width but two columns each side,
+/// all of its height but a row above and below.
+fn modal(app: &App, frame: &mut Frame, body: Rect) {
+    let Some(m) = &app.modal else { return };
+    let area = body.inner(Margin {
+        horizontal: 2,
+        vertical: 1,
+    });
+    match m {
+        Modal::File { picker, .. } => picker.draw(frame, area),
+        Modal::Radio { choice, .. } => choice.draw(frame, area),
+    }
 }
 
 fn radio(app: &App, frame: &mut Frame, body: Rect) {

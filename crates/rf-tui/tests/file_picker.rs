@@ -23,6 +23,7 @@ fn cfg(start: &Path) -> PickerConfig {
         label_file: Box::new(|_| None),
         label_dir: Box::new(|_| None),
         typed: String::new(),
+        note: None,
     }
 }
 

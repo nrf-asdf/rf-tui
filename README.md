@@ -125,18 +125,35 @@ arrows move, Enter picks or runs, Esc goes back, `r` refreshes, PgUp/PgDn scroll
     left the channels (or contacts) not yet in it, as `number name` in number order; on the right its members in
     order with the count against the most it holds (`n/80` for a zone, `n/32` for an RX list). A member that names
     no record shows as `missing #n (kept)` and stays until you remove it. Keys while it is open (every key is the
-    picker's: `q`, `o` and Tab never reach the tab): Tab switch side; `/` filter the left column (case-insensitive;
+    picker's: `q`, `o`, `f` and Tab never reach the tab): Tab switch side; `/` filter the left column (case-insensitive;
     Enter keeps the filter, Esc clears it); ↑/↓ (or `k`/`j`) PgUp/PgDn move; Space add the selected one to the end
     (left; refused with a message when full) or remove it (right); `[` / `]` move the selected member up / down
     (right); Enter save (one undo step, then Problems and the draft as after any edit); Esc cancel. `e` on the field
     edits the members as text instead (names or numbers joined by `|`), as before.
-  - `o` **open**: type `radio` (runs `codeplug read` on the picked port into
-    `<data_dir>/codeplugs/<YYYYMMDDTHHMMSSZ>-from-radio.bin`, then opens it) or a file's path (anything
-    `codeplug --file` takes). Unsaved edits ask y/n first. The codeplug is read with one firmware family's meanings
-    (the status line says which: `fork codeplug` or `upstream codeplug`): from the radio, the radio's family; a file,
-    the family its contents show, or the radio's when they show neither (a plain FM/DMR codeplug). When that leaves
-    it open (a plain file and no radio of a known family, a file with signs of both families, a read from a radio
-    whose family this build cannot tell), the tab asks: `f` the fork, `u` upstream, `n` or Esc opens nothing.
+  - `o` **open the radio's codeplug** (nothing to type): runs `codeplug read` into
+    `<data_dir>/codeplugs/<YYYYMMDDTHHMMSSZ>-from-radio.bin`, then opens it. With a port picked on the Radio tab it
+    reads that radio; if that radio can't be read (stock firmware, or not identified) it says why and opens the file
+    picker instead; it never looks on other ports then. With no port picked it looks for one: only on DM-32 cable
+    ports (the CH340, USB `1a86:7523`; the simulated radio in `--sim`), each opened read-only and identified, the
+    Radio tab's own identify and nothing else (the status bar shows `looking for a radio on <port>`). Other serial
+    adapters (FTDI, PL2303, CP210x) are never probed. One readable radio: it becomes the picked port, as if picked on
+    the Radio tab, and is read. Several: a list asks which (port, firmware family and version; never the chip UID).
+    None: the file picker, with a note saying why (each cable port and its reason, or `no DM-32 cable found`, naming
+    other serial adapters to pick on the Radio tab).
+  - `f` **open a file** from the file picker, also with a radio attached. It starts in `<data_dir>/codeplugs/` (the
+    data dir, else home, when that folder isn't there yet) and lists, newest first, the files the editor can open
+    (by length, as `codeplug --file` takes them) with their time (UTC), kind (`from radio`, `to radio`,
+    `backup before write`), name and size; folders first, and rows at the top for `backups (by radio)`
+    (`<data_dir>/radios/`, each radio's folder shown as `...XXXX`), `unsorted backups` and `home`. Keys: ↑/↓
+    PgUp/PgDn Home/End move; Enter opens the file or enters the folder; ← or Backspace (with no filter) the parent;
+    typing filters the folder by name; `/` or `~` first types a path instead (Tab completes a name, Enter opens it);
+    Ctrl+A shows every file; Esc closes it, opening nothing. Every key is the picker's while it is open.
+  - For both, unsaved edits ask y/n first, before any port is searched or the picker shown. The codeplug is read
+    with one firmware family's meanings (the status line says which: `fork codeplug` or `upstream codeplug`): from
+    the radio, the radio's family; a file, the family its contents show, or the radio's when they show neither (a
+    plain FM/DMR codeplug). When that leaves it open (a plain file and no radio of a known family, a file with signs
+    of both families, a read from a radio whose family this build cannot tell), the tab asks: `f` the fork, `u`
+    upstream, `n` or Esc opens nothing.
   - `s` **save** the image (default `<data_dir>/codeplugs/<YYYYMMDDTHHMMSSZ>.bin`; 0600; a file that is there asks
     before it is overwritten). Refused while the tables have errors; errors elsewhere (general settings, systems,
     which this editor cannot fix) ask y/n first.
@@ -159,7 +176,7 @@ arrows move, Enter picks or runs, Esc goes back, `r` refreshes, PgUp/PgDn scroll
     of the other family runs the migration check (a draft from before R2 records none and is the fork's). A draft
     declined at start stays on disk until your next edit replaces it; an undo back to the state saved or written
     removes it. The draft file
-    starts with a `DM32-TUI DRAFT, NO KEY BYTES` line: every `codeplug --file` command (and `o`) refuses a copy of it
+    starts with a `DM32-TUI DRAFT, NO KEY BYTES` line: every `codeplug --file` command (and `f`) refuses a copy of it
     wherever it is. Quitting with unsaved edits asks y/n (the question says whether the draft was saved; when it
     could not be, quitting loses the edits; a second Ctrl-C quits). Edits made in the last second before the TUI is
     killed by a signal may not reach the draft. When the codeplug's settings area cannot be read or is from a newer

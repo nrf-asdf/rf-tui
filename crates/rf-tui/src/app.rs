@@ -15,13 +15,16 @@ use crate::codeplug_cmd::CodeplugCmd;
 use crate::compat::{Access, access_for};
 use crate::flash_cmd::{FlashCmd, SimSession, sim_session_with_codeplug};
 use crate::gates::flash::Flashed;
+use crate::radio_search::Found;
 use crate::releases::ReleaseSource;
 use crate::sim;
 use crate::tui::editor::Editor;
 use crate::tui::editor_ui::{self, CodeplugJob, CodeplugView};
-use crate::tui::flasher::{self, Flasher, LOG_CAP, LOG_PAGE, RESULT_ERRORS};
+use crate::tui::file_picker::{FilePick, FilePicker};
+use crate::tui::flasher::{self, Field, Flasher, LOG_CAP, LOG_PAGE, RESULT_ERRORS};
 use crate::tui::op::{Op, OpCmd, OpDone, OpEvent};
 use crate::tui::picker::{self, DOWNLOADING, NetJob, SharedSource};
+use crate::tui::radio_choice::{Chose, RadioChoice};
 use dm32_flash::handoff::{SWITCH_OFF, SWITCH_ON};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
@@ -90,6 +93,32 @@ pub enum Job {
     },
     /// The Codeplug tab's `codeplug read` or `codeplug write`.
     Codeplug(CodeplugJob),
+    /// The Codeplug tab's search for a radio to read (`o` with no port picked). `rev`: the open codeplug's
+    /// [`Editor::revision`] when it started (`None`: none was open); edited meanwhile, what it found is not opened.
+    FindRadio { rev: Option<u64> },
+}
+
+/// Where a modal's choice goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PickTarget {
+    /// The Codeplug tab's open: a file is opened, a radio read.
+    EditorOpen,
+    /// A Flasher step's path field.
+    Flasher(Step, Field),
+}
+
+/// A modal drawn over whatever tab is up, which gets every key while it is open ([`on_key`]).
+// at most one, held by the app: the size difference does not matter
+#[allow(clippy::large_enum_variant)]
+pub enum Modal {
+    File {
+        picker: FilePicker,
+        target: PickTarget,
+    },
+    Radio {
+        choice: RadioChoice,
+        target: PickTarget,
+    },
 }
 
 /// The codeplug the TUI's simulated radio starts with (`--sim`): the conformance corpus (its keys are fake), so the
@@ -107,6 +136,8 @@ pub struct InputLine {
 /// Said when an operation's question takes the input line from a Codeplug field being typed.
 pub const FIELD_DROPPED: &str =
     "an operation asked a question: the codeplug field being typed was dropped";
+/// Said when an operation's question closes the file picker or "which radio?" list.
+pub const MODAL_DROPPED: &str = "an operation asked a question: the list that was open was closed";
 pub const OP_RUNNING: &str = "an operation is running: wait for it to finish";
 /// Said when an operation is asked for while the radio is identified after the last one.
 pub const IDENTIFYING: &str = "the radio is being identified after the operation: wait a moment";
@@ -152,6 +183,10 @@ pub struct App {
     pub access: Option<Access>,
     pub sim: bool,
     pub quit: bool,
+    /// The file picker or "which radio?" list, while one is open: drawn over the tab, it takes every key.
+    pub modal: Option<Modal>,
+    /// The serial ports there are ([`list_ports`]; the simulated one in sim mode). Tests give their own.
+    pub port_source: fn() -> Vec<PortInfo>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -218,7 +253,9 @@ pub fn action_for_app(app: &App, key: KeyEvent) -> Option<Action> {
 /// a draft held back by the editor's debounce is saved first ([`editor_ui::flush`]).
 pub fn on_key(app: &mut App, key: KeyEvent, identifying: bool) -> Option<String> {
     let mut identify = None;
-    if app.tab == Tab::Codeplug && !identifying {
+    if app.modal.is_some() && !identifying {
+        modal_key(app, key);
+    } else if app.tab == Tab::Codeplug && !identifying {
         editor_ui::key(app, key);
     } else if let Some(action) = action_for_app(app, key) {
         if identifying {
@@ -247,6 +284,70 @@ pub fn on_key(app: &mut App, key: KeyEvent, identifying: bool) -> Option<String>
         editor_ui::flush(app);
     }
     identify
+}
+
+/// A key while a modal is open: every key is the modal's (Ctrl-C closes it and quits as anywhere). A choice closes it
+/// and goes to its target; Esc closes it.
+fn modal_key(app: &mut App, key: KeyEvent) {
+    if key.kind != KeyEventKind::Press {
+        return;
+    }
+    app.message = None;
+    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+        app.modal = None;
+        update(app, Action::Quit, &mut |_| {
+            Err("no identify from a modal".into())
+        });
+        return;
+    }
+    match app.modal.as_mut() {
+        Some(Modal::File { picker, target }) => {
+            let target = *target;
+            match picker.key(key) {
+                FilePick::Pending => {}
+                FilePick::Cancelled => {
+                    app.modal = None;
+                    cancelled(app, target);
+                }
+                FilePick::Chosen(path) => {
+                    app.modal = None;
+                    match target {
+                        PickTarget::EditorOpen => editor_ui::file_picked(app, &path),
+                        // the Flasher's path fields take the picker in a later change
+                        PickTarget::Flasher(..) => {}
+                    }
+                }
+            }
+        }
+        Some(Modal::Radio { choice, target }) => {
+            let target = *target;
+            match choice.key(key) {
+                Chose::Pending => {}
+                Chose::Cancelled => {
+                    app.modal = None;
+                    cancelled(app, target);
+                }
+                Chose::Picked(c) => {
+                    app.modal = None;
+                    match target {
+                        PickTarget::EditorOpen => {
+                            app.take_radio(c.port, c.firmware);
+                            editor_ui::radio_picked(app);
+                        }
+                        PickTarget::Flasher(..) => {}
+                    }
+                }
+            }
+        }
+        None => {}
+    }
+}
+
+/// A modal closed with Esc.
+fn cancelled(app: &mut App, target: PickTarget) {
+    if target == PickTarget::EditorOpen {
+        app.codeplug.message = Some("nothing opened".into());
+    }
 }
 
 fn sim_port() -> PortInfo {
@@ -318,6 +419,8 @@ impl App {
             access: None,
             sim,
             quit: false,
+            modal: None,
+            port_source: if sim { || vec![sim_port()] } else { list_ports },
         };
         app.refresh_ports();
         app
@@ -395,6 +498,34 @@ impl App {
             text: format!("$ {line}"),
             err: false,
         });
+        self.run_job(cmd, job);
+    }
+
+    /// Start the Codeplug tab's search for a readable radio on a worker, over the ports [`App::port_source`] gives
+    /// now (the Radio tab's list is read again with them). Refused as [`App::start_op`] is while busy.
+    pub fn start_find_radio(&mut self) -> Result<(), String> {
+        self.not_busy()?;
+        self.refresh_ports();
+        let rev = self.editor.as_ref().map(Editor::revision);
+        self.run_job(OpCmd::FindRadio(self.ports.clone()), Job::FindRadio { rev });
+        Ok(())
+    }
+
+    /// The search ended with `found` (the worker's result; tests call it with their own): the Codeplug tab reads
+    /// the one radio, asks which of several, or opens the file picker saying why there is none.
+    pub fn finish_find_radio(&mut self, found: Found) {
+        editor_ui::radio_found(self, found, Vec::new());
+    }
+
+    /// `fw` was identified on `port`: the picked port, its firmware and access, as the Radio tab's Enter sets them.
+    pub fn take_radio(&mut self, port: String, fw: Firmware) {
+        self.port = Some(port);
+        self.access = Some(access_for(&fw));
+        self.firmware = Some(fw);
+        self.screen = Screen::Identity;
+    }
+
+    fn run_job(&mut self, cmd: OpCmd, job: Job) {
         self.close_op_input();
         self.flasher.progress = None;
         self.flasher.rom_box.clear();
@@ -567,7 +698,13 @@ impl App {
                 }
             };
             match ev {
-                OpEvent::Out(text) => self.push_op_line(text, false),
+                OpEvent::Out(text) => {
+                    if matches!(run.job, Job::FindRadio { .. }) {
+                        // the port being tried, in the status bar
+                        self.message = Some(text.clone());
+                    }
+                    self.push_op_line(text, false)
+                }
                 OpEvent::Err(text) => self.push_op_line(text, true),
                 OpEvent::WantsInput => {
                     // the question takes the line: a field being typed on the Codeplug tab is dropped (the model
@@ -576,6 +713,10 @@ impl App {
                     if self.codeplug.edit.take().is_some() {
                         self.codeplug.message = Some(FIELD_DROPPED.into());
                         self.message = Some(FIELD_DROPPED.into());
+                    }
+                    // and a modal is closed: it would take the answer's keys and hide the question
+                    if self.modal.take().is_some() {
+                        self.message = Some(MODAL_DROPPED.into());
                     }
                     self.input = InputLine {
                         open: true,
@@ -605,6 +746,18 @@ impl App {
                         (Job::Flash { step, .. }, OpDone::Codeplug(c)) => {
                             self.last_done = Some((step, Flashed::code(c.code)))
                         }
+                        (Job::FindRadio { rev }, OpDone::FindRadio(found)) => {
+                            self.message = None;
+                            if self.editor.as_ref().map(Editor::revision) == rev {
+                                editor_ui::radio_found(self, found, errors);
+                            } else {
+                                self.codeplug.message = Some(
+                                    "the codeplug was edited while a radio was looked for: nothing opened"
+                                        .into(),
+                                );
+                            }
+                        }
+                        (Job::FindRadio { .. }, _) | (_, OpDone::FindRadio(_)) => {}
                         (Job::Codeplug(_), OpDone::Flash(_)) => {}
                     }
                     if self.op.is_none() {
@@ -618,6 +771,10 @@ impl App {
     /// Pasted text for the input line: only up to the first newline is kept (a paste must never submit or hold a
     /// second line); ignored unless the line is open.
     pub fn paste(&mut self, text: &str) {
+        // a modal takes only keys: nothing pasted reaches what is under it
+        if self.modal.is_some() {
+            return;
+        }
         if !self.input.open {
             if self.tab == Tab::Flasher {
                 flasher::paste(self, text);
@@ -631,11 +788,7 @@ impl App {
     }
 
     fn refresh_ports(&mut self) {
-        self.ports = if self.sim {
-            vec![sim_port()]
-        } else {
-            list_ports()
-        };
+        self.ports = (self.port_source)();
         self.selected = self.selected.min(self.ports.len().saturating_sub(1));
     }
 }
@@ -770,11 +923,7 @@ pub fn update(
             let path = p.path.clone();
             app.port = Some(path.clone());
             match connect(&path) {
-                Ok(fw) => {
-                    app.access = Some(access_for(&fw));
-                    app.firmware = Some(fw);
-                    app.screen = Screen::Identity;
-                }
+                Ok(fw) => app.take_radio(path, fw),
                 Err(msg) => app.screen = Screen::Error(msg),
             }
         }

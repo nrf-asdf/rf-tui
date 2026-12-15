@@ -11,7 +11,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::Line;
-use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph};
+use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph, Wrap};
 
 use super::paths::typed_path;
 
@@ -44,6 +44,8 @@ pub struct PickerConfig {
     pub label_dir: LabelFn,
     /// Pre-filled path-mode text ("" opens in list mode).
     pub typed: String,
+    /// Why the picker was opened, shown in its foot until the first key (the caller's: "no DM-32 cable found").
+    pub note: Option<String>,
 }
 
 /// What a key did.
@@ -151,7 +153,7 @@ impl FilePicker {
         }
         // Nothing opens: an empty list of the start folder, with the reason.
         let (dir, listed) = found.unwrap_or_else(|| (cfg.start.clone(), Vec::new()));
-        let note = (dir != cfg.start || !failed.is_empty()).then(|| {
+        let fell_back = (dir != cfg.start || !failed.is_empty()).then(|| {
             format!(
                 "{} can't be opened ({}); showing {}",
                 cfg.start.display(),
@@ -159,6 +161,10 @@ impl FilePicker {
                 dir.display()
             )
         });
+        let note = match (cfg.note.clone(), fell_back) {
+            (Some(n), Some(f)) => Some(format!("{n}; {f}")),
+            (n, f) => n.or(f),
+        };
         let filter = cfg.typed.clone();
         FilePicker {
             cfg,
@@ -386,17 +392,19 @@ impl FilePicker {
             let skip = t.chars().count().saturating_sub(inner.width as usize);
             t.chars().skip(skip).collect()
         };
-        let foot = self.note.as_deref().unwrap_or(help);
+        // A note (why the picker opened, what a key could not do) wraps onto up to three lines; the help is one.
+        let foot = Paragraph::new(self.note.as_deref().unwrap_or(help)).wrap(Wrap { trim: false });
+        let foot_h = foot.line_count(inner.width).clamp(1, 3) as u16;
         let [top, typed_area, mid, bottom] = ratatui::layout::Layout::vertical([
             ratatui::layout::Constraint::Length(1),
             ratatui::layout::Constraint::Length(1),
             ratatui::layout::Constraint::Min(0),
-            ratatui::layout::Constraint::Length(1),
+            ratatui::layout::Constraint::Length(foot_h),
         ])
         .areas(inner);
         f.render_widget(Paragraph::new(head), top);
         f.render_widget(Paragraph::new(typed), typed_area);
-        f.render_widget(Paragraph::new(foot), bottom);
+        f.render_widget(foot, bottom);
         let rows = self.rows();
         let mut state = ListState::default();
         if !rows.is_empty() {
