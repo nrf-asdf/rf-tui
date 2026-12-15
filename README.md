@@ -113,9 +113,10 @@ arrows move, Enter picks or runs, Esc goes back, `r` refreshes, PgUp/PgDn scroll
   DTMF contacts and APRS, plus the Problems list (`validate`, live after every edit; Enter goes to the record). A
   record's form shows every CSV column as `Header: value`; Enter edits one in the input line, and the value goes
   through the same parser as `import-csv` (a refused value shows its message and changes nothing). While the
-  codeplug's settings area cannot be read (`bad` in `codeplug show`), a channel's Mode cannot be set to a mode
-  stored there (NXDN, P25, P25T, T3, YSF, AM, M17, D-STAR): the edit is refused and says why, because storing it
-  would replace that area and any keys it holds. Keys (the help
+  codeplug's settings area cannot be read or was written by newer firmware (`bad` or `newer` in `codeplug show`), a
+  channel's Mode cannot be set to a mode stored there (NXDN, P25, P25T, T3, YSF, AM, M17, D-STAR): the edit is
+  refused and says why (storing it would replace an unreadable area and any keys it holds; a newer area is never
+  rewritten, so the mode would be lost). Keys (the help
   line shows them): `a` add, `d` duplicate, `x`/Del delete (asks, naming what the removal clears), `R` renumber the
   table, `u` undo, Ctrl-R redo, `p` Problems, and:
   - **Members.** Enter on a zone's `Channels` field or an RX list's `Contacts` field opens the member picker: on the
@@ -296,7 +297,9 @@ fork radio, unless you edit the channel. `migrate-check --to upstream` lists suc
   - if the integrity pass finds a state only a direct write to the model's fields can make (a reference
     to a record that is not there, two records with one number, a key slot of 0x400 or more or shared by two
     keys), or the encoder refuses (settings area full, fields of another type, or a channel mode that would have to
-    be stored in a settings area that cannot be read, replacing it and any keys it holds), it writes nothing and
+    be stored in a settings area that cannot be read, replacing it and any keys it holds; into an area newer firmware
+    wrote it writes the image with that area unchanged and warns that systems and channel modes are not saved, as
+    the web app does), it writes nothing and
     exits 4;
     a redacted model is never encoded either (it would lack its secrets), and exits 4 too;
   - otherwise it prints warnings (they never block) and writes the **complete** image, keys

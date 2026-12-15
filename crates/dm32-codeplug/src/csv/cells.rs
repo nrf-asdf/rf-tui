@@ -50,6 +50,7 @@ impl From<EditError> for CellError {
     fn from(e: EditError) -> CellError {
         let key = match e {
             EditError::SettingsAreaUnreadable => "area_unreadable",
+            EditError::SettingsAreaNewer => "area_newer",
             _ => "refused",
         };
         CellError {
@@ -102,7 +103,7 @@ pub fn is_read_only(t: CsvTable, col: usize, f: Family) -> bool {
 /// `read_only` and the reason. On error the codeplug is unchanged. Panics when `row` or `col` is out of range.
 ///
 /// An edit that would make the encoder rewrite a settings area that cannot be read (a channel's mode stored there)
-/// is refused with key `area_unreadable` ([`Codeplug::guard_area`], ruling F-a).
+/// is refused with key `area_unreadable`, one newer firmware wrote with key `area_newer` ([`Codeplug::guard_area`]).
 pub fn set_cell(
     cp: &mut Codeplug,
     t: CsvTable,

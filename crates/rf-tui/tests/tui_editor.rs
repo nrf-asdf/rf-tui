@@ -2676,3 +2676,24 @@ fn mode_needing_an_unreadable_area_is_refused_on_screen() {
     assert!(all.contains("settings area can't be read"), "{all}");
     key(&mut app, KeyCode::Esc);
 }
+
+/// As above for an area newer firmware wrote: the NXDN Mode edit is refused on screen, saying why.
+#[test]
+fn mode_needing_a_newer_area_is_refused_on_screen() {
+    let mut img = Image::from_bytes(MODES_CORPUS);
+    let sector = &mut img.bytes_mut()[KV_ADDR..KV_ADDR + KV_SIZE];
+    sector.fill(0);
+    sector[..4].copy_from_slice(b"RFKV");
+    sector[4] = dm32_codeplug::kv::KV_VERSION + 1;
+    let (mut app, _) = app_on("mode-newer-area", img);
+    let t = CsvTable::Channels;
+    let before = cell(&app, t, 0, "Mode");
+    open_record(&mut app, t, 0);
+    go_to_field(&mut app, t, "Mode");
+    edit_field(&mut app, "NXDN");
+    let msg = app.codeplug.message.clone().unwrap_or_default();
+    assert!(msg.contains("newer firmware than this app knows"), "{msg}");
+    assert_eq!(cell(&app, t, 0, "Mode"), before);
+    assert!(!ed(&app).dirty());
+    key(&mut app, KeyCode::Esc);
+}

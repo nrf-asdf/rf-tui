@@ -501,6 +501,10 @@ pub enum EncodeError {
     /// but the source's area is not a valid one (`Bad`): writing a fresh area would replace it and any keys it holds,
     /// so the encoder refuses (ruling F-a; the edit layer refuses such an edit first).
     SettingsAreaUnreadable,
+    /// The model needs a change in a settings area newer firmware wrote (`Newer`), which is never written. Only the
+    /// edit layer's check ([`Codeplug::guard_area`]) raises it; `encode` itself carries such an area unchanged and
+    /// drops the change, as the web app does (its validate warns `mode_area_newer`).
+    SettingsAreaNewer,
 }
 
 impl std::fmt::Display for EncodeError {
@@ -516,6 +520,10 @@ impl std::fmt::Display for EncodeError {
             EncodeError::SettingsAreaUnreadable => f.write_str(
                 "the settings area can't be read, and this codeplug needs it rewritten (a channel mode, system, \
                  key or kind setting is stored there); writing it would replace that area and any keys it holds",
+            ),
+            EncodeError::SettingsAreaNewer => f.write_str(
+                "the settings area was written by newer firmware than this app knows, and this codeplug needs a \
+                 channel mode, system, key or kind setting stored in it, which this app can't do",
             ),
         }
     }
@@ -996,31 +1004,34 @@ impl Codeplug {
         for (slot, z) in self.zones.iter_mut().take(MAX_ZONES).enumerate() {
             z.slot = Some(slot as u8);
         }
-        let (img, slots) = encode_numbered(self)?;
+        let (img, slots) = encode_numbered(self, NewerArea::Carry)?;
         for (k, s) in self.keyring.keys.iter_mut().zip(slots) {
             k.slot = s;
         }
         Ok(img)
     }
 
-    /// Runs the edit `f` on this model and refuses it, leaving the model as it was, when it would make the encoder
-    /// rewrite a settings area that cannot be read (ruling F-a: a channel's mode, a system, a key or a kind setting
-    /// is stored there, and a fresh area would replace the radio's and any keys in it). On a readable area (Valid,
-    /// Empty) or a newer one (never written) `f` just runs. `f` must leave the model as it was when it fails.
+    /// Runs the edit `f` on this model and refuses it, leaving the model as it was, when it would need the settings
+    /// area changed (a channel's mode, a system, a key or a kind setting is stored there) and that area cannot be read
+    /// (ruling F-a: a fresh area would replace the radio's and any keys in it) or newer firmware wrote it (it is
+    /// never written, so the edit would be silently lost). On a Valid or Empty area `f` just runs. `f` must leave the
+    /// model as it was when it fails.
     pub fn guard_area<T, E: From<EditError>>(
         &mut self,
         f: impl FnOnce(&mut Codeplug) -> Result<T, E>,
     ) -> Result<T, E> {
-        if self.kv.state != AreaState::Bad {
+        if !matches!(self.kv.state, AreaState::Bad | AreaState::Newer) {
             return f(self);
         }
         let before = self.clone();
         let out = f(self)?;
-        if matches!(encode(self), Err(EncodeError::SettingsAreaUnreadable)) {
-            *self = before;
-            return Err(EditError::SettingsAreaUnreadable.into());
-        }
-        Ok(out)
+        let refused = match encode_with_slots_as(self, NewerArea::Refuse) {
+            Err(EncodeError::SettingsAreaUnreadable) => EditError::SettingsAreaUnreadable,
+            Err(EncodeError::SettingsAreaNewer) => EditError::SettingsAreaNewer,
+            _ => return Ok(out),
+        };
+        *self = before;
+        Err(refused.into())
     }
 }
 
@@ -1048,18 +1059,38 @@ fn stand_in(c: &mut Channel, t: &TagState, systems: &[System]) {
 // Encode follows `cp.family()`: the kind and system-type registries, the NXDN/P25 blocks, the key store (the fork's
 // keyring, upstream's per-system traffic keys), the record extras and the name codec.
 fn encode_with_slots(cp: &Codeplug) -> Result<(Image, Vec<Option<u16>>), EncodeError> {
+    encode_with_slots_as(cp, NewerArea::Carry)
+}
+
+/// What the encoder does when the model needs a change in a settings area newer firmware wrote.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NewerArea {
+    /// Carry the area unchanged and drop the change, as the web app does (its validate warns `mode_area_newer`:
+    /// "Systems and channel modes are not saved"). The encoder's behaviour, pinned by the web app's goldens.
+    Carry,
+    /// Refuse with [`EncodeError::SettingsAreaNewer`]: the edit layer's check ([`Codeplug::guard_area`]).
+    Refuse,
+}
+
+fn encode_with_slots_as(
+    cp: &Codeplug,
+    newer: NewerArea,
+) -> Result<(Image, Vec<Option<u16>>), EncodeError> {
     if cp.redacted {
         return Err(EncodeError::Redacted);
     }
     if cp.needs_numbers() {
         let mut owned = cp.clone();
         owned.assign_numbers();
-        return encode_numbered(&owned);
+        return encode_numbered(&owned, newer);
     }
-    encode_numbered(cp)
+    encode_numbered(cp, newer)
 }
 
-fn encode_numbered(cp: &Codeplug) -> Result<(Image, Vec<Option<u16>>), EncodeError> {
+fn encode_numbered(
+    cp: &Codeplug,
+    newer: NewerArea,
+) -> Result<(Image, Vec<Option<u16>>), EncodeError> {
     let fam = cp.family;
     let mut slots: Vec<Option<u16>> = cp.keyring.keys.iter().map(|k| k.slot).collect();
     let mut img = cp.base.clone();
@@ -1293,16 +1324,20 @@ fn encode_numbered(cp: &Codeplug) -> Result<(Image, Vec<Option<u16>>), EncodeErr
 
     encode_general(&cp.general, b, fam);
 
-    // The settings area: tags, and any entry the model's `kv` changed. Never over a newer area, and never over one
-    // that cannot be read (ruling F-a): a model that would change a Bad area is refused, not given a fresh area.
+    // The settings area: tags, and any entry the model's `kv` changed. Never over an area this build cannot read
+    // (ruling F-a: a model that would change it is refused, not given a fresh area). Never over one newer firmware
+    // wrote: carried unchanged, as the web app does (its validate warns that modes are not saved), or, for the edit
+    // layer's check, refused (the operator's ruling, 2026-12-15).
     let sector = kv_sector(b);
     let area = parse_area(&sector);
-    if area.state != AreaState::Newer {
+    if area.state != AreaState::Newer || newer == NewerArea::Refuse {
         let numbered_systems = systems::numbered(&cp.systems);
         let (out, new_slots) = mode_entries(cp, &area, &numbered, &numbered_systems, false)?;
-        slots = new_slots;
-        if out.changed && area.state == AreaState::Bad {
-            return Err(EncodeError::SettingsAreaUnreadable);
+        match (out.changed, area.state) {
+            (true, AreaState::Bad) => return Err(EncodeError::SettingsAreaUnreadable),
+            (true, AreaState::Newer) => return Err(EncodeError::SettingsAreaNewer),
+            (_, AreaState::Newer) => {}
+            _ => slots = new_slots,
         }
         if out.changed {
             let next = KvArea {
@@ -1526,6 +1561,9 @@ pub enum EditError {
     /// there), but the source's area cannot be read (`Bad`): storing it would replace that area and any keys it
     /// holds (ruling F-a). See [`Codeplug::guard_area`].
     SettingsAreaUnreadable,
+    /// As [`EditError::SettingsAreaUnreadable`] for an area newer firmware wrote (`Newer`), which this build never
+    /// writes: the edit would be silently lost, so it is refused (the operator's ruling, 2026-12-15).
+    SettingsAreaNewer,
 }
 
 /// A zone or RX-list member as the member setters take it: a record of the pool, or a member the list already holds
@@ -1583,6 +1621,9 @@ impl std::fmt::Display for EditError {
             EditError::SettingsAreaUnreadable => f.write_str(
                 "the settings area can't be read, so this can't be stored without replacing that area \
                  (and any keys it holds)",
+            ),
+            EditError::SettingsAreaNewer => f.write_str(
+                "the settings area was written by newer firmware than this app knows, so this can't be stored in it",
             ),
         }
     }

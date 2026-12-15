@@ -993,19 +993,27 @@ fn sweep_values(t: CsvTable, c: usize) -> Vec<String> {
     v
 }
 
-/// The refusal's text when `r` is the settings-area refusal; any other outcome is `None`.
+/// The refusal's text when `r` is a settings-area refusal (Bad or Newer); any other outcome is `None`.
 fn area_refusal<T>(r: Result<T, dm32_codeplug::model::EditError>) -> Option<String> {
     match r {
-        Err(e @ dm32_codeplug::model::EditError::SettingsAreaUnreadable) => Some(e.to_string()),
+        Err(e) if e.to_string().starts_with("the settings area") => Some(e.to_string()),
         _ => None,
+    }
+}
+
+/// The words a settings-area refusal must carry on an area of state `what` ("bad" or "newer").
+fn refusal_words(what: &str) -> &'static str {
+    match what {
+        "bad" => "settings area can't be read",
+        _ => "written by newer firmware than this app knows",
     }
 }
 
 /// Spec 8a2 §5.3 (Ruling F-a), widened: every editable column of the six tables with every value the corpora show
 /// (Mode with every mode word; on channels each column also after the channel is set to each mode first), every
 /// row operation, and `set_members` on zones and RX lists, on a Bad-area and a Newer-area codeplug: the encoded
-/// settings area is the source's, byte for byte, or the edit is refused. An edit refused on a Bad area is refused
-/// with the plain message naming the unreadable area.
+/// settings area is the source's, byte for byte, or the edit is refused with the plain message for that area (Bad:
+/// unreadable; Newer: newer firmware). The refused set is exactly the 14 kind Mode words, on Bad and Newer alike.
 #[test]
 fn no_edit_rewrites_a_non_valid_area_widened() {
     use dm32_codeplug::csv;
@@ -1038,12 +1046,8 @@ fn no_edit_rewrites_a_non_valid_area_widened() {
                     "{base_name}/{what}: {op} rewrote the settings area"
                 );
                 if let Some(text) = refusal {
-                    assert_eq!(
-                        what, "bad",
-                        "{base_name}: {op}: a Newer area refuses nothing"
-                    );
                     assert!(
-                        text.contains("settings area can't be read"),
+                        text.contains(refusal_words(what)),
                         "{base_name}/{what}: {op}: {text}"
                     );
                     refused.insert(format!("{base_name}/{what}: {op}"));
@@ -1078,7 +1082,7 @@ fn no_edit_rewrites_a_non_valid_area_widened() {
                             let mut cp = start.clone();
                             let op = format!("{t:?} {header}={v:?} (mode first: {m:?})");
                             match csv::set_cell(&mut cp, t, 0, c, v) {
-                                Err(e) if e.key == "area_unreadable" => {
+                                Err(e) if e.key.starts_with("area_") => {
                                     assert!(
                                         tables(&cp) == tables(&start),
                                         "{op}: a refused edit changed the model"
@@ -1142,10 +1146,29 @@ fn no_edit_rewrites_a_non_valid_area_widened() {
     for r in &refused {
         println!("refused: {r}");
     }
-    assert!(
-        refused.iter().any(|r| r.contains("Mode=\"NXDN\"")),
-        "the reviewer's counterexample is refused"
-    );
+    // the kind modes are refused on Bad and on Newer alike (Ruling F-a, and the operator's ruling for Newer), and nothing
+    // else is: the same set on both
+    for base in ["modes", "members"] {
+        for what in ["bad", "newer"] {
+            let set: Vec<&str> = refused
+                .iter()
+                .filter_map(|r| r.strip_prefix(&format!("{base}/{what}: ")))
+                .collect();
+            assert!(
+                set.iter().any(|r| r.contains("Mode=\"NXDN\"")),
+                "{base}/{what}: the NXDN Mode edit is refused; refused: {set:?}"
+            );
+            assert!(
+                set.iter().all(|r| r.starts_with("Channels Mode=")),
+                "{base}/{what}: only Mode edits are refused: {set:?}"
+            );
+            assert_eq!(
+                set.len(),
+                14,
+                "{base}/{what}: the 14 kind mode words: {set:?}"
+            );
+        }
+    }
 }
 
 /// The corpus with zones and RX lists (the modes corpus has none).
