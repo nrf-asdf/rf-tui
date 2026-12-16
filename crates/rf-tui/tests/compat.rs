@@ -125,15 +125,18 @@ const UPSTREAM: &str =
 #[test]
 fn known_lists_per_family() {
     assert_eq!(known_gits(RadioFamily::Fork), ["144fc773"]);
-    assert_eq!(known_gits(RadioFamily::Upstream), ["dd35ee19"]);
+    assert_eq!(known_gits(RadioFamily::Upstream), ["dd35ee19", "7cdaf075"]);
     assert!(known_gits(RadioFamily::Unknown).is_empty());
 }
 
 #[test]
 fn upstream_known_build() {
-    let fw = openfw_text("dd35ee19", UPSTREAM);
-    assert_eq!(radio_family(&fw), Some(RadioFamily::Upstream));
-    assert_eq!(access_for(&fw), Access::ReadWrite);
+    // the old pin (dd35ee19), still run on radios, and the pin since the catch-up
+    for git in ["dd35ee19", "7cdaf075"] {
+        let fw = openfw_text(git, UPSTREAM);
+        assert_eq!(radio_family(&fw), Some(RadioFamily::Upstream));
+        assert_eq!(access_for(&fw), Access::ReadWrite, "{git}");
+    }
 }
 
 #[test]
@@ -143,13 +146,13 @@ fn upstream_unknown_build_read_only() {
         a,
         Access::ReadOnly(ReadOnlyReason::UnknownFirmware {
             radio_git: "5277f73a".into(),
-            known: vec!["dd35ee19".into()],
+            known: vec!["dd35ee19".into(), "7cdaf075".into()],
         })
     );
     // the fork's build reported by an upstream radio is not known either: the lists are per family
     let a = access_for(&openfw_text("144fc773", UPSTREAM));
     assert!(
-        matches!(&a, Access::ReadOnly(ReadOnlyReason::UnknownFirmware { known, .. }) if known == &["dd35ee19"]),
+        matches!(&a, Access::ReadOnly(ReadOnlyReason::UnknownFirmware { known, .. }) if known == &["dd35ee19", "7cdaf075"]),
         "{a:?}"
     );
     // and the upstream build reported with fork tokens is unknown to the fork list

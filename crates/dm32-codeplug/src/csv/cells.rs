@@ -246,7 +246,7 @@ pub fn is_locked(cp: &Codeplug, t: CsvTable, row: usize, col: usize) -> Option<S
 }
 
 /// Why a kind edit is refused on an upstream model.
-pub const UPSTREAM_KINDS_READ_ONLY: &str = "Channel kinds (T3, P25, P25T, NXDN, AES) are not editable on upstream RadioFoundry in this version.";
+pub const UPSTREAM_KINDS_READ_ONLY: &str = "Channel kinds (T3, P25, P25T, NXDN, AES, YSF) are not editable on upstream RadioFoundry in this version.";
 
 /// A Mode cell's text that names a channel kind (the fork's words, upstream's kind names): upstream's Mode column is
 /// FM or DMR only, and a kind is never set through it.
@@ -255,7 +255,10 @@ fn names_a_kind(text: &str) -> bool {
     !v.is_empty()
         && v != "fm"
         && v != "dmr"
-        && (["t3", "p25", "p25t", "nxdn", "aes", "dmr aes", "dmr_aes"].contains(&v.as_str())
+        && ([
+            "t3", "p25", "p25t", "nxdn", "aes", "dmr aes", "dmr_aes", "ysf",
+        ]
+        .contains(&v.as_str())
             || v.starts_with("nxdn"))
 }
 

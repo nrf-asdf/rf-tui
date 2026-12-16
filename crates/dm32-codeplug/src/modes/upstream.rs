@@ -1,7 +1,7 @@
 //! Upstream RadioFoundry's own kinds and system types (site/static/js/codeplug at dd35ee19e: mode_p25.js, mode_nxdn.js,
-//! mode_aes.js): kind 2 and 3 with no crypto bytes, kind 4 with the cipher byte and an optional type-4 system, kind 5
-//! DMR AES-256, and system types 4 (NXDN) and 5 (DMR AES) with their per-system traffic keys (channelmodes.js
-//! `trafficKeys`, key family 0x1900).
+//! mode_aes.js; mode_ysf.js at 7cdaf075c): kind 2 and 3 with no crypto bytes, kind 4 with the cipher byte and an
+//! optional type-4 system, kind 5 DMR AES-256, kind 103 YSF, and system types 4 (NXDN) and 5 (DMR AES) with their
+//! per-system traffic keys (channelmodes.js `trafficKeys`, key family 0x1900).
 //!
 //! The fork's kinds of the same ids are in `p25.rs` and `nxdn.rs` (kind 5 is the fork's AM, `am.rs`).
 
@@ -333,6 +333,63 @@ impl KindCodec for Aes {
             out.push(Problem::warn("system", "mode_no_secret"));
         }
     }
+}
+
+// --- kind 103, YSF (mode_ysf.js at 7cdaf075c) ---
+
+/// Upstream's YSF kind id (0x67; the fork's YSF is 6).
+pub const YSF_KIND: u8 = 103;
+/// mode_ysf.js `DGID_MAX`: a DG-ID above it reads, and is written, as 0.
+pub const YSF_DGID_MAX: u8 = 99;
+const YSF_FLAG_VW: u8 = 0x01;
+
+/// mode_ysf.js `ysfKind`: TX and RX DG-ID and the TX voice (DN, or VW when bit 0 of byte 2 is set); its own
+/// frequencies, no system, and nothing to validate on the channel. Its radio-wide record (key 0x0A67, the callsign) is
+/// carried untouched: the kind is read-only here.
+pub struct UpstreamYsf;
+
+impl KindCodec for UpstreamYsf {
+    fn id(&self) -> u8 {
+        YSF_KIND
+    }
+    fn own_freqs(&self) -> bool {
+        true
+    }
+    fn default_tx(&self) -> bool {
+        true
+    }
+    fn new_params(&self) -> Params {
+        Params::UpstreamYsf {
+            tx_dgid: 0,
+            rx_dgid: 0,
+            tx_vw: false,
+        }
+    }
+    fn decode(&self, b: &[u8]) -> Params {
+        let dgid = |v: u8| if v <= YSF_DGID_MAX { v } else { 0 };
+        Params::UpstreamYsf {
+            tx_dgid: dgid(u8(b, 0)),
+            rx_dgid: dgid(u8(b, 1)),
+            tx_vw: u8(b, 2) & YSF_FLAG_VW != 0,
+        }
+    }
+    fn encode(&self, p: &Params, prev: Option<&[u8]>) -> Result<Vec<u8>, ParamsMismatch> {
+        let Params::UpstreamYsf {
+            tx_dgid,
+            rx_dgid,
+            tx_vw,
+        } = p
+        else {
+            return Err(ParamsMismatch::new(YSF_KIND, p));
+        };
+        let dgid = |v: u8| if v <= YSF_DGID_MAX { v } else { 0 };
+        let mut v = grow(prev, 3);
+        v[0] = dgid(*tx_dgid);
+        v[1] = dgid(*rx_dgid);
+        v[2] = if *tx_vw { YSF_FLAG_VW } else { 0 };
+        Ok(v)
+    }
+    fn validate(&self, _ch: &Channel, _p: &Params, _ctx: &KindCtx, _out: &mut Vec<Problem>) {}
 }
 
 // --- traffic keys (channelmodes.js `traffic` modules) ---

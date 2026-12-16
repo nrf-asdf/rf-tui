@@ -632,7 +632,7 @@ pub fn decode(img: &Image, f: Family) -> Codeplug {
             && let Some(tag) = parse_tag(raw, f)
             && tag_is_live(&tag, &entry.channel, &arr(&rec, 0))
         {
-            let id = tag.kind.id();
+            let id = tag.kind.id(f);
             let codec = kind_codec(id, f);
             let nf = codec.map_or(0, |c| c.flags().no_fallback);
             entry.kind = match tag.kind {
@@ -899,8 +899,8 @@ fn apply_tags(
         let read = t.raw.as_deref().and_then(|v| parse_tag(v, f));
         // the tag the channel came with: the one at its number, else the one it had where it was read
         let src = match (&here, &read) {
-            (Some(h), _) if h.kind.id() == t.id => Some(h),
-            (_, Some(r)) if r.kind.id() == t.id => Some(r),
+            (Some(h), _) if h.kind.id(f) == t.id => Some(h),
+            (_, Some(r)) if r.kind.id(f) == t.id => Some(r),
             _ => None,
         };
         let codec = kind_codec(t.id, f);
@@ -1738,7 +1738,7 @@ impl Codeplug {
         let Some(kind) = kind else {
             return self.set_plain(n, true);
         };
-        let id = kind.id();
+        let id = kind.id(self.family);
         // the kind must be the family's (the fork's `Am` on an upstream model is no kind it knows)
         if Kind::from_id(id, self.family) != kind {
             return Err(EditError::UnknownKind(id));

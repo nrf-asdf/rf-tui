@@ -197,7 +197,7 @@ pub fn image_markers(img: &Image) -> Vec<Marker> {
             continue;
         }
         let p = &tag.params;
-        match tag.kind.id() {
+        match tag.kind.id(fork) {
             6..=9 => mark(fork, "kind 6-9 (YSF, M17, NXDN-S, D-STAR)", item),
             5 if p.is_empty() => mark(fork, "kind 5 with no block (AM)", item),
             5 if p.first() == Some(&0x25) || p.as_slice() == [0, 0] => {
@@ -464,7 +464,7 @@ fn fork_to_upstream(img: &Image, m: &Codeplug, a4: &Codeplug, base: &Image) -> V
         }
         if let Some(tag) = e.tag().and_then(|t| parse_tag(t, Family::Fork)) {
             let p = &tag.params;
-            match tag.kind.id() {
+            match tag.kind.id(Family::Fork) {
                 2 if p.len() >= 6 && p[5] & 1 != 0 => h.add(
                     A,
                     "A3",
@@ -655,7 +655,7 @@ fn upstream_to_fork(img: &Image, m: &Codeplug) -> Vec<Hit> {
         let Some(r) = record(img, n) else { continue };
         let item = channel_item(n, &c.name);
         if let Some(tag) = e.tag().and_then(|t| parse_tag(t, Family::Upstream)) {
-            match tag.kind.id() {
+            match tag.kind.id(Family::Upstream) {
                 5 => h.add(
                     B,
                     "U1",

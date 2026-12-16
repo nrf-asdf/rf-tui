@@ -2,7 +2,7 @@
 //! `en/codeplug/index.html`), copied from the pinned web app: do not edit by hand. The conformance test compares
 //! `message()` against the web app's own rendering for every problem of every golden.
 //!
-//! Upstream RadioFoundry's editor (site/i18n/en.json at dd35ee19e) words the same problems with the differences in
+//! Upstream RadioFoundry's editor (site/i18n/en.json at 7cdaf075c) words the same problems with the differences in
 //! [`UPSTREAM_PROBLEMS`], [`UPSTREAM_FIELDS`] and [`FORK_ONLY_PROBLEMS`]; its conformance test compares the composed
 //! catalogue with upstream's.
 
@@ -21,6 +21,12 @@ pub const UPSTREAM_PROBLEMS: &[(&str, &str)] = &[
     (
         "sig_range",
         "The {field} has a frequency over {hz} Hz or not in steps of 10 Hz, a length over {ms} ms or not in steps of 10 ms, or an output that event doesn't have.",
+    ),
+    // mode_ysf.js's radio-wide callsign check: the kind is read-only here and decodeRadio reads a bad callsign as
+    // none, so a decoded model never raises it; kept so the catalogue is upstream's
+    (
+        "ysf_callsign",
+        "A YSF callsign is up to 10 letters, digits, - and /.",
     ),
 ];
 

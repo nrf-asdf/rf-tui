@@ -101,6 +101,12 @@ pub enum Params {
     Aes {
         id: Option<u8>,
     },
+    /// Upstream kind 103, YSF: the DG-IDs (0-99) and the TX voice, VW when `tx_vw`, else DN.
+    UpstreamYsf {
+        tx_dgid: u8,
+        rx_dgid: u8,
+        tx_vw: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -190,6 +196,7 @@ impl Params {
             Params::UpstreamP25t { .. } => "upstream_p25t",
             Params::UpstreamNxdn { .. } => "upstream_nxdn",
             Params::Aes { .. } => "aes",
+            Params::UpstreamYsf { .. } => "upstream_ysf",
         }
     }
 }
@@ -254,8 +261,8 @@ pub struct KindCtx<'a> {
 }
 
 /// The codec for a kind id in the family's registry (modes.js `KINDS`). The fork: 1 T3, 2 P25, 3 P25T, 4 NXDN, 5 AM,
-/// 6 YSF, 7 M17, 8 NXDN scrambler, 9 D-STAR. Upstream (dd35ee19e): 1 T3, 2 P25, 3 P25T, 4 NXDN, 5 DMR AES-256; 6 and up
-/// are no kind it knows.
+/// 6 YSF, 7 M17, 8 NXDN scrambler, 9 D-STAR. Upstream (7cdaf075c): 1 T3, 2 P25, 3 P25T, 4 NXDN, 5 DMR AES-256, 103 YSF;
+/// no other id is a kind it knows.
 pub fn kind_codec(id: u8, f: Family) -> Option<&'static dyn KindCodec> {
     if f == Family::Upstream {
         return match id {
@@ -264,6 +271,7 @@ pub fn kind_codec(id: u8, f: Family) -> Option<&'static dyn KindCodec> {
             3 => Some(&upstream::UpstreamP25Trunk),
             4 => Some(&upstream::UpstreamNxdn),
             5 => Some(&upstream::Aes),
+            upstream::YSF_KIND => Some(&upstream::UpstreamYsf),
             _ => None,
         };
     }

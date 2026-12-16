@@ -206,11 +206,18 @@ fn kind_names() {
     assert_eq!(Kind::from_id(9, Family::Fork).short_name(), "D-STAR");
     assert_eq!(Kind::Unknown(77).short_name(), "?");
     for id in 1..=9 {
-        assert_eq!(Kind::from_id(id, Family::Fork).id(), id);
+        assert_eq!(Kind::from_id(id, Family::Fork).id(Family::Fork), id);
     }
+    // YSF is 6 on the fork, 103 upstream (mode_ysf.js at 7cdaf075c)
+    for id in [1, 2, 3, 4, 5, 103] {
+        assert_eq!(Kind::from_id(id, Family::Upstream).id(Family::Upstream), id);
+    }
+    assert_eq!(Kind::from_id(103, Family::Upstream), Kind::Ysf);
+    assert_eq!(Kind::Ysf.id(Family::Fork), 6);
     // the rate from the decoded parameters (csv.js: `params.rate9600 === false` is 4800)
     let name = |k: Kind, b: &[u8]| {
-        let p = dm32_codeplug::modes::kind_codec(k.id(), Family::Fork).map(|c| c.decode(b));
+        let p =
+            dm32_codeplug::modes::kind_codec(k.id(Family::Fork), Family::Fork).map(|c| c.decode(b));
         k.display_name(p.as_ref())
     };
     assert_eq!(name(Kind::Nxdn, &[0]), "NXDN 9600");

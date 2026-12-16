@@ -9,3 +9,7 @@ release = "v2026.11.29-144fc773"
 [[known]]
 family = "upstream"
 git = "dd35ee19"
+
+[[known]]
+family = "upstream"
+git = "7cdaf075"

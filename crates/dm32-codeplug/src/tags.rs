@@ -23,6 +23,7 @@ pub enum Kind {
     P25T,
     Nxdn,
     Am,
+    /// YSF: the fork's kind 6, upstream's kind 103 (mode_ysf.js at 7cdaf075c).
     Ysf,
     M17,
     NxdnS,
@@ -42,6 +43,7 @@ impl Kind {
                 3 => Kind::P25T,
                 4 => Kind::Nxdn,
                 5 => Kind::Aes,
+                103 => Kind::Ysf,
                 n => Kind::Unknown(n),
             };
         }
@@ -59,8 +61,10 @@ impl Kind {
         }
     }
 
-    pub fn id(self) -> u8 {
+    /// The kind's id in the family's registry: YSF is 6 on the fork, 103 upstream; every other kind has one id.
+    pub fn id(self, f: Family) -> u8 {
         match self {
+            Kind::Ysf if f == Family::Upstream => 103,
             Kind::T3 => 1,
             Kind::P25 => 2,
             Kind::P25T => 3,

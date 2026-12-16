@@ -307,6 +307,11 @@ A fork channel in a listen band (65-137 MHz) that allows transmit, read as upstr
 equal to RX), as upstream's editor shows it; its stored bytes are kept as they are, still allowing transmit on a
 fork radio, unless you edit the channel. `migrate-check --to upstream` lists such channels (B14).
 
+On upstream, channel kinds are shown and never edited: T3, P25, P25T, NXDN, DMR AES and, since upstream `7cdaf075`,
+YSF (upstream's kind 103; the fork's YSF is kind 6, so neither family reads the other's YSF channels as YSF). Upstream's
+editor also imports and exports CHIRP CSV files (since `96c6ba2be` keeping air-band AM channels); rf-tui has no CHIRP
+import, so that part of upstream's editor has nothing here to follow.
+
 - `codeplug read` reads the editor's regions (about 176 KB, roughly 17 s) at physical
   `0x700000` plus offset, one request chain per region, and writes a 0x120000-byte image with
   everything else `0xFF`. It uses the same writer as `dump`: never overwrites, writes
@@ -327,7 +332,7 @@ fork radio, unless you edit the channel. `migrate-check --to upstream` lists suc
 - `codeplug show` lists `--what channels` (default), `zones`, `contacts`, `rx-lists`,
   `general`, `systems`, `keyring`, `dtmf` or `aprs` from the radio (`--port`, read in memory, nothing saved) or a file (`--file`).
   Channel columns: `Number Name Mode Kind RX MHz TX MHz Power Tones/CC TS Contact`. Kind is the channel's
-  digital kind's short name (`T3`, `P25`, `P25T`, `NXDN`, `AES`, ...; `kind N` for a kind the codeplug's family does
+  digital kind's short name (`T3`, `P25`, `P25T`, `NXDN`, `AES`, `YSF`, ...; `kind N` for a kind the codeplug's family does
   not know; empty for a plain FM/DMR channel); on the fork Mode names the kind too, on upstream it is the base
   record's `FM` or `DMR`. Power is the channel's power level. The first line states
   the settings area: `valid`, `empty`, `bad (not a valid RFKV area; not decoded)` or `newer (not decoded)`.

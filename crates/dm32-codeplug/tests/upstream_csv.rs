@@ -265,3 +265,99 @@ fn upstream_kinds_not_editable() {
     set_cell(&mut fork, t, 0, fcol, "P25").unwrap();
     assert_eq!(fork.channels()[0].kind_label(), "P25");
 }
+
+/// Upstream at 7cdaf075 (mode_ysf.js) knows kind 103, YSF: a channel whose tag names it decodes as `Kind::Ysf` with
+/// upstream's three-byte block (TX DG-ID, RX DG-ID, the VW flag), validates without `mode_kind_unknown`, and is read-only
+/// here: YSF typed into Mode is refused with the kinds' text, its own Mode cell is locked, and encoding with no edit
+/// writes the image back byte for byte. The fork's id 6 stays no kind upstream knows.
+#[test]
+fn upstream_ysf_kind_read_only() {
+    use dm32_codeplug::csv::{UPSTREAM_KINDS_READ_ONLY, columns, is_locked, set_cell};
+    use dm32_codeplug::kv::{KV_ADDR, KV_SIZE, encode_area, parse_area};
+    use dm32_codeplug::model::encode;
+    use dm32_codeplug::modes::Params;
+    use dm32_codeplug::records::channel_offset;
+    use dm32_codeplug::tags::{Kind, TAG_KEY_BASE, TAG_TX, name_check};
+
+    // channel 45 of the corpus is an upstream NXDN channel on its stand-in record: retag it as YSF (no system, TX on)
+    let n: u16 = 45;
+    let mut img = Image::from_bytes(CORPUS);
+    let off = channel_offset(n).2;
+    let name: [u8; 16] = img.bytes()[off..off + 16].try_into().unwrap();
+    let check = name_check(&name).to_le_bytes();
+    let tag = vec![103, 0xFF, check[0], check[1], TAG_TX, 10, 20, 0x01];
+    let stored: [u8; KV_SIZE] = img.bytes()[KV_ADDR..KV_ADDR + KV_SIZE].try_into().unwrap();
+    let mut area = parse_area(&stored);
+    let key = TAG_KEY_BASE + n - 1;
+    let slot = area
+        .entries
+        .iter_mut()
+        .find(|(k, _)| *k == key)
+        .expect("channel 45 has a tag");
+    slot.1 = tag;
+    let sector = encode_area(&area, &stored).unwrap();
+    img.bytes_mut()[KV_ADDR..KV_ADDR + KV_SIZE].copy_from_slice(&sector);
+
+    let mut cp = decode(&img, UP);
+    let e = cp.channel(n).unwrap();
+    assert_eq!(e.kind(), Some(Kind::Ysf));
+    assert_eq!(e.kind_label(), "YSF");
+    assert_eq!(
+        e.params(),
+        Some(&Params::UpstreamYsf {
+            tx_dgid: 10,
+            rx_dgid: 20,
+            tx_vw: true
+        })
+    );
+    let unknown = validate(&cp, &ValidateOpts::connected("YSF"))
+        .into_iter()
+        .filter(|p| p.item == Some(n) && p.code.starts_with("mode_"))
+        .map(|p| p.code)
+        .collect::<Vec<_>>();
+    assert!(unknown.is_empty(), "{unknown:?}");
+    assert!(
+        encode(&cp).unwrap() == img,
+        "an unedited YSF channel encodes byte for byte"
+    );
+
+    // read-only: YSF typed into a plain channel's Mode, and the YSF channel's own Mode cell
+    let t = CsvTable::Channels;
+    let mode = columns(t, UP).iter().position(|c| *c == "Mode").unwrap();
+    let row_of = |cp: &Codeplug, n: u16| {
+        cp.channels()
+            .iter()
+            .position(|e| e.channel.number() == n)
+            .unwrap()
+    };
+    assert!(UPSTREAM_KINDS_READ_ONLY.contains("YSF"));
+    let plain = row_of(&cp, 1);
+    for word in ["YSF", "ysf"] {
+        let e = set_cell(&mut cp, t, plain, mode, word).unwrap_err();
+        assert_eq!(
+            (e.key, e.text.as_str()),
+            ("read_only", UPSTREAM_KINDS_READ_ONLY)
+        );
+    }
+    let row = row_of(&cp, n);
+    let why = is_locked(&cp, t, row, mode).expect("the YSF channel's Mode is locked");
+    assert!(
+        why.contains("YSF") && why.contains(UPSTREAM_KINDS_READ_ONLY),
+        "{why}"
+    );
+    assert_eq!(
+        set_cell(&mut cp, t, row, mode, "FM").unwrap_err().key,
+        "read_only"
+    );
+    assert!(
+        encode(&cp).unwrap() == img,
+        "the refused edits changed nothing"
+    );
+
+    // the fork's YSF id is not upstream's
+    assert_eq!(Kind::from_id(6, UP), Kind::Unknown(6));
+    assert_eq!(
+        Kind::from_id(103, dm32_codeplug::Family::Fork),
+        Kind::Unknown(103)
+    );
+}
