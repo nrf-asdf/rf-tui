@@ -4,11 +4,53 @@
 
 A Rust terminal UI for programming and flashing the Baofeng DM-32UV radio.
 
-This tool was renamed, and its earlier commands no longer exist: install and run `rf-tui` (`cargo install --locked --path crates/rf-tui`). The scripted-write switch was renamed too: `DM32_ALLOW_SCRIPTED_WRITE` is now `RFTUI_ALLOW_SCRIPTED_WRITE`, and the old name is refused (exit 2, nothing sent) even if the new one is set. The refusal applies only to `--yes` on a real port without `--dry-run`; no other command reads the old name. The data dir moved as well: see [The data dir](#the-data-dir).
+rf-tui is open source under the MIT licence, the same licence as RadioFoundry itself. See `LICENSE`, and `NOTICE` for
+the upstream projects it builds on and their copyright holders.
 
-Upstream revisions are pinned in `UPSTREAM.lock`.
+## Install
 
-    cargo run -p rf-tui -- --version
+Download the file for your computer from the
+[latest release](https://github.com/nrf-asdf/rf-tui/releases/latest):
+
+| Computer | File |
+|---|---|
+| Mac with Apple silicon (M1 and later) | `rf-tui-<version>-aarch64-apple-darwin.tar.gz` |
+| Mac with an Intel processor | `rf-tui-<version>-x86_64-apple-darwin.tar.gz` |
+| Linux, x86_64 | `rf-tui-<version>-x86_64-unknown-linux-musl.tar.gz` |
+| Linux, ARM64 (Raspberry Pi 4 and 5 on a 64-bit OS, among others) | `rf-tui-<version>-aarch64-unknown-linux-musl.tar.gz` |
+| Windows 10 or 11, x86_64 | `rf-tui-<version>-x86_64-pc-windows-gnu.zip` |
+
+Each archive holds the program (`rf-tui`, or `rf-tui.exe` on Windows), this README, `LICENSE` and `NOTICE`.
+`SHA256SUMS` on the same page lets you check the download: `shasum -a 256 -c SHA256SUMS --ignore-missing` on a Mac,
+`sha256sum -c SHA256SUMS --ignore-missing` on Linux.
+
+**Mac and Linux:** unpack the archive and put `rf-tui` somewhere on your `PATH`, for example:
+
+    tar xzf rf-tui-<version>-<target>.tar.gz
+    mkdir -p ~/.local/bin
+    mv rf-tui-<version>-<target>/rf-tui ~/.local/bin/
+
+The builds are not signed. On a Mac, if Gatekeeper says it can't check the developer, run
+`xattr -d com.apple.quarantine ~/.local/bin/rf-tui` once. On Linux, see [Linux serial access](#linux-serial-access)
+before plugging in the cable.
+
+**Windows:** unzip it and run `rf-tui.exe` from Windows Terminal or PowerShell (it is a terminal program, so
+double-clicking it is not the way in). SmartScreen may warn that the program is unrecognised, because it is not signed.
+
+Check it runs with `rf-tui --version`, then try the terminal UI with no radio at all: `rf-tui --sim`.
+
+**From source** (Rust from rustup; `rust-toolchain.toml` picks the version):
+
+    cargo install --locked --path crates/rf-tui
+
+Bugs and questions about rf-tui go to [this repository's issues](https://github.com/nrf-asdf/rf-tui/issues),
+not to RadioFoundry's.
+
+## Earlier names
+
+This tool was renamed, and its earlier commands no longer exist: install and run `rf-tui` (see [Install](#install)). The scripted-write switch was renamed too: `DM32_ALLOW_SCRIPTED_WRITE` is now `RFTUI_ALLOW_SCRIPTED_WRITE`, and the old name is refused (exit 2, nothing sent) even if the new one is set. The refusal applies only to `--yes` on a real port without `--dry-run`; no other command reads the old name. The data dir moved as well: see [The data dir](#the-data-dir).
+
+Upstream revisions are pinned in `UPSTREAM.lock`; `rf-tui --version` names the ones this build was ported against.
 
 ## Usage
 
@@ -873,4 +915,4 @@ The non-host targets need rustup (with each target added), zig and cargo-zigbuil
 Homebrew `rust` alone can only build the host target. All five targets are built and
 checked on the maintainer's Mac, with rustup, zig and cargo-zigbuild provisioned with Ansible. `dist.sh` checks for the tools up front and names anything missing.
 
-Licensed under MIT; see `LICENSE` and `NOTICE`.
+Licensed under MIT, like RadioFoundry; see `LICENSE` and `NOTICE`.
