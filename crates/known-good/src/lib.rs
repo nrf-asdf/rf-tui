@@ -581,11 +581,18 @@ pub fn validate_update(
 }
 
 /// `publish`'s own re-check of the walk's holds, after [`validate_update`] passed: `check` alone ran the walk, so a
-/// tampered `check` could leave a hold out, or carry on past a commit that should have held after a waiver released
-/// an earlier one. For every git `new` adds to an epoch, each commit in `range` it names (its 8-hex prefix) is
-/// re-read: `hits_at(area, sha)` is [`hits`] for the epoch's area against the commit's first parent, computed by the
-/// caller from git alone. A commit with hits is refused unless one of `old`'s waivers for (area, commit) names it, as
-/// the walk reads a waiver, and passes `waivers_ok` (the walk's author check on the list branch's history).
+/// tampered `check` could leave a hold out, skip a commit that should have held and add one after it, or carry on past
+/// a later hit once a waiver released an earlier one. So the rule (a) part of the walk is run again here.
+///
+/// `range` is as for [`validate_update`]: the commits after the walk's baseline, oldest first, on upstream/main's
+/// first-parent line (the caller checks that the baseline is on it, so each commit's first parent is the one before
+/// it, as in the walk's history). For each epoch `new` adds gits to, its span is the walk's: the commits after its
+/// `from` and before the next epoch of its area's `from` (ordered by id number; a `from` not in `range` is at or
+/// before the baseline). Over that span, oldest first, skipping commits already in `old`'s `gits` as the walk does,
+/// `hits_at(area, sha)` ([`hits`] for the area against the commit's first parent, computed by the caller from git
+/// alone) finds the first commit with hits that no waiver of `old`'s for (area, commit) covers, as the walk reads a
+/// waiver and with its author check (`waivers_ok`). Every added git must name commits inside the span and before
+/// that commit; the walk holds there.
 ///
 /// The behaviour check is not re-run (it needs upstream's code): a change with no rule (a) hit is taken on `check`'s
 /// word.
@@ -596,30 +603,74 @@ pub fn validate_hits(
     hits_at: &dyn Fn(Area, &str) -> Vec<String>,
     waivers_ok: &dyn Fn(&Waiver) -> bool,
 ) -> Result<(), String> {
-    for n in &new.epochs {
-        let before = old.epochs.iter().find(|o| o.id == n.id);
-        let added = n
-            .gits
+    // positions as the walk's history has them: 0 is the baseline, range[i] is i + 1
+    let pos = |sha: &str| range.iter().position(|r| r == sha).map_or(0, |i| i + 1);
+    let len = range.len() + 1;
+    let waived = |area: Area, sha: &str| {
+        old.waivers
             .iter()
-            .filter(|g| before.is_none_or(|o| !o.gits.contains(g)));
-        for g in added {
-            for sha in range.iter().filter(|r| r.starts_with(g.as_str())) {
-                let reasons = hits_at(n.area, sha);
-                if reasons.is_empty() {
+            .any(|w| w.area == area && waiver_names(w, sha) && waivers_ok(w))
+    };
+    for area in [Area::Codeplug, Area::Iddb, Area::Live] {
+        let mut order: Vec<&Epoch> = new.epochs.iter().filter(|e| e.area == area).collect();
+        order.sort_by_key(|e| id_number(area, &e.id).unwrap_or(u32::MAX));
+        for (k, n) in order.iter().enumerate() {
+            let Some(o) = old.epochs.iter().find(|o| o.id == n.id) else {
+                return Err(format!("epoch {} is not in the old list", n.id));
+            };
+            let added: Vec<&String> = n.gits.iter().filter(|g| !o.gits.contains(g)).collect();
+            if added.is_empty() {
+                continue;
+            }
+            let start = pos(&n.from) + 1;
+            let end = order.get(k + 1).map_or(len, |m| pos(&m.from));
+            // the walk's rule (a) scan: where it holds, and why
+            let mut stop = end;
+            let mut hold = None;
+            for h in start..end {
+                let sha = &range[h - 1];
+                if o.gits.contains(&git8(sha)) {
                     continue;
                 }
-                let waived = old
-                    .waivers
-                    .iter()
-                    .any(|w| w.area == n.area && waiver_names(w, sha) && waivers_ok(w));
-                if !waived {
+                let reasons = hits_at(area, sha);
+                if !reasons.is_empty() && !waived(area, sha) {
+                    stop = h;
+                    hold = Some((sha, reasons));
+                    break;
+                }
+            }
+            for g in added {
+                // Every commit in `range` with this git8 must be one the walk could admit. Two commits sharing 8 hex
+                // are refused if either is not, where the walk admits the git through the one in its span: stricter
+                // than the walk, never looser.
+                let at: Vec<usize> = (1..len)
+                    .filter(|&h| range[h - 1].starts_with(g.as_str()))
+                    .collect();
+                if at.is_empty() {
                     return Err(format!(
-                        "epoch {} added {g}, but upstream commit {sha} hits {} ({}) and no {} waiver the maintainer \
-                         added names it",
+                        "epoch {} added {g}, which is not an upstream commit the walk examined",
+                        n.id
+                    ));
+                }
+                if let Some(&h) = at.iter().find(|&&h| h < start || h >= end) {
+                    return Err(format!(
+                        "epoch {} added {g}, but upstream commit {} is outside its span (after its from {}, before \
+                         the next {} epoch's from)",
                         n.id,
-                        n.area.name(),
+                        range[h - 1],
+                        n.from,
+                        area.name()
+                    ));
+                }
+                if let (Some(&h), Some((sha, reasons))) = (at.iter().find(|&&h| h >= stop), &hold) {
+                    return Err(format!(
+                        "epoch {} added {g} (upstream commit {}), at or after upstream commit {sha}, which hits {} \
+                         ({}) and no {} waiver the maintainer added names it",
+                        n.id,
+                        range[h - 1],
+                        area.name(),
                         reasons.join(", "),
-                        n.area.name()
+                        area.name()
                     ));
                 }
             }

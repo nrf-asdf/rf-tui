@@ -32,11 +32,13 @@ added (the same rule the walk uses: the full hash or a prefix of at least 8 hex 
 check, read from the `known-good` branch's history). Until it has one, the held epoch
 may not gain the held commit or any later one, whatever `held_at` says. The waivers must be exactly as they
 were, and `updated` may not go back or be more than 10 minutes in the future. `publish` also re-checks the holds
-itself rather than trusting `check` to have set them: for every commit added to an epoch it reads again, from git
-alone, the paths, flash map values and debug-link sections and functions the commit changed against its first parent.
-A commit that hits the epoch's area is refused unless the list it read already has a waiver for that area and commit
-that you added (the same author check the walk makes, read from the `known-good` branch's history). So a tampered
-`check` cannot leave a hold out, or carry on past a later hit once your waiver has released an earlier one. Each held line must name a real hold,
+itself rather than trusting `check` to have set them. For each epoch `check` added to, it goes through every commit in
+that epoch's span (after its `from`, before the next epoch of the area), oldest first, and reads again, from git
+alone, the paths, flash map values and debug-link sections and functions each changed against its first parent. The
+first commit that hits the area and has no waiver for that area and commit that you added (the same author check the
+walk makes, read from the `known-good` branch's history) is where the walk holds: no commit at or after it, and none
+outside the span, may be added. So a tampered `check` cannot leave a hold out, skip a hit and add a commit after it,
+carry on past a later hit once your waiver has released an earlier one, or move a commit into another epoch. Each held line must name a real hold,
 with short reasons, and there are at most 20 of them. On any violation the run fails, nothing is committed and no
 issue is opened. What `publish` commits is not `check`'s file itself but the list the validator read, written out
 again by main's code (`known-good-job --canonical`), so a comment or an unknown key in `check`'s file never reaches
@@ -44,7 +46,9 @@ the branch.
 
 The one thing `publish` cannot re-check is the behaviour check: it runs upstream's editor, which is code from
 upstream, and that runs only in `check`. This is the one accepted residual risk: a tampered `check` could hide a
-change that alters behaviour only, one with no path, flash map or debug-link hit, and nothing else.
+change that alters behaviour only, one with no path, flash map or debug-link hit, and admit it. Nothing else it could
+do lets a commit onto the list; it could still admit fewer commits than the walk would, or hold where the walk would
+not, which costs only availability.
 
 `check` also records the `known-good` commit it read. That record is untrusted like the rest, so `publish` fetches
 `known-good` from origin and goes on only when the branch's tip is exactly that commit; it then validates against the

@@ -13,9 +13,12 @@
 //! are those on DIR's `upstream/main` first-parent line after the walk's baseline up to NEW's `upstream_head`, which
 //! must be at or after OLD's and on `upstream/main`. FILE must be held lines the walk can print for NEW
 //! ([`known_good::validate_held`]). `updated` may be at most 10 minutes ahead of this machine's clock. The walk's holds
-//! are re-checked ([`known_good::validate_hits`]): each added git's rule (a) hits are read again from DIR against its
-//! first parent, and a commit with hits passes only under an OLD waiver whose author check passes on OLD's history, so
-//! OLD must be the list file as committed in a whole (not shallow) clone of the list's branch. Only git reads DIR:
+//! are re-checked ([`known_good::validate_hits`]): for each epoch NEW adds to, every commit of its span is scanned in
+//! order, its rule (a) hits read from DIR against its first parent, and the first with hits and no OLD waiver whose
+//! author check passes on OLD's history is where the walk holds: no added git may be at or after it, or outside the
+//! span. The walk's baseline must be on `upstream/main`'s first-parent line. The author check reads OLD's history, so
+//! OLD must be the list file as committed in a whole (not shallow) clone of the list's branch. A hold is released only
+//! by a waiver that passes the same check. Only git reads DIR:
 //! nothing in it is built or run.
 //!
 //! `known-good-job --canonical FILE`: prints the list in FILE as [`known_good::to_toml`] writes it. [`parse`] keeps
@@ -418,6 +421,19 @@ fn validate(v: &Validate) {
     .map(|l| l.trim().to_string())
     .filter(|l| !l.is_empty())
     .collect();
+    // the walk compares the first commit after its baseline with the baseline, the re-check below with the commit's
+    // first parent: the same commit only when the baseline is on upstream/main's first-parent line
+    if let Some(first) = range.first() {
+        let parent = git_or_fail(dir, &["rev-parse", &format!("{first}^")])
+            .trim()
+            .to_string();
+        if parent != base {
+            fail(format!(
+                "refused: the walk's baseline {base} is not on upstream/main's first-parent line (the first commit \
+                 after it, {first}, has first parent {parent})"
+            ));
+        }
+    }
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
@@ -435,7 +451,7 @@ fn validate(v: &Validate) {
     if let Err(e) = validate_update(&old, &new, &range, &latest, &waivers_ok) {
         fail(format!("refused: {}: {e}", v.new.display()));
     }
-    // the walk's holds, re-checked: every added git's rule (a) hits, from git alone
+    // the walk's holds, re-checked: its rule (a) scan over each added-to epoch's span, from git alone
     let read: RefCell<HashMap<String, (Commit, Commit)>> = RefCell::new(HashMap::new());
     let hits_at = |area: Area, sha: &str| -> Vec<String> {
         if !read.borrow().contains_key(sha) {

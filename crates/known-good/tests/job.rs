@@ -1067,3 +1067,129 @@ fn hold_release_needs_an_author_checked_waiver() {
         }
     }
 }
+
+/// The re-check scans every commit of the epoch's span, not only the ones `check` added: leaving a hit out and adding
+/// a clean commit after it is refused.
+#[test]
+fn recheck_refuses_a_skipped_hit() {
+    let one = |d: &Path| write(d, "README.md", "1\n");
+    let edit = codeplug_edit("/* edited */\n");
+    let three = |d: &Path| write(d, "README.md", "3\n");
+    let (up, shas) = upstream("recheck-skip-up", &[&one, &edit, &three]);
+    let old = list_repo(
+        "recheck-skip-list",
+        &shas[0],
+        &epoch("codeplug-1", &shas[0], ""),
+    );
+    for held_at in ["", shas[2].as_str()] {
+        let (new, held) = changed(&old, |l| {
+            add_gits(l, "codeplug-1", &[&shas[1], &shas[3]]);
+            l.epochs[0].held_at = held_at.to_string();
+            l.upstream_head = shas[3].clone();
+        });
+        refused(
+            &validate(&up, &old, &new, &held),
+            &[
+                "codeplug-1",
+                &shas[3][..8],
+                &shas[2],
+                "core/codeplug/codeplug_tag.c",
+            ],
+        );
+    }
+}
+
+/// The same after a waiver releases a hold: the next hit Y holds again, and nothing past it may be added.
+#[test]
+fn recheck_refuses_a_skipped_hit_after_a_waiver_release() {
+    let edit = codeplug_edit("/* edited */\n");
+    let again = codeplug_edit("/* edited again */\n");
+    let three = |d: &Path| write(d, "README.md", "3\n");
+    let (up, shas) = upstream("recheck-skip-release-up", &[&edit, &again, &three]);
+    let old = list_repo(
+        "recheck-skip-release-list",
+        &shas[1],
+        &epoch("codeplug-1", &shas[0], &shas[1]),
+    );
+    add_waiver(&old, MAINTAINER, &shas[1]);
+    let (new, held) = changed(&old, |l| {
+        add_gits(l, "codeplug-1", &[&shas[1], &shas[3]]);
+        l.epochs[0].held_at.clear();
+        l.upstream_head = shas[3].clone();
+    });
+    refused(
+        &validate(&up, &old, &new, &held),
+        &["codeplug-1", &shas[3][..8], &shas[2]],
+    );
+}
+
+/// An added git must be in its epoch's span, as the walk reads it: an older open hold in another area pulls the
+/// baseline back, but codeplug-2 still may not gain a commit from before its `from`.
+#[test]
+fn recheck_confines_added_gits_to_the_epochs_span() {
+    let radio = |d: &Path| {
+        write(
+            d,
+            "core/debuglink/debuglink.c",
+            &DEBUGLINK_C.replace("return 1", "return 2"),
+        )
+    };
+    let two = |d: &Path| write(d, "README.md", "2\n");
+    let three = |d: &Path| write(d, "README.md", "3\n");
+    let four = |d: &Path| write(d, "README.md", "4\n");
+    let (up, shas) = upstream("recheck-span-up", &[&radio, &two, &three, &four]);
+    let closed = epoch("codeplug-1", &shas[0], "")
+        .replace("closed_by = \"\"", &format!("closed_by = \"{}\"", shas[2]));
+    let newer = epoch("codeplug-2", &shas[2], "").replace(
+        &format!("gits = [\"{}\"]", &shas[2][..8]),
+        &format!("gits = [\"{}\", \"{}\"]", &shas[2][..8], &shas[3][..8]),
+    );
+    // live-1 held at c1 with no waiver: the walk's baseline is c0
+    let old = list_repo(
+        "recheck-span-list",
+        &shas[3],
+        &(closed + &newer + &epoch("live-1", &shas[0], &shas[1])),
+    );
+    let (new, held) = changed(&old, |l| {
+        add_gits(l, "codeplug-2", &[&shas[1], &shas[4]]);
+        l.upstream_head = shas[4].clone();
+    });
+    refused(
+        &validate(&up, &old, &new, &held),
+        &["codeplug-2", &shas[1][..8]],
+    );
+    // c4 alone is in its span: accepted
+    let (new, held) = changed(&old, |l| {
+        add_gits(l, "codeplug-2", &[&shas[4]]);
+        l.upstream_head = shas[4].clone();
+    });
+    accepted(&validate(&up, &old, &new, &held));
+}
+
+/// The walk compares the first commit after its baseline with the baseline, the re-check with the commit's first
+/// parent: they agree only when the baseline is on upstream/main's first-parent line, so the validator refuses
+/// otherwise.
+#[test]
+fn recheck_refuses_a_baseline_off_the_first_parent_line() {
+    let (up, shas) = upstream("recheck-fp-up", &[]);
+    let u = "u@example.com";
+    git(&up, u, &["checkout", "-q", "-b", "side"]);
+    write(&up, "side.md", "s\n");
+    git(&up, u, &["add", "-A"]);
+    git(&up, u, &["commit", "-qm", "s1"]);
+    let side = git(&up, u, &["rev-parse", "HEAD"]);
+    git(&up, u, &["checkout", "-q", "main"]);
+    write(&up, "README.md", "1\n");
+    git(&up, u, &["add", "-A"]);
+    git(&up, u, &["commit", "-qm", "c1"]);
+    git(&up, u, &["merge", "-q", "--no-ff", "side", "-m", "m"]);
+    let merge = git(&up, u, &["rev-parse", "HEAD"]);
+    git(
+        &up,
+        u,
+        &["update-ref", "refs/remotes/upstream/main", "HEAD"],
+    );
+    let old = list_repo("recheck-fp-list", &side, &epoch("live-1", &shas[0], ""));
+    let (new, held) = changed(&old, |l| l.upstream_head = merge.clone());
+    refused(&validate(&up, &old, &new, &held), &["first-parent"]);
+}

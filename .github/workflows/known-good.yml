@@ -5,8 +5,8 @@
 # editor under Node, via regen.sh) with read-only permissions and no credentials; `publish` holds the write token and
 # runs nothing from upstream. `check`'s output is untrusted (upstream's code ran there), so `publish` builds main's
 # known-good crate itself (no cache from `check`) and runs `known-good-job --validate-update`, which lets through only
-# the changes the walk can make, and recomputes from git alone every rule (a) hit of the commits `check` added, before
-# it commits or opens an issue. It commits the validated list as main's code
+# the changes the walk can make, and runs the walk's rule (a) scan again from git alone over every commit in the span
+# of each epoch `check` added to (so no hit can be left out or skipped), before it commits or opens an issue. It commits the validated list as main's code
 # writes it (`known-good-job --canonical`), never `check`'s file as such.
 # `check` records the `known-good` commit it read. `publish` fetches the branch from origin and goes on only when
 # its tip is exactly that commit (`check`'s record is untrusted too, so it is never checked out on its own word), then
@@ -152,8 +152,9 @@ jobs:
       - name: Validate check's output
         # any change the walk cannot make (an epoch edited, a waiver touched, a git upstream/main does not have, a
         # held line that is not a hold) fails the run here: nothing is committed and no issue is opened. The walk's
-        # holds are re-checked too: every added git's path, flash map and debuglink hits are computed again from git
-        # alone, and a commit with hits passes only under a waiver the maintainer added (read from list/'s history).
+        # holds are re-checked too: for each epoch check added to, every commit in its span is scanned in order for
+        # path, flash map and debuglink hits from git alone; the first hit with no waiver the maintainer added (read
+        # from list/'s history) is where the walk holds, and nothing at or after it, or outside the span, may be added.
         # Only the behaviour check, which needs upstream's code, is taken on check's word.
         run: |
           src/target/release/known-good-job \
