@@ -903,6 +903,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "known-good"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "toml",
+]
+
+[[package]]
 name = "lab"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1564,6 +1572,7 @@ dependencies = [
  "dm32-proto",
  "dm32-sim",
  "jiff",
+ "known-good",
  "libc",
  "ratatui",
  "serde",

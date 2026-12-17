@@ -138,7 +138,7 @@ pub fn run_test_with<T: Transport>(
             return EXIT_REFUSED;
         }
     };
-    let id = match identify_live(&mut port, &env.timing) {
+    let id = match identify_live(&mut port, &env.timing, &crate::compat::embedded_list()) {
         Ok(id) => id,
         Err(e) => return session_exit(e, false, err),
     };

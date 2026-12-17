@@ -126,7 +126,9 @@ use crate::codeplug_cmd::{
     EXIT_ENCODE_REFUSED, EXIT_NEEDS_FAMILY, classify_file, family_title, print_migration,
     read_regions, refusal_exit,
 };
-use crate::compat::{Access, ReadOnlyReason, access_for, codeplug_family, describe};
+use crate::compat::{
+    Access, Area, List, ReadOnlyReason, access_for_area, codeplug_family, describe, embedded_list,
+};
 use crate::safe_write::{CommitOps, create_partial, exists_message, finalize, hex, partial_path};
 use crate::write::{
     Pacing, WriteFailure, close, verify_with, write_verify_close_noted, x_write_secs,
@@ -361,8 +363,12 @@ struct Checked {
 struct Identified {
     features: String,
     board: String,
-    /// The radio's codeplug family (an Unknown radio never gets here: its writes are blocked by `access_for`).
+    /// The radio's codeplug family (an Unknown radio never gets here: its writes are blocked by `access_for_area`).
     family: Family,
+    /// The radio's build is known-good for the area asked (always, on the fork). When not (an upstream build not on
+    /// the list), `access` says why: the caller decides, refusing until the round-trip fallback.
+    known_good: bool,
+    access: Access,
 }
 /// Gate 3.
 struct StorageOk;
@@ -767,10 +773,14 @@ fn run_write_gates<T: Transport + Simulated>(
     let t: &mut dyn Transport = &mut ro;
 
     // --- gate 2: identify ---
-    let identified = match gate_identify(t, &env.identify, err) {
+    let identified = match gate_identify(t, &env.identify, Area::Codeplug, &embedded_list(), err) {
         Ok(i) => i,
         Err(c) => return c,
     };
+    // an upstream build not on the known-good list: refused until the round-trip fallback
+    if !identified.known_good {
+        return refuse(err, &describe(&identified.access));
+    }
     // --- gate 1: encode_checked, with the radio's features (the radio's family's validation, whatever the file was
     // made for) ---
     if let Some(n) = file_image
@@ -1432,9 +1442,13 @@ pub(crate) fn accept_class_a(
     })
 }
 
+/// Gate 2 for a write to `area`, its access decided against `list`. An upstream build not known-good for `area` is not
+/// refused here: it comes back with `known_good: false` for the caller to gate.
 fn gate_identify(
     t: &mut dyn Transport,
     timing: &Timing,
+    area: Area,
+    list: &List,
     err: &mut dyn Write,
 ) -> Result<Identified, i32> {
     let fw = match identify(t, timing) {
@@ -1448,10 +1462,12 @@ fn gate_identify(
     {
         return Err(refuse(err, LOCKED_TEXT));
     }
-    let access = access_for(&fw);
-    if access != Access::ReadWrite {
-        return Err(refuse(err, &describe(&access)));
-    }
+    let access = access_for_area(&fw, area, list);
+    let known_good = match &access {
+        Access::ReadWrite => true,
+        Access::ReadOnly(ReadOnlyReason::NotKnownGood { .. }) => false,
+        Access::ReadOnly(_) => return Err(refuse(err, &describe(&access))),
+    };
     let Firmware::OpenFw {
         version,
         via: Link::DebugLink,
@@ -1477,7 +1493,7 @@ fn gate_identify(
             ),
         ));
     }
-    // `access_for` passed, so the family is known; an Unknown one is refused here too, should that ever change
+    // `access_for_area` passed, so the family is known; an Unknown one is refused here too, should that ever change
     let Some(cp_family) = codeplug_family(Some(family(&version))) else {
         return Err(refuse(
             err,
@@ -1491,6 +1507,8 @@ fn gate_identify(
         features: version.features.join(","),
         board: version.board.clone(),
         family: cp_family,
+        known_good,
+        access,
     })
 }
 

@@ -15,7 +15,7 @@ use dm32_proto::transport::Transport;
 use serde::Serialize;
 
 use crate::codeplug_cmd::{self, CodeplugCmd};
-use crate::compat::{Access, access_for, describe, radio_family};
+use crate::compat::{Access, access_by_area, access_for, describe, embedded_list, radio_family};
 use crate::dump::{DumpRange, run_dump_with};
 use crate::live_cmd::LiveCmd;
 use crate::test_cmd::TestCmd;
@@ -197,9 +197,28 @@ struct IdentifyJson {
     /// `fork`, `upstream` or `unknown`; absent on stock firmware.
     #[serde(skip_serializing_if = "Option::is_none")]
     family: Option<&'static str>,
+    /// Codeplug access, as `areas.codeplug`.
     access: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<String>,
+    /// Each area's access; absent on stock firmware.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    areas: Option<AreasJson>,
+}
+
+/// `read-write` or `read-only` per area.
+#[derive(Serialize, Default)]
+struct AreasJson {
+    codeplug: &'static str,
+    iddb: &'static str,
+    live: &'static str,
+}
+
+fn rw(a: &Access) -> &'static str {
+    match a {
+        Access::ReadWrite => "read-write",
+        Access::ReadOnly(_) => "read-only",
+    }
 }
 
 fn nonempty(s: &str) -> Option<String> {
@@ -234,9 +253,12 @@ pub fn run_identify_with(
             return EXIT_OPEN_ERROR;
         }
     };
+    let list = embedded_list();
     let access = access_for(&fw);
     let desc = describe(&access);
     let fam = radio_family(&fw);
+    // each area's, on open firmware (stock is read-only in all of them, and `access` says so)
+    let areas = matches!(fw, Firmware::OpenFw { .. }).then(|| access_by_area(&fw, &list));
 
     if json {
         let mut j = match &fw {
@@ -256,13 +278,22 @@ pub fn run_identify_with(
                 ..Default::default()
             },
         };
-        match &access {
-            Access::ReadWrite => j.access = "read-write",
-            Access::ReadOnly(_) => {
-                j.access = "read-only";
-                j.reason = Some(desc);
-            }
+        j.access = rw(&access);
+        if access != Access::ReadWrite {
+            j.reason = Some(desc);
         }
+        j.areas = areas.as_ref().map(|a| {
+            let of = |area| {
+                a.iter()
+                    .find(|(x, _)| *x == area)
+                    .map_or("read-only", |(_, acc)| rw(acc))
+            };
+            AreasJson {
+                codeplug: of(crate::compat::Area::Codeplug),
+                iddb: of(crate::compat::Area::Iddb),
+                live: of(crate::compat::Area::Live),
+            }
+        });
         let _ = writeln!(
             out,
             "{}",
@@ -293,6 +324,15 @@ pub fn run_identify_with(
             }
         }
         let _ = writeln!(out, "access: {desc}");
+        if let Some(a) = &areas {
+            let _ = writeln!(out, "areas:  {}", crate::compat::describe_areas(a));
+            // an area read-only for another reason than the codeplug's says why on its own line
+            for (area, acc) in a {
+                if *acc != Access::ReadWrite && *acc != access {
+                    let _ = writeln!(out, "  {}: {}", area.name(), describe(acc));
+                }
+            }
+        }
     }
     0
 }

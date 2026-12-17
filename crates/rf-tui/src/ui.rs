@@ -10,7 +10,7 @@ use ratatui::widgets::{Block, List, ListItem, ListState, Paragraph, Tabs, Wrap};
 use crate::app::{App, Modal, Screen, Tab};
 use dm32_proto::version::RadioFamily;
 
-use crate::compat::{Access, describe, known_gits, radio_family};
+use crate::compat::{Access, describe, describe_areas, known_gits, radio_family};
 use crate::gates::flash::default_data_dir;
 
 /// The smallest terminal the layout is drawn for.
@@ -180,6 +180,9 @@ fn identity(app: &App, frame: &mut Frame, area: Rect) {
         lines.push(Line::from(""));
         lines.push(Line::from(format!("access: {}", describe(a))));
     }
+    if let Some(areas) = &app.areas {
+        lines.push(Line::from(format!("areas:  {}", describe_areas(areas))));
+    }
     lines.push(Line::from(""));
     lines.push(Line::from("Esc: back   q: quit"));
     frame.render_widget(
@@ -208,7 +211,8 @@ pub fn status_text_fit(app: &App, width: u16) -> String {
     full.replacen(&format!("port {port}"), &format!("port …{tail}"), 1)
 }
 
-/// `port <path|none> · <link> · fw <git> <preset> · <fork|upstream|unknown family> · <read & write|read-only> · sim`;
+/// `port <path|none> · <link> · fw <git> <preset> · <fork|upstream|unknown family> · <access> · sim`, the access per
+/// area when the areas differ ([`describe_areas`]);
 /// unknown fields are left out.
 pub fn status_text(app: &App) -> String {
     let mut f = vec![format!("port {}", app.port.as_deref().unwrap_or("none"))];
@@ -237,10 +241,11 @@ pub fn status_text(app: &App) -> String {
         Some(Firmware::Stock { .. }) => f.push("stock".into()),
         None => {}
     }
-    match &app.access {
-        Some(Access::ReadWrite) => f.push("read & write".into()),
-        Some(Access::ReadOnly(_)) => f.push("read-only".into()),
-        None => {}
+    match (&app.areas, &app.access) {
+        (Some(areas), _) => f.push(describe_areas(areas)),
+        (None, Some(Access::ReadWrite)) => f.push("read & write".into()),
+        (None, Some(Access::ReadOnly(_))) => f.push("read-only".into()),
+        (None, None) => {}
     }
     if app.sim {
         f.push("sim".into());

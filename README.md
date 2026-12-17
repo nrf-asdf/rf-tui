@@ -555,8 +555,8 @@ text unless asked (`show --samples N`, `lookup`).
 ...` or `no database`, and the room from CODEPLUG INFO. `lookup` asks for IDs (an ID whose bytes could be misread
 by the CPS shim as a write is said so and not sent).
 
-`write` refuses a radio running upstream RadioFoundry (exit 3, nothing sent): its storage claim on the DM-32 differs
-from the fork's and is not verified here, so this release writes the database to the fork only.
+`write` takes a radio running upstream RadioFoundry when its build is on rf-tui's known-good list for `iddb` (the
+DM-32's storage claim is the fork's on both); any other upstream build is refused (exit 3, nothing sent).
 
 `write` runs `codeplug write`'s gates where they apply: identify, storage, then the radio's `openfw_end` from
 CODEPLUG INFO (op 0, the only fast-protocol request rf-tui sends; a radio that does not answer it, or reports one

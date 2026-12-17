@@ -130,8 +130,13 @@ fn core_key(r: &mut dyn Transport, k: &str) -> String {
 fn open_blocks_and_confirms_fence() {
     let (r, h) = radio();
     assert!(!h.fence().block);
-    let mut s = ControlSession::open(ReadOnlyGuard::new(r), &Timing::default(), T)
-        .unwrap_or_else(|e| panic!("open: {e}"));
+    let mut s = ControlSession::open(
+        ReadOnlyGuard::new(r),
+        &Timing::default(),
+        &rf_tui::compat::embedded_list(),
+        T,
+    )
+    .unwrap_or_else(|e| panic!("open: {e}"));
     assert!(
         h.fence().block,
         "the fence is blocking once the session is open"
@@ -196,7 +201,13 @@ fn fence_unconfirmable_exits_8_sends_no_control() {
 #[test]
 fn restart_mid_session_reblocks_before_next_command() {
     let (r, h) = radio();
-    let mut s = ControlSession::open(ReadOnlyGuard::new(r), &Timing::default(), T).unwrap();
+    let mut s = ControlSession::open(
+        ReadOnlyGuard::new(r),
+        &Timing::default(),
+        &rf_tui::compat::embedded_list(),
+        T,
+    )
+    .unwrap();
     s.ensure_fence().unwrap();
     h.restart();
     assert!(!h.fence().block, "a restart clears the fence");
@@ -256,7 +267,13 @@ fn restart_seen_only_in_the_clock_still_reblocks() {
         h: h.clone(),
         arm: arm.clone(),
     };
-    let mut s = ControlSession::open(ReadOnlyGuard::new(t), &Timing::default(), T).unwrap();
+    let mut s = ControlSession::open(
+        ReadOnlyGuard::new(t),
+        &Timing::default(),
+        &rf_tui::compat::embedded_list(),
+        T,
+    )
+    .unwrap();
     h.advance(5000);
     s.ensure_fence().unwrap();
     arm.set(true);
@@ -808,7 +825,13 @@ fn a_fence_lost_on_the_second_request_says_the_first_was_sent() {
 #[test]
 fn a_reblock_after_a_failed_view_read_gives_that_reason() {
     let (t, h, drop_view) = Faulty::new(Faults::default());
-    let mut s = ControlSession::open(ReadOnlyGuard::new(t), &Timing::default(), T).unwrap();
+    let mut s = ControlSession::open(
+        ReadOnlyGuard::new(t),
+        &Timing::default(),
+        &rf_tui::compat::embedded_list(),
+        T,
+    )
+    .unwrap();
     drop_view.set(true);
     s.ensure_fence().unwrap();
     assert_eq!(s.reblocks(), 1);

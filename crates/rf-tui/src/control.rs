@@ -4,8 +4,8 @@
 //!
 //! # The fence invariant, as built
 //!
-//! 1. **Identify** ([`identify_live`]): open firmware over the debug link, a firmware this build knows (`compat`,
-//!    programming not locked), a DM-32 board. Nothing but the identify probes has been sent.
+//! 1. **Identify** ([`identify_live`]): open firmware over the debug link, a firmware this build knows for the `live`
+//!    area (`compat`, programming not locked), a DM-32 board. Nothing but the identify probes has been sent.
 //! 2. **Block** ([`ControlSession::open_identified`]): the radio's clock (`link` `uptime_ms`) is read, the block-all
 //!    fence (RADIO op 35 `[1, 0]`) is sent through the read-only guard ([`live::block_all`]), then the `core` view is
 //!    read back and must show `txlim=block`, and the clock read again must not have gone backwards (a restart
@@ -43,7 +43,7 @@ use dm32_proto::view::{
     self, Call, Fence, LastCall, Section, ViewError, read_core, read_link, read_section,
 };
 
-use crate::compat::{Access, access_for, describe};
+use crate::compat::{Access, Area, List, access_for_area, describe};
 use crate::gates::DM32_BOARDS;
 
 /// Why a session could not start, or a command could not be sent.
@@ -101,11 +101,15 @@ impl Identified {
     }
 }
 
-/// Identify for live control: open firmware over the debug link, a firmware this build knows (programming not
-/// locked), a DM-32 board. Sends only the identify probes.
-pub fn identify_live(t: &mut dyn Transport, timing: &Timing) -> Result<Identified, SessionError> {
+/// Identify for live control: open firmware over the debug link, a firmware this build knows for the `live` area
+/// (an upstream build by `list`; programming not locked), a DM-32 board. Sends only the identify probes.
+pub fn identify_live(
+    t: &mut dyn Transport,
+    timing: &Timing,
+    list: &List,
+) -> Result<Identified, SessionError> {
     let fw = identify(t, timing).map_err(|e| SessionError::Refused(format!("identify: {e}")))?;
-    let access = access_for(&fw);
+    let access = access_for_area(&fw, Area::Live, list);
     if access != Access::ReadWrite {
         return Err(SessionError::Refused(describe(&access)));
     }
@@ -203,9 +207,10 @@ impl<T: Transport> ControlSession<T> {
     pub fn open(
         mut port: ReadOnlyGuard<T>,
         timing: &Timing,
+        list: &List,
         timeout: Duration,
     ) -> Result<Self, SessionError> {
-        let id = identify_live(&mut port, timing)?;
+        let id = identify_live(&mut port, timing, list)?;
         Self::open_identified(port, id, timeout)
     }
 

@@ -12,7 +12,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Duration;
 
 use crate::codeplug_cmd::CodeplugCmd;
-use crate::compat::{Access, access_for};
+use crate::compat::{Access, Area, access_by_area, access_for, embedded_list};
 use crate::flash_cmd::{FlashCmd, SimSession, sim_session_with_codeplug};
 use crate::gates::flash::Flashed;
 use crate::radio_search::Found;
@@ -180,7 +180,10 @@ pub struct App {
     pub selected: usize,
     pub port: Option<String>,
     pub firmware: Option<Firmware>,
+    /// Codeplug access: what the editor's write decides by.
     pub access: Option<Access>,
+    /// Each area's access (codeplug, iddb, live), for the Radio tab and the status bar.
+    pub areas: Option<Vec<(Area, Access)>>,
     pub sim: bool,
     pub quit: bool,
     /// The file picker or "which radio?" list, while one is open: drawn over the tab, it takes every key.
@@ -420,6 +423,7 @@ impl App {
             port: None,
             firmware: None,
             access: None,
+            areas: None,
             sim,
             quit: false,
             modal: None,
@@ -520,7 +524,13 @@ impl App {
     /// `fw` was identified on `port`: the picked port, its firmware and access, as the Radio tab's Enter sets them.
     pub fn take_radio(&mut self, port: String, fw: Firmware) {
         self.port = Some(port);
+        self.set_firmware(fw);
+    }
+
+    /// `fw` identified: its access, each area's, and the Radio tab.
+    fn set_firmware(&mut self, fw: Firmware) {
         self.access = Some(access_for(&fw));
+        self.areas = Some(access_by_area(&fw, &embedded_list()));
         self.firmware = Some(fw);
         self.screen = Screen::Identity;
     }
@@ -656,13 +666,10 @@ impl App {
         };
         self.identifying = None;
         match got {
-            Ok(fw) => {
-                self.access = Some(access_for(&fw));
-                self.firmware = Some(fw);
-                self.screen = Screen::Identity;
-            }
+            Ok(fw) => self.set_firmware(fw),
             Err(msg) => {
                 self.access = None;
+                self.areas = None;
                 self.firmware = None;
                 self.screen = Screen::Error(format!(
                     "after the operation the radio did not identify: {msg}. Switch it off and on, then press Esc \
@@ -907,6 +914,7 @@ pub fn update(
             app.port = None;
             app.firmware = None;
             app.access = None;
+            app.areas = None;
         }
         Action::Select => {
             if !radio || app.screen != Screen::PortPicker {

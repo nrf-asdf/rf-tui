@@ -1339,12 +1339,23 @@ mod frame {
     use std::cell::RefCell;
 
     fn session<'a>(r: &'a mut SimRadio) -> ControlSession<Line<'a>> {
-        ControlSession::open(ReadOnlyGuard::new(Line::new(r)), &Timing::default(), T).unwrap()
+        ControlSession::open(
+            ReadOnlyGuard::new(Line::new(r)),
+            &Timing::default(),
+            &rf_tui::compat::embedded_list(),
+            T,
+        )
+        .unwrap()
     }
 
     fn plan(r: &mut SimRadio) -> TxPlan {
-        let mut s =
-            ControlSession::open(ReadOnlyGuard::new(Line::new(r)), &Timing::default(), T).unwrap();
+        let mut s = ControlSession::open(
+            ReadOnlyGuard::new(Line::new(r)),
+            &Timing::default(),
+            &rf_tui::compat::embedded_list(),
+            T,
+        )
+        .unwrap();
         let st = s.status().unwrap();
         let d = view::read_dmr(s.port(), T).unwrap();
         TxPlan {

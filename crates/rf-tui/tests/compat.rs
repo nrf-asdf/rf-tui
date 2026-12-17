@@ -141,18 +141,20 @@ fn upstream_known_build() {
 
 #[test]
 fn upstream_unknown_build_read_only() {
+    // an upstream build's access comes from the known-good list (the embedded one here), not compat.toml
     let a = access_for(&openfw_text("5277f73a", UPSTREAM));
     assert_eq!(
         a,
-        Access::ReadOnly(ReadOnlyReason::UnknownFirmware {
+        Access::ReadOnly(ReadOnlyReason::NotKnownGood {
+            area: rf_tui::compat::Area::Codeplug,
             radio_git: "5277f73a".into(),
-            known: vec!["dd35ee19".into(), "7cdaf075".into()],
+            list_updated: "2026-12-17T00:00:00Z".into(),
         })
     );
     // the fork's build reported by an upstream radio is not known either: the lists are per family
     let a = access_for(&openfw_text("144fc773", UPSTREAM));
     assert!(
-        matches!(&a, Access::ReadOnly(ReadOnlyReason::UnknownFirmware { known, .. }) if known == &["dd35ee19", "7cdaf075"]),
+        matches!(&a, Access::ReadOnly(ReadOnlyReason::NotKnownGood { radio_git, .. }) if radio_git == "144fc773"),
         "{a:?}"
     );
     // and the upstream build reported with fork tokens is unknown to the fork list
@@ -188,8 +190,11 @@ fn unknown_family_read_only_and_no_live() {
     cfg.version_text =
         "proto=1\ngit=144fc773\nboard=DM-32UV\nfeatures=FM,DMR,CPS_FAST,DEBUGLINK\n".into();
     let mut t = dm32_proto::guard::ReadOnlyGuard::new(dm32_sim::SimRadio::new(cfg));
-    let Err(e) = rf_tui::control::identify_live(&mut t, &dm32_proto::identify::Timing::default())
-    else {
+    let Err(e) = rf_tui::control::identify_live(
+        &mut t,
+        &dm32_proto::identify::Timing::default(),
+        &rf_tui::compat::embedded_list(),
+    ) else {
         panic!("live control identified a radio of an unknown family");
     };
     assert!(

@@ -1,11 +1,29 @@
-//! The firmware this build may write to, per family. Unknown firmware, or a family this build cannot tell, means
-//! read-only.
+//! The firmware this build may write to, per family and per area (codeplug writes, iddb writes, live control).
+//! Unknown firmware, or a family this build cannot tell, means read-only.
+//!
+//! The fork's access comes from `compat.toml` ([`known_gits`]), the same in every area. An upstream build's comes from
+//! the known-good list ([`known_good`]), one area at a time: every caller that decides access is handed the list.
 
 use dm32_codeplug::Family;
 use dm32_proto::identify::{Firmware, Link};
 use dm32_proto::version::{RadioFamily, family};
+pub use known_good::{Area, List};
 
 const COMPAT_TOML: &str = include_str!("../compat.toml");
+/// The known-good list as this build was released with it (an offline first run decides from it).
+const KNOWN_GOOD_TOML: &str = include_str!("../known-good.toml");
+
+/// The known-good epochs this build was ported to: an upstream build is known-good for an area only through one of
+/// these.
+pub const SUPPORTED_EPOCHS: &[&str] = &["codeplug-0", "codeplug-1", "iddb-1", "live-1"];
+
+/// The three areas, in the order they are shown.
+pub const AREAS: [Area; 3] = [Area::Codeplug, Area::Iddb, Area::Live];
+
+/// The embedded known-good list (`known-good.toml`, compiled in).
+pub fn embedded_list() -> List {
+    known_good::parse(KNOWN_GOOD_TOML).expect("the embedded known-good.toml is valid")
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Access {
@@ -23,6 +41,13 @@ pub enum ReadOnlyReason {
     /// control are blocked; identify, flash commands and codeplug reads are not.
     UnknownFamily {
         radio_git: String,
+    },
+    /// An upstream build whose git is not in a supported epoch of `area` on the known-good list (updated
+    /// `list_updated`).
+    NotKnownGood {
+        area: Area,
+        radio_git: String,
+        list_updated: String,
     },
     StockFirmware,
     ProgrammingLocked,
@@ -157,7 +182,23 @@ pub fn cross_family_warning(
     })
 }
 
+/// Codeplug access against the embedded list: for callers that only show it.
 pub fn access_for(fw: &Firmware) -> Access {
+    access_for_area(fw, Area::Codeplug, &embedded_list())
+}
+
+/// Each area's access, in [`AREAS`] order.
+pub fn access_by_area(fw: &Firmware, list: &List) -> Vec<(Area, Access)> {
+    AREAS
+        .iter()
+        .map(|&a| (a, access_for_area(fw, a, list)))
+        .collect()
+}
+
+/// What may be done in `area`: stock, the CPS shim, a locked radio and an unknown family are read-only in every area;
+/// the fork by `compat.toml` ([`known_gits`]); an upstream build by `list` ([`known_good::is_known_good`] with
+/// [`SUPPORTED_EPOCHS`]).
+pub fn access_for_area(fw: &Firmware, area: Area, list: &List) -> Access {
     match fw {
         Firmware::Stock { .. } => Access::ReadOnly(ReadOnlyReason::StockFirmware),
         // The shim path never reads the lock flag (VersionInfo is defaulted), so
@@ -174,6 +215,17 @@ pub fn access_for(fw: &Firmware) -> Access {
                 return Access::ReadOnly(ReadOnlyReason::UnknownFamily {
                     radio_git: version.git.clone(),
                 });
+            }
+            if fam == RadioFamily::Upstream {
+                return if known_good::is_known_good(list, area, &version.git, SUPPORTED_EPOCHS) {
+                    Access::ReadWrite
+                } else {
+                    Access::ReadOnly(ReadOnlyReason::NotKnownGood {
+                        area,
+                        radio_git: version.git.clone(),
+                        list_updated: list.updated.clone(),
+                    })
+                };
             }
             let known = known_gits(fam);
             if known.contains(&version.git) {
@@ -198,6 +250,15 @@ pub fn describe(a: &Access) -> String {
         Access::ReadOnly(ReadOnlyReason::UnknownFamily { radio_git }) => format!(
             "read-only: this build cannot tell whether the radio's firmware {radio_git} is the DM32-nxdn-p25 fork or upstream RadioFoundry; codeplug writes, database writes and live control stay off"
         ),
+        Access::ReadOnly(ReadOnlyReason::NotKnownGood {
+            area,
+            radio_git,
+            list_updated,
+        }) => format!(
+            "read-only for {}: upstream build {radio_git} is not on rf-tui's known-good list (list {})",
+            area.name(),
+            list_updated.get(..10).unwrap_or(list_updated)
+        ),
         Access::ReadOnly(ReadOnlyReason::StockFirmware) => {
             "read-only: stock Baofeng firmware; install the open firmware with the Flasher to edit the codeplug".to_string()
         }
@@ -210,9 +271,62 @@ pub fn describe(a: &Access) -> String {
     }
 }
 
+/// Each area's access in one line: `read & write` or `read-only` when every area agrees, else
+/// `read & write: codeplug · read-only: iddb, live`.
+pub fn describe_areas(areas: &[(Area, Access)]) -> String {
+    let names = |rw: bool| -> Vec<&str> {
+        areas
+            .iter()
+            .filter(|(_, a)| (*a == Access::ReadWrite) == rw)
+            .map(|(area, _)| area.name())
+            .collect()
+    };
+    match (names(true), names(false)) {
+        (_, ro) if ro.is_empty() => "read & write".into(),
+        (rw, _) if rw.is_empty() => "read-only".into(),
+        (rw, ro) => format!(
+            "read & write: {} · read-only: {}",
+            rw.join(", "),
+            ro.join(", ")
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn describe_areas_says_which() {
+        let ro = || {
+            Access::ReadOnly(ReadOnlyReason::NotKnownGood {
+                area: Area::Iddb,
+                radio_git: "7cdaf075".into(),
+                list_updated: "2026-12-17T00:00:00Z".into(),
+            })
+        };
+        let rw = Access::ReadWrite;
+        assert_eq!(
+            describe_areas(&[
+                (Area::Codeplug, rw.clone()),
+                (Area::Iddb, rw.clone()),
+                (Area::Live, rw.clone())
+            ]),
+            "read & write"
+        );
+        assert_eq!(
+            describe_areas(&[
+                (Area::Codeplug, ro()),
+                (Area::Iddb, ro()),
+                (Area::Live, ro())
+            ]),
+            "read-only"
+        );
+        assert_eq!(
+            describe_areas(&[(Area::Codeplug, rw), (Area::Iddb, ro()), (Area::Live, ro())]),
+            "read & write: codeplug · read-only: iddb, live"
+        );
+    }
 
     #[test]
     fn known_release_is_by_family_and_tag() {

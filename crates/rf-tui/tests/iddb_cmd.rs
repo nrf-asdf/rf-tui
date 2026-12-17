@@ -1250,23 +1250,41 @@ fn unknown_family_refuses_codeplug_and_iddb_writes() {
 }
 
 #[test]
-fn upstream_iddb_write_refused() {
+fn iddb_write_allowed_on_upstream() {
+    // spec 4.3: upstream's DM-32 storage claim is the fork's (no NAND range on boards/dm32), so a build known-good for
+    // `iddb` (dd35ee19, the maintainer's radio) takes the write with every gate the fork's has: a dry run reaches the plan
     let d = scratch("upstream");
     let f = db_file(&d, &users(50, 3_100_001));
-    let backup = d.join("b");
-    for dry in [false, true] {
-        let mut r = req(&f, &backup);
-        r.dry_run = dry;
-        r.yes = !dry;
-        let (done, h) = write(SimConfig::upstream().with_codeplug(CORPUS), &r);
-        assert_eq!(done.code, EXIT_REFUSED, "{}", done.text());
-        assert!(
-            done.err.contains("upstream RadioFoundry") && done.err.contains("nothing was sent"),
-            "{}",
-            done.text()
-        );
-        assert_nothing_sent(&done, &h);
-        assert!(!h.written().iter().any(|w| is_iddb(w)), "{}", done.text());
-        assert!(!backup.exists());
-    }
+    let mut r = req(&f, &d.join("b"));
+    r.dry_run = true;
+    r.yes = false;
+    let (done, h) = write(SimConfig::upstream().with_codeplug(CORPUS), &r);
+    assert_eq!(done.code, 0, "{}", done.text());
+    assert!(
+        !done.err.contains("upstream RadioFoundry"),
+        "{}",
+        done.text()
+    );
+    assert!(done.out.contains("openfw_end 0xF00000"), "{}", done.text());
+    assert_eq!(hash_of(&done).len(), 64, "{}", done.text());
+    assert!(
+        done.out.contains("dry run: nothing was sent"),
+        "{}",
+        done.text()
+    );
+    assert_nothing_sent(&done, &h);
+
+    // a build not known-good for `iddb` stays refused, with nothing sent: 7cdaf075 is known-good for codeplug only
+    let mut cfg = SimConfig::upstream().with_codeplug(CORPUS);
+    cfg.version_text = cfg.version_text.replace("git=dd35ee19", "git=7cdaf075");
+    r.backup = Some(d.join("b2"));
+    let (done, h) = write(cfg, &r);
+    assert_eq!(done.code, EXIT_REFUSED, "{}", done.text());
+    assert!(
+        done.err
+            .contains("read-only for iddb: upstream build 7cdaf075"),
+        "{}",
+        done.text()
+    );
+    assert_nothing_sent(&done, &h);
 }
