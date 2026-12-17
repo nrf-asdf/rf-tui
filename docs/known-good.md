@@ -90,4 +90,6 @@ remote `upstream` and fetch it first.
 A release build also tries to fetch the `known-good` branch's file. `crates/rf-tui/build.rs` embeds it in place of the
 seed only when it parses and its `updated` is newer; a missing branch, no network or a bad file means the committed
 seed is used and the build does not fail. A client always uses whichever of its cached list and its embedded list has
-the newer `updated`.
+the newer `updated`, and ignores a list whose `updated` is more than a day ahead of its clock. It fetches again when
+it last fetched more than 24 hours ago, not when `updated` is old: the job commits only when the list changes, so on
+a quiet upstream day `updated` does not move.

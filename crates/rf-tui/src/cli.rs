@@ -110,7 +110,12 @@ fn run_known_good_refresh(out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         );
         return EXIT_OPEN_ERROR;
     };
-    match refresh(&dir, &Https, crate::known_good_fetch::TIMEOUT) {
+    match refresh(
+        &dir,
+        &Https,
+        crate::known_good_fetch::TIMEOUT,
+        std::time::SystemTime::now(),
+    ) {
         Ok(list) => {
             let _ = writeln!(out, "{}", summary(&list));
             0

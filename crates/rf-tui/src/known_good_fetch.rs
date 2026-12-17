@@ -2,9 +2,18 @@
 //!
 //! The list is `known-good.toml` on the repo's `known-good` branch (a daily job keeps it current). A run uses the
 //! newer, by its `updated` field and never by a file's mtime, of the cache (`<data_dir>/known-good.toml`) and the copy
-//! compiled in ([`crate::compat::embedded_list`]). A malformed file is ignored whole. The CLI refreshes only when the
-//! cache is more than 24 h old (or missing), gives the request 3 s, and is never stopped by a failure: it says so once
-//! and goes on with what it has. Tests give a fake [`Fetch`] and a temp dir.
+//! compiled in ([`crate::compat::embedded_list`]). A malformed file is ignored whole, and so is one whose `updated` is
+//! more than a day ahead of this machine's clock (a typo or a poisoned value would otherwise win every comparison and
+//! freeze the client on it). The CLI refreshes only when this machine last fetched the list more than 24 h ago (or
+//! never, or the cache is missing), gives the request 3 s, and is never stopped by a failure: it says so once and goes
+//! on with what it has. Tests give a fake [`Fetch`] and a temp dir.
+//!
+//! **Staleness is the fetch time, not `updated`.** The job commits only when the list changes, so on quiet upstream
+//! days the published `updated` stops moving; deciding by it would make every command fetch again. Each fetch that
+//! brings back a valid list (newer, identical or older) writes its time to `<data_dir>/known-good.fetched`. A sidecar
+//! rather than the cache file's mtime: an older or identical download leaves the cache as it is, so its mtime would
+//! not move without rewriting it for nothing, and copying or restoring a data dir changes mtimes but not the
+//! sidecar's text. `updated` only decides which list wins.
 
 use std::fs;
 use std::io::Write;
@@ -20,10 +29,14 @@ pub const LIST_URL: &str =
     "https://raw.githubusercontent.com/nrf-asdf/rf-tui/known-good/known-good.toml";
 /// The most a CLI run waits for the list.
 pub const TIMEOUT: Duration = Duration::from_secs(3);
-/// A cache whose `updated` is older than this is fetched again.
+/// A list last fetched longer ago than this is fetched again.
 pub const MAX_AGE: Duration = Duration::from_secs(24 * 3600);
 /// The cache file's name under the data dir.
 pub const CACHE_FILE: &str = "known-good.toml";
+/// The sidecar holding when this machine last fetched the list (`YYYY-MM-DDTHH:MM:SSZ`), which decides staleness.
+pub const FETCHED_FILE: &str = "known-good.fetched";
+/// How far ahead of this machine's clock a list's `updated` may be before the list is ignored.
+pub const MAX_AHEAD: Duration = Duration::from_secs(24 * 3600);
 
 /// Where the list text comes from: [`Https`] in the binary, a fake in tests.
 pub trait Fetch {
@@ -44,18 +57,56 @@ fn cache_path(data_dir: &Path) -> PathBuf {
     data_dir.join(CACHE_FILE)
 }
 
-/// The cache, when there is one and it parses.
-fn cached(data_dir: &Path) -> Option<List> {
-    parse(&fs::read_to_string(cache_path(data_dir)).ok()?).ok()
+/// Unix seconds of `t`.
+fn secs(t: SystemTime) -> u64 {
+    t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
-/// The newest of the cache and the embedded copy.
+/// Why `list` is refused at `now`: its `updated` more than [`MAX_AHEAD`] in the future.
+fn too_far_ahead(list: &List, now: SystemTime) -> Option<String> {
+    let updated = stamp_secs(&list.updated)?;
+    (updated > secs(now) + MAX_AHEAD.as_secs())
+        .then(|| format!("its updated {} is in the future", list.updated))
+}
+
+/// The cache, when there is one, it parses and its `updated` is not too far ahead of `now`.
+fn cached(data_dir: &Path, now: SystemTime) -> Option<List> {
+    let list = parse(&fs::read_to_string(cache_path(data_dir)).ok()?).ok()?;
+    too_far_ahead(&list, now).is_none().then_some(list)
+}
+
+/// The newest of the cache and the embedded copy, at the current time.
 pub fn current(data_dir: &Path) -> List {
-    let cache = cached(data_dir);
+    current_at(data_dir, SystemTime::now())
+}
+
+/// [`current`] at `now` (a cache too far ahead of it is ignored).
+pub fn current_at(data_dir: &Path, now: SystemTime) -> List {
+    let cache = cached(data_dir, now);
     let embedded = embedded_list();
     newest(cache.as_ref(), Some(&embedded))
         .cloned()
         .unwrap_or(embedded)
+}
+
+/// When this machine last fetched the list (Unix seconds), from [`FETCHED_FILE`].
+fn last_fetched(data_dir: &Path) -> Option<u64> {
+    stamp_secs(fs::read_to_string(data_dir.join(FETCHED_FILE)).ok()?.trim())
+}
+
+/// Writes `path` whole or not at all: a temp file beside it, synced, then renamed over it.
+fn put_atomic(data_dir: &Path, path: &Path, text: &str) -> Result<(), String> {
+    let name = path
+        .file_name()
+        .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+    let tmp = data_dir.join(format!("{name}.{}.partial", std::process::id()));
+    let put = fs::File::create(&tmp)
+        .and_then(|mut f| f.write_all(text.as_bytes()).and_then(|()| f.sync_all()))
+        .and_then(|()| fs::rename(&tmp, path));
+    put.map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("{}: {e}", path.display())
+    })
 }
 
 /// Whether the list is the compiled-in one rather than a downloaded one (what About says).
@@ -63,28 +114,34 @@ pub fn is_embedded(list: &List) -> bool {
     *list == embedded_list()
 }
 
-/// Fetch the list now and keep it: written to the cache atomically, and only after it parses. The result is
-/// [`current`], so a download older than the embedded copy does not win.
-pub fn refresh(data_dir: &Path, f: &dyn Fetch, timeout: Duration) -> Result<List, String> {
+/// Fetch the list now and keep it: written to the cache atomically, and only after it parses and its `updated` is not
+/// too far ahead of `now`. Any valid download, even one older than or identical to the cache, records `now` as the
+/// last fetch. The result is [`current_at`], so a download older than the embedded copy does not win.
+pub fn refresh(
+    data_dir: &Path,
+    f: &dyn Fetch,
+    timeout: Duration,
+    now: SystemTime,
+) -> Result<List, String> {
     let bytes = f.get(LIST_URL, timeout)?;
     let text = String::from_utf8(bytes).map_err(|_| "the list is not UTF-8".to_string())?;
     let downloaded = parse(&text).map_err(|e| format!("the downloaded list is refused: {e}"))?;
-    // a CDN may serve a list older than the cache: the newest `updated` wins, so an older download is not kept
-    // (it could undo a hold the cached list has)
-    if cached(data_dir).is_some_and(|c| downloaded.updated < c.updated) {
-        return Ok(current(data_dir));
+    if let Some(why) = too_far_ahead(&downloaded, now) {
+        return Err(format!("the downloaded list is refused: {why}"));
     }
     fs::create_dir_all(data_dir).map_err(|e| format!("{}: {e}", data_dir.display()))?;
-    let path = cache_path(data_dir);
-    let tmp = data_dir.join(format!("{CACHE_FILE}.{}.partial", std::process::id()));
-    let put = fs::File::create(&tmp)
-        .and_then(|mut f| f.write_all(text.as_bytes()).and_then(|()| f.sync_all()))
-        .and_then(|()| fs::rename(&tmp, &path));
-    if let Err(e) = put {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("{}: {e}", path.display()));
+    // a CDN may serve a list older than the cache: the newest `updated` wins, so an older download is not kept
+    // (it could undo a hold the cached list has)
+    if !cached(data_dir, now).is_some_and(|c| downloaded.updated < c.updated) {
+        put_atomic(data_dir, &cache_path(data_dir), &text)?;
     }
-    Ok(current(data_dir))
+    // the fetch happened, whatever it brought: not fetched again for a day (a failure to note it only costs a fetch)
+    let _ = put_atomic(
+        data_dir,
+        &data_dir.join(FETCHED_FILE),
+        &known_good::utc_stamp(secs(now)),
+    );
+    Ok(current_at(data_dir, now))
 }
 
 /// Seconds since the epoch of `YYYY-MM-DDTHH:MM:SSZ` (what [`known_good::parse`] guarantees `updated` to be).
@@ -102,29 +159,30 @@ fn stamp_secs(s: &str) -> Option<u64> {
     u64::try_from(days * 86_400 + hh * 3600 + mm * 60 + ss).ok()
 }
 
-/// Whether the cache must be fetched again: none (or a malformed one), or `updated` more than [`MAX_AGE`] before
-/// `now`.
+/// Whether the list must be fetched again: no usable cache, no record of a fetch, the last fetch more than
+/// [`MAX_AGE`] before `now`, or recorded more than [`MAX_AHEAD`] after it (the clock was set back, or the record is
+/// bad).
 fn stale(data_dir: &Path, now: SystemTime) -> bool {
-    let Some(cache) = cached(data_dir) else {
+    if cached(data_dir, now).is_none() {
+        return true;
+    }
+    let Some(fetched) = last_fetched(data_dir) else {
         return true;
     };
-    let Some(updated) = stamp_secs(&cache.updated) else {
-        return true;
-    };
-    let now = now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    now.saturating_sub(updated) > MAX_AGE.as_secs()
+    let now = secs(now);
+    fetched > now + MAX_AHEAD.as_secs() || now.saturating_sub(fetched) > MAX_AGE.as_secs()
 }
 
-/// The list a CLI command decides by: [`current`], after a refresh when the cache is missing or more than 24 h old
-/// (3 s limit). A failed refresh is never fatal: one `note:` line on `err` says why and which list is used.
+/// The list a CLI command decides by: [`current_at`], after a refresh when the cache is missing or this machine last
+/// fetched the list more than 24 h ago (3 s limit). A failed refresh is never fatal: one `note:` line on `err` says why and which list is used.
 pub fn ensure_fresh(data_dir: &Path, f: &dyn Fetch, now: SystemTime, err: &mut dyn Write) -> List {
     if !stale(data_dir, now) {
-        return current(data_dir);
+        return current_at(data_dir, now);
     }
-    match refresh(data_dir, f, TIMEOUT) {
+    match refresh(data_dir, f, TIMEOUT, now) {
         Ok(list) => list,
         Err(why) => {
-            let list = current(data_dir);
+            let list = current_at(data_dir, now);
             let _ = writeln!(
                 err,
                 "note: known-good list not refreshed ({why}); using the list of {}",

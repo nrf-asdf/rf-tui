@@ -6,7 +6,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rf_tui::compat::embedded_list;
 use rf_tui::known_good_fetch::{
-    CACHE_FILE, Fetch, LIST_URL, current, ensure_fresh, refresh, summary,
+    CACHE_FILE, FETCHED_FILE, Fetch, LIST_URL, current_at, ensure_fresh, refresh, summary,
 };
 
 /// A list text with the given `updated` and upstream head (a few lines of epochs are enough).
@@ -86,6 +86,11 @@ fn put_cache(dir: &Path, body: &str) {
     std::fs::write(dir.join(CACHE_FILE), body).unwrap();
 }
 
+/// This machine last fetched the list at `t`.
+fn put_fetched(dir: &Path, t: SystemTime) {
+    std::fs::write(dir.join(FETCHED_FILE), stamp(t)).unwrap();
+}
+
 #[test]
 fn offline_uses_embedded() {
     let d = tempfile::tempdir().unwrap();
@@ -110,7 +115,7 @@ fn cache_newer_than_embedded_used() {
     let d = tempfile::tempdir().unwrap();
     let t = stamp(now() - Duration::from_secs(3600));
     put_cache(d.path(), &text(&t, HEAD_A));
-    let list = current(d.path());
+    let list = current_at(d.path(), now());
     assert_eq!(list.updated, t);
     assert_eq!(list.upstream_head, HEAD_A);
 }
@@ -119,7 +124,7 @@ fn cache_newer_than_embedded_used() {
 fn cache_older_than_embedded_loses() {
     let d = tempfile::tempdir().unwrap();
     put_cache(d.path(), &text("2020-01-01T00:00:00Z", HEAD_A));
-    assert_eq!(current(d.path()), embedded_list());
+    assert_eq!(current_at(d.path(), now()), embedded_list());
 }
 
 #[test]
@@ -152,6 +157,7 @@ fn fresh_cache_no_fetch() {
     let d = tempfile::tempdir().unwrap();
     let t = stamp(now() - Duration::from_secs(3600));
     put_cache(d.path(), &text(&t, HEAD_A));
+    put_fetched(d.path(), now() - Duration::from_secs(3600));
     let mut err = Vec::new();
     let list = ensure_fresh(d.path(), &Never, now(), &mut err);
     assert_eq!(list.updated, t);
@@ -163,6 +169,7 @@ fn stale_cache_refetched() {
     let d = tempfile::tempdir().unwrap();
     let old = stamp(now() - Duration::from_secs(25 * 3600));
     put_cache(d.path(), &text(&old, HEAD_A));
+    put_fetched(d.path(), now() - Duration::from_secs(25 * 3600));
     let new = stamp(now() - Duration::from_secs(60));
     let f = Fake::new(Ok(text(&new, HEAD_A)));
     let mut err = Vec::new();
@@ -172,7 +179,7 @@ fn stale_cache_refetched() {
     assert!(err.is_empty());
     assert_eq!(f.urls.borrow()[0], LIST_URL);
     // the cache was replaced
-    assert_eq!(current(d.path()).updated, new);
+    assert_eq!(current_at(d.path(), now()).updated, new);
 }
 
 #[test]
@@ -189,7 +196,7 @@ fn refresh_writes_cache_and_summary_counts_builds() {
     let d = tempfile::tempdir().unwrap();
     let new = stamp(now());
     let f = Fake::new(Ok(text(&new, HEAD_A)));
-    let list = refresh(d.path(), &f, Duration::from_secs(5)).unwrap();
+    let list = refresh(d.path(), &f, Duration::from_secs(5), now()).unwrap();
     assert_eq!(*f.timeouts.borrow(), vec![Duration::from_secs(5)]);
     assert_eq!(
         summary(&list),
@@ -208,11 +215,91 @@ fn older_download_does_not_replace_newer_cache() {
         "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
     );
     let f = Fake::new(Ok(older));
-    let list = refresh(d.path(), &f, Duration::from_secs(3)).unwrap();
+    let list = refresh(d.path(), &f, Duration::from_secs(3), now()).unwrap();
     assert_eq!(f.calls.get(), 1);
     assert_eq!(list.upstream_head, HEAD_A);
     assert_eq!(
         std::fs::read_to_string(d.path().join(CACHE_FILE)).unwrap(),
         newer
     );
+}
+
+/// Staleness is when this machine last fetched, not the list's `updated`: on quiet upstream days the job publishes no
+/// new commit, so `updated` stops moving. A fetch that brings the same list back still counts, and no command fetches
+/// again within 24 h.
+#[test]
+fn quiet_upstream_same_list_not_refetched_within_24h() {
+    let d = tempfile::tempdir().unwrap();
+    let same = text(&stamp(now() - Duration::from_secs(72 * 3600)), HEAD_A);
+    put_cache(d.path(), &same);
+    put_fetched(d.path(), now() - Duration::from_secs(25 * 3600));
+    let f = Fake::new(Ok(same.clone()));
+    let mut err = Vec::new();
+    ensure_fresh(d.path(), &f, now(), &mut err);
+    assert_eq!(f.calls.get(), 1);
+    assert!(err.is_empty(), "{}", String::from_utf8_lossy(&err));
+    // an hour later, and 23 h later: the cache's `updated` is three days old, but this machine fetched just now
+    for later in [3600, 23 * 3600] {
+        let list = ensure_fresh(
+            d.path(),
+            &Never,
+            now() + Duration::from_secs(later),
+            &mut err,
+        );
+        assert_eq!(list.upstream_head, HEAD_A);
+    }
+    assert!(err.is_empty());
+    // an older list counts as a fetch too
+    let d = tempfile::tempdir().unwrap();
+    put_cache(d.path(), &same);
+    put_fetched(d.path(), now() - Duration::from_secs(25 * 3600));
+    let older = text(&stamp(now() - Duration::from_secs(96 * 3600)), HEAD_A);
+    let f = Fake::new(Ok(older));
+    ensure_fresh(d.path(), &f, now(), &mut err);
+    assert_eq!(f.calls.get(), 1);
+    ensure_fresh(
+        d.path(),
+        &Never,
+        now() + Duration::from_secs(3600),
+        &mut err,
+    );
+    // and a day later it is fetched again
+    let f = Fake::new(Ok(same));
+    ensure_fresh(
+        d.path(),
+        &f,
+        now() + Duration::from_secs(25 * 3600),
+        &mut err,
+    );
+    assert_eq!(f.calls.get(), 1);
+}
+
+/// A list whose `updated` is more than a day ahead (a typo, or a poisoned file) would win every comparison until then
+/// and freeze the client on it: it is ignored, downloaded or cached.
+#[test]
+fn future_updated_rejected() {
+    let d = tempfile::tempdir().unwrap();
+    let good = text(&stamp(now() - Duration::from_secs(30 * 3600)), HEAD_A);
+    put_cache(d.path(), &good);
+    let ahead = text(
+        &stamp(now() + Duration::from_secs(49 * 3600)),
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    );
+    let f = Fake::new(Ok(ahead.clone()));
+    let mut err = Vec::new();
+    let list = ensure_fresh(d.path(), &f, now(), &mut err);
+    assert_eq!(list.upstream_head, HEAD_A);
+    let err = String::from_utf8(err).unwrap();
+    assert!(err.contains("in the future"), "{err}");
+    assert_eq!(
+        std::fs::read_to_string(d.path().join(CACHE_FILE)).unwrap(),
+        good
+    );
+    // a cache holding one is ignored: the embedded list is used
+    put_cache(d.path(), &ahead);
+    assert_eq!(current_at(d.path(), now()), embedded_list());
+    // within a day ahead (clock skew) is accepted
+    let skew = text(&stamp(now() + Duration::from_secs(3600)), HEAD_A);
+    put_cache(d.path(), &skew);
+    assert_eq!(current_at(d.path(), now()).upstream_head, HEAD_A);
 }

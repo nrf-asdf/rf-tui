@@ -253,11 +253,13 @@ affected (it still comes from `compat.toml`).
 
 - The list is downloaded from GitHub (HTTPS, 3 s limit) and cached as `<data_dir>/known-good.toml`. The
   command-line commands that decide access (`identify`, `codeplug write`, `iddb write`, `live`, `test`) refresh it
-  only when the cache is missing or its `updated` is more than 24 hours old, and never fail because of it: offline,
+  only when the cache is missing or this machine last fetched the list more than 24 hours ago (recorded in
+  `<data_dir>/known-good.fetched`; a fetch that brings back the same list still counts), and never fail because of it: offline,
   they print one `note: known-good list not refreshed (...); using the list of <date>` and go on. The terminal UI
   fetches it in the background at start and never waits for it before the first screen.
 - A copy is compiled in, so a first run with no network still decides. Whichever of the cache and the compiled-in
-  copy has the later `updated` is used (never the file's modification time); a malformed file is ignored whole.
+  copy has the later `updated` is used (never the file's modification time); a malformed file is ignored whole, and so
+  is a list whose `updated` is more than a day in the future.
 - **A build that is not on the list** keeps `codeplug` writable, but only after a round trip. rf-tui decodes the
   codeplug it has just read from the radio, encodes it back and compares the two. If they differ anywhere a write may
   change, the radio stays read-only for the codeplug (exit 3, the message names the offset and how many bytes, never
