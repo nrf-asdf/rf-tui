@@ -13,7 +13,7 @@ use serde_json::Value;
 use crate::app::{Action, App, Modal, PickTarget};
 use crate::data_dir::{radio_backups, unsorted_backups};
 use crate::flash_cmd::{
-    BackupArgs, CheckArgs, FlashCmd, RecoverArgs, RestoreArgs, SIM_DIR, VerifyArgs, WriteArgs,
+    BackupArgs, CheckArgs, FlashCmd, RecoverArgs, RestoreArgs, VerifyArgs, WriteArgs,
 };
 use crate::gates::flash::{EXIT_NOT_CONFIRMED_AFTER, Flashed, default_data_dir};
 use crate::gates::{EXIT_NOT_CONFIRMED, EXIT_REFUSED, EXIT_USAGE, EXIT_WRITE_FAILED};
@@ -608,8 +608,8 @@ pub const UNSORTED: &str = "unsorted";
 /// session.
 pub fn backups_base(app: &App) -> Option<PathBuf> {
     let base = app.data_dir.clone().or_else(default_data_dir)?;
-    Some(if app.session.is_some() {
-        base.join(SIM_DIR)
+    Some(if let Some(s) = &app.session {
+        base.join(s.dir_name())
     } else {
         base
     })

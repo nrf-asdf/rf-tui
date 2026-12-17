@@ -56,6 +56,7 @@ Upstream revisions are pinned in `UPSTREAM.lock`; `rf-tui --version` names the o
 
     rf-tui                              # the terminal UI: back up, install firmware, restore, recover, verify
     rf-tui --sim                        # the TUI against a simulated radio (no hardware)
+    rf-tui --sim --upstream             # the same, with a simulated upstream RadioFoundry radio
     rf-tui ports [--json]               # list serial ports, likely programming cables first
     rf-tui identify --port PATH [--json]  # identify the firmware and report access
     rf-tui info --port PATH [--json]      # chip UID, storage layout, flash ID (open firmware)
@@ -99,7 +100,8 @@ and it moves on a later start. Any other old dir is left alone, and a notice nam
 `backups/` left in the data dir (a sort that was interrupted) is sorted on every start, except while a flash journal
 is recorded.
 
-`--sim` only applies to the TUI; combining it with a subcommand is a usage error. In the
+`--sim` only applies to the TUI; combining it with a subcommand is a usage error. `--upstream` picks the simulated
+upstream RadioFoundry radio (an upstream dd35ee19 build) instead of the fork's, and is valid only with `--sim`. In the
 TUI, `q` or Ctrl-C quits, `Esc` goes back, `r` refreshes the port list. See [The terminal UI](#the-terminal-ui).
 
 Every command but `codeplug write` and `iddb write` is read-only towards the radio: the guard in `dm32-proto` refuses to send anything
@@ -114,6 +116,7 @@ command that transmits, and only after you type `transmit` at a terminal: see [`
 
     rf-tui          # a real port
     rf-tui --sim    # a simulated radio: its backups, firmware cache, codeplugs and draft live under <data_dir>/sim
+    rf-tui --sim --upstream   # a simulated upstream RadioFoundry radio: the same, under <data_dir>/sim-upstream
 
 Four tabs, switched with Tab / Shift-Tab: **Flasher**, **Codeplug**, **Radio** and **About**. A status bar always shows the port,
 the link, the radio's firmware (git, preset), its access (read & write / read-only) and `sim`. Keys: `j`/`k` or the
@@ -641,7 +644,8 @@ Scripted writes take `--yes --expect-plan` and `RFTUI_ALLOW_SCRIPTED_WRITE=1` ex
     rf-tui flash verify  --port sim IMAGE [--manifest M]
 
 **Stage 6 built and proved the flasher against the simulator; stage 7a lets it take a real port.** Every `flash`
-command except `check` and `bench` takes `--port P`: `sim[:cut=N,latency=MS]` is one fresh simulated radio per process
+command except `check` and `bench` takes `--port P`: `sim[:cut=N,latency=MS]` is one fresh simulated radio per process (`sim:upstream` is the upstream RadioFoundry radio,
+whose VERSION is synthetic until a capture from a real radio exists; the options combine, `sim:upstream,cut=3`)
 (`cut=N` cuts the power during the N+1th sector write, to try `recover`), and a real port is checked first (the DM-32's
 cable, 1a86:7523 unless `--any-cable`; a read-only identify must find the open firmware; stock firmware is refused).
 The real-radio ladder (stage 7a): every rung, 1 to 7, passed on a real DM-32UV on 2026-12-03, and the radio ended on release 144fc773, as it started.

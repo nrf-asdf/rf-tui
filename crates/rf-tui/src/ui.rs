@@ -259,7 +259,11 @@ pub fn status_text(app: &App) -> String {
         (None, None) => {}
     }
     if app.sim {
-        f.push("sim".into());
+        let upstream = app
+            .session
+            .as_ref()
+            .is_some_and(|s| s.dir_name() == crate::flash_cmd::SIM_DIR_UPSTREAM);
+        f.push(if upstream { "sim upstream" } else { "sim" }.into());
     }
     format!(" {}", f.join(" · "))
 }

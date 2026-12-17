@@ -33,6 +33,9 @@ struct Cli {
     /// Run the TUI against a simulated radio instead of a serial port.
     #[arg(long)]
     sim: bool,
+    /// With `--sim`: the simulated radio runs an upstream RadioFoundry build instead of the fork's.
+    #[arg(long, requires = "sim")]
+    upstream: bool,
 }
 
 fn main() {
@@ -54,7 +57,7 @@ fn main() {
     match cli.command {
         Some(cmd) => std::process::exit(cli::run(cmd)),
         None => {
-            if let Err(e) = run_tui(cli.sim) {
+            if let Err(e) = run_tui(cli.sim, cli.upstream) {
                 eprintln!("rf-tui: {e}");
                 std::process::exit(1);
             }
@@ -64,7 +67,7 @@ fn main() {
 
 type Pending = Receiver<Result<Firmware, String>>;
 
-fn run_tui(sim: bool) -> io::Result<()> {
+fn run_tui(sim: bool, sim_upstream: bool) -> io::Result<()> {
     // `init` enters raw mode and the alternate screen, and installs a panic
     // hook that restores the terminal before the default hook prints.
     let mut terminal = ratatui::init();
@@ -77,6 +80,9 @@ fn run_tui(sim: bool) -> io::Result<()> {
     let _ = execute!(io::stdout(), EnableBracketedPaste);
     let mut app =
         App::new(sim, Box::new(GitHub::fork())).with_upstream(Box::new(GitHub::upstream()));
+    if sim_upstream {
+        app = app.with_sim_upstream();
+    }
     // the known-good list: the cache now, the download when it arrives; never in the way of the first frame
     if let Some(dir) = rf_tui::data_dir::data_dir() {
         app.start_known_good_refresh(dir, Box::new(rf_tui::known_good_fetch::Https));

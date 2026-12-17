@@ -11,7 +11,6 @@ use dm32_proto::identify::Firmware;
 
 use crate::app::{Action, App, LogLine};
 use crate::compat::known_gits;
-use crate::flash_cmd::SIM_DIR;
 use crate::gates::flash::default_data_dir;
 use crate::releases::{
     Cache, Known, ListResult, Release, ReleaseFirmware, ReleaseSource, firmwares, label, preferred,
@@ -163,8 +162,8 @@ pub fn family_warning(app: &App) -> Option<String> {
 /// `<data_dir>/firmware`, or `<data_dir>/sim/firmware` on a simulated session (as the sim backups).
 pub fn firmware_dir(app: &App) -> Option<PathBuf> {
     let base = app.data_dir.clone().or_else(default_data_dir)?;
-    let base = if app.session.is_some() {
-        base.join(SIM_DIR)
+    let base = if let Some(s) = &app.session {
+        base.join(s.dir_name())
     } else {
         base
     };

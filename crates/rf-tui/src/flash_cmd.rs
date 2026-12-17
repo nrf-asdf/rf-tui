@@ -645,7 +645,9 @@ fn sim_family(cfg: &SimConfig) -> Option<RadioFamily> {
 
 /// `--port sim[:options]`'s options.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-struct SimOpts {
+pub(crate) struct SimOpts {
+    /// `upstream`: an upstream RadioFoundry radio (dd35ee19) instead of the fork's.
+    pub(crate) upstream: bool,
     /// `cut=N`: the power fails during the N+1th sector WRITE.
     cut: Option<usize>,
     /// `latency=MS`: the cable carries what is written to the boot ROM that late.
@@ -653,7 +655,7 @@ struct SimOpts {
 }
 
 /// `sim` or `sim:OPTION,...`: the radio's options. `Err`: what is wrong (empty: not a simulator port).
-fn parse_sim(port: &str) -> Result<SimOpts, String> {
+pub(crate) fn parse_sim(port: &str) -> Result<SimOpts, String> {
     let rest = if port == "sim" {
         ""
     } else if let Some(r) = port.strip_prefix("sim:") {
@@ -666,13 +668,17 @@ fn parse_sim(port: &str) -> Result<SimOpts, String> {
         if opt == "dm32-144fc773" {
             continue;
         }
+        if opt == "upstream" || opt == "dm32-dd35ee19" {
+            o.upstream = true;
+            continue;
+        }
         if let Some(Ok(n)) = opt.strip_prefix("cut=").map(str::parse::<usize>) {
             o.cut = Some(n);
         } else if let Some(Ok(ms)) = opt.strip_prefix("latency=").map(str::parse::<u32>) {
             o.latency_ms = ms;
         } else {
             return Err(format!(
-                "unknown simulator option {opt:?} in --port {port} (known: dm32-144fc773, cut=N, latency=MS)"
+                "unknown simulator option {opt:?} in --port {port} (known: dm32-144fc773, upstream, dm32-dd35ee19, cut=N, latency=MS)"
             ));
         }
     }
@@ -807,7 +813,11 @@ pub(crate) fn run_with_in(cmd: FlashCmd, io: FlashIo<'_>, dir: Option<PathBuf>) 
 /// The simulated radio `--port sim[:options]` gives a command: the DM-32's firmware profile, its link silent after the
 /// loader's reset, short boot ROM timings, and the options' cable latency and power cut.
 fn sim_radio_config(opts: SimOpts) -> SimConfig {
-    let mut cfg = SimConfig::firmware_dm32();
+    let mut cfg = if opts.upstream {
+        SimConfig::upstream()
+    } else {
+        SimConfig::firmware_dm32()
+    };
     // the DM-32UV's link is silent after the loader's reset every time (c7000ui.js:1309): the sim the CLI drives is too
     cfg.faults.silent_after_reset = true;
     cfg.rom = RomTiming {
@@ -876,7 +886,7 @@ fn run_prepared(cmd: &FlashCmd, p: Prepared, io: FlashIo<'_>, clear_by_typing: b
 /// DM-32UV's does every time, so after every command that ran the loader) is switched off and on before the next
 /// command, and one still restarting is given the time to finish ("wait about 10 s").
 ///
-/// Its backups and journal live under `<data_dir>/sim` ([`SIM_DIR`]), never the real data dir: a simulated interrupted
+/// Its backups and journal live under `<data_dir>/sim` ([`SIM_DIR`]; `sim-upstream` for `sim:upstream`), never the real data dir: a simulated interrupted
 /// write must never leave a journal that a later real `flash recover` acts on.
 #[derive(Clone)]
 pub struct SimSession {
@@ -890,6 +900,9 @@ pub struct SimSession {
 
 /// The subdirectory of the data dir a [`SimSession`] keeps its backups and journal in.
 pub const SIM_DIR: &str = "sim";
+
+/// The upstream simulated radio's: kept apart so the fork sim's backups and drafts stay where they were.
+pub const SIM_DIR_UPSTREAM: &str = "sim-upstream";
 
 /// A [`SimSession`] for `port`, which must be `sim` or `sim:OPTIONS` (the options as for `--port`; a `cut=N` is armed
 /// once, for the session's first writes). `Err`: what is wrong with `port`.
@@ -933,6 +946,15 @@ pub fn sim_session_cfg(
 }
 
 impl SimSession {
+    /// The subdirectory of the data dir this session keeps its files in ([`SIM_DIR`], or [`SIM_DIR_UPSTREAM`]).
+    pub fn dir_name(&self) -> &'static str {
+        if self.opts.upstream {
+            SIM_DIR_UPSTREAM
+        } else {
+            SIM_DIR
+        }
+    }
+
     /// The radio's state (the test API): its flash, its line.
     pub fn handle(&self) -> SimHandle {
         self.handle.clone()
@@ -978,7 +1000,7 @@ pub(crate) fn run_with_session_in(
         return Flashed::code(code);
     }
     // the session's own backups and journal, never the real ones
-    p.dir = p.dir.join(SIM_DIR);
+    p.dir = p.dir.join(session.dir_name());
     let FlashIo {
         confirm,
         out,

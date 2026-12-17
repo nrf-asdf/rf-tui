@@ -34,7 +34,7 @@ use dm32_proto::transport::Transport;
 use sha2::{Digest, Sha256};
 
 use crate::compat::{codeplug_family, radio_family};
-use crate::flash_cmd::{SIM_DIR, SimSession};
+use crate::flash_cmd::SimSession;
 use crate::safe_write::{CommitOps, create_partial, exists_message, finalize, hex, partial_path};
 
 /// Exit code for every failure here (open, I/O, link, bad file, refusal to overwrite).
@@ -2179,7 +2179,7 @@ pub(crate) fn run_with_session_in(
             };
             let (port, req) = write_request(a, false, false, true);
             let mut env = crate::gates::WriteEnv {
-                data_dir: Some(base.join(SIM_DIR)),
+                data_dir: Some(base.join(s.dir_name())),
                 // a simulated radio: nothing to keep awake for
                 keep_awake: Box::new(|_| Box::new(())),
                 known_good: list,

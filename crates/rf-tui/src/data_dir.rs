@@ -2,7 +2,7 @@
 //! it (spec §5.2, rulings §8.2 and §8.6).
 //!
 //! `$HOME/.local/share/rf-tui` (`%LOCALAPPDATA%\rf-tui` on Windows). Layout: `radios/<UID>/backups/`,
-//! `unsorted/backups/`, and shared `codeplugs/`, `firmware/`, `images/`, `drafts/`, `sim/`, `bench.jsonl`,
+//! `unsorted/backups/`, and shared `codeplugs/`, `firmware/`, `images/`, `drafts/`, `sim/`, `sim-upstream/`, `bench.jsonl`,
 //! `flash-journal.json`.
 //!
 //! The chain: of the old dirs ([`OLD_NAMES`], newest name first), [`old_base`] picks the one to migrate from: the
@@ -93,9 +93,13 @@ pub fn other_old(home: &Path, chosen: &Path) -> Option<PathBuf> {
 
 /// The flash journal `dir` holds (`flash-journal.json` or `sim/flash-journal.json`), if any.
 fn journal_in(dir: &Path) -> Option<PathBuf> {
-    [dir.join(JOURNAL), dir.join("sim").join(JOURNAL)]
-        .into_iter()
-        .find(|p| fs::symlink_metadata(p).is_ok())
+    [
+        dir.join(JOURNAL),
+        dir.join("sim").join(JOURNAL),
+        dir.join("sim-upstream").join(JOURNAL),
+    ]
+    .into_iter()
+    .find(|p| fs::symlink_metadata(p).is_ok())
 }
 
 /// Which of the two is the data dir: `old` while it holds a flash journal (§8.2, even when `new` exists); else `new`
@@ -271,7 +275,11 @@ pub fn migrate_with(old: &Path, new: &Path, ops: &MigrateOps) -> Result<Migratio
     }
     m.moved_dir = true;
 
-    for rel in ["drafts/current.json", "sim/drafts/current.json"] {
+    for rel in [
+        "drafts/current.json",
+        "sim/drafts/current.json",
+        "sim-upstream/drafts/current.json",
+    ] {
         if let Err(e) = rewrite_draft(&new.join(rel), old, new) {
             m.notices.push(format!(
                 "{}: could not point its source at {n} ({e}); the draft's source may need to be opened again",

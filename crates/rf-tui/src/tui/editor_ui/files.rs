@@ -427,6 +427,7 @@ fn is_a_draft(app: &App, path: &Path) -> bool {
     [
         base.join("drafts"),
         base.join(crate::flash_cmd::SIM_DIR).join("drafts"),
+        base.join(crate::flash_cmd::SIM_DIR_UPSTREAM).join("drafts"),
     ]
     .iter()
     .any(|d| {

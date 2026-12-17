@@ -125,6 +125,10 @@ pub enum Modal {
 /// Codeplug tab's open from the radio reads a real one.
 pub const SIM_CODEPLUG: &[u8] = include_bytes!("../../../conformance/codeplug/corpus.bin");
 
+/// The codeplug the upstream simulated radio starts with: the upstream family's conformance corpus.
+pub const SIM_CODEPLUG_UPSTREAM: &[u8] =
+    include_bytes!("../../../conformance/codeplug-upstream/corpus.bin");
+
 /// The one-line input for an operation's question. Text is accepted only while `open`, which an
 /// [`OpEvent::WantsInput`] sets and an answer or cancel clears. It never holds a newline.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -361,14 +365,22 @@ fn cancelled(app: &mut App, target: PickTarget) {
     }
 }
 
-fn sim_port() -> PortInfo {
+fn sim_port_info(path: &str, product: &str) -> PortInfo {
     PortInfo {
-        path: sim::SIM_PORT.to_string(),
+        path: path.to_string(),
         vid: None,
         pid: None,
-        product: Some("simulated DM-32UV".to_string()),
+        product: Some(product.to_string()),
         likely_cable: false,
     }
+}
+
+fn sim_port() -> PortInfo {
+    sim_port_info(sim::SIM_PORT, "simulated DM-32UV")
+}
+
+fn sim_port_upstream() -> PortInfo {
+    sim_port_info(sim::SIM_PORT_UPSTREAM, "simulated DM-32UV (upstream)")
 }
 
 /// The upstream release source until [`App::with_upstream`] gives one: never reaches the network.
@@ -390,6 +402,18 @@ impl App {
     /// The upstream RadioFoundry release source the Install form's second release source reads.
     pub fn with_upstream(mut self, upstream: Box<dyn ReleaseSource + Send + Sync>) -> Self {
         self.upstream_releases = upstream.into();
+        self
+    }
+
+    /// A `--sim` app whose simulated radio is the upstream RadioFoundry one (`--sim --upstream`): its port, its
+    /// session (and so its data under `<data_dir>/sim-upstream`). Call it on an app made with `sim` true.
+    pub fn with_sim_upstream(mut self) -> Self {
+        self.session = Some(
+            sim_session_with_codeplug(sim::SIM_PORT_UPSTREAM, SIM_CODEPLUG_UPSTREAM)
+                .expect("`sim:upstream` is a simulator port"),
+        );
+        self.port_source = || vec![sim_port_upstream()];
+        self.refresh_ports();
         self
     }
 

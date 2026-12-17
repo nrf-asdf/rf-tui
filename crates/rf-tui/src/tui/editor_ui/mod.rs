@@ -31,7 +31,6 @@ use dm32_codeplug::csv::{self, CsvTable};
 use dm32_codeplug::validate::ProblemTable;
 
 use crate::app::App;
-use crate::flash_cmd::SIM_DIR;
 use crate::gates::flash::default_data_dir;
 use crate::tui::editor::{Draft, DraftInfo, EditorSource};
 
@@ -328,8 +327,8 @@ fn members_column(t: CsvTable, f: Family) -> Option<usize> {
 /// The data dir the editor's files go under: `<data_dir>`, or `<data_dir>/sim` on a simulated session.
 pub(crate) fn data_base(app: &App) -> Option<PathBuf> {
     let base = app.data_dir.clone().or_else(default_data_dir)?;
-    Some(if app.session.is_some() {
-        base.join(SIM_DIR)
+    Some(if let Some(s) = &app.session {
+        base.join(s.dir_name())
     } else {
         base
     })
