@@ -583,7 +583,8 @@ fn status_bar_shows_family() {
         all.contains(&format!("upstream dd35ee19, known-good (list {date})")),
         "{all}"
     );
-    // not on the list: the Radio tab and the status bar say the codeplug is writable after a round-trip check
+    // not on the list: the Radio tab and the status bar (in its short form) say the codeplug is writable after a
+    // round-trip check
     let mut app = App::new(true, no_net());
     app.known_good.epochs.clear();
     update(&mut app, Action::Select, &mut upstream);
@@ -597,11 +598,7 @@ fn status_bar_shows_family() {
         all.contains("areas:  read-only (codeplug writable after a round-trip check)"),
         "{all}"
     );
-    assert!(
-        lines[29].contains("read-only (codeplug writable"),
-        "{}",
-        lines[29]
-    );
+    assert!(lines[29].contains("read-only, round-trip"), "{}", lines[29]);
 
     let mut app = App::new(true, no_net());
     update(&mut app, Action::Select, &mut sim::connect);
@@ -680,6 +677,43 @@ fn status_bar_fits_80_columns_with_family() {
         status.contains(" port …") && status.contains("14230 · debug link"),
         "{status}"
     );
+}
+
+/// An upstream build not on the list: the bar says the codeplug is read-only and writable after a round-trip check,
+/// in its short form, and the firmware, family and access fields all fit 80 columns.
+#[test]
+fn status_bar_fits_80_columns_unlisted_upstream() {
+    let up = {
+        let mut t = dm32_proto::guard::ReadOnlyGuard::new(dm32_sim::SimRadio::new(
+            dm32_sim::SimConfig::upstream(),
+        ));
+        dm32_proto::identify::identify(&mut t, &dm32_proto::identify::Timing::default()).unwrap()
+    };
+    let long = format!("/dev/cu.usbserial-{}", "x".repeat(60));
+    for path in ["/dev/cu.wchusbserial14230", long.as_str()] {
+        let mut app = app_with(vec![port(path, true)]);
+        app.known_good.epochs.clear();
+        update(&mut app, Action::Select, &mut |_| Ok(up.clone()));
+        let status = text_at(&app, 80, 24)[23].clone();
+        assert!(
+            status
+                .trim_end()
+                .ends_with("fw dd35ee19 full · upstream · read-only, round-trip"),
+            "{path}: {status}"
+        );
+        assert!(status.contains(" port …"), "{path}: {status}");
+        assert!(
+            ui::status_text_fit(&app, 80).chars().count() <= 80,
+            "{}",
+            ui::status_text_fit(&app, 80)
+        );
+        // the Radio tab keeps the long form
+        let all = text(&app).join("\n");
+        assert!(
+            all.contains("areas:  read-only (codeplug writable after a round-trip check)"),
+            "{all}"
+        );
+    }
 }
 
 /// The background refresh brings a newer list in without blocking, and About then says `downloaded`.

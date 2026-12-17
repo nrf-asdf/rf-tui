@@ -276,6 +276,17 @@ pub fn describe(a: &Access) -> String {
 /// `read & write: codeplug · read-only: iddb, live`. A codeplug that is read-only only because the build is not on
 /// the known-good list says it is writable after a round-trip check (spec 4.2).
 pub fn describe_areas(areas: &[(Area, Access)]) -> String {
+    describe_areas_as(areas, ROUND_TRIP_NOTE, ALL_ROUND_TRIP)
+}
+
+/// [`describe_areas`] in the status bar's short form, where the round-trip wording must fit 80 columns beside the
+/// port, firmware and family: `read-only, round-trip` when no area is writable, `codeplug (round-trip)` among others.
+pub fn describe_areas_short(areas: &[(Area, Access)]) -> String {
+    describe_areas_as(areas, "(round-trip)", "read-only, round-trip")
+}
+
+/// [`describe_areas`] with the codeplug's round-trip note and the all-read-only wording given.
+fn describe_areas_as(areas: &[(Area, Access)], note: &str, all: &str) -> String {
     let fallback = |a: &Access| {
         matches!(
             a,
@@ -295,7 +306,7 @@ pub fn describe_areas(areas: &[(Area, Access)]) -> String {
         .filter(|(_, a)| *a != Access::ReadWrite)
         .map(|(area, a)| {
             if fallback(a) {
-                format!("{} {ROUND_TRIP_NOTE}", area.name())
+                format!("{} {note}", area.name())
             } else {
                 area.name().to_string()
             }
@@ -304,9 +315,7 @@ pub fn describe_areas(areas: &[(Area, Access)]) -> String {
     let any_fallback = areas.iter().any(|(_, a)| fallback(a));
     match (rw.is_empty(), ro.is_empty()) {
         (_, true) => "read & write".into(),
-        (true, _) if any_fallback => {
-            "read-only (codeplug writable after a round-trip check)".into()
-        }
+        (true, _) if any_fallback => all.into(),
         (true, _) => "read-only".into(),
         _ => format!(
             "read & write: {} · read-only: {}",
@@ -318,6 +327,8 @@ pub fn describe_areas(areas: &[(Area, Access)]) -> String {
 
 /// What a codeplug read-only only for want of a list entry is: writable once the round trip passes.
 const ROUND_TRIP_NOTE: &str = "(writable after a round-trip check)";
+/// [`describe_areas`] when no area is writable and the codeplug is only for want of a list entry.
+const ALL_ROUND_TRIP: &str = "read-only (codeplug writable after a round-trip check)";
 
 /// An upstream build's standing on the known-good list, as identify and the Radio tab show it (spec 4.1):
 /// `upstream <git>, known-good (list <date>)` when every area is on it, `upstream <git>, known-good for codeplug (list
@@ -439,9 +450,30 @@ mod tests {
             describe_areas(&[
                 (Area::Codeplug, cp()),
                 (Area::Iddb, rw.clone()),
-                (Area::Live, rw)
+                (Area::Live, rw.clone())
             ]),
             "read & write: iddb, live · read-only: codeplug (writable after a round-trip check)"
+        );
+        // the status bar's short form
+        assert_eq!(
+            describe_areas_short(&[
+                (Area::Codeplug, cp()),
+                (Area::Iddb, ro()),
+                (Area::Live, ro())
+            ]),
+            "read-only, round-trip"
+        );
+        assert_eq!(
+            describe_areas_short(&[
+                (Area::Codeplug, cp()),
+                (Area::Iddb, rw.clone()),
+                (Area::Live, rw.clone())
+            ]),
+            "read & write: iddb, live · read-only: codeplug (round-trip)"
+        );
+        assert_eq!(
+            describe_areas_short(&[(Area::Codeplug, ro()), (Area::Iddb, ro()), (Area::Live, rw)]),
+            "read & write: live · read-only: codeplug, iddb"
         );
     }
 

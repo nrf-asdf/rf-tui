@@ -254,8 +254,9 @@ affected (it still comes from `compat.toml`).
 - The list is downloaded from GitHub (HTTPS, 3 s limit) and cached as `<data_dir>/known-good.toml`. The
   command-line commands that decide access (`identify`, `codeplug write`, `iddb write`, `live`, `test`) refresh it
   only when the cache is missing or this machine last fetched the list more than 24 hours ago (recorded in
-  `<data_dir>/known-good.fetched`; a fetch that brings back the same list still counts), and never fail because of it: offline,
-  they print one `note: known-good list not refreshed (...); using the list of <date>` and go on. The terminal UI
+  `<data_dir>/known-good.fetched`; any response counts, the same list or one that is refused as malformed or
+  future-dated, while no response does not), and never fail because of it: offline, they print one `note:
+  known-good list not refreshed (...); using the list of <date>` and go on. The terminal UI
   fetches it in the background at start and never waits for it before the first screen.
 - A copy is compiled in, so a first run with no network still decides. Whichever of the cache and the compiled-in
   copy has the later `updated` is used (never the file's modification time); a malformed file is ignored whole, and so
@@ -275,8 +276,9 @@ affected (it still comes from `compat.toml`).
   The About tab shows the upstream repo, which list is in use (`embedded` or `downloaded`), its date, upstream head and
   how many builds it holds. For an upstream radio, `identify` and the Radio tab add `upstream <git>, known-good (list
   <date>)` (or `known-good for codeplug`, or `not on the known-good list`), and the status bar shows `known-good
-  <date>` in place of `read & write`. A build not on the list shows `read-only (codeplug writable after a round-trip
-  check)`. In the terminal UI a failed background refresh is noted in the status line.
+  <date>` in place of `read & write`. For a build not on the list, `identify` and the Radio tab show `read-only
+  (codeplug writable after a round-trip check)`, and the status bar its short form, `read-only, round-trip`. In the
+  terminal UI a failed background refresh is noted in the status line.
 
 ### Exit codes (`identify`, `info`, `dump`, `codeplug`)
 

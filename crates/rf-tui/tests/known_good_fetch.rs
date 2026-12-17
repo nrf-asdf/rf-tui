@@ -147,9 +147,13 @@ fn malformed_download_ignored_cache_kept() {
             .unwrap()
             .starts_with("note: known-good list not refreshed (")
     );
-    // no partial file left behind
-    let names: Vec<_> = std::fs::read_dir(d.path()).unwrap().collect();
-    assert_eq!(names.len(), 1);
+    // no partial file left behind: the cache, and the record of the fetch (a refused response still counts)
+    let mut names: Vec<_> = std::fs::read_dir(d.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(names, [FETCHED_FILE, CACHE_FILE]);
 }
 
 #[test]
@@ -302,4 +306,92 @@ fn future_updated_rejected() {
     let skew = text(&stamp(now() + Duration::from_secs(3600)), HEAD_A);
     put_cache(d.path(), &skew);
     assert_eq!(current_at(d.path(), now()).upstream_head, HEAD_A);
+}
+
+/// A response that came back but was refused (malformed, not UTF-8, dated more than a day ahead) still counts as a
+/// fetch: the cache goes on being used and no command fetches again for 24 h (each would otherwise wait on the
+/// server, up to 3 s, every time). A request that got no response does not count.
+#[test]
+fn refused_download_counts_as_a_fetch() {
+    let ahead = text(
+        &stamp(now() + Duration::from_secs(49 * 3600)),
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    );
+    for (what, body) in [
+        ("malformed", "format = 7\nthis is not a list".to_string()),
+        ("future-dated", ahead),
+        ("not UTF-8", String::new()),
+    ] {
+        let d = tempfile::tempdir().unwrap();
+        let good = text(&stamp(now() - Duration::from_secs(30 * 3600)), HEAD_A);
+        put_cache(d.path(), &good);
+        put_fetched(d.path(), now() - Duration::from_secs(25 * 3600));
+        let f = if what == "not UTF-8" {
+            NotUtf8::default()
+        } else {
+            NotUtf8::text(body)
+        };
+        let mut err = Vec::new();
+        let list = ensure_fresh(d.path(), &f, now(), &mut err);
+        assert_eq!(f.calls.get(), 1, "{what}");
+        assert_eq!(list.upstream_head, HEAD_A, "{what}");
+        assert!(
+            String::from_utf8_lossy(&err).starts_with("note: known-good list not refreshed ("),
+            "{what}: {}",
+            String::from_utf8_lossy(&err)
+        );
+        assert_eq!(
+            std::fs::read_to_string(d.path().join(CACHE_FILE)).unwrap(),
+            good,
+            "{what}"
+        );
+        // within the day: the cache, and no fetch
+        let mut err = Vec::new();
+        let list = ensure_fresh(
+            d.path(),
+            &Never,
+            now() + Duration::from_secs(23 * 3600),
+            &mut err,
+        );
+        assert_eq!(list.upstream_head, HEAD_A, "{what}");
+        assert!(err.is_empty(), "{what}");
+    }
+    // no response at all: tried again on the next command
+    let d = tempfile::tempdir().unwrap();
+    put_cache(
+        d.path(),
+        &text(&stamp(now() - Duration::from_secs(30 * 3600)), HEAD_A),
+    );
+    put_fetched(d.path(), now() - Duration::from_secs(25 * 3600));
+    let f = Fake::new(Err("timed out".into()));
+    let mut err = Vec::new();
+    ensure_fresh(d.path(), &f, now(), &mut err);
+    ensure_fresh(d.path(), &f, now() + Duration::from_secs(60), &mut err);
+    assert_eq!(f.calls.get(), 2);
+}
+
+/// Serves the given body, or two bytes that are not UTF-8.
+#[derive(Default)]
+struct NotUtf8 {
+    body: Option<String>,
+    calls: Cell<u32>,
+}
+
+impl NotUtf8 {
+    fn text(body: String) -> Self {
+        NotUtf8 {
+            body: Some(body),
+            calls: Cell::new(0),
+        }
+    }
+}
+
+impl Fetch for NotUtf8 {
+    fn get(&self, _: &str, _: Duration) -> Result<Vec<u8>, String> {
+        self.calls.set(self.calls.get() + 1);
+        Ok(self
+            .body
+            .clone()
+            .map_or_else(|| vec![0xff, 0xfe], String::into_bytes))
+    }
 }

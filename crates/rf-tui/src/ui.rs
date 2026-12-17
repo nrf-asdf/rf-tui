@@ -10,7 +10,9 @@ use ratatui::widgets::{Block, List, ListItem, ListState, Paragraph, Tabs, Wrap};
 use crate::app::{App, Modal, Screen, Tab};
 use dm32_proto::version::RadioFamily;
 
-use crate::compat::{Access, describe, describe_areas, known_gits, radio_family};
+use crate::compat::{
+    Access, describe, describe_areas, describe_areas_short, known_gits, radio_family,
+};
 use crate::gates::flash::default_data_dir;
 
 /// The smallest terminal the layout is drawn for.
@@ -231,7 +233,7 @@ pub fn status_text_fit(app: &App, width: u16) -> String {
 }
 
 /// `port <path|none> · <link> · fw <git> <preset> · <fork|upstream|unknown family> · <access> · sim`, the access per
-/// area when the areas differ ([`describe_areas`]);
+/// area when the areas differ ([`describe_areas_short`]);
 /// unknown fields are left out.
 pub fn status_text(app: &App) -> String {
     let mut f = vec![format!("port {}", app.port.as_deref().unwrap_or("none"))];
@@ -273,7 +275,7 @@ pub fn status_text(app: &App) -> String {
                 .get(..10)
                 .unwrap_or(&app.known_good.updated)
         )),
-        (Some(areas), _) => f.push(describe_areas(areas)),
+        (Some(areas), _) => f.push(describe_areas_short(areas)),
         (None, Some(Access::ReadWrite)) => f.push("read & write".into()),
         (None, Some(Access::ReadOnly(_))) => f.push("read-only".into()),
         (None, None) => {}

@@ -10,7 +10,8 @@
 //!
 //! **Staleness is the fetch time, not `updated`.** The job commits only when the list changes, so on quiet upstream
 //! days the published `updated` stops moving; deciding by it would make every command fetch again. Each fetch that
-//! brings back a valid list (newer, identical or older) writes its time to `<data_dir>/known-good.fetched`. A sidecar
+//! gets a response (a valid list, newer, identical or older, or one that is refused) writes its time to
+//! `<data_dir>/known-good.fetched`. A sidecar
 //! rather than the cache file's mtime: an older or identical download leaves the cache as it is, so its mtime would
 //! not move without rewriting it for nothing, and copying or restoring a data dir changes mtimes but not the
 //! sidecar's text. `updated` only decides which list wins.
@@ -113,8 +114,10 @@ pub fn is_embedded(list: &List) -> bool {
 }
 
 /// Fetch the list now and keep it: written to the cache atomically, and only after it parses and its `updated` is not
-/// too far ahead of `now`. Any valid download, even one older than or identical to the cache, records `now` as the
-/// last fetch. The result is [`current_at`], so a download older than the embedded copy does not win.
+/// too far ahead of `now`. Any completed response, even a list older than or identical to the cache and even one that
+/// is refused (not UTF-8, malformed, dated too far ahead), records `now` as the last fetch: the server answered, and
+/// asking it again on every command until it is fixed would only cost each one the wait. A request that got no
+/// response records nothing. The result is [`current_at`], so a download older than the embedded copy does not win.
 pub fn refresh(
     data_dir: &Path,
     f: &dyn Fetch,
@@ -122,6 +125,14 @@ pub fn refresh(
     now: SystemTime,
 ) -> Result<List, String> {
     let bytes = f.get(LIST_URL, timeout)?;
+    // the fetch happened, whatever it brought: not fetched again for a day (a failure to note it only costs a fetch)
+    if fs::create_dir_all(data_dir).is_ok() {
+        let _ = put_atomic(
+            data_dir,
+            &data_dir.join(FETCHED_FILE),
+            &known_good::utc_stamp(secs(now)),
+        );
+    }
     let text = String::from_utf8(bytes).map_err(|_| "the list is not UTF-8".to_string())?;
     let downloaded = parse(&text).map_err(|e| format!("the downloaded list is refused: {e}"))?;
     if let Some(why) = too_far_ahead(&downloaded, now) {
@@ -133,12 +144,6 @@ pub fn refresh(
     if !cached(data_dir, now).is_some_and(|c| downloaded.updated < c.updated) {
         put_atomic(data_dir, &cache_path(data_dir), &text)?;
     }
-    // the fetch happened, whatever it brought: not fetched again for a day (a failure to note it only costs a fetch)
-    let _ = put_atomic(
-        data_dir,
-        &data_dir.join(FETCHED_FILE),
-        &known_good::utc_stamp(secs(now)),
-    );
     Ok(current_at(data_dir, now))
 }
 

@@ -2,7 +2,8 @@
 
 rf-tui writes to a radio running upstream RadioFoundry only when the radio's build is on the **known-good list**, per
 area: `codeplug` (codeplug writes), `iddb` (DMR ID database writes) and `live` (live control and `test`; `live
-status`, `live watch` and `live tx-fence status` only read and need no list entry). This note is for the maintainer. It covers what the daily job does and the two ways to answer a held commit.
+status`, `live watch` and `live tx-fence status` only read and need no list entry). This note is for the maintainer.
+It covers what the daily job does and the two ways to answer a held commit.
 
 ## What the job does
 
@@ -97,7 +98,8 @@ remote `upstream` and fetch it first.
 A release build also tries to fetch the `known-good` branch's file. `crates/rf-tui/build.rs` embeds it in place of the
 seed only when it parses, its `updated` is newer and it is not more than a day ahead of the build machine's clock (the
 rule clients apply below); a missing branch, no network, a bad file or a future-dated one means the committed seed is
-used, with a build warning, and the build does not fail. A client always uses whichever of its cached list and its embedded list has
-the newer `updated`, and ignores a list whose `updated` is more than a day ahead of its clock. It fetches again when
-it last fetched more than 24 hours ago, not when `updated` is old: the job commits only when the list changes, so on
-a quiet upstream day `updated` does not move.
+used, with a build warning, and the build does not fail. A client always uses whichever of its cached list and its
+embedded list has the newer `updated`, and ignores a list whose `updated` is more than a day ahead of its clock. It
+fetches again when it last fetched more than 24 hours ago (any response counts, a refused one included; no response
+does not), not when `updated` is old: the job commits only when the list changes, so on a quiet upstream day
+`updated` does not move.
