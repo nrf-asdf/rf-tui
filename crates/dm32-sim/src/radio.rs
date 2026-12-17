@@ -1613,6 +1613,12 @@ impl SimHandle {
         self.sim().live().power = level;
     }
 
+    /// The user puts the radio on its VFO at the radio (`Some`), or back on the channel (`None`): test setup. The
+    /// views show the VFO in place of the channel, and PTT keys on its TX frequency, through the fence.
+    pub fn set_live_vfo(&self, v: Option<crate::live::LiveVfo>) {
+        self.sim().live().set_vfo(v);
+    }
+
     /// The current channel's colour code and time slot changed (by hand at the radio): test setup.
     pub fn set_cc_ts(&self, cc: u8, ts: u8) {
         self.sim().live().set_cc_ts(cc, ts);

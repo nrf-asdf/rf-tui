@@ -12,7 +12,14 @@
 //! Time is the sim's virtual clock (`hal_millis`); [`Live::tick`] runs every timed event (a PTT time-out, a key's
 //! release, a call starting or ending, a due beacon) at its own time, in order, up to now.
 //!
-//! Not modelled: the VFO (RADIO ops 4-6 and 32 answer OK and change nothing), RX tones (op 10 sets the tones the
+//! The VFO is modelled as a place the radio can be (a test hook, [`LiveVfo`], puts it there as the user would at
+//! the radio): the views show it in place of the channel and PTT keys on its TX frequency through the fence
+//! (radio_sm.c:1431-1450 `load_vfo` copies `vfo_ch` into `view.ch`, which `tx_check` :1817 and `key_rf` :1740
+//! read), a power step is the VFO's own and kept (:10700-10702), and a channel chosen by position or zone leaves it
+//! (`set_channel` :1361).
+//!
+//! Not modelled: tuning the VFO over the link (RADIO ops 4-6 and 32 answer OK and change nothing), op 1 (a channel
+//! step) on the VFO (it steps the channel position underneath and stays on the VFO), RX tones (op 10 sets the tones the
 //! channel view shows; nothing is decoded with them), squelch, scan stepping (op
 //! 20 sets the scan state only), the backlight's dropped first key, dual watch, TX time-out, the radio's local beeps
 //! (counted as `deny_beeps` only), RSSI (fixed). Transmit tones ARE modelled where they hold or delay RF
@@ -183,6 +190,34 @@ impl Fence {
 pub struct TxEvent {
     pub hz: u32,
     pub ms: u32,
+}
+
+/// The VFO in use, as the user set it at the radio ([`crate::SimHandle::set_live_vfo`]). `mode` and power are the
+/// VFO's own (`vfo_ch`); the defaults: FM, no tones, the board's default power, CC 1 TS 1, no talk target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveVfo {
+    pub rx_hz: u32,
+    pub tx_hz: u32,
+    pub dmr: bool,
+    pub rx_only: bool,
+    pub color_code: u8,
+    pub ts: u8,
+    /// The DMR talk target: ID and private.
+    pub target: Option<(u32, bool)>,
+}
+
+impl Default for LiveVfo {
+    fn default() -> Self {
+        Self {
+            rx_hz: 145_500_000,
+            tx_hz: 145_500_000,
+            dmr: false,
+            rx_only: false,
+            color_code: 1,
+            ts: 1,
+            target: None,
+        }
+    }
 }
 
 /// The radio's transmit tone settings: what keeps the transmitter keyed after PTT is let go, or delays its key-up.
@@ -400,6 +435,8 @@ pub(crate) struct Live {
     pub(crate) reloads: u32,
     zone: usize,
     pos: usize,
+    /// The VFO in use, in place of the channel at `zone` / `pos` (`view.vfo`).
+    vfo: Option<Chan>,
     pub(crate) power: u8,
     mode_override: Option<u8>,
     /// RADIO op 10's (RX, TX) tones in place of the channel's, until the channel changes or op 12.
@@ -547,6 +584,7 @@ impl Live {
             reloads,
             zone: 0,
             pos: 0,
+            vfo: None,
             power: POWER_DEFAULT,
             mode_override: None,
             tone_override: None,
@@ -636,6 +674,7 @@ impl Live {
         fresh.own_id = self.own_id;
         fresh.zone = self.zone;
         fresh.pos = self.pos;
+        fresh.vfo = self.vfo.take(); // the VFO mode and its settings are stored settings
         fresh.parrot = self.parrot;
         fresh.hear_all = self.hear_all;
         fresh.test_tone = self.test_tone;
@@ -647,8 +686,40 @@ impl Live {
     }
 
     fn chan(&self) -> Option<&Chan> {
+        if let Some(v) = &self.vfo {
+            return Some(v);
+        }
         let z = self.zones.get(self.zone)?;
         self.chans.get(*z.chans.get(self.pos)?)
+    }
+
+    /// The VFO put in use, or left (`None`: back on the channel at the zone position), by hand at the radio.
+    pub(crate) fn set_vfo(&mut self, v: Option<LiveVfo>) {
+        self.vfo = v.map(|v| Chan {
+            number: 0,
+            // the VFO A record's name (cps_openfw.c `vfo_record`)
+            name: "VFO A".into(),
+            rx_hz: v.rx_hz,
+            tx_hz: v.tx_hz,
+            dmr: v.dmr,
+            rx_only: v.rx_only,
+            wide: false,
+            no_beep: false,
+            rx_tone: Tone::None,
+            tx_tone: Tone::None,
+            power: 0,
+            color_code: v.color_code,
+            ts: v.ts,
+            contact: 0,
+            rx_list: 0,
+            target: v.target,
+            listen: Vec::new(),
+        });
+        self.mode_override = None;
+        self.tone_override = None;
+        self.target_override = None;
+        self.power = self.channel_power();
+        self.serial += 1;
     }
 
     /// The current channel's colour code and time slot changed (test setup: an edit by hand at the radio).
@@ -1551,6 +1622,10 @@ impl Live {
                 // radio_sm.c:10693-10707: wraps
                 let n = POWER_NAMES.len() as i32;
                 self.power = (i32::from(self.power) + i32::from(a[0] as i8)).rem_euclid(n) as u8;
+                // the VFO's own power, kept like its other settings (radio_sm.c:10700-10702)
+                if let Some(v) = self.vfo.as_mut() {
+                    v.power = self.power + 1;
+                }
             }
             9 if a[0] > 1 => return ST_BAD_ARG,
             10 if (a[0] & 3) == 0 || a[0] > 3 || a[1] > 3 => return ST_BAD_ARG,
@@ -1586,6 +1661,7 @@ impl Live {
     fn set_pos(&mut self, zone: usize, pos: usize) {
         self.zone = zone;
         self.pos = pos;
+        self.vfo = None; // set_channel: view.vfo = false (radio_sm.c:1361)
         // set_channel sets activity_reset (radio_sm.c:1351-1361), and tune clears the last heard call
         // (radio_sm.c:1152-1162, dmr_call.c:2384-2391 `dmr_call_clear_last_heard`)
         self.last = None;
@@ -1978,7 +2054,7 @@ impl Live {
         line(t, "txlim.refused", self.refused);
         line(t, "txlim.last_hz", self.last_hz);
         line(t, "mode", self.mode_key());
-        line(t, "vfo", 0);
+        line(t, "vfo", u8::from(self.vfo.is_some()));
         line(t, "zone_index", self.zone);
         line(t, "zone_pos", self.pos);
         line(

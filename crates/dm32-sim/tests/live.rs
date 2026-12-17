@@ -9,7 +9,7 @@ use dm32_codeplug::fields::Tone;
 use dm32_proto::debuglink::{Decoder, encode};
 use dm32_proto::transport::Transport;
 use dm32_proto::view::{self, Fence as ViewFence, read_section};
-use dm32_sim::{Fence, Parrot, Pending, SimConfig, SimHandle, SimRadio, TxTones};
+use dm32_sim::{Fence, LiveVfo, Parrot, Pending, SimConfig, SimHandle, SimRadio, TxTones};
 
 const CORPUS: &[u8] = include_bytes!("../../../conformance/codeplug/corpus.bin");
 const T: Duration = Duration::from_millis(200);
@@ -934,4 +934,85 @@ fn tone_op_taken_and_dropped_outside_fm_or_out_of_range() {
     ] {
         assert_eq!(op(&mut r, &h, &bad), 2, "{bad:?}");
     }
+}
+
+/// The VFO in use (the user switched to it at the radio): the views show it in place of the channel, and PTT keys on
+/// the VFO's own TX frequency, through the fence like any keying (radio_sm.c:1431-1450 `load_vfo` copies `vfo_ch`
+/// into `view.ch`; `tx_check` :1817 and `key_rf` :1740 read `view.ch.tx_hz`).
+#[test]
+fn the_vfo_keys_on_its_own_tx_frequency_through_the_fence() {
+    let (mut r, h) = radio();
+    h.set_live_vfo(Some(LiveVfo {
+        rx_hz: 145_500_000,
+        tx_hz: 144_900_000,
+        ..LiveVfo::default()
+    }));
+    assert_eq!(core_key(&mut r, "vfo"), "1");
+    assert_eq!(core_key(&mut r, "channel_number"), "0");
+    assert_eq!(core_key(&mut r, "rx_hz"), "145500000");
+    assert_eq!(core_key(&mut r, "tx_hz"), "144900000");
+    assert_eq!(core_key(&mut r, "mode"), "fm");
+    let ch = view::read_channel(&mut r, T).unwrap();
+    assert_eq!(
+        (ch.rx_hz, ch.tx_hz, ch.rx_only),
+        (145_500_000, 144_900_000, false)
+    );
+
+    // the fence on the RX frequency: refused (and counted), nothing on air
+    fence_one(&mut r, &h, 145_500_000);
+    assert_eq!(ptt(&mut r, true, 2000).0, OK);
+    assert_eq!(core(&mut r).tx_deny.as_deref(), Some("inhibit"));
+    assert_eq!(ptt(&mut r, false, 10000).0, OK);
+    assert_eq!(h.refused_tx(), 1);
+    assert!(h.tx_log().is_empty());
+    // on the TX frequency: keyed there, FM at once
+    fence_one(&mut r, &h, 144_900_000);
+    assert_eq!(ptt(&mut r, true, 2000).0, OK);
+    h.advance(300);
+    assert_eq!(core(&mut r).state, "tx");
+    assert_eq!(ptt(&mut r, false, 10000).0, OK);
+    h.advance(50);
+    assert_eq!(core(&mut r).state, "idle");
+    let log = h.tx_log();
+    assert_eq!(log.len(), 1);
+    assert_eq!(log[0].hz, 144_900_000);
+    assert_eq!(h.refused_tx(), 1);
+}
+
+/// The VFO's power is its own and kept (radio_sm.c:10700-10702): a step down is not temporary, and op 12 (clear
+/// temporary) leaves it; a channel chosen by position leaves the VFO (`set_channel` :1361).
+#[test]
+fn the_vfo_keeps_its_power_and_a_channel_leaves_it() {
+    let (mut r, h) = radio();
+    h.set_live_vfo(Some(LiveVfo {
+        rx_hz: 145_500_000,
+        tx_hz: 145_500_000,
+        dmr: true,
+        color_code: 1,
+        ts: 2,
+        target: Some((91, false)),
+        ..LiveVfo::default()
+    }));
+    assert_eq!(core_key(&mut r, "mode"), "dmr");
+    let d = view::read_dmr(&mut r, T).unwrap();
+    assert_eq!((d.target_id, d.target_private), (91, false));
+    let before: u32 = core_key(&mut r, "power").parse().unwrap();
+    assert!(before > 0);
+    assert_eq!(op(&mut r, &h, &[7, 0xFF]), OK);
+    assert_eq!(core_key(&mut r, "power"), (before - 1).to_string());
+    assert_eq!(core_key(&mut r, "temporary"), "0");
+    assert_eq!(op(&mut r, &h, &[12]), OK);
+    assert_eq!(core_key(&mut r, "power"), (before - 1).to_string());
+    // DMR on the VFO keys through the fence too
+    fence_one(&mut r, &h, 145_500_000);
+    assert_eq!(ptt(&mut r, true, 2000).0, OK);
+    h.advance(400);
+    assert_eq!(core(&mut r).state, "tx");
+    assert_eq!(ptt(&mut r, false, 10000).0, OK);
+    h.advance(2000);
+    assert_eq!(h.tx_log()[0].hz, 145_500_000);
+    // a channel by position: off the VFO
+    assert_eq!(op(&mut r, &h, &[2, 0, 0]), OK);
+    assert_eq!(core_key(&mut r, "vfo"), "0");
+    assert_eq!(h.channel(), 1);
 }
