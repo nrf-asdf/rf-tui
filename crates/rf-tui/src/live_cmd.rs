@@ -1,7 +1,8 @@
 //! `rf-tui live`: non-transmitting live control over the debug link, with the TX fence held (spec 5.2, 5.3).
 //!
 //! Read-only commands (`status`, `watch`, `tx-fence status`) identify the radio and read its views; they send no
-//! control frame and leave the fence as it is. Control commands (`channel`, `zone`, `vfo`, `mode`, `power`, `key`)
+//! control frame and leave the fence as it is. Control commands (`channel`, `zone`, `vfo`, `mode`, `power`, `tone`,
+//! `key`)
 //! check what they can before sending anything (the position exists, the radio is on the home screen), then open a
 //! [`ControlSession`] (the fence set to block every transmission and confirmed in the view), re-check the fence
 //! before every request, read the effect back from the view, and leave the fence blocking.
@@ -10,10 +11,12 @@ use std::io::{BufRead, Write};
 use std::time::{Duration, Instant};
 
 use clap::{Args, Subcommand, ValueEnum};
+use dm32_codeplug::fields::Tone;
 use dm32_proto::guard::ReadOnlyGuard;
 use dm32_proto::identify::Timing;
 use dm32_proto::live::{Gesture, KeyAction, LiveError, RadioOp};
 use dm32_proto::serial::{OpenError, open_readonly};
+use dm32_proto::subtone::{self, Which};
 use dm32_proto::transport::Transport;
 use dm32_proto::view::{self, Fence};
 
@@ -41,9 +44,10 @@ pub const FENCE_OFF_WORD: &str = onair::TRANSMIT_WORD;
 pub const LIVE_EXIT_CODES: &str = "\
 Exit codes:
   0  done, and the radio's view shows it (read-only commands: read)
-  2  usage error, or tx-fence off without a terminal on stdin and stdout
+  2  usage error (a tone not on the standard lists among them), or tx-fence off without a terminal on stdin and
+     stdout
   3  refused before the request was sent: the port, identify (unknown firmware, not a DM-32), a channel or zone
-     that does not exist, the radio not on its home screen (key). A --name that matches nothing also exits 3:
+     that does not exist, the radio not on its home screen (key), not in FM (tone). A --name that matches nothing also exits 3:
      the search moves through the zone (or the zones) and puts the radio back where it was
   5  tx-fence off: the typed answer was not the word
   6  sent, but the radio refused it or its view does not show the effect (tx-fence off: the fence was not seen
@@ -73,8 +77,8 @@ pub struct PortArg {
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum LiveCmd {
-    /// Channel, zone, frequency, mode, CC / TS, RX / TX state, TX fence, last call heard, and the build (DMR test
-    /// tone, voice capture, firmware git and release). Read-only.
+    /// Channel, zone, frequency, mode, CC / TS, RX / TX tones, RX / TX state, TX fence, last call heard, and the
+    /// build (DMR test tone, voice capture, firmware git and release). Read-only.
     Status(StatusArgs),
     /// Go to a channel of the current zone: by position (1 = the first) or by name.
     Channel(SelectArgs),
@@ -86,6 +90,9 @@ pub enum LiveCmd {
     Mode(ModeArgs),
     /// Power (temporary on a channel): the lowest level, or the next.
     Power(PowerArgs),
+    /// The TX, RX or both sub-audio tones (FM, temporary on a channel): off, a CTCSS tone or a DCS code.
+    #[command(long_about = TONE_ABOUT)]
+    Tone(ToneArgs),
     /// A key press on the home screen: up, down or back only.
     Key(KeyArgs),
     /// Print received calls as they end: source, destination, duration, RSSI. Read-only.
@@ -158,6 +165,136 @@ pub struct PowerArgs {
     pub level: PowerArg,
     #[command(flatten)]
     pub port: PortArg,
+}
+
+const TONE_ABOUT: &str = "\
+The TX, RX or both sub-audio tones: RADIO op 10, then the radio's channel view read back.
+
+  rf-tui live tone --port P tx 88.5            CTCSS, Hz with one decimal
+  rf-tui live tone --port P both dcs 023       DCS, the code in octal
+  rf-tui live tone --port P rx dcs 023 --inverted
+  rf-tui live tone --port P both off
+
+Only the standard tones are sent, the firmware's own lists (core/radio/tones.c): the 50 CTCSS tones from 67.0 to
+254.1 Hz, and the 104 DCS codes from 023 to 754, each normal or inverted. Anything else exits 2 with nothing sent.
+
+The radio takes a tone only in FM (anything else exits 3 with nothing sent). The tone is temporary on a channel: it
+lasts until the channel changes, like `live mode` and `live power`. The TX fence stays blocking: this sets the tone
+the next transmission would use, and transmits nothing.";
+
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WhichArg {
+    Tx,
+    Rx,
+    Both,
+}
+
+impl From<WhichArg> for Which {
+    fn from(w: WhichArg) -> Which {
+        match w {
+            WhichArg::Tx => Which::Tx,
+            WhichArg::Rx => Which::Rx,
+            WhichArg::Both => Which::Both,
+        }
+    }
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct ToneArgs {
+    /// Which tone to set.
+    pub which: WhichArg,
+    /// `off`, a CTCSS tone in Hz with one decimal (88.5), or `dcs` followed by the code.
+    pub tone: String,
+    /// With `dcs`: the code, in octal (023).
+    pub code: Option<String>,
+    /// With `dcs`: the inverted code.
+    #[arg(long)]
+    pub inverted: bool,
+    #[command(flatten)]
+    pub port: PortArg,
+}
+
+/// `live tone`'s tone, checked against the standard lists. `Err`: why it cannot be sent.
+pub fn parse_tone_args(a: &ToneArgs) -> Result<Tone, String> {
+    let word = a.tone.trim().to_ascii_lowercase();
+    match word.as_str() {
+        "off" => {
+            if a.code.is_some() || a.inverted {
+                return Err("`off` takes no code and no --inverted".into());
+            }
+            Ok(Tone::None)
+        }
+        "dcs" => {
+            let Some(code) = a.code.as_deref().map(str::trim) else {
+                return Err("`dcs` needs a code, in octal (e.g. `dcs 023`)".into());
+            };
+            let octal =
+                (1..=3).contains(&code.len()) && code.bytes().all(|b| (b'0'..=b'7').contains(&b));
+            let t = octal
+                .then(|| u16::from_str_radix(code, 8).ok())
+                .flatten()
+                .map(|code| Tone::Dcs {
+                    code,
+                    inverted: a.inverted,
+                })
+                .filter(subtone::is_standard);
+            t.ok_or_else(|| {
+                format!("`{code}` is not a standard DCS code (three octal digits, 023 to 754, on the standard list)")
+            })
+        }
+        _ => {
+            if a.code.is_some() {
+                return Err(format!(
+                    "a CTCSS tone takes no code (`{}`)",
+                    a.code.as_deref().unwrap_or("")
+                ));
+            }
+            if a.inverted {
+                return Err("--inverted is for a DCS code only".into());
+            }
+            let bad = || {
+                format!(
+                    "`{}` is not a standard CTCSS tone: Hz with one decimal, 67.0 to 254.1, on the standard list \
+                     (or `off`, or `dcs` and a code)",
+                    a.tone
+                )
+            };
+            let (int, frac) = word.split_once('.').ok_or_else(bad)?;
+            if !(2..=3).contains(&int.len())
+                || !int.bytes().all(|b| b.is_ascii_digit())
+                || frac.len() != 1
+                || !frac.bytes().all(|b| b.is_ascii_digit())
+            {
+                return Err(bad());
+            }
+            let tenths =
+                int.parse::<u16>().map_err(|_| bad())? * 10 + u16::from(frac.as_bytes()[0] - b'0');
+            Some(Tone::Ctcss(tenths))
+                .filter(subtone::is_standard)
+                .ok_or_else(bad)
+        }
+    }
+}
+
+/// A tone as `live tone` and `live status` print it: `none`, `CTCSS 88.5 Hz`, `DCS 023N` / `DCS 023I`.
+pub(crate) fn tone_text(t: &Tone) -> String {
+    match *t {
+        Tone::None => "none".into(),
+        Tone::Ctcss(v) => format!("CTCSS {}.{} Hz", v / 10, v % 10),
+        Tone::Dcs { code, inverted } => {
+            format!("DCS {code:03o}{}", if inverted { 'I' } else { 'N' })
+        }
+    }
+}
+
+fn tone_json(t: &Tone) -> serde_json::Value {
+    match *t {
+        Tone::None => serde_json::json!({"kind": "none"}),
+        Tone::Ctcss(v) => serde_json::json!({"kind": "ctcss", "hz": f64::from(v) / 10.0}),
+        Tone::Dcs { code, inverted } => {
+            serde_json::json!({"kind": "dcs", "code": format!("{code:03o}"), "inverted": inverted})
+        }
+    }
 }
 
 #[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
@@ -252,6 +389,7 @@ impl LiveCmd {
             LiveCmd::Vfo(a) => &a.port.port,
             LiveCmd::Mode(a) => &a.port.port,
             LiveCmd::Power(a) => &a.port.port,
+            LiveCmd::Tone(a) => &a.port.port,
             LiveCmd::Key(a) => &a.port.port,
             LiveCmd::Watch(a) => &a.port.port,
             LiveCmd::TxFence(FenceCmd::Status(p) | FenceCmd::Off(p)) => &p.port,
@@ -292,6 +430,16 @@ pub fn run_live_with<T: Transport>(
         let _ = writeln!(err, "--cc and --ts are DMR settings: not with fm");
         return EXIT_USAGE;
     }
+    let tone = match cmd {
+        LiveCmd::Tone(a) => match parse_tone_args(a) {
+            Ok(t) => Some(t),
+            Err(e) => {
+                let _ = writeln!(err, "{e}; nothing was sent");
+                return EXIT_USAGE;
+            }
+        },
+        _ => None,
+    };
     if let LiveCmd::ProbeRefusedPtt(_) = cmd
         && let Some(code) = crate::test_cmd::terminal_refusal(env, err)
     {
@@ -342,6 +490,7 @@ pub fn run_live_with<T: Transport>(
             | LiveCmd::Vfo(_)
             | LiveCmd::Mode(_)
             | LiveCmd::Power(_)
+            | LiveCmd::Tone(_)
             | LiveCmd::Key(_)
     ) {
         match crate::onair::scan_state(&mut port, timeout) {
@@ -390,6 +539,27 @@ pub fn run_live_with<T: Transport>(
             |_, _| Ok(()),
             |s, (), err| power(s, a.level, out, err),
         ),
+        LiveCmd::Tone(a) => {
+            let t = tone.expect("parsed above");
+            control(
+                port,
+                id,
+                timeout,
+                err,
+                |p, err| {
+                    // radio_sm.c tone_request drops a tone outside FM after the OK: refused here, nothing sent
+                    let st = status_or_refuse(p, timeout, err)?;
+                    if st.mode != "fm" {
+                        return Err(refuse(
+                            err,
+                            &format!("a tone is an FM setting, and the radio is in {}", st.mode),
+                        ));
+                    }
+                    Ok(())
+                },
+                |s, (), err| set_tone(s, a.which.into(), t, timeout, out, err),
+            )
+        }
         LiveCmd::Key(a) => key(port, id, a, timeout, out, err),
     }
 }
@@ -408,7 +578,8 @@ fn view_cmd<T: Transport>(
             Ok(s) => {
                 let build = view::read_build(port, timeout).map_err(|e| e.to_string());
                 let scan = crate::onair::scan_state(port, timeout);
-                print_status(&s, &build, &scan, a.json, out);
+                let tones = read_tones(port, timeout).map_err(|e| e.to_string());
+                print_status(&s, &build, &scan, &tones, a.json, out);
                 0
             }
             Err(e) => {
@@ -987,6 +1158,61 @@ fn power<T: Transport>(
     0
 }
 
+/// The channel view's (RX, TX) tones. Read only where they are needed (`tone`, `status`): every other poll stays
+/// as short as it was.
+fn read_tones(t: &mut dyn Transport, timeout: Duration) -> Result<(Tone, Tone), view::ViewError> {
+    view::read_channel(t, timeout).map(|c| (c.rx_tone, c.tx_tone))
+}
+
+fn set_tone<T: Transport>(
+    s: &mut ControlSession<T>,
+    which: Which,
+    t: Tone,
+    timeout: Duration,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    let side = match which {
+        Which::Tx => "TX tone",
+        Which::Rx => "RX tone",
+        Which::Both => "RX and TX tones",
+    };
+    let seen = |(rx, tx): (Tone, Tone)| (!which.rx() || rx == t) && (!which.tx() || tx == t);
+    if let Err(e) = s.command(|g| g.radio(RadioOp::tone(which, t))) {
+        let sent = s.commands_sent() > 0 || !matches!(e, SessionError::FenceLost(_));
+        return session_exit(e, sent, err);
+    }
+    // the radio core takes requests from a queue: the view, until it shows the tone, at most TRIES times
+    let mut tones = (Tone::None, Tone::None);
+    for _ in 0..TRIES {
+        tones = match read_tones(s.port(), timeout) {
+            Ok(x) => x,
+            Err(e) => return session_exit(SessionError::View(e), true, err),
+        };
+        if seen(tones) {
+            let _ = writeln!(
+                out,
+                "RX tone {}, TX tone {} (temporary on a channel)",
+                tone_text(&tones.0),
+                tone_text(&tones.1)
+            );
+            return 0;
+        }
+    }
+    let at = match s.status() {
+        Ok(st) => format!(", mode {}, {}", st.mode, where_text(&st)),
+        Err(_) => String::new(),
+    };
+    let _ = writeln!(
+        err,
+        "sent, but the radio's view does not show it: {side} {}; the view shows RX tone {}, TX tone {}{at}",
+        tone_text(&t),
+        tone_text(&tones.0),
+        tone_text(&tones.1),
+    );
+    EXIT_NOT_SEEN
+}
+
 fn key<T: Transport>(
     port: ReadOnlyGuard<T>,
     id: Identified,
@@ -1057,6 +1283,7 @@ fn print_status(
     s: &LiveStatus,
     build: &Result<view::Build, String>,
     scan: &Result<crate::onair::ScanState, String>,
+    tones: &Result<(Tone, Tone), String>,
     json: bool,
     out: &mut dyn Write,
 ) {
@@ -1081,6 +1308,9 @@ fn print_status(
             "power": {"level": s.power + 1, "of": s.power_count, "name": s.power_name},
             "cc": s.cc,
             "ts": s.ts,
+            "rx_tone": tones.as_ref().ok().map(|t| tone_json(&t.0)),
+            "tx_tone": tones.as_ref().ok().map(|t| tone_json(&t.1)),
+            "tones_error": tones.as_ref().err(),
             "screen": s.screen,
             "scan": match scan {
                 Ok(crate::onair::ScanState::Off) => serde_json::json!({"state": "off"}),
@@ -1134,6 +1364,14 @@ fn print_status(
         s.power + 1,
         s.power_count
     );
+    match tones {
+        Ok((rx, tx)) => {
+            let _ = writeln!(out, "tones:    RX {}, TX {}", tone_text(rx), tone_text(tx));
+        }
+        Err(e) => {
+            let _ = writeln!(out, "tones:    could not be read ({e})");
+        }
+    }
     let _ = writeln!(out, "state:    {}", s.state);
     let _ = writeln!(out, "tx fence: {}", fence_text(s.fence, s.refused));
     let _ = writeln!(out, "screen:   {}", s.screen);

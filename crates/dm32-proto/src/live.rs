@@ -167,6 +167,16 @@ pub enum RadioOp {
 }
 
 impl RadioOp {
+    /// Op 10 for a typed tone.
+    pub fn tone(which: crate::subtone::Which, t: dm32_codeplug::fields::Tone) -> RadioOp {
+        let (kind, value) = crate::subtone::kind_value(&t);
+        RadioOp::Tone {
+            which: which as u8,
+            kind,
+            value,
+        }
+    }
+
     /// Op byte + arguments.
     pub fn encode(&self) -> Vec<u8> {
         fn with(op: u8, args: &[u8]) -> Vec<u8> {

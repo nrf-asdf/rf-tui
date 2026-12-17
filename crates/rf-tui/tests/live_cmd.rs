@@ -9,6 +9,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use clap::Parser;
+use dm32_codeplug::fields::Tone;
 use dm32_proto::debuglink::{Decoder, encode};
 use dm32_proto::guard::ReadOnlyGuard;
 use dm32_proto::identify::Timing;
@@ -1205,6 +1206,7 @@ fn assert_all_refused(cmd: u8, needle: &str) {
         &["mode", "fm"],
         &["power", "low"],
         &["key", "up"],
+        &["tone", "both", "off"],
     ];
     for args in cases {
         let (mut r, h) = radio();
@@ -1305,4 +1307,272 @@ fn unknown_family_refuses_live_control() {
         assert!(!f.iter().any(is_fence_block), "no fence frame either");
         assert_eq!(h.channel(), 1);
     }
+}
+
+// ---- tone: RADIO op 10, the TX / RX sub-audio tone (temporary), read back from the channel view ----
+
+/// The RADIO op 10 payloads written to the sim.
+fn tone_ops(h: &SimHandle) -> Vec<Vec<u8>> {
+    frames(h)
+        .into_iter()
+        .filter(|f| f.0 == RADIO && f.1.first() == Some(&10))
+        .map(|f| f.1)
+        .collect()
+}
+
+#[test]
+fn tone_refusals_exit_2_with_nothing_sent() {
+    let cases: &[&[&str]] = &[
+        &["tone", "tx", "88.6"],  // not a standard CTCSS tone
+        &["tone", "tx", "88"],    // 88.0: not standard either
+        &["tone", "tx", "88.55"], // one decimal
+        &["tone", "tx", "260.0"], // the radio takes it, the standard list does not
+        &["tone", "tx", "x"],
+        &["tone", "both", "dcs", "024"], // not a standard DCS code
+        &["tone", "both", "dcs", "028"], // not octal
+        &["tone", "both", "dcs", "0023"],
+        &["tone", "both", "dcs"],       // no code
+        &["tone", "tx", "88.5", "023"], // a code after a CTCSS tone
+        &["tone", "tx", "off", "023"],
+        &["tone", "tx", "off", "--inverted"],
+        &["tone", "tx", "88.5", "--inverted"],
+    ];
+    for args in cases {
+        let (r, h) = radio();
+        let o = run(r, args);
+        assert_eq!(o.code, 2, "{args:?}: {}{}", o.out, o.err);
+        assert!(o.err.contains("nothing was sent"), "{args:?}: {}", o.err);
+        assert!(frames(&h).is_empty(), "{args:?}: the port is not even used");
+    }
+    // `which` and the tone are required, and `which` is tx, rx or both: clap's usage error, exit 2
+    for args in [
+        &["live", "tone", "left", "88.5", "--port", "sim"][..],
+        &["live", "tone", "tx", "--port", "sim"],
+    ] {
+        let e = Cli::try_parse_from(args).err().expect("a usage error");
+        assert_eq!(e.exit_code(), 2, "{args:?}");
+    }
+}
+
+#[test]
+fn tone_bytes_on_the_wire_and_confirmed_in_the_view() {
+    let cases: &[(&[&str], [u8; 5], &str)] = &[
+        (
+            &["tone", "tx", "88.5"],
+            [10, 1, 1, 0x75, 0x03],
+            "RX tone none, TX tone CTCSS 88.5 Hz",
+        ),
+        (
+            &["tone", "rx", "67.0"],
+            [10, 2, 1, 0x9E, 0x02],
+            "RX tone CTCSS 67.0 Hz, TX tone none",
+        ),
+        (
+            &["tone", "both", "dcs", "023"],
+            [10, 3, 2, 19, 0],
+            "RX tone DCS 023N, TX tone DCS 023N",
+        ),
+        (
+            &["tone", "rx", "dcs", "754", "--inverted"],
+            [10, 2, 3, 0xEC, 0x01],
+            "RX tone DCS 754I, TX tone none",
+        ),
+        (
+            &["tone", "both", "dcs", "23"],
+            [10, 3, 2, 19, 0],
+            "RX tone DCS 023N, TX tone DCS 023N",
+        ),
+    ];
+    for (args, bytes, said) in cases {
+        let (r, h) = radio();
+        let o = run(r, args);
+        assert_eq!(o.code, 0, "{args:?}: {}", o.err);
+        assert_eq!(tone_ops(&h), vec![bytes.to_vec()], "{args:?}");
+        assert!(o.out.contains(said), "{args:?}: {}", o.out);
+        assert!(o.out.contains("temporary"), "{args:?}: {}", o.out);
+    }
+}
+
+#[test]
+fn tone_off_on_a_toned_channel() {
+    let (mut r, h) = radio();
+    // channel 2 "CTCSS Rpt": 88.5 Hz both ways
+    let f = encode(RADIO, 0x21, &[2, 1, 0]).unwrap();
+    r.write_all(&f).unwrap();
+    let mut buf = [0u8; 64];
+    let _ = r.read(&mut buf, Duration::from_millis(50));
+    h.advance(25);
+    let o = run_on(
+        Borrowed(&mut r),
+        &["tone", "both", "off"],
+        "",
+        (false, false),
+    );
+    assert_eq!(o.code, 0, "{}", o.err);
+    assert_eq!(tone_ops(&h), vec![vec![10, 3, 0, 0, 0]]);
+    assert!(o.out.contains("RX tone none, TX tone none"), "{}", o.out);
+    let c = view::read_channel(&mut r, T).unwrap();
+    assert_eq!(
+        (c.name.as_str(), c.rx_tone, c.tx_tone),
+        ("CTCSS Rpt", Tone::None, Tone::None)
+    );
+}
+
+#[test]
+fn tone_confirmed_upstream() {
+    let (r, h) = radio_upstream();
+    let o = run(r, &["tone", "both", "100.0"]);
+    assert_eq!(o.code, 0, "{}", o.err);
+    assert_eq!(tone_ops(&h), vec![vec![10, 3, 1, 0xE8, 0x03]]);
+    assert!(
+        o.out
+            .contains("RX tone CTCSS 100.0 Hz, TX tone CTCSS 100.0 Hz"),
+        "{}",
+        o.out
+    );
+    assert!(h.fence().block);
+}
+
+#[test]
+fn tone_fence_blocking_before_and_after() {
+    let (r, h) = radio();
+    let o = run(r, &["tone", "tx", "88.5"]);
+    assert_eq!(o.code, 0, "{}", o.err);
+    let f = frames(&h);
+    let block = f.iter().position(is_fence_block).expect("fence sent");
+    let tone = f
+        .iter()
+        .position(|x| x.0 == RADIO && x.1[0] == 10)
+        .expect("tone sent");
+    assert!(block < tone, "the fence first");
+    assert!(
+        f[..tone].iter().filter(|x| is_control(x)).count() == 0,
+        "no other control frame before it"
+    );
+    // the core view (the fence) read between the block and the tone, and again after it
+    assert!(
+        f[block..tone]
+            .iter()
+            .any(|x| x.0 == 0x09 && x.1 == [view::SECTION_CORE])
+    );
+    assert!(
+        f[tone..]
+            .iter()
+            .any(|x| x.0 == 0x09 && x.1 == [view::SECTION_CORE])
+    );
+    assert!(
+        f.iter()
+            .all(|x| !(x.0 == RADIO && x.1[0] == 35 && x.1[1] == 0)),
+        "never lifted"
+    );
+    assert!(h.fence().block, "still blocking after the command");
+    assert!(o.err.contains("TX fence left blocking"), "{}", o.err);
+}
+
+#[test]
+fn tone_refused_outside_fm_with_nothing_sent() {
+    let (mut r, h) = radio();
+    // zone 1 "Digital": DMR
+    let f = encode(RADIO, 0x21, &[3, 1, 0]).unwrap();
+    r.write_all(&f).unwrap();
+    let mut buf = [0u8; 64];
+    let _ = r.read(&mut buf, Duration::from_millis(50));
+    h.advance(25);
+    let n = frames(&h).len();
+    let o = run_on(
+        Borrowed(&mut r),
+        &["tone", "both", "88.5"],
+        "",
+        (false, false),
+    );
+    assert_eq!(o.code, 3, "{}", o.err);
+    assert!(o.err.contains("FM"), "{}", o.err);
+    assert!(o.err.contains("nothing was sent"), "{}", o.err);
+    assert!(
+        frames(&h)[n..]
+            .iter()
+            .all(|x| !is_control(x) && !is_fence_block(x))
+    );
+}
+
+/// The radio takes op 10 but applies another tone (its payload's value changed on the way to it).
+struct OtherTone {
+    inner: SimRadio,
+}
+
+impl Transport for OtherTone {
+    fn write_all(&mut self, b: &[u8]) -> std::io::Result<()> {
+        if b.len() > 11 && b[2] == RADIO && b[6] == 10 {
+            let mut p = b[6..11].to_vec();
+            p[3..5].copy_from_slice(&1000u16.to_le_bytes());
+            return self.inner.write_all(&encode(RADIO, b[3], &p).unwrap());
+        }
+        self.inner.write_all(b)
+    }
+    fn read(&mut self, buf: &mut [u8], timeout: Duration) -> std::io::Result<usize> {
+        self.inner.read(buf, timeout)
+    }
+}
+
+#[test]
+fn tone_not_seen_exits_6() {
+    let (r, h) = radio();
+    let o = run_on(
+        OtherTone { inner: r },
+        &["tone", "both", "88.5"],
+        "",
+        (false, false),
+    );
+    assert_eq!(o.code, 6, "{}{}", o.out, o.err);
+    assert!(o.err.contains("does not show"), "{}", o.err);
+    assert!(o.err.contains("CTCSS 100.0 Hz"), "what it shows: {}", o.err);
+    assert!(h.fence().block);
+    assert!(o.err.contains("TX fence left blocking"), "{}", o.err);
+}
+
+#[test]
+fn status_shows_the_tones() {
+    let (mut r, h) = radio();
+    let f = encode(RADIO, 0x21, &[2, 2, 0]).unwrap();
+    r.write_all(&f).unwrap();
+    let mut buf = [0u8; 64];
+    let _ = r.read(&mut buf, Duration::from_millis(50));
+    h.advance(25);
+    let o = run_on(Borrowed(&mut r), &["status"], "", (false, false));
+    assert_eq!(o.code, 0, "{}", o.err);
+    assert!(
+        o.out.contains("tones:    RX DCS 023N, TX DCS 023N"),
+        "{}",
+        o.out
+    );
+    let o = run_on(Borrowed(&mut r), &["status", "--json"], "", (false, false));
+    let v: serde_json::Value = serde_json::from_str(o.out.trim()).unwrap();
+    assert_eq!(v["rx_tone"]["kind"], "dcs", "{}", o.out);
+    assert_eq!(v["rx_tone"]["code"], "023", "{}", o.out);
+    assert_eq!(v["rx_tone"]["inverted"], false, "{}", o.out);
+    let (r, _h) = radio_upstream();
+    let o = run(r, &["status", "--json"]);
+    let v: serde_json::Value = serde_json::from_str(o.out.trim()).unwrap();
+    assert_eq!(v["tx_tone"]["kind"], "none", "{}", o.out);
+}
+
+#[test]
+fn status_json_ctcss_tone() {
+    let (mut r, h) = radio();
+    let f = encode(RADIO, 0x21, &[2, 1, 0]).unwrap();
+    r.write_all(&f).unwrap();
+    let mut buf = [0u8; 64];
+    let _ = r.read(&mut buf, Duration::from_millis(50));
+    h.advance(25);
+    let o = run_on(Borrowed(&mut r), &["status", "--json"], "", (false, false));
+    let v: serde_json::Value = serde_json::from_str(o.out.trim()).unwrap();
+    assert_eq!(v["tx_tone"]["kind"], "ctcss", "{}", o.out);
+    assert_eq!(v["tx_tone"]["hz"], 88.5, "{}", o.out);
+    let o = run_on(Borrowed(&mut r), &["status"], "", (false, false));
+    assert!(
+        o.out
+            .contains("tones:    RX CTCSS 88.5 Hz, TX CTCSS 88.5 Hz"),
+        "{}",
+        o.out
+    );
 }

@@ -12,7 +12,8 @@
 //! Time is the sim's virtual clock (`hal_millis`); [`Live::tick`] runs every timed event (a PTT time-out, a key's
 //! release, a call starting or ending, a due beacon) at its own time, in order, up to now.
 //!
-//! Not modelled: the VFO (RADIO ops 4-6 and 32 answer OK and change nothing), RX tones, squelch, scan stepping (op
+//! Not modelled: the VFO (RADIO ops 4-6 and 32 answer OK and change nothing), RX tones (op 10 sets the tones the
+//! channel view shows; nothing is decoded with them), squelch, scan stepping (op
 //! 20 sets the scan state only), the backlight's dropped first key, dual watch, TX time-out, the radio's local beeps
 //! (counted as `deny_beeps` only), RSSI (fixed). Transmit tones ARE modelled where they hold or delay RF
 //! ([`TxTones`]: talk permits, DMR end-tone tail holds, FM roger / end tone, the DCS tail).
@@ -24,9 +25,21 @@
 //! settings, debuglink_view_radio.c:478-503) answers BAD_ARG here.
 
 use dm32_codeplug::Family;
+use dm32_codeplug::fields::Tone;
 use dm32_codeplug::image::Image;
 use dm32_codeplug::model;
 use dm32_codeplug::records::CallType;
+
+/// debuglink_view.c:84-88 `tone()`: `<type>:<value>`, the DCS code's value in decimal.
+fn view_tone(t: &Tone) -> String {
+    match *t {
+        Tone::None => "none:0".into(),
+        Tone::Ctcss(v) => format!("ctcss:{v}"),
+        Tone::Dcs { code, inverted } => {
+            format!("{}:{code}", if inverted { "dcs_inv" } else { "dcs" })
+        }
+    }
+}
 
 // debug link statuses (dl_frame.h:39-47)
 pub(crate) const ST_OK: u8 = 0;
@@ -277,8 +290,9 @@ struct Chan {
     wide: bool,
     /// `no_beep`: no talk permit, no end tone on air.
     no_beep: bool,
-    /// A DCS TX tone: the FM tail (hrc7000.c:353-360 `hrc7000_tx_tail` only with CDCSS; radio_sm.c:6857-6881).
-    dcs_tx: bool,
+    /// The codeplug's RX and TX tones (`ch.rx_tone` / `ch.tx_tone`).
+    rx_tone: Tone,
+    tx_tone: Tone,
     /// Raw power byte: 0 the radio's default, n level n - 1.
     power: u8,
     color_code: u8,
@@ -387,6 +401,8 @@ pub(crate) struct Live {
     pos: usize,
     pub(crate) power: u8,
     mode_override: Option<u8>,
+    /// RADIO op 10's (RX, TX) tones in place of the channel's, until the channel changes or op 12.
+    tone_override: Option<(Tone, Tone)>,
     target_override: Option<(u32, bool)>,
     monitor: bool,
     scan: &'static str,
@@ -498,7 +514,8 @@ impl Live {
                     rx_only: c.flags.rx_only,
                     wide: c.flags.wide_25k,
                     no_beep: c.flags.no_beep,
-                    dcs_tx: matches!(c.tx_tone, dm32_codeplug::fields::Tone::Dcs { .. }),
+                    rx_tone: c.rx_tone,
+                    tx_tone: c.tx_tone,
                     power: c.power,
                     color_code: c.color_code,
                     ts: if c.ts2 { 2 } else { 1 },
@@ -531,6 +548,7 @@ impl Live {
             pos: 0,
             power: POWER_DEFAULT,
             mode_override: None,
+            tone_override: None,
             target_override: None,
             monitor: false,
             scan: "off",
@@ -1007,7 +1025,9 @@ impl Live {
             hz: c.tx_hz,
             rx_hz: c.rx_hz,
             no_beep: c.no_beep,
-            dcs_tx: c.dcs_tx,
+            // a DCS TX tone, the temporary one included: the FM tail (hrc7000.c:353-360 `hrc7000_tx_tail` only
+            // with CDCSS; radio_sm.c:6857-6881)
+            dcs_tx: matches!(self.tones().1, Tone::Dcs { .. }),
             log: usize::MAX,
             why,
             dmr: self.is_dmr(),
@@ -1070,7 +1090,8 @@ impl Live {
             rx_only: false,
             wide: false,
             no_beep: true,
-            dcs_tx: false,
+            rx_tone: Tone::None,
+            tx_tone: Tone::None,
             power: 0,
             color_code: 0,
             ts: 1,
@@ -1532,10 +1553,12 @@ impl Live {
             }
             9 if a[0] > 1 => return ST_BAD_ARG,
             10 if (a[0] & 3) == 0 || a[0] > 3 || a[1] > 3 => return ST_BAD_ARG,
+            10 if !busy => self.tone_request(a[0], a[1], u16::from_le_bytes([a[2], a[3]])),
             11 => self.monitor = a[0] != 0,
             12 => {
                 self.power = self.channel_power();
                 self.mode_override = None;
+                self.tone_override = None;
             }
             15 => {
                 let v = u32::from_le_bytes([a[0], a[1], a[2], a[3]]);
@@ -1569,8 +1592,43 @@ impl Live {
         // channel changes")
         self.target_override = None;
         self.mode_override = None;
+        self.tone_override = None;
         self.power = self.channel_power();
         self.serial += 1;
+    }
+
+    /// The (RX, TX) tones in force: op 10's, or the channel's.
+    fn tones(&self) -> (Tone, Tone) {
+        self.tone_override.unwrap_or_else(|| {
+            self.chan()
+                .map_or((Tone::None, Tone::None), |c| (c.rx_tone, c.tx_tone))
+        })
+    }
+
+    /// radio_sm.c:9604-9634 `tone_request` (cdd096bf; the same at e89121e9 radio_sm.c:7763-7790): only in FM, only a
+    /// tone `tones_valid` takes (none, CTCSS 60.0-260.0 Hz, DCS up to 0777), temporary on the channel (or the VFO,
+    /// not modelled). Anything else is dropped after the OK.
+    fn tone_request(&mut self, which: u8, kind: u8, value: u16) {
+        let t = match kind {
+            0 => Tone::None,
+            1 if (600..=2600).contains(&value) => Tone::Ctcss(value),
+            2 | 3 if value <= 0o777 => Tone::Dcs {
+                code: value,
+                inverted: kind == 3,
+            },
+            _ => return,
+        };
+        if self.mode_key() != "fm" {
+            return;
+        }
+        let (mut rx, mut tx) = self.tones();
+        if which & 1 != 0 {
+            tx = t;
+        }
+        if which & 2 != 0 {
+            rx = t;
+        }
+        self.tone_override = Some((rx, tx));
     }
 
     fn channel_step(&mut self, dir: i8) {
@@ -1946,7 +2004,11 @@ impl Live {
         line(
             t,
             "temporary",
-            u8::from(self.power != self.channel_power() || self.mode_override.is_some()),
+            u8::from(
+                self.power != self.channel_power()
+                    || self.mode_override.is_some()
+                    || self.tone_override.is_some(),
+            ),
         );
         line(t, "monitor", u8::from(self.monitor));
         let elapsed = self
@@ -1980,6 +2042,10 @@ impl Live {
                 "12k5"
             },
         );
+        // debuglink_view.c:84-88 `tone()`, :201-202
+        let (rx, tx) = self.tones();
+        line(t, "ch.rx_tone", view_tone(&rx));
+        line(t, "ch.tx_tone", view_tone(&tx));
         match c.map(|c| c.power) {
             Some(p) if p != 0 => line(t, "ch.power", p - 1),
             _ => line(t, "ch.power", "default"),

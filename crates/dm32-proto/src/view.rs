@@ -12,6 +12,8 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+use dm32_codeplug::fields::Tone;
+
 use crate::session::{DebugLink, LinkError};
 use crate::transport::Transport;
 
@@ -223,14 +225,43 @@ pub fn read_core(t: &mut dyn Transport, timeout: Duration) -> Result<Core, ViewE
 
 // ---- channel (1) ----
 
-/// `channel`: `ch.name ch.rx_hz ch.tx_hz ch.mode ch.rx_only`.
+/// `channel`: `ch.name ch.rx_hz ch.tx_hz ch.mode ch.rx_tone ch.tx_tone ch.rx_only`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Channel {
     pub name: String,
     pub rx_hz: u32,
     pub tx_hz: u32,
     pub mode: String,
+    /// `ch.rx_tone` / `ch.tx_tone`: the tones in force, a temporary one (RADIO op 10) included.
+    pub rx_tone: Tone,
+    pub tx_tone: Tone,
     pub rx_only: bool,
+}
+
+/// A `ch.rx_tone` / `ch.tx_tone` value. debuglink_view.c `tone()` prints `%s:%u`: the type `none`, `ctcss`, `dcs` or
+/// `dcs_inv` (`?` out of range), and `subtone_t.value` (CTCSS Hz x 10; DCS the code's value, 023 octal as 19).
+/// `None` for anything else, or a value no tone can have (CTCSS past 6553.5 Hz, a DCS code past 0777).
+pub fn parse_tone(v: &str) -> Option<Tone> {
+    let (kind, value) = v.split_once(':')?;
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n: u16 = value.parse().ok()?;
+    let dcs = |inverted| (n <= 0o777).then_some(Tone::Dcs { code: n, inverted });
+    match kind {
+        "none" => Some(Tone::None),
+        "ctcss" => Some(Tone::Ctcss(n)),
+        "dcs" => dcs(false),
+        "dcs_inv" => dcs(true),
+        _ => None,
+    }
+}
+
+impl Section {
+    fn tone(&self, key: &'static str) -> Result<Tone, ViewError> {
+        let v = self.need(key)?;
+        parse_tone(v).ok_or_else(|| self.bad(key, v))
+    }
 }
 
 pub fn parse_channel(s: &Section) -> Result<Channel, ViewError> {
@@ -239,6 +270,8 @@ pub fn parse_channel(s: &Section) -> Result<Channel, ViewError> {
         rx_hz: s.num32("ch.rx_hz")?,
         tx_hz: s.num32("ch.tx_hz")?,
         mode: s.text("ch.mode")?,
+        rx_tone: s.tone("ch.rx_tone")?,
+        tx_tone: s.tone("ch.tx_tone")?,
         rx_only: s.flag("ch.rx_only")?,
     })
 }

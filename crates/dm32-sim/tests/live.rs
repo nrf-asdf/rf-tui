@@ -5,6 +5,7 @@
 
 use std::time::Duration;
 
+use dm32_codeplug::fields::Tone;
 use dm32_proto::debuglink::{Decoder, encode};
 use dm32_proto::transport::Transport;
 use dm32_proto::view::{self, Fence as ViewFence, read_section};
@@ -833,4 +834,104 @@ fn hear_all_plays_private_calls_to_other_ids() {
     h.inject_private_call(91, 7_654_321, 1500);
     h.advance(1700);
     assert_eq!(played(&mut r), 1, "counted since the restart");
+}
+
+// ---- sub-audio tones: the channel view's ch.rx_tone / ch.tx_tone, RADIO op 10 ----
+
+fn tones(r: &mut SimRadio) -> (Tone, Tone) {
+    let c = view::read_channel(r, T).unwrap();
+    (c.rx_tone, c.tx_tone)
+}
+
+const D023N: Tone = Tone::Dcs {
+    code: 0o023,
+    inverted: false,
+};
+const D023I: Tone = Tone::Dcs {
+    code: 0o023,
+    inverted: true,
+};
+
+#[test]
+fn channel_view_shows_the_codeplug_tones() {
+    let (mut r, h) = radio();
+    assert_eq!(tones(&mut r), (Tone::None, Tone::None), "1 Simplex 1");
+    let raw = read_section(&mut r, T, view::SECTION_CHANNEL, "channel").unwrap();
+    assert_eq!(raw.get("ch.rx_tone"), Some("none:0"));
+    assert_eq!(op(&mut r, &h, &[2, 1, 0]), OK);
+    assert_eq!(
+        tones(&mut r),
+        (Tone::Ctcss(885), Tone::Ctcss(885)),
+        "2 CTCSS Rpt"
+    );
+    let raw = read_section(&mut r, T, view::SECTION_CHANNEL, "channel").unwrap();
+    assert_eq!(raw.get("ch.tx_tone"), Some("ctcss:885"));
+    assert_eq!(op(&mut r, &h, &[2, 2, 0]), OK);
+    assert_eq!(tones(&mut r), (D023N, D023N), "3 DCS Normal");
+    let raw = read_section(&mut r, T, view::SECTION_CHANNEL, "channel").unwrap();
+    assert_eq!(
+        raw.get("ch.rx_tone"),
+        Some("dcs:19"),
+        "the code's value, as %u"
+    );
+    assert_eq!(op(&mut r, &h, &[2, 3, 0]), OK);
+    assert_eq!(tones(&mut r), (D023I, D023I), "4 DCS Inverted");
+}
+
+#[test]
+fn tone_op_sets_a_temporary_tone_in_fm() {
+    let (mut r, h) = radio();
+    assert_eq!(core_key(&mut r, "temporary"), "0");
+    assert_eq!(op(&mut r, &h, &[10, 3, 1, 0x75, 0x03]), OK);
+    assert_eq!(tones(&mut r), (Tone::Ctcss(885), Tone::Ctcss(885)));
+    assert_eq!(core_key(&mut r, "temporary"), "1");
+    // TX only: the RX tone stays
+    assert_eq!(op(&mut r, &h, &[10, 1, 2, 19, 0]), OK);
+    assert_eq!(tones(&mut r), (Tone::Ctcss(885), D023N));
+    // RX only, inverted
+    assert_eq!(op(&mut r, &h, &[10, 2, 3, 19, 0]), OK);
+    assert_eq!(tones(&mut r), (D023I, D023N));
+    // off
+    assert_eq!(op(&mut r, &h, &[10, 3, 0, 0x75, 0x03]), OK);
+    assert_eq!(tones(&mut r), (Tone::None, Tone::None));
+    // a new channel ends it, and so does op 12
+    assert_eq!(op(&mut r, &h, &[10, 3, 1, 0xE8, 0x03]), OK);
+    assert_eq!(op(&mut r, &h, &[2, 1, 0]), OK);
+    assert_eq!(op(&mut r, &h, &[2, 0, 0]), OK);
+    assert_eq!(
+        tones(&mut r),
+        (Tone::None, Tone::None),
+        "back on 1: its own tones"
+    );
+    assert_eq!(op(&mut r, &h, &[10, 3, 1, 0xE8, 0x03]), OK);
+    assert_eq!(op(&mut r, &h, &[12]), OK);
+    assert_eq!(tones(&mut r), (Tone::None, Tone::None));
+    assert_eq!(core_key(&mut r, "temporary"), "0");
+}
+
+#[test]
+fn tone_op_taken_and_dropped_outside_fm_or_out_of_range() {
+    let (mut r, h) = radio();
+    // radio_sm.c tone_request: CTCSS 60.0-260.0 Hz (tones_valid), DCS up to 0777
+    assert_eq!(
+        op(&mut r, &h, &[10, 3, 1, 0xF4, 0x01]),
+        OK,
+        "50.0 Hz: taken"
+    );
+    assert_eq!(tones(&mut r), (Tone::None, Tone::None), "and dropped");
+    assert_eq!(op(&mut r, &h, &[10, 3, 2, 0x00, 0x02]), OK, "DCS 01000");
+    assert_eq!(tones(&mut r), (Tone::None, Tone::None));
+    // not FM: dropped
+    to_dmr(&mut r, &h);
+    let before = tones(&mut r);
+    assert_eq!(op(&mut r, &h, &[10, 3, 1, 0x75, 0x03]), OK);
+    assert_eq!(tones(&mut r), before);
+    // debuglink.c cmd_radio: which 0 or > 3, a type past DCS inverted: BAD_ARG
+    for bad in [
+        [10, 0, 1, 0x75, 0x03],
+        [10, 4, 1, 0x75, 0x03],
+        [10, 3, 4, 0, 0],
+    ] {
+        assert_eq!(op(&mut r, &h, &bad), 2, "{bad:?}");
+    }
 }
