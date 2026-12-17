@@ -40,6 +40,11 @@
 //!    confirmed blocking in the `core` view ([`ControlSession::ensure_fence`], which sets it again if it is not).
 //!    Re-blocking is never relied on to cut RF: the firmware checks the fence when it keys, not while it transmits
 //!    (below), so a keying it already armed runs on until PTT is released (and then its tail, up to ~1.74 s in DMR).
+//!    What could not be done is reported; the radio's own PTT time-out (`max_ms`) is the net under a release that
+//!    could not be sent.
+//!
+//! `TxGuard` has no drop guard: step 6 is entirely this file's. The test's own judgement (the parrot's echo, the
+//! key test's verdict) happens after, with the fence blocking again.
 //!
 //! # Where the firmware checks the fence
 //!
@@ -53,11 +58,7 @@
 //! frequency; the `core` view's `tx_hz` is that same `view.ch.tx_hz` (debuglink_view.c:114). The exception is a
 //! trunked channel (P25 / NXDN, :1814-1817), checked on the system's frequency when the grant keys it: the frame
 //! keys only FM and DMR. The fork has no talkaround or reverse (no `split` key in the `core` view); where a build
-//! shows one on, a test that keys where the radio is refuses ([`split_refusal`]). What could not be done is
-//!    reported; the radio's own PTT time-out (`max_ms`) is the net under a release that could not be sent.
-//!
-//! `TxGuard` has no drop guard: step 6 is entirely this file's. The test's own judgement (the parrot's echo)
-//! happens after, with the fence blocking again.
+//! shows one on, a test that keys where the radio is refuses ([`split_refusal`]).
 //!
 //! # What makes the permit hard to mint
 //!
