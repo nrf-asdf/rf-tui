@@ -582,6 +582,54 @@ pub fn validate_update(
     Ok(())
 }
 
+/// `publish`'s own re-check of the walk's holds, after [`validate_update`] passed: `check` alone ran the walk, so a
+/// tampered `check` could leave a hold out, or carry on past a commit that should have held after a waiver released
+/// an earlier one. For every git `new` adds to an epoch, each commit in `range` it names (its 8-hex prefix) is
+/// re-read: `hits_at(area, sha)` is [`hits`] for the epoch's area against the commit's first parent, computed by the
+/// caller from git alone. A commit with hits is refused unless one of `old`'s waivers for (area, commit) names it, as
+/// the walk reads a waiver, and passes `waivers_ok` (the walk's author check on the list branch's history).
+///
+/// The behaviour check is not re-run (it needs upstream's code): a change with no rule (a) hit is taken on `check`'s
+/// word.
+pub fn validate_hits(
+    old: &List,
+    new: &List,
+    range: &[String],
+    hits_at: &dyn Fn(Area, &str) -> Vec<String>,
+    waivers_ok: &dyn Fn(&Waiver) -> bool,
+) -> Result<(), String> {
+    for n in &new.epochs {
+        let before = old.epochs.iter().find(|o| o.id == n.id);
+        let added = n
+            .gits
+            .iter()
+            .filter(|g| before.is_none_or(|o| !o.gits.contains(g)));
+        for g in added {
+            for sha in range.iter().filter(|r| r.starts_with(g.as_str())) {
+                let reasons = hits_at(n.area, sha);
+                if reasons.is_empty() {
+                    continue;
+                }
+                let waived = old
+                    .waivers
+                    .iter()
+                    .any(|w| w.area == n.area && waiver_names(w, sha) && waivers_ok(w));
+                if !waived {
+                    return Err(format!(
+                        "epoch {} added {g}, but upstream commit {sha} hits {} ({}) and no {} waiver the maintainer \
+                         added names it",
+                        n.id,
+                        n.area.name(),
+                        reasons.join(", "),
+                        n.area.name()
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The most lines `held.jsonl` may have: more than this many holds in one run is not a believable walk.
 pub const HELD_MAX_LINES: usize = 20;
 /// The longest reason a held line may give, in characters.

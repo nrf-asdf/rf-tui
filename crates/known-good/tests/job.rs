@@ -272,7 +272,8 @@ fn job_writes(upstream: &Path, list: &Path) -> String {
 
 /// An upstream whose commit 1 edits a codeplug file and 2 and 3 do not; the old list examined up to commit 2 and holds
 /// codeplug-1 at 1, with the maintainer's waiver for it. The job releases 1 and admits 1 to 3 (1 and 2 are at or
-/// before the old `upstream_head`: the walk starts before the oldest hold). Returns (upstream, shas, OLD, NEW, held).
+/// before the old `upstream_head`: the walk starts before the oldest hold). Returns (upstream, shas, OLD, NEW, held):
+/// OLD is the list as committed in its repo, NEW the walked copy beside it.
 fn walked_release(name: &str) -> (PathBuf, Vec<String>, PathBuf, PathBuf, PathBuf) {
     let edit = |d: &Path| write(d, "core/codeplug/codeplug_tag.c", "/* edited */\n");
     let two = |d: &Path| write(d, "README.md", "2\n");
@@ -284,12 +285,18 @@ fn walked_release(name: &str) -> (PathBuf, Vec<String>, PathBuf, PathBuf, PathBu
         &epoch("codeplug-1", &shas[0], &shas[1]),
     );
     add_waiver(&list, MAINTAINER, &shas[1]);
-    let old = list.with_file_name("old.toml");
-    std::fs::copy(&list, &old).unwrap();
     let held_lines = job_writes(&up, &list);
+    // OLD stays the committed list (the validator reads the waivers' authors from its history), NEW beside it
+    let new = list.with_file_name("new.toml");
+    std::fs::copy(&list, &new).unwrap();
+    git(
+        list.parent().unwrap(),
+        BOT,
+        &["checkout", "-q", "--", "known-good.toml"],
+    );
     let held = list.with_file_name("held.jsonl");
     std::fs::write(&held, held_lines).unwrap();
-    (up, shas, old, list, held)
+    (up, shas, list, new, held)
 }
 
 #[test]
@@ -737,4 +744,281 @@ fn publish_commits_the_canonical_list() {
         !pushed.contains("smuggled") && !pushed.contains('#'),
         "{pushed}"
     );
+}
+
+// ---- publish's trusted re-check of the walk's holds ----
+//
+// `check` alone ran the walk, so `publish` recomputes the rule (a) hits (paths, flash map, debuglink sections and
+// functions) of every git added to an epoch, against its first parent, with main's code: a hit is admitted only under
+// an OLD waiver for (area, commit) whose author check passes on the list branch's history.
+
+/// `old` (a list committed in its list repo) changed by `f`, written beside it as new.toml, with an empty held.jsonl.
+/// Returns (NEW, held).
+fn changed(old: &Path, f: impl FnOnce(&mut known_good::List)) -> (PathBuf, PathBuf) {
+    let mut list = known_good::parse(&std::fs::read_to_string(old).unwrap()).unwrap();
+    f(&mut list);
+    let new = old.with_file_name("new.toml");
+    std::fs::write(&new, known_good::to_toml(&list)).unwrap();
+    let held = old.with_file_name("held.jsonl");
+    std::fs::write(&held, "").unwrap();
+    (new, held)
+}
+
+/// Adds the 8-hex gits of `shas` to epoch `id`.
+fn add_gits(list: &mut known_good::List, id: &str, shas: &[&String]) {
+    let e = list.epochs.iter_mut().find(|e| e.id == id).unwrap();
+    e.gits.extend(shas.iter().map(|s| s[..8].to_string()));
+}
+
+fn refused(o: &Output, needles: &[&str]) {
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(3), "not refused: {err}");
+    for n in needles {
+        assert!(err.contains(n), "{n:?} not in: {err}");
+    }
+}
+
+fn accepted(o: &Output) {
+    assert!(
+        o.status.success(),
+        "refused: exit {:?}: {}",
+        o.status.code(),
+        String::from_utf8_lossy(&o.stderr)
+    );
+}
+
+fn codeplug_edit(text: &'static str) -> impl Fn(&Path) {
+    move |d: &Path| write(d, "core/codeplug/codeplug_tag.c", text)
+}
+
+#[test]
+fn recheck_refuses_a_hit_with_no_hold() {
+    let edit = codeplug_edit("/* edited */\n");
+    let (up, shas) = upstream("recheck-nohold-up", &[&edit]);
+    let old = list_repo(
+        "recheck-nohold-list",
+        &shas[0],
+        &epoch("codeplug-1", &shas[0], ""),
+    );
+    // check left the hold out: c1 added, nothing held
+    let (new, held) = changed(&old, |l| {
+        add_gits(l, "codeplug-1", &[&shas[1]]);
+        l.upstream_head = shas[1].clone();
+    });
+    refused(
+        &validate(&up, &old, &new, &held),
+        &["codeplug-1", &shas[1], "core/codeplug/codeplug_tag.c"],
+    );
+}
+
+#[test]
+fn recheck_refuses_a_hit_after_a_waiver_release() {
+    let edit = codeplug_edit("/* edited */\n");
+    let two = |d: &Path| write(d, "README.md", "2\n");
+    let again = codeplug_edit("/* edited again */\n");
+    let (up, shas) = upstream("recheck-after-up", &[&edit, &two, &again]);
+    let old = list_repo(
+        "recheck-after-list",
+        &shas[2],
+        &epoch("codeplug-1", &shas[0], &shas[1]),
+    );
+    add_waiver(&old, MAINTAINER, &shas[1]);
+    // the waiver releases c1; the walk must hold again at c3, but check carried on past it
+    let (new, held) = changed(&old, |l| {
+        add_gits(l, "codeplug-1", &[&shas[1], &shas[2], &shas[3]]);
+        l.epochs[0].held_at.clear();
+        l.upstream_head = shas[3].clone();
+    });
+    refused(
+        &validate(&up, &old, &new, &held),
+        &["codeplug-1", &shas[3], "core/codeplug/codeplug_tag.c"],
+    );
+}
+
+#[test]
+fn recheck_refuses_a_waiver_whose_author_check_fails() {
+    let edit = codeplug_edit("/* edited */\n");
+    for email in ["someone@example.com", BOT] {
+        let (up, shas) = upstream("recheck-author-up", &[&edit]);
+        let old = list_repo(
+            "recheck-author-list",
+            &shas[1],
+            &epoch("codeplug-1", &shas[0], &shas[1]),
+        );
+        add_waiver(&old, email, &shas[1]);
+        let (new, held) = changed(&old, |l| {
+            add_gits(l, "codeplug-1", &[&shas[1]]);
+            l.epochs[0].held_at.clear();
+        });
+        refused(
+            &validate(&up, &old, &new, &held),
+            &["codeplug-1", &shas[1], "core/codeplug/codeplug_tag.c"],
+        );
+    }
+}
+
+#[test]
+fn recheck_accepts_commits_with_no_hits() {
+    let one = |d: &Path| write(d, "README.md", "1\n");
+    let two = |d: &Path| write(d, "docs/other.md", "2\n");
+    let (up, shas) = upstream("recheck-clean-up", &[&one, &two]);
+    let old = list_repo(
+        "recheck-clean-list",
+        &shas[0],
+        &(epoch("codeplug-1", &shas[0], "")
+            + &epoch("iddb-1", &shas[0], "")
+            + &epoch("live-1", &shas[0], "")),
+    );
+    let (new, held) = changed(&old, |l| {
+        for id in ["codeplug-1", "iddb-1", "live-1"] {
+            add_gits(l, id, &[&shas[1], &shas[2]]);
+        }
+        l.upstream_head = shas[2].clone();
+    });
+    accepted(&validate(&up, &old, &new, &held));
+}
+
+#[test]
+fn recheck_accepts_a_hit_under_the_maintainers_waiver() {
+    let edit = codeplug_edit("/* edited */\n");
+    let (up, shas) = upstream("recheck-waived-up", &[&edit]);
+    let old = list_repo(
+        "recheck-waived-list",
+        &shas[1],
+        &epoch("codeplug-1", &shas[0], &shas[1]),
+    );
+    add_waiver(&old, MAINTAINER, &shas[1][..8]);
+    let (new, held) = changed(&old, |l| {
+        add_gits(l, "codeplug-1", &[&shas[1]]);
+        l.epochs[0].held_at.clear();
+    });
+    accepted(&validate(&up, &old, &new, &held));
+}
+
+/// Hits are per area: a codeplug edit holds codeplug, and live admits it.
+#[test]
+fn recheck_reads_hits_per_area() {
+    let edit = codeplug_edit("/* edited */\n");
+    let (up, shas) = upstream("recheck-area-up", &[&edit]);
+    let old = list_repo(
+        "recheck-area-list",
+        &shas[0],
+        &(epoch("codeplug-1", &shas[0], "") + &epoch("live-1", &shas[0], "")),
+    );
+    let (new, held) = changed(&old, |l| {
+        add_gits(l, "live-1", &[&shas[1]]);
+        l.epochs[0].held_at = shas[1].clone();
+        l.upstream_head = shas[1].clone();
+    });
+    accepted(&validate(&up, &old, &new, &held));
+}
+
+/// A legitimate run is never refused: the real walk over a fixture with a waiver release, a live-only hit, a later
+/// codeplug hit and a flash map change, validated against the list it read.
+#[test]
+fn recheck_accepts_the_jobs_own_output() {
+    let edit = codeplug_edit("/* edited */\n");
+    let two = |d: &Path| write(d, "README.md", "2\n");
+    let radio = |d: &Path| {
+        write(
+            d,
+            "core/debuglink/debuglink.c",
+            &DEBUGLINK_C.replace("return 1", "return 2"),
+        )
+    };
+    let shot = |d: &Path| {
+        write(
+            d,
+            "core/debuglink/debuglink.c",
+            &DEBUGLINK_C
+                .replace("return 1", "return 2")
+                .replace("return 0", "return 3"),
+        )
+    };
+    let map = |d: &Path| {
+        write(
+            d,
+            "boards/dm32/board.c",
+            &BOARD.replace("0x719000u", "0x71a000u"),
+        )
+    };
+    let (up, shas) = upstream("recheck-job-up", &[&edit, &two, &radio, &shot, &map]);
+    let list = list_repo(
+        "recheck-job-list",
+        &shas[2],
+        &(epoch("codeplug-1", &shas[0], &shas[1])
+            + &epoch("iddb-1", &shas[0], "")
+            + &epoch("live-1", &shas[0], "")),
+    );
+    add_waiver(&list, MAINTAINER, &shas[1]);
+    let held_lines = job_writes(&up, &list);
+    let new = list.with_file_name("new.toml");
+    std::fs::copy(&list, &new).unwrap();
+    git(
+        list.parent().unwrap(),
+        BOT,
+        &["checkout", "-q", "--", "known-good.toml"],
+    );
+    let held = list.with_file_name("held.jsonl");
+    std::fs::write(&held, &held_lines).unwrap();
+    let text = std::fs::read_to_string(&new).unwrap();
+    // the walk did what this fixture is for: codeplug and iddb held at the flash map change, live at cmd_radio
+    for (area, at) in [("codeplug", 5), ("iddb", 5), ("live", 3)] {
+        assert!(
+            held_lines.contains(&format!("\"area\":\"{area}\",\"sha\":\"{}\"", shas[at])),
+            "{area} at c{at}: {held_lines}"
+        );
+    }
+    assert!(text.contains(&shas[4][..8]), "{text}");
+    accepted(&validate(&up, &list, &new, &held));
+}
+
+/// The waiver author lookup reads the list branch's history: a shallow clone would credit every waiver to its one
+/// commit's author, so the validator refuses to run on one.
+#[test]
+fn recheck_refuses_a_shallow_list_history() {
+    let edit = codeplug_edit("/* edited */\n");
+    let (up, shas) = upstream("recheck-shallow-up", &[&edit]);
+    let full = list_repo(
+        "recheck-shallow-full",
+        &shas[1],
+        &epoch("codeplug-1", &shas[0], &shas[1]),
+    );
+    add_waiver(&full, MAINTAINER, &shas[1]);
+    let d = dir("recheck-shallow-list");
+    std::fs::remove_dir(&d).unwrap();
+    git(
+        d.parent().unwrap(),
+        BOT,
+        &[
+            "clone",
+            "-q",
+            "--depth",
+            "1",
+            &format!("file://{}", full.parent().unwrap().display()),
+            d.to_str().unwrap(),
+        ],
+    );
+    let old = d.join("known-good.toml");
+    let (new, held) = changed(&old, |l| {
+        add_gits(l, "codeplug-1", &[&shas[1]]);
+        l.epochs[0].held_at.clear();
+    });
+    refused(&validate(&up, &old, &new, &held), &["shallow"]);
+}
+
+/// `publish` validates against its own checkout of `known-good`, whose history the waiver author lookup reads: the
+/// checkout must be whole (the validator refuses a shallow one, so without this every run would fail).
+#[test]
+fn publish_checks_out_the_whole_list_history() {
+    let yml = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.github/workflows/known-good.yml"),
+    )
+    .unwrap();
+    let publish = &yml[yml.find("\n  publish:\n").expect("a publish job")..];
+    let list = publish
+        .split("- uses: ")
+        .find(|s| s.starts_with("actions/checkout@") && s.contains("path: list"))
+        .expect("publish checks out the list");
+    assert!(list.contains("fetch-depth: 0"), "{list}");
 }

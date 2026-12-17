@@ -30,11 +30,20 @@ it was. Each open epoch's `gits` may only grow, and only by commits on upstream'
 hold may be cleared or moved on only when the list already has a waiver for that area naming the held commit (the
 same rule the walk uses: the full hash or a prefix of at least 8 hex characters). Until it has one, the held epoch
 may not gain the held commit or any later one, whatever `held_at` says. The waivers must be exactly as they
-were, and `updated` may not go back or be more than 10 minutes in the future. Each held line must name a real hold,
+were, and `updated` may not go back or be more than 10 minutes in the future. `publish` also re-checks the holds
+itself rather than trusting `check` to have set them: for every commit added to an epoch it reads again, from git
+alone, the paths, flash map values and debug-link sections and functions the commit changed against its first parent.
+A commit that hits the epoch's area is refused unless the list it read already has a waiver for that area and commit
+that you added (the same author check the walk makes, read from the `known-good` branch's history). So a tampered
+`check` cannot leave a hold out, or carry on past a later hit once your waiver has released an earlier one. Each held line must name a real hold,
 with short reasons, and there are at most 20 of them. On any violation the run fails, nothing is committed and no
 issue is opened. What `publish` commits is not `check`'s file itself but the list the validator read, written out
 again by main's code (`known-good-job --canonical`), so a comment or an unknown key in `check`'s file never reaches
 the branch.
+
+The one thing `publish` cannot re-check is the behaviour check: it runs upstream's editor, which is code from
+upstream, and that runs only in `check`. This is the one accepted residual risk: a tampered `check` could hide a
+change that alters behaviour only, one with no path, flash map or debug-link hit, and nothing else.
 
 `check` also records the `known-good` commit it read. That record is untrusted like the rest, so `publish` fetches
 `known-good` from origin and goes on only when the branch's tip is exactly that commit; it then validates against the

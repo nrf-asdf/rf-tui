@@ -5,7 +5,8 @@
 # editor under Node, via regen.sh) with read-only permissions and no credentials; `publish` holds the write token and
 # runs nothing from upstream. `check`'s output is untrusted (upstream's code ran there), so `publish` builds main's
 # known-good crate itself (no cache from `check`) and runs `known-good-job --validate-update`, which lets through only
-# the changes the walk can make, before it commits or opens an issue. It commits the validated list as main's code
+# the changes the walk can make, and recomputes from git alone every rule (a) hit of the commits `check` added, before
+# it commits or opens an issue. It commits the validated list as main's code
 # writes it (`known-good-job --canonical`), never `check`'s file as such.
 # `check` records the `known-good` commit it read. `publish` fetches the branch from origin and goes on only when
 # its tip is exactly that commit (`check`'s record is untrusted too, so it is never checked out on its own word), then
@@ -117,11 +118,14 @@ jobs:
       - name: Build the validator
         working-directory: src
         run: cargo build --release --locked -p known-good
-      # the list branch as origin has it now; the next step makes sure it is the commit `check` read
+      # the list branch as origin has it now; the next step makes sure it is the commit `check` read. Its whole
+      # history: the validator reads each waiver's author from it (it refuses a shallow clone, whose one commit would
+      # read as the author of every waiver)
       - uses: actions/checkout@v4
         with:
           ref: known-good
           path: list
+          fetch-depth: 0
       # `list-sha` comes from `check`, so it is untrusted: a commit that only descends from the tip (one GitHub serves
       # from a fork, say) would let `check` choose OLD below and slip past the validator. So OLD is never taken from
       # it: origin's `known-good` tip is fetched, and the run goes on only when `list-sha` is exactly that commit. The
@@ -147,7 +151,10 @@ jobs:
         run: git clone --filter=blob:none --no-checkout --origin upstream "$UPSTREAM_URL" "$RUNNER_TEMP/upstream"
       - name: Validate check's output
         # any change the walk cannot make (an epoch edited, a waiver touched, a git upstream/main does not have, a
-        # held line that is not a hold) fails the run here: nothing is committed and no issue is opened
+        # held line that is not a hold) fails the run here: nothing is committed and no issue is opened. The walk's
+        # holds are re-checked too: every added git's path, flash map and debuglink hits are computed again from git
+        # alone, and a commit with hits passes only under a waiver the maintainer added (read from list/'s history).
+        # Only the behaviour check, which needs upstream's code, is taken on check's word.
         run: |
           src/target/release/known-good-job \
             --validate-update list/known-good.toml "$RUNNER_TEMP/out/known-good.toml" \

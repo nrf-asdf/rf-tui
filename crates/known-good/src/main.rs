@@ -12,8 +12,11 @@
 //! untrusted. NEW must be a change the walk can make to OLD ([`known_good::validate_update`]): the commits it may add
 //! are those on DIR's `upstream/main` first-parent line after the walk's baseline up to NEW's `upstream_head`, which
 //! must be at or after OLD's and on `upstream/main`. FILE must be held lines the walk can print for NEW
-//! ([`known_good::validate_held`]). `updated` may be at most 10 minutes ahead of this machine's clock. Only git reads
-//! DIR: nothing in it is built or run.
+//! ([`known_good::validate_held`]). `updated` may be at most 10 minutes ahead of this machine's clock. The walk's holds
+//! are re-checked ([`known_good::validate_hits`]): each added git's rule (a) hits are read again from DIR against its
+//! first parent, and a commit with hits passes only under an OLD waiver whose author check passes on OLD's history, so
+//! OLD must be the list file as committed in a whole (not shallow) clone of the list's branch. Only git reads DIR:
+//! nothing in it is built or run.
 //!
 //! `known-good-job --canonical FILE`: prints the list in FILE as [`known_good::to_toml`] writes it. [`parse`] keeps
 //! reading lists with keys it does not know (older clients must read newer lists), so TOML comments and unknown keys
@@ -29,8 +32,8 @@ use std::process::{Command, exit};
 
 use known_good::watch::{self, FUNCTION_FILES, Hunk};
 use known_good::{
-    Area, Commit, Held, List, Waiver, parse, to_toml, update, utc_stamp, validate_held,
-    validate_update, waiver_author_ok,
+    Area, Commit, Held, List, Waiver, hits, parse, to_toml, update, utc_stamp, validate_held,
+    validate_hits, validate_update, waiver_author_ok,
 };
 
 const DEBUGLINK_MD: &str = "docs/spec/debuglink.md";
@@ -312,6 +315,34 @@ fn place_epochs(dir: &Path, list: &List, base: &str, head: &str, history: &[Comm
     }
 }
 
+/// Whether waiver `w` counts: the commit on the list's branch that added its `commit = "..."` line to `list_name` (in
+/// the repo at `list_dir`) is the maintainer's ([`waiver_author_ok`]).
+fn waiver_ok(list_dir: &Path, list_name: &str, w: &Waiver) -> bool {
+    if !w.commit.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    let pattern = format!("commit *= *\"{}", w.commit);
+    git(
+        list_dir,
+        &["log", "--format=%ae", "-G", &pattern, "--", list_name],
+    )
+    .is_some_and(|out| waiver_author_ok(&out))
+}
+
+/// The directory and file name of a list path (`known-good.toml` alone is in `.`).
+fn list_location(list: &Path) -> (&Path, String) {
+    let dir = list
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let name = list
+        .file_name()
+        .unwrap_or_else(|| usage())
+        .to_string_lossy()
+        .into_owned();
+    (dir, name)
+}
+
 fn json_str(s: &str) -> String {
     let mut o = String::from("\"");
     for c in s.chars() {
@@ -394,6 +425,38 @@ fn validate(v: &Validate) {
     if let Err(e) = validate_update(&old, &new, &range, &latest) {
         fail(format!("refused: {}: {e}", v.new.display()));
     }
+    // the walk's holds, re-checked here: every added git's rule (a) hits, from git alone, and the waivers' authors
+    // from OLD's own history (the `known-good` branch, which must be whole: a shallow clone's one commit would read as
+    // the author of every waiver)
+    let (list_dir, list_name) = list_location(&v.old);
+    if git_or_fail(list_dir, &["rev-parse", "--is-shallow-repository"]).trim() != "false" {
+        fail(format!(
+            "refused: {} is in a shallow clone: the waivers' authors can't be read from its history",
+            v.old.display()
+        ));
+    }
+    let read: RefCell<HashMap<String, (Commit, Commit)>> = RefCell::new(HashMap::new());
+    let hits_at = |area: Area, sha: &str| -> Vec<String> {
+        if !read.borrow().contains_key(sha) {
+            let parent = git_or_fail(dir, &["rev-parse", &format!("{sha}^")])
+                .trim()
+                .to_string();
+            let changed = log(dir, &parent, sha)
+                .into_iter()
+                .find(|(s, _)| s == sha)
+                .map(|(_, c)| c)
+                .unwrap_or_else(|| fail(format!("can't list what {sha} changed")));
+            let pair = (commit(dir, &parent, vec![]), commit(dir, sha, changed));
+            read.borrow_mut().insert(sha.to_string(), pair);
+        }
+        let read = read.borrow();
+        let (prev, c) = &read[sha];
+        hits(area, prev, c)
+    };
+    let waivers_ok = |w: &Waiver| waiver_ok(list_dir, &list_name, w);
+    if let Err(e) = validate_hits(&old, &new, &range, &hits_at, &waivers_ok) {
+        fail(format!("refused: {}: {e}", v.new.display()));
+    }
     if let Err(e) = validate_held(&held, &new) {
         fail(format!("refused: {}: {e}", v.held.display()));
     }
@@ -467,28 +530,8 @@ fn main() {
     };
 
     // a waiver counts if the maintainer's commit added its `commit = "..."` line on the list's branch
-    let list_dir = a
-        .list
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let list_name = a
-        .list
-        .file_name()
-        .unwrap_or_else(|| usage())
-        .to_string_lossy()
-        .into_owned();
-    let waivers_ok = |w: &Waiver| -> bool {
-        if !w.commit.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return false;
-        }
-        let pattern = format!("commit *= *\"{}", w.commit);
-        git(
-            list_dir,
-            &["log", "--format=%ae", "-G", &pattern, "--", &list_name],
-        )
-        .is_some_and(|out| waiver_author_ok(&out))
-    };
+    let (list_dir, list_name) = list_location(&a.list);
+    let waivers_ok = |w: &Waiver| waiver_ok(list_dir, &list_name, w);
 
     let (out, held) = update(&list, &history, &behaviour_ok, &waivers_ok);
     if !a.dry_run {
