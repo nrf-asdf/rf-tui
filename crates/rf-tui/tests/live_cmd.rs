@@ -1330,9 +1330,8 @@ fn tone_refusals_exit_2_with_nothing_sent() {
         &["tone", "tx", "x"],
         &["tone", "both", "dcs", "024"], // not a standard DCS code
         &["tone", "both", "dcs", "028"], // not octal
-        &["tone", "both", "dcs", "0023"],
-        &["tone", "both", "dcs"],       // no code
-        &["tone", "tx", "88.5", "023"], // a code after a CTCSS tone
+        &["tone", "both", "dcs"],        // no code
+        &["tone", "tx", "88.5", "023"],  // a code after a CTCSS tone
         &["tone", "tx", "off", "023"],
         &["tone", "tx", "off", "--inverted"],
         &["tone", "tx", "88.5", "--inverted"],
@@ -1547,13 +1546,19 @@ fn status_shows_the_tones() {
     );
     let o = run_on(Borrowed(&mut r), &["status", "--json"], "", (false, false));
     let v: serde_json::Value = serde_json::from_str(o.out.trim()).unwrap();
-    assert_eq!(v["rx_tone"]["kind"], "dcs", "{}", o.out);
-    assert_eq!(v["rx_tone"]["code"], "023", "{}", o.out);
-    assert_eq!(v["rx_tone"]["inverted"], false, "{}", o.out);
+    assert_eq!(v["tones"]["rx"]["kind"], "dcs", "{}", o.out);
+    assert_eq!(v["tones"]["rx"]["code"], "023", "{}", o.out);
+    assert_eq!(v["tones"]["rx"]["inverted"], false, "{}", o.out);
+    assert!(
+        v.get("tones_error").is_none(),
+        "no error key at the top: {}",
+        o.out
+    );
+    assert!(v["tones"].get("error").is_none(), "{}", o.out);
     let (r, _h) = radio_upstream();
     let o = run(r, &["status", "--json"]);
     let v: serde_json::Value = serde_json::from_str(o.out.trim()).unwrap();
-    assert_eq!(v["tx_tone"]["kind"], "none", "{}", o.out);
+    assert_eq!(v["tones"]["tx"]["kind"], "none", "{}", o.out);
 }
 
 #[test]
@@ -1566,13 +1571,126 @@ fn status_json_ctcss_tone() {
     h.advance(25);
     let o = run_on(Borrowed(&mut r), &["status", "--json"], "", (false, false));
     let v: serde_json::Value = serde_json::from_str(o.out.trim()).unwrap();
-    assert_eq!(v["tx_tone"]["kind"], "ctcss", "{}", o.out);
-    assert_eq!(v["tx_tone"]["hz"], 88.5, "{}", o.out);
+    assert_eq!(v["tones"]["tx"]["kind"], "ctcss", "{}", o.out);
+    assert_eq!(v["tones"]["tx"]["hz"], 88.5, "{}", o.out);
     let o = run_on(Borrowed(&mut r), &["status"], "", (false, false));
     assert!(
         o.out
             .contains("tones:    RX CTCSS 88.5 Hz, TX CTCSS 88.5 Hz"),
         "{}",
         o.out
+    );
+}
+
+fn tone_of(args: &[&str]) -> Result<Tone, String> {
+    match parse(args) {
+        LiveCmd::Tone(a) => rf_tui::live_cmd::parse_tone_args(&a),
+        _ => unreachable!(),
+    }
+}
+
+#[test]
+fn tone_parser_forms() {
+    let d023 = Tone::Dcs {
+        code: 0o023,
+        inverted: false,
+    };
+    assert_eq!(tone_of(&["tone", "tx", "OFF"]), Ok(Tone::None));
+    assert_eq!(tone_of(&["tone", "tx", "DCS", "023"]), Ok(d023));
+    assert_eq!(tone_of(&["tone", "tx", "dcs", "23"]), Ok(d023));
+    assert_eq!(
+        tone_of(&["tone", "tx", "dcs", "0023"]),
+        Ok(d023),
+        "leading zeros"
+    );
+    assert_eq!(
+        tone_of(&["tone", "tx", "88.50"]),
+        Ok(Tone::Ctcss(885)),
+        "trailing zeros"
+    );
+    assert_eq!(tone_of(&["tone", "tx", "067.0"]), Ok(Tone::Ctcss(670)));
+    assert_eq!(tone_of(&["tone", "tx", "0088.5"]), Ok(Tone::Ctcss(885)));
+    assert_eq!(
+        tone_of(&["tone", "tx", "100"]),
+        Ok(Tone::Ctcss(1000)),
+        "a whole number of Hz"
+    );
+    let e = tone_of(&["tone", "tx", "88"]).unwrap_err();
+    assert!(e.contains("did you mean 88.5"), "{e}");
+    let e = tone_of(&["tone", "tx", "88.55"]).unwrap_err();
+    assert!(e.contains("at most one decimal"), "{e}");
+    let e = tone_of(&["tone", "tx", "dcs", "024"]).unwrap_err();
+    assert!(e.contains("octal digits"), "{e}");
+    assert!(
+        !e.contains("three octal digits"),
+        "the rule is not three digits: {e}"
+    );
+    assert!(e.contains("did you mean 023 or 025"), "{e}");
+}
+
+#[test]
+fn tone_note_says_where_the_tone_lives() {
+    use rf_tui::live_cmd::tone_note;
+    assert_eq!(tone_note(false, "P"), "(temporary on a channel)");
+    let v = tone_note(true, "/dev/x");
+    assert!(v.contains("saved with the VFO"), "{v}");
+    assert!(v.contains("a restart included"), "{v}");
+    assert!(v.contains("rf-tui live tone --port /dev/x both off"), "{v}");
+    assert!(!v.contains("temporary"), "{v}");
+}
+
+#[test]
+fn tone_already_set_sends_nothing() {
+    let (mut r, h) = radio();
+    // channel 2 "CTCSS Rpt": 88.5 Hz both ways
+    let f = encode(RADIO, 0x21, &[2, 1, 0]).unwrap();
+    r.write_all(&f).unwrap();
+    let mut buf = [0u8; 64];
+    let _ = r.read(&mut buf, Duration::from_millis(50));
+    h.advance(25);
+    let o = run_on(
+        Borrowed(&mut r),
+        &["tone", "both", "88.5"],
+        "",
+        (false, false),
+    );
+    assert_eq!(o.code, 0, "{}", o.err);
+    assert!(
+        o.out
+            .contains("RX tone CTCSS 88.5 Hz, TX tone CTCSS 88.5 Hz (already set)"),
+        "{}",
+        o.out
+    );
+    assert!(tone_ops(&h).is_empty(), "no op 10: {:?}", tone_ops(&h));
+    assert!(h.fence().block);
+    // one side matching is not enough
+    let o = run_on(
+        Borrowed(&mut r),
+        &["tone", "tx", "100.0"],
+        "",
+        (false, false),
+    );
+    assert_eq!(o.code, 0, "{}", o.err);
+    assert_eq!(tone_ops(&h).len(), 1);
+}
+
+#[test]
+fn tone_refused_during_talkaround_or_reverse() {
+    use rf_tui::live_cmd::split_refusal;
+    let core =
+        |extra: &str| view::parse_section(&format!("section=core\nstate=idle\n{extra}")).unwrap();
+    // no `split` key: a build without talkaround / reverse (the fork's)
+    assert_eq!(split_refusal(&core("")), None);
+    assert_eq!(split_refusal(&core("split=0\n")), None);
+    let w = split_refusal(&core("split=1\n")).expect("talkaround refused");
+    assert!(w.contains("talkaround"), "{w}");
+    assert!(
+        split_refusal(&core("split=2\n"))
+            .expect("reverse refused")
+            .contains("reverse")
+    );
+    assert!(
+        split_refusal(&core("split=x\n")).is_some(),
+        "a garbled value is not taken as off"
     );
 }

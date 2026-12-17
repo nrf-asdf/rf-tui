@@ -729,7 +729,7 @@ Live control over the debug link (open firmware, a firmware this build knows, a 
     rf-tui live vfo MHZ --port PATH                    # the VFO, on a frequency (e.g. 145.500)
     rf-tui live mode fm|dmr [--cc N] [--ts 1|2] --port PATH   # temporary on a channel
     rf-tui live power low|next --port PATH             # temporary on a channel
-    rf-tui live tone tx|rx|both (off | HZ | dcs CODE [--inverted]) --port PATH   # FM, temporary on a channel
+    rf-tui live tone tx|rx|both (off | HZ | dcs CODE [--inverted]) --port PATH   # FM; temporary on a channel, saved on the VFO
     rf-tui live key up|down|back [--long] --port PATH  # home screen only
     rf-tui live watch [--for SECS] [--json] --port PATH   # print received calls as they end
     rf-tui live tx-fence status|off --port PATH
@@ -757,18 +757,22 @@ aside; the view names only the channel (or zone) on view, so a name search moves
 and, if nothing matches, puts the radio back where it was.
 
 `tone` sets the TX, RX or both sub-audio tones (RADIO op 10) and reads them back from the radio's `channel` view
-(`ch.rx_tone` / `ch.tx_tone`): `tone tx 88.5` (CTCSS, Hz with one decimal), `tone both dcs 023` (DCS, the code in
-octal), `tone rx dcs 023 --inverted`, `tone both off`. Only the standard tones go out, the firmware's own lists
-(`core/radio/tones.c`: 50 CTCSS tones from 67.0 to 254.1 Hz, 104 DCS codes from 023 to 754); anything else exits 2
-with nothing sent. The radio takes a tone only in FM, so outside FM it exits 3 with nothing sent. Like `mode` and
-`power` the tone is temporary on a channel (it ends when the channel changes), and the TX fence stays blocking: it
-sets the tone the next transmission would use and transmits nothing.
+(`ch.rx_tone` / `ch.tx_tone`): `tone tx 88.5` (CTCSS, Hz with at most one decimal), `tone both dcs 023` (DCS, the
+code in octal, leading zeros optional), `tone rx dcs 023 --inverted`, `tone both off`. Only the standard tones go
+out, the firmware's own lists (`core/radio/tones.c`: 50 CTCSS tones from 67.0 to 254.1 Hz, 104 DCS codes from 023 to
+754); anything else exits 2 with nothing sent, with the nearest standard tone suggested. The radio takes a tone only
+in FM, and a tone set during talkaround or reverse would not survive it ending (the `core` view's `split`): either
+exits 3 with nothing sent. A tone already in force is reported `(already set)` and nothing is sent. **Where the tone
+lives depends on what the radio is on.** On a channel it is temporary, like `mode` and `power`: it ends when the
+channel changes. On the VFO it is the VFO's own setting, which the radio saves: it stays until changed, a restart
+included, so clear it with `tone both off`. Either way the TX fence stays blocking: it sets the tone the next
+transmission would use and transmits nothing.
 
 | code | meaning |
 |------|---------|
 | 0 | done, and the radio's view shows it (read-only commands: read) |
 | 2 | usage error (a tone not on the standard lists among them), or `tx-fence off` without a terminal on stdin and stdout |
-| 3 | refused before the request was sent: the port, identify, a channel or zone that does not exist, not the home screen (`key`), not in FM (`tone`); also a `--name` that matched nothing (after the search put the radio back) |
+| 3 | refused before the request was sent: the port, identify, a channel or zone that does not exist, not the home screen (`key`), not in FM or talkaround / reverse on (`tone`); also a `--name` that matched nothing (after the search put the radio back) |
 | 5 | `tx-fence off`: the typed answer was not the word |
 | 6 | sent, but the radio refused it or its view does not show the effect |
 | 8 | the TX fence could not be set or confirmed blocking. Every control command is sent only right after the fence was confirmed blocking, so none went out while it was not; earlier ones in the same command may have (the output says so, and where a search left the radio). Also when the command itself succeeded but the fence could not be confirmed afterwards (its own outcome is printed first) |

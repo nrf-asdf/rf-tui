@@ -47,8 +47,9 @@ Exit codes:
   2  usage error (a tone not on the standard lists among them), or tx-fence off without a terminal on stdin and
      stdout
   3  refused before the request was sent: the port, identify (unknown firmware, not a DM-32), a channel or zone
-     that does not exist, the radio not on its home screen (key), not in FM (tone). A --name that matches nothing also exits 3:
-     the search moves through the zone (or the zones) and puts the radio back where it was
+     that does not exist, the radio not on its home screen (key), not in FM or talkaround / reverse on (tone). A
+     --name that matches nothing also exits 3: the search moves through the zone (or the zones) and puts the radio
+     back where it was
   5  tx-fence off: the typed answer was not the word
   6  sent, but the radio refused it or its view does not show the effect (tx-fence off: the fence was not seen
      lifted)
@@ -90,7 +91,7 @@ pub enum LiveCmd {
     Mode(ModeArgs),
     /// Power (temporary on a channel): the lowest level, or the next.
     Power(PowerArgs),
-    /// The TX, RX or both sub-audio tones (FM, temporary on a channel): off, a CTCSS tone or a DCS code.
+    /// The TX, RX or both sub-audio tones (FM; temporary on a channel, saved on the VFO): off, CTCSS or DCS.
     #[command(long_about = TONE_ABOUT)]
     Tone(ToneArgs),
     /// A key press on the home screen: up, down or back only.
@@ -170,17 +171,20 @@ pub struct PowerArgs {
 const TONE_ABOUT: &str = "\
 The TX, RX or both sub-audio tones: RADIO op 10, then the radio's channel view read back.
 
-  rf-tui live tone --port P tx 88.5            CTCSS, Hz with one decimal
-  rf-tui live tone --port P both dcs 023       DCS, the code in octal
+  rf-tui live tone --port P tx 88.5            CTCSS, Hz with at most one decimal
+  rf-tui live tone --port P both dcs 023       DCS, the code in octal (leading zeros optional)
   rf-tui live tone --port P rx dcs 023 --inverted
   rf-tui live tone --port P both off
 
 Only the standard tones are sent, the firmware's own lists (core/radio/tones.c): the 50 CTCSS tones from 67.0 to
 254.1 Hz, and the 104 DCS codes from 023 to 754, each normal or inverted. Anything else exits 2 with nothing sent.
 
-The radio takes a tone only in FM (anything else exits 3 with nothing sent). The tone is temporary on a channel: it
-lasts until the channel changes, like `live mode` and `live power`. The TX fence stays blocking: this sets the tone
-the next transmission would use, and transmits nothing.";
+The radio takes a tone only in FM, and not while talkaround or reverse is on (a tone set then would not survive it
+ending): either exits 3 with nothing sent. A tone already in force is reported `(already set)`, with nothing sent.
+
+On a channel the tone is temporary: it lasts until the channel changes, like `live mode` and `live power`. On the VFO
+it is the VFO's own setting: the radio saves it, so it stays until changed, a restart included (`both off` clears
+it). The TX fence stays blocking: this sets the tone the next transmission would use, and transmits nothing.";
 
 #[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WhichArg {
@@ -203,7 +207,7 @@ impl From<WhichArg> for Which {
 pub struct ToneArgs {
     /// Which tone to set.
     pub which: WhichArg,
-    /// `off`, a CTCSS tone in Hz with one decimal (88.5), or `dcs` followed by the code.
+    /// `off`, a CTCSS tone in Hz with at most one decimal (88.5), or `dcs` followed by the code.
     pub tone: String,
     /// With `dcs`: the code, in octal (023).
     pub code: Option<String>,
@@ -214,7 +218,31 @@ pub struct ToneArgs {
     pub port: PortArg,
 }
 
+/// The nearest standard entries to `v` (one, or the two either side when `v` falls between them), when `v` is within
+/// `near` of one: a "did you mean" hint, or nothing.
+fn nearest(list: &[u16], v: u32, near: u32, show: impl Fn(u16) -> String) -> String {
+    let below = list.iter().rev().find(|&&x| u32::from(x) <= v);
+    let above = list.iter().find(|&&x| u32::from(x) >= v);
+    let close: Vec<String> = [below, above]
+        .into_iter()
+        .flatten()
+        .filter(|&&x| u32::from(x).abs_diff(v) <= near)
+        .map(|&x| show(x))
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if close.is_empty() {
+        String::new()
+    } else {
+        format!(" (did you mean {}?)", close.join(" or "))
+    }
+}
+
 /// `live tone`'s tone, checked against the standard lists. `Err`: why it cannot be sent.
+///
+/// The words are case-blind. DCS: octal digits, leading zeros allowed (`23`, `023`, `0023`); the value must be a
+/// standard code. CTCSS: Hz as a number with at most one decimal that counts (`88.5`, `88.50`, `088.5`, `100`); the
+/// value must be a standard tone.
 pub fn parse_tone_args(a: &ToneArgs) -> Result<Tone, String> {
     let word = a.tone.trim().to_ascii_lowercase();
     match word.as_str() {
@@ -228,19 +256,32 @@ pub fn parse_tone_args(a: &ToneArgs) -> Result<Tone, String> {
             let Some(code) = a.code.as_deref().map(str::trim) else {
                 return Err("`dcs` needs a code, in octal (e.g. `dcs 023`)".into());
             };
-            let octal =
-                (1..=3).contains(&code.len()) && code.bytes().all(|b| (b'0'..=b'7').contains(&b));
-            let t = octal
-                .then(|| u16::from_str_radix(code, 8).ok())
-                .flatten()
-                .map(|code| Tone::Dcs {
-                    code,
-                    inverted: a.inverted,
-                })
-                .filter(subtone::is_standard);
-            t.ok_or_else(|| {
-                format!("`{code}` is not a standard DCS code (three octal digits, 023 to 754, on the standard list)")
-            })
+            let bad = |hint: String| {
+                format!(
+                    "`{code}` is not a standard DCS code: octal digits, 023 to 754, on the standard list{hint}"
+                )
+            };
+            if code.is_empty() || !code.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
+                return Err(bad(String::new()));
+            }
+            let digits = code.trim_start_matches('0');
+            let value = if digits.is_empty() {
+                Some(0)
+            } else if digits.len() > 3 {
+                None
+            } else {
+                u16::from_str_radix(digits, 8).ok()
+            };
+            let t = value.map(|code| Tone::Dcs {
+                code,
+                inverted: a.inverted,
+            });
+            match t {
+                Some(t) if subtone::is_standard(&t) => Ok(t),
+                _ => Err(bad(value.map_or(String::new(), |v| {
+                    nearest(&subtone::DCS, u32::from(v), 0o10, |x| format!("{x:03o}"))
+                }))),
+            }
         }
         _ => {
             if a.code.is_some() {
@@ -252,27 +293,71 @@ pub fn parse_tone_args(a: &ToneArgs) -> Result<Tone, String> {
             if a.inverted {
                 return Err("--inverted is for a DCS code only".into());
             }
-            let bad = || {
+            let bad = |hint: String| {
                 format!(
-                    "`{}` is not a standard CTCSS tone: Hz with one decimal, 67.0 to 254.1, on the standard list \
-                     (or `off`, or `dcs` and a code)",
+                    "`{}` is not a standard CTCSS tone: Hz with at most one decimal, 67.0 to 254.1, on the standard \
+                     list (or `off`, or `dcs` and a code){hint}",
                     a.tone
                 )
             };
-            let (int, frac) = word.split_once('.').ok_or_else(bad)?;
-            if !(2..=3).contains(&int.len())
-                || !int.bytes().all(|b| b.is_ascii_digit())
-                || frac.len() != 1
-                || !frac.bytes().all(|b| b.is_ascii_digit())
+            let (int, frac) = word.split_once('.').unwrap_or((word.as_str(), ""));
+            let frac = frac.trim_end_matches('0');
+            let int = int.trim_start_matches('0');
+            if !word.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+                || word.bytes().filter(|&b| b == b'.').count() > 1
+                || !word.bytes().any(|b| b.is_ascii_digit())
             {
-                return Err(bad());
+                return Err(bad(String::new()));
             }
-            let tenths =
-                int.parse::<u16>().map_err(|_| bad())? * 10 + u16::from(frac.as_bytes()[0] - b'0');
-            Some(Tone::Ctcss(tenths))
-                .filter(subtone::is_standard)
-                .ok_or_else(bad)
+            if frac.len() > 1 {
+                return Err(bad(String::new()));
+            }
+            if int.len() > 4 {
+                return Err(bad(String::new()));
+            }
+            let tenths = int.parse::<u32>().unwrap_or(0) * 10
+                + frac.bytes().next().map_or(0, |b| u32::from(b - b'0'));
+            match u16::try_from(tenths).ok().map(Tone::Ctcss) {
+                Some(t) if subtone::is_standard(&t) => Ok(t),
+                _ => Err(bad(nearest(&subtone::CTCSS, tenths, 20, |x| {
+                    format!("{}.{}", x / 10, x % 10)
+                }))),
+            }
         }
+    }
+}
+
+/// Where a tone set by `live tone` lives. On a channel it is temporary (radio_sm.c `set_temporary`). On the VFO it is
+/// the VFO's own setting: `tone_request` copies it into the VFO channel (radio_sm.c:9622-9625), `set_temporary` never
+/// flags it there (:529, :539), and `persist_vfo` saves it after the request (:10154, :8296-8299), so it comes back
+/// after a restart (`restore_vfo` :8256-8258).
+pub fn tone_note(vfo: bool, port: &str) -> String {
+    if vfo {
+        format!(
+            "(saved with the VFO: it stays until changed, a restart included; `rf-tui live tone --port {port} both off` \
+             clears it)"
+        )
+    } else {
+        "(temporary on a channel)".into()
+    }
+}
+
+/// The `core` view's `split` (talkaround or reverse, radio-features.md 6.3): a tone set while one is on does not
+/// survive it ending (radio_sm.c:9574, `split_apply` puts the channel's tones back), so `tone` refuses. No `split`
+/// key: a build without talkaround and reverse (the fork's), nothing to refuse. A garbled value is refused, never
+/// taken as off.
+pub fn split_refusal(core: &view::Section) -> Option<String> {
+    match core.get("split") {
+        None | Some("0") => None,
+        Some("1") => {
+            Some("talkaround is on (split=1): a tone set now would not survive it ending".into())
+        }
+        Some("2") => {
+            Some("reverse is on (split=2): a tone set now would not survive it ending".into())
+        }
+        Some(v) => Some(format!(
+            "the view's talkaround / reverse state is `split={v}`, not one rf-tui knows"
+        )),
     }
 }
 
@@ -555,9 +640,19 @@ pub fn run_live_with<T: Transport>(
                             &format!("a tone is an FM setting, and the radio is in {}", st.mode),
                         ));
                     }
-                    Ok(())
+                    let core = view::read_section(p, timeout, view::SECTION_CORE, "core")
+                        .map_err(|e| refuse(err, &format!("reading the core view: {e}")))?;
+                    if let Some(why) = split_refusal(&core) {
+                        return Err(refuse(err, &why));
+                    }
+                    let tones = read_tones(p, timeout)
+                        .map_err(|e| refuse(err, &format!("reading the channel view: {e}")))?;
+                    Ok((st.vfo, tones))
                 },
-                |s, (), err| set_tone(s, a.which.into(), t, timeout, out, err),
+                |s, (vfo, now), err| {
+                    let note = tone_note(vfo, &a.port.port);
+                    set_tone(s, a.which.into(), t, now, &note, timeout, out, err)
+                },
             )
         }
         LiveCmd::Key(a) => key(port, id, a, timeout, out, err),
@@ -1164,10 +1259,13 @@ fn read_tones(t: &mut dyn Transport, timeout: Duration) -> Result<(Tone, Tone), 
     view::read_channel(t, timeout).map(|c| (c.rx_tone, c.tx_tone))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn set_tone<T: Transport>(
     s: &mut ControlSession<T>,
     which: Which,
     t: Tone,
+    now: (Tone, Tone),
+    note: &str,
     timeout: Duration,
     out: &mut dyn Write,
     err: &mut dyn Write,
@@ -1178,6 +1276,16 @@ fn set_tone<T: Transport>(
         Which::Both => "RX and TX tones",
     };
     let seen = |(rx, tx): (Tone, Tone)| (!which.rx() || rx == t) && (!which.tx() || tx == t);
+    if seen(now) {
+        // as `channel` and `zone` say "(already there)": nothing to send
+        let _ = writeln!(
+            out,
+            "RX tone {}, TX tone {} (already set)",
+            tone_text(&now.0),
+            tone_text(&now.1)
+        );
+        return 0;
+    }
     if let Err(e) = s.command(|g| g.radio(RadioOp::tone(which, t))) {
         let sent = s.commands_sent() > 0 || !matches!(e, SessionError::FenceLost(_));
         return session_exit(e, sent, err);
@@ -1192,7 +1300,7 @@ fn set_tone<T: Transport>(
         if seen(tones) {
             let _ = writeln!(
                 out,
-                "RX tone {}, TX tone {} (temporary on a channel)",
+                "RX tone {}, TX tone {} {note}",
                 tone_text(&tones.0),
                 tone_text(&tones.1)
             );
@@ -1308,9 +1416,10 @@ fn print_status(
             "power": {"level": s.power + 1, "of": s.power_count, "name": s.power_name},
             "cc": s.cc,
             "ts": s.ts,
-            "rx_tone": tones.as_ref().ok().map(|t| tone_json(&t.0)),
-            "tx_tone": tones.as_ref().ok().map(|t| tone_json(&t.1)),
-            "tones_error": tones.as_ref().err(),
+            "tones": match tones {
+                Ok((rx, tx)) => serde_json::json!({"rx": tone_json(rx), "tx": tone_json(tx)}),
+                Err(e) => serde_json::json!({"error": e}),
+            },
             "screen": s.screen,
             "scan": match scan {
                 Ok(crate::onair::ScanState::Off) => serde_json::json!({"state": "off"}),
