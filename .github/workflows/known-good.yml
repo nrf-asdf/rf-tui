@@ -6,9 +6,11 @@
 # runs nothing from upstream. `check`'s output is untrusted (upstream's code ran there), so `publish` builds main's
 # known-good crate itself (no cache from `check`) and runs `known-good-job --validate-update`, which lets through only
 # the changes the walk can make, before it commits or opens an issue.
-# `check` records the `known-good` commit it read; `publish` commits on top of exactly that commit and pushes without
-# force. If someone pushed to `known-good` meanwhile (a waiver, say), the push is not a fast-forward and fails loudly,
-# and the next run starts again from the new branch tip. Nothing ever overwrites a commit it did not read.
+# `check` records the `known-good` commit it read. `publish` fetches the branch from origin and goes on only when
+# its tip is exactly that commit (`check`'s record is untrusted too, so it is never checked out on its own word), then
+# validates against it, commits on top of it and pushes without force. If someone pushed to `known-good` meanwhile (a
+# waiver, say), the run fails loudly, at the tip check or at the push, and the next run starts again from the new
+# branch tip. Nothing ever overwrites a commit it did not read.
 # A commit that needs a human look holds its area and opens one issue (see docs/known-good.md for how the maintainer
 # reviews it).
 # known-good-job exits 3 when it cannot be sure (an epoch it cannot place, an unreadable diff, a behaviour check that
@@ -102,16 +104,6 @@ jobs:
         with:
           name: known-good-result
           path: ${{ runner.temp }}/out
-      - name: The list commit check read
-        id: base
-        run: |
-          set -euo pipefail
-          sha="$(cat "$RUNNER_TEMP/out/list-sha")"
-          if ! [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::error::list-sha is not a commit hash"
-            exit 1
-          fi
-          echo "sha=$sha" >> "$GITHUB_OUTPUT"
       # the validator, from main, built here: nothing from `check` (its cache included) is run
       - uses: actions/checkout@v4
         with:
@@ -124,11 +116,31 @@ jobs:
       - name: Build the validator
         working-directory: src
         run: cargo build --release --locked -p known-good
-      # the list at exactly the commit `check` read; the push below is a fast-forward of it or nothing
+      # the list branch as origin has it now; the next step makes sure it is the commit `check` read
       - uses: actions/checkout@v4
         with:
-          ref: ${{ steps.base.outputs.sha }}
+          ref: known-good
           path: list
+      # `list-sha` comes from `check`, so it is untrusted: a commit that only descends from the tip (one GitHub serves
+      # from a fork, say) would let `check` choose OLD below and slip past the validator. So OLD is never taken from
+      # it: origin's `known-good` tip is fetched, and the run goes on only when `list-sha` is exactly that commit. The
+      # push below is a fast-forward of it or nothing.
+      - name: The list is still at the commit check read
+        working-directory: list
+        run: |
+          set -euo pipefail
+          sha="$(cat "$RUNNER_TEMP/out/list-sha")"
+          if ! [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::list-sha is not a commit hash"
+            exit 1
+          fi
+          git fetch --quiet --no-tags origin +refs/heads/known-good:refs/remotes/origin/known-good
+          tip="$(git rev-parse --verify 'refs/remotes/origin/known-good^{commit}')"
+          if [ "$tip" != "$sha" ]; then
+            echo "::error::check read known-good at $sha, but origin's known-good is at $tip: nothing is committed"
+            exit 1
+          fi
+          git checkout --quiet --detach "$tip"
       # cloned for its history only: nothing in it is checked out, built or run
       - name: Clone upstream
         run: git clone --filter=blob:none --no-checkout --origin upstream "$UPSTREAM_URL" "$RUNNER_TEMP/upstream"

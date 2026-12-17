@@ -399,3 +399,174 @@ fn unparseable_board_c_holds() {
     }
     assert!(!out.contains("\"live\""), "{out}");
 }
+
+/// The `run:` script of the step named `name` in `.github/workflows/known-good.yml`, dedented: the workflow's own
+/// shell, so these tests run what `publish` runs.
+fn workflow_step(name: &str) -> String {
+    let yml = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.github/workflows/known-good.yml"),
+    )
+    .unwrap();
+    let lines: Vec<&str> = yml.lines().collect();
+    let at = lines
+        .iter()
+        .position(|l| l.trim() == format!("- name: {name}"))
+        .unwrap_or_else(|| panic!("known-good.yml has no step named {name:?}"));
+    let step_indent = lines[at].len() - lines[at].trim_start().len();
+    let run = (at + 1..lines.len())
+        .take_while(|&i| {
+            let l = lines[i];
+            l.trim().is_empty() || l.len() - l.trim_start().len() > step_indent
+        })
+        .find(|&i| lines[i].trim() == "run: |")
+        .unwrap_or_else(|| panic!("step {name:?} has no `run: |` block"));
+    let key_indent = lines[run].len() - lines[run].trim_start().len();
+    let body: Vec<&str> = lines[run + 1..]
+        .iter()
+        .take_while(|l| l.trim().is_empty() || l.len() - l.trim_start().len() > key_indent)
+        .copied()
+        .collect();
+    let indent = body
+        .iter()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| l.len() - l.trim_start().len())
+        .min()
+        .unwrap_or(0);
+    body.iter()
+        .map(|l| l.get(indent..).unwrap_or(""))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n"
+}
+
+/// Runs a workflow step's script with bash in `cwd`, with `RUNNER_TEMP` (holding `out/`) and `GITHUB_OUTPUT` set.
+fn run_step(script: &str, cwd: &Path, runner_temp: &Path) -> Output {
+    Command::new("bash")
+        .arg("-c")
+        .arg(script)
+        .current_dir(cwd)
+        .env("RUNNER_TEMP", runner_temp)
+        .env("GITHUB_OUTPUT", runner_temp.join("github-output"))
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .unwrap()
+}
+
+/// `check` runs upstream's code, so the `list-sha` it hands `publish` is untrusted. `publish` fetches `known-good`
+/// from origin and goes on only when `list-sha` is exactly the branch's tip: not an older commit, not one that merely
+/// descends from the tip (a commit GitHub would serve from a fork through cross-fork object references), and not
+/// the tip of a clone that went stale while the run was going.
+#[test]
+fn publish_bases_on_the_branch_tip_only() {
+    let script = workflow_step("The list is still at the commit check read");
+    // origin: a bare repo whose known-good branch has k0 then k1
+    let work = dir("tip-work");
+    git(&work, BOT, &["init", "-q", "-b", "known-good"]);
+    write(&work, "known-good.toml", "format = 1\n");
+    git(&work, BOT, &["add", "-A"]);
+    git(&work, BOT, &["commit", "-qm", "k0"]);
+    let k0 = git(&work, BOT, &["rev-parse", "HEAD"]);
+    write(&work, "known-good.toml", "format = 1\n# k1\n");
+    git(&work, BOT, &["commit", "-qam", "k1"]);
+    let k1 = git(&work, BOT, &["rev-parse", "HEAD"]);
+    let origin = dir("tip-origin");
+    git(&origin, BOT, &["init", "-q", "--bare"]);
+    git(
+        &work,
+        BOT,
+        &[
+            "push",
+            "-q",
+            origin.to_str().unwrap(),
+            "known-good:refs/heads/known-good",
+        ],
+    );
+    // a commit on top of the tip that is fetchable from origin but not on the branch (a fork's pull request ref)
+    write(&work, "known-good.toml", "format = 1\n# attacker\n");
+    git(&work, BOT, &["commit", "-qam", "attacker"]);
+    let child = git(&work, BOT, &["rev-parse", "HEAD"]);
+    git(
+        &work,
+        BOT,
+        &[
+            "push",
+            "-q",
+            origin.to_str().unwrap(),
+            "HEAD:refs/pull/1/head",
+        ],
+    );
+    let clone = |name: &str| -> PathBuf {
+        let d = dir(name);
+        std::fs::remove_dir(&d).unwrap();
+        git(
+            d.parent().unwrap(),
+            BOT,
+            &[
+                "clone",
+                "-q",
+                "--branch",
+                "known-good",
+                origin.to_str().unwrap(),
+                d.to_str().unwrap(),
+            ],
+        );
+        // the clone has the attacker's commit too, as a checkout of it would
+        git(&d, BOT, &["fetch", "-q", "origin", "refs/pull/1/head"]);
+        d
+    };
+    let temp = |sha: &str| -> PathBuf {
+        let t = dir("tip-temp");
+        std::fs::create_dir_all(t.join("out")).unwrap();
+        std::fs::write(t.join("out/list-sha"), format!("{sha}\n")).unwrap();
+        t
+    };
+
+    // the tip: accepted, and the list is checked out at it
+    let list = clone("tip-list");
+    let o = run_step(&script, &list, &temp(&k1));
+    assert!(
+        o.status.success(),
+        "the tip refused: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert_eq!(git(&list, BOT, &["rev-parse", "HEAD"]), k1);
+
+    for (what, sha) in [
+        ("an older commit", k0.as_str()),
+        ("a descendant of the tip", child.as_str()),
+        ("not a hash", "HEAD"),
+        ("a short hash", &k1[..8]),
+    ] {
+        let list = clone("tip-list");
+        let o = run_step(&script, &list, &temp(sha));
+        assert!(
+            !o.status.success(),
+            "{what} let through: {}",
+            String::from_utf8_lossy(&o.stdout)
+        );
+    }
+
+    // someone pushed to known-good after this clone was made: origin's tip is fetched, and check's commit is no
+    // longer it
+    let list = clone("tip-list");
+    git(&work, BOT, &["reset", "-q", "--hard", &k1]);
+    write(&work, "known-good.toml", "format = 1\n# a waiver\n");
+    git(&work, MAINTAINER, &["commit", "-qam", "waiver"]);
+    git(
+        &work,
+        BOT,
+        &[
+            "push",
+            "-q",
+            origin.to_str().unwrap(),
+            "known-good:refs/heads/known-good",
+        ],
+    );
+    let o = run_step(&script, &list, &temp(&k1));
+    assert!(
+        !o.status.success(),
+        "a stale tip let through: {}",
+        String::from_utf8_lossy(&o.stdout)
+    );
+}

@@ -29,9 +29,11 @@ move to an examined commit. The waivers must be exactly as they were, and `updat
 minutes in the future. Each held line must name a real hold, with short reasons, and there are at most 20 of them. On
 any violation the run fails, nothing is committed and no issue is opened.
 
-`publish` commits on top of exactly the `known-good` commit `check` read, and pushes without force. If you push a
-waiver while a run is in progress, that run's push is not a fast-forward and fails (the run shows red); your waiver is
-kept, and the next run starts from it. Run the job by hand if you do not want to wait a day.
+`check` also records the `known-good` commit it read. That record is untrusted like the rest, so `publish` fetches
+`known-good` from origin and goes on only when the branch's tip is exactly that commit; it then validates against the
+tip, commits on top of it and pushes without force. If you push a waiver while a run is in progress, that run fails
+(the run shows red), at the tip check or at the push; your waiver is kept, and the next run starts from it. Run the
+job by hand if you do not want to wait a day.
 
 If the job cannot be sure (an epoch it cannot place, a diff it cannot read, a behaviour check that cannot run) it exits
 3, the run fails and the list is left as it was. Look at the run's log; do not edit the list to make it pass.
