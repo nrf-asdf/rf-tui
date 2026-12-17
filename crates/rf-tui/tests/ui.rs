@@ -723,7 +723,11 @@ fn known_good_refresh_updates_the_list_in_the_background() {
     use std::time::Duration;
     struct Served(String);
     impl Fetch for Served {
-        fn get(&self, _: &str, _: Duration) -> Result<Vec<u8>, String> {
+        fn get(
+            &self,
+            _: &str,
+            _: Duration,
+        ) -> Result<Vec<u8>, rf_tui::known_good_fetch::FetchError> {
             Ok(self.0.clone().into_bytes())
         }
     }
@@ -761,7 +765,11 @@ fn about_counts_builds_and_a_failed_refresh_is_noted() {
     use std::time::Duration;
     struct Down;
     impl Fetch for Down {
-        fn get(&self, _: &str, _: Duration) -> Result<Vec<u8>, String> {
+        fn get(
+            &self,
+            _: &str,
+            _: Duration,
+        ) -> Result<Vec<u8>, rf_tui::known_good_fetch::FetchError> {
             Err("no route to host".into())
         }
     }

@@ -10,9 +10,8 @@
 //!
 //! **Staleness is the fetch time, not `updated`.** The job commits only when the list changes, so on quiet upstream
 //! days the published `updated` stops moving; deciding by it would make every command fetch again. Each fetch that
-//! gets a response (a valid list, newer, identical or older, or one that is refused) writes its time to
-//! `<data_dir>/known-good.fetched`. A sidecar
-//! rather than the cache file's mtime: an older or identical download leaves the cache as it is, so its mtime would
+//! gets a response (a valid list, newer, identical or older, or one that is refused, an HTTP error status included)
+//! writes its time to `<data_dir>/known-good.fetched`. A sidecar rather than the cache file's mtime: an older or identical download leaves the cache as it is, so its mtime would
 //! not move without rewriting it for nothing, and copying or restoring a data dir changes mtimes but not the
 //! sidecar's text. `updated` only decides which list wins.
 
@@ -39,18 +38,64 @@ pub const FETCHED_FILE: &str = "known-good.fetched";
 /// How far ahead of this machine's clock a list's `updated` may be before the list is ignored.
 pub const MAX_AHEAD: Duration = Duration::from_secs(known_good::MAX_AHEAD_SECS);
 
+/// Why a [`Fetch`] brought no list: what went wrong, and the HTTP status when the server did answer (a 404 or a 500
+/// is a response, a timeout or no route is not).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FetchError {
+    pub message: String,
+    pub status: Option<u16>,
+}
+
+impl FetchError {
+    /// The server answered with HTTP status `code`.
+    pub fn status(code: u16) -> Self {
+        FetchError {
+            message: format!("HTTP {code}"),
+            status: Some(code),
+        }
+    }
+
+    /// Whether the server answered at all.
+    pub fn responded(&self) -> bool {
+        self.status.is_some()
+    }
+}
+
+/// No response: a network failure, a timeout.
+impl From<String> for FetchError {
+    fn from(message: String) -> Self {
+        FetchError {
+            message,
+            status: None,
+        }
+    }
+}
+
+impl From<&str> for FetchError {
+    fn from(message: &str) -> Self {
+        message.to_string().into()
+    }
+}
+
+impl std::fmt::Display for FetchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
 /// Where the list text comes from: [`Https`] in the binary, a fake in tests.
 pub trait Fetch {
-    fn get(&self, url: &str, timeout: Duration) -> Result<Vec<u8>, String>;
+    fn get(&self, url: &str, timeout: Duration) -> Result<Vec<u8>, FetchError>;
 }
 
 /// The real source: HTTPS only, the User-Agent of every other request, `timeout` for the whole request.
 pub struct Https;
 
 impl Fetch for Https {
-    fn get(&self, url: &str, timeout: Duration) -> Result<Vec<u8>, String> {
+    fn get(&self, url: &str, timeout: Duration) -> Result<Vec<u8>, FetchError> {
         let agent = crate::releases::agent_with(timeout, timeout);
-        crate::releases::http_get(&agent, url, None)
+        crate::releases::http_get_status(&agent, url, None)
+            .map_err(|(message, status)| FetchError { message, status })
     }
 }
 
@@ -114,29 +159,43 @@ pub fn is_embedded(list: &List) -> bool {
 }
 
 /// Fetch the list now and keep it: written to the cache atomically, and only after it parses and its `updated` is not
-/// too far ahead of `now`. Any completed response, even a list older than or identical to the cache and even one that
-/// is refused (not UTF-8, malformed, dated too far ahead), records `now` as the last fetch: the server answered, and
-/// asking it again on every command until it is fixed would only cost each one the wait. A request that got no
-/// response records nothing. The result is [`current_at`], so a download older than the embedded copy does not win.
+/// too far ahead of `now`. Any completed response records `now` as the last fetch: a valid list (newer, identical or
+/// older than the cache) once the cache is settled, and a refused one (an HTTP error status, not UTF-8, malformed,
+/// dated too far ahead) at once, since the server answered and asking it again on every command until it is fixed
+/// would only cost each one the wait. No response (a network failure, a timeout) records nothing, and neither does a
+/// valid list the cache could not take. The result is [`current_at`], so a download older than the embedded copy does
+/// not win.
 pub fn refresh(
     data_dir: &Path,
     f: &dyn Fetch,
     timeout: Duration,
     now: SystemTime,
 ) -> Result<List, String> {
-    let bytes = f.get(LIST_URL, timeout)?;
-    // the fetch happened, whatever it brought: not fetched again for a day (a failure to note it only costs a fetch)
-    if fs::create_dir_all(data_dir).is_ok() {
-        let _ = put_atomic(
-            data_dir,
-            &data_dir.join(FETCHED_FILE),
-            &known_good::utc_stamp(secs(now)),
-        );
-    }
-    let text = String::from_utf8(bytes).map_err(|_| "the list is not UTF-8".to_string())?;
-    let downloaded = parse(&text).map_err(|e| format!("the downloaded list is refused: {e}"))?;
+    let note_fetch = || {
+        // a failure to note it only costs a fetch
+        if fs::create_dir_all(data_dir).is_ok() {
+            let _ = put_atomic(
+                data_dir,
+                &data_dir.join(FETCHED_FILE),
+                &known_good::utc_stamp(secs(now)),
+            );
+        }
+    };
+    let refused = |why: String| {
+        note_fetch();
+        why
+    };
+    let bytes = f.get(LIST_URL, timeout).map_err(|e| {
+        if e.responded() {
+            note_fetch();
+        }
+        e.message
+    })?;
+    let text = String::from_utf8(bytes).map_err(|_| refused("the list is not UTF-8".into()))?;
+    let downloaded =
+        parse(&text).map_err(|e| refused(format!("the downloaded list is refused: {e}")))?;
     if let Some(why) = too_far_ahead(&downloaded, now) {
-        return Err(format!("the downloaded list is refused: {why}"));
+        return Err(refused(format!("the downloaded list is refused: {why}")));
     }
     fs::create_dir_all(data_dir).map_err(|e| format!("{}: {e}", data_dir.display()))?;
     // a CDN may serve a list older than the cache: the newest `updated` wins, so an older download is not kept
@@ -144,6 +203,8 @@ pub fn refresh(
     if !cached(data_dir, now).is_some_and(|c| downloaded.updated < c.updated) {
         put_atomic(data_dir, &cache_path(data_dir), &text)?;
     }
+    // the fetch happened and the cache holds what it should: not fetched again for a day
+    note_fetch();
     Ok(current_at(data_dir, now))
 }
 

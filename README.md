@@ -254,9 +254,10 @@ affected (it still comes from `compat.toml`).
 - The list is downloaded from GitHub (HTTPS, 3 s limit) and cached as `<data_dir>/known-good.toml`. The
   command-line commands that decide access (`identify`, `codeplug write`, `iddb write`, `live`, `test`) refresh it
   only when the cache is missing or this machine last fetched the list more than 24 hours ago (recorded in
-  `<data_dir>/known-good.fetched`; any response counts, the same list or one that is refused as malformed or
-  future-dated, while no response does not), and never fail because of it: offline, they print one `note:
-  known-good list not refreshed (...); using the list of <date>` and go on. The terminal UI
+  `<data_dir>/known-good.fetched`; any response counts, the same list, an HTTP error status such as 404, or a list
+  refused as malformed or future-dated, while no response, a network failure or a timeout, does not), and never
+  fail because of it: offline, they print one `note: known-good list not refreshed (...); using the list of <date>`
+  and go on. The terminal UI
   fetches it in the background at start and never waits for it before the first screen.
 - A copy is compiled in, so a first run with no network still decides. Whichever of the cache and the compiled-in
   copy has the later `updated` is used (never the file's modification time); a malformed file is ignored whole, and so

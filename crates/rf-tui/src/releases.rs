@@ -170,22 +170,32 @@ pub(crate) fn http_get(
     url: &str,
     accept: Option<&str>,
 ) -> Result<Vec<u8>, String> {
+    http_get_status(agent, url, accept).map_err(|(e, _)| e)
+}
+
+/// [`http_get`], and on failure the HTTP status when the server answered with an error status (`HTTP 404`), so a
+/// caller can tell a response it refuses from no response at all.
+pub(crate) fn http_get_status(
+    agent: &ureq::Agent,
+    url: &str,
+    accept: Option<&str>,
+) -> Result<Vec<u8>, (String, Option<u16>)> {
     if !url.starts_with("https://") {
-        return Err(format!("refusing a non-HTTPS URL: {url}"));
+        return Err((format!("refusing a non-HTTPS URL: {url}"), None));
     }
     let mut req = agent.get(url);
     if let Some(a) = accept {
         req = req.header("Accept", a);
     }
     let mut resp = req.call().map_err(|e| match e {
-        ureq::Error::StatusCode(c) => format!("HTTP {c}"),
-        other => other.to_string(),
+        ureq::Error::StatusCode(c) => (format!("HTTP {c}"), Some(c)),
+        other => (other.to_string(), None),
     })?;
     resp.body_mut()
         .with_config()
         .limit(MAX_BODY)
         .read_to_vec()
-        .map_err(|e| e.to_string())
+        .map_err(|e| (e.to_string(), None))
 }
 
 /// `list.json.<pid>-<n>.partial`: a partial list file no other writer (thread or process) uses at the same time.

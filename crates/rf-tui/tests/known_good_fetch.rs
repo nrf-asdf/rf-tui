@@ -6,7 +6,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rf_tui::compat::embedded_list;
 use rf_tui::known_good_fetch::{
-    CACHE_FILE, FETCHED_FILE, Fetch, LIST_URL, current_at, ensure_fresh, refresh, summary,
+    CACHE_FILE, FETCHED_FILE, Fetch, FetchError, LIST_URL, current_at, ensure_fresh, refresh,
+    summary,
 };
 
 /// A list text with the given `updated` and upstream head (a few lines of epochs are enough).
@@ -48,14 +49,14 @@ fn now() -> SystemTime {
 }
 
 struct Fake {
-    answer: Result<String, String>,
+    answer: Result<String, FetchError>,
     calls: Cell<u32>,
     timeouts: RefCell<Vec<Duration>>,
     urls: RefCell<Vec<String>>,
 }
 
 impl Fake {
-    fn new(answer: Result<String, String>) -> Self {
+    fn new(answer: Result<String, FetchError>) -> Self {
         Fake {
             answer,
             calls: Cell::new(0),
@@ -66,7 +67,7 @@ impl Fake {
 }
 
 impl Fetch for Fake {
-    fn get(&self, url: &str, timeout: Duration) -> Result<Vec<u8>, String> {
+    fn get(&self, url: &str, timeout: Duration) -> Result<Vec<u8>, FetchError> {
         self.calls.set(self.calls.get() + 1);
         self.timeouts.borrow_mut().push(timeout);
         self.urls.borrow_mut().push(url.to_string());
@@ -77,7 +78,7 @@ impl Fetch for Fake {
 /// A fetch that must not be called.
 struct Never;
 impl Fetch for Never {
-    fn get(&self, _: &str, _: Duration) -> Result<Vec<u8>, String> {
+    fn get(&self, _: &str, _: Duration) -> Result<Vec<u8>, FetchError> {
         panic!("the list must not be fetched");
     }
 }
@@ -308,8 +309,8 @@ fn future_updated_rejected() {
     assert_eq!(current_at(d.path(), now()).upstream_head, HEAD_A);
 }
 
-/// A response that came back but was refused (malformed, not UTF-8, dated more than a day ahead) still counts as a
-/// fetch: the cache goes on being used and no command fetches again for 24 h (each would otherwise wait on the
+/// A response that came back but was refused (an HTTP error status, malformed, not UTF-8, dated more than a day
+/// ahead) still counts as a fetch: the cache goes on being used and no command fetches again for 24 h (each would otherwise wait on the
 /// server, up to 3 s, every time). A request that got no response does not count.
 #[test]
 fn refused_download_counts_as_a_fetch() {
@@ -321,15 +322,18 @@ fn refused_download_counts_as_a_fetch() {
         ("malformed", "format = 7\nthis is not a list".to_string()),
         ("future-dated", ahead),
         ("not UTF-8", String::new()),
+        ("HTTP 404", String::new()),
+        ("HTTP 500", String::new()),
     ] {
         let d = tempfile::tempdir().unwrap();
         let good = text(&stamp(now() - Duration::from_secs(30 * 3600)), HEAD_A);
         put_cache(d.path(), &good);
         put_fetched(d.path(), now() - Duration::from_secs(25 * 3600));
-        let f = if what == "not UTF-8" {
-            NotUtf8::default()
-        } else {
-            NotUtf8::text(body)
+        let f = match what {
+            "not UTF-8" => NotUtf8::default(),
+            "HTTP 404" => NotUtf8::status(404),
+            "HTTP 500" => NotUtf8::status(500),
+            _ => NotUtf8::text(body),
         };
         let mut err = Vec::new();
         let list = ensure_fresh(d.path(), &f, now(), &mut err);
@@ -374,6 +378,7 @@ fn refused_download_counts_as_a_fetch() {
 #[derive(Default)]
 struct NotUtf8 {
     body: Option<String>,
+    status: Option<u16>,
     calls: Cell<u32>,
 }
 
@@ -381,17 +386,43 @@ impl NotUtf8 {
     fn text(body: String) -> Self {
         NotUtf8 {
             body: Some(body),
-            calls: Cell::new(0),
+            ..NotUtf8::default()
+        }
+    }
+
+    /// An HTTP error status instead of a body.
+    fn status(code: u16) -> Self {
+        NotUtf8 {
+            status: Some(code),
+            ..NotUtf8::default()
         }
     }
 }
 
 impl Fetch for NotUtf8 {
-    fn get(&self, _: &str, _: Duration) -> Result<Vec<u8>, String> {
+    fn get(&self, _: &str, _: Duration) -> Result<Vec<u8>, FetchError> {
         self.calls.set(self.calls.get() + 1);
+        if let Some(code) = self.status {
+            return Err(FetchError::status(code));
+        }
         Ok(self
             .body
             .clone()
             .map_or_else(|| vec![0xff, 0xfe], String::into_bytes))
     }
+}
+
+/// A valid list is recorded as fetched only once the cache holds it: a cache that cannot be written leaves no record,
+/// so the next command tries again.
+#[test]
+fn valid_list_recorded_only_after_the_cache_is_written() {
+    let d = tempfile::tempdir().unwrap();
+    // the cache's path is a directory with something in it: the rename over it fails
+    std::fs::create_dir_all(d.path().join(CACHE_FILE).join("x")).unwrap();
+    let f = Fake::new(Ok(text(&stamp(now()), HEAD_A)));
+    assert!(refresh(d.path(), &f, Duration::from_secs(3), now()).is_err());
+    assert!(
+        !d.path().join(FETCHED_FILE).exists(),
+        "a fetch was recorded though the list was not kept"
+    );
 }

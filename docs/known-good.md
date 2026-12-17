@@ -101,6 +101,6 @@ seed only when it parses, its `updated` is newer and it is not more than a day a
 rule clients apply below); a missing branch, no network, a bad file or a future-dated one means the committed seed is
 used, with a build warning, and the build does not fail. A client always uses whichever of its cached list and its
 embedded list has the newer `updated`, and ignores a list whose `updated` is more than a day ahead of its clock. It
-fetches again when it last fetched more than 24 hours ago (any response counts, a refused one included; no response
-does not), not when `updated` is old: the job commits only when the list changes, so on a quiet upstream day
+fetches again when it last fetched more than 24 hours ago (any response counts, an HTTP error status or a refused
+list included; a network failure or a timeout does not), not when `updated` is old: the job commits only when the list changes, so on a quiet upstream day
 `updated` does not move.
