@@ -667,13 +667,21 @@ fn known_good_refresh_updates_the_list_in_the_background() {
             Ok(self.0.clone().into_bytes())
         }
     }
-    let body = "format = 1\nupdated = \"2099-01-01T00:00:00Z\"\nupstream_head = \"cafef00dcafef00dcafef00dcafef00dcafef00d\"\n";
+    // newer than the embedded list, and not in the future (a list dated more than a day ahead is ignored)
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let updated = known_good::utc_stamp(secs);
+    let body = format!(
+        "format = 1\nupdated = \"{updated}\"\nupstream_head = \"cafef00dcafef00dcafef00dcafef00dcafef00d\"\n"
+    );
     let dir = tempfile::tempdir().unwrap();
     let mut app = App::new(false, no_net());
     assert!(rf_tui::known_good_fetch::is_embedded(&app.known_good));
-    app.start_known_good_refresh(dir.path().to_path_buf(), Box::new(Served(body.into())));
+    app.start_known_good_refresh(dir.path().to_path_buf(), Box::new(Served(body)));
     let t0 = std::time::Instant::now();
-    while app.known_good.updated != "2099-01-01T00:00:00Z" {
+    while app.known_good.updated != updated {
         assert!(
             t0.elapsed() < Duration::from_secs(10),
             "the list never arrived"
