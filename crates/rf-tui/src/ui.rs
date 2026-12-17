@@ -46,7 +46,7 @@ pub fn render(app: &App, frame: &mut Frame) {
         Tab::Flasher => crate::tui::flasher_ui::render(app, frame, body),
         Tab::Codeplug => crate::tui::editor_ui::draw(frame, body, app),
         Tab::Radio => radio(app, frame, body),
-        Tab::About => about(frame, body),
+        Tab::About => about(app, frame, body),
     }
     modal(app, frame, body);
     frame.render_widget(
@@ -94,7 +94,7 @@ fn radio(app: &App, frame: &mut Frame, body: Rect) {
     }
 }
 
-fn about(frame: &mut Frame, body: Rect) {
+fn about(app: &App, frame: &mut Frame, body: Rect) {
     let data = default_data_dir()
         .map(|d| d.display().to_string())
         .unwrap_or_else(|| "unknown (no home directory)".into());
@@ -106,6 +106,17 @@ fn about(frame: &mut Frame, body: Rect) {
             known_gits(RadioFamily::Upstream).join(", ")
         )),
         Line::from(format!("release repo: {}", env!("DM32_FW_REPO"))),
+        Line::from(format!("upstream repo: {}", crate::releases::UPSTREAM_REPO)),
+        Line::from(format!(
+            "known-good list: {} {}, upstream head {}",
+            if crate::known_good_fetch::is_embedded(&app.known_good) {
+                "embedded"
+            } else {
+                "downloaded"
+            },
+            app.known_good.updated,
+            crate::known_good_fetch::head8(&app.known_good)
+        )),
         Line::from(format!("data dir: {data}")),
     ];
     frame.render_widget(

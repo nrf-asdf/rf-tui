@@ -77,6 +77,10 @@ fn run_tui(sim: bool) -> io::Result<()> {
     let _ = execute!(io::stdout(), EnableBracketedPaste);
     let mut app =
         App::new(sim, Box::new(GitHub::fork())).with_upstream(Box::new(GitHub::upstream()));
+    // the known-good list: the cache now, the download when it arrives; never in the way of the first frame
+    if let Some(dir) = rf_tui::data_dir::data_dir() {
+        app.start_known_good_refresh(dir, Box::new(rf_tui::known_good_fetch::Https));
+    }
     // a draft left by a crash or a quit asks whether to restore it
     editor_ui::offer_draft(&mut app);
     let result = event_loop(&mut terminal, &mut app);

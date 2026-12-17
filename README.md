@@ -240,6 +240,24 @@ arrows move, Enter picks or runs, Esc goes back, `r` refreshes, PgUp/PgDn scroll
     written by `w`, and your saves) hold the radio's full key bytes. They are mode 0600 and are never removed: they
     accumulate, so delete the ones you no longer need.
 
+### Known-good upstream builds
+
+Upstream RadioFoundry changes daily, so rf-tui writes to an upstream build only when a **known-good list** says that
+build still has the formats this release was ported to, one area at a time: `codeplug`, `iddb` (the ID database)
+and `live` (live control). A daily job publishes the list as `known-good.toml` on this repo's `known-good` branch;
+a build the job has not admitted, or has held for review, is read-only for that area. The fork's access is not
+affected (it still comes from `compat.toml`).
+
+- The list is downloaded from GitHub (HTTPS, 3 s limit) and cached as `<data_dir>/known-good.toml`. The
+  command-line commands that decide access (`identify`, `codeplug write`, `iddb write`, `live`, `test`) refresh it
+  only when the cache is missing or its `updated` is more than 24 hours old, and never fail because of it: offline,
+  they print one `note: known-good list not refreshed (...); using the list of <date>` and go on. The terminal UI
+  fetches it in the background at start and never waits for it before the first screen.
+- A copy is compiled in, so a first run with no network still decides. Whichever of the cache and the compiled-in
+  copy has the later `updated` is used (never the file's modification time); a malformed file is ignored whole.
+- `rf-tui known-good refresh` fetches it now and prints `known-good list <updated>, upstream head <8hex>, N builds`.
+  The About tab shows the upstream repo and which list is in use (`embedded` or `downloaded`).
+
 ### Exit codes (`identify`, `info`, `dump`, `codeplug`)
 
 | code | meaning |

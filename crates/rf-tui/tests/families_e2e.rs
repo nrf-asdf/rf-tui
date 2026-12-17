@@ -243,6 +243,7 @@ fn identify_text(cfg: SimConfig, json: bool) -> String {
         "sim",
         json,
         &t,
+        &rf_tui::compat::embedded_list(),
         &mut out,
         &mut err,
     );
@@ -496,6 +497,7 @@ fn live_status(cfg: SimConfig, json: bool) -> (i32, String, String) {
     let cmd = Cli::try_parse_from(args).unwrap().cmd;
     let mut reader = Cursor::new(Vec::new());
     let mut env = LiveEnv {
+        known_good: rf_tui::compat::embedded_list(),
         timing: Timing::default(),
         timeout: Duration::from_millis(400),
         input: Tty::new(&mut reader as &mut dyn BufRead, false),

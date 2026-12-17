@@ -173,6 +173,7 @@ fn read_without_the_debug_link_says_why_it_takes_the_x_path() {
 
 fn env() -> WriteEnv<'static> {
     WriteEnv {
+        known_good: rf_tui::compat::embedded_list(),
         identify: Timing {
             reply: Duration::from_millis(300),
             stock_gap: Duration::from_millis(50),

@@ -223,6 +223,7 @@ fn link() -> LinkEnv {
 fn env() -> IddbEnv<'static> {
     IddbEnv {
         write: WriteEnv {
+            known_good: rf_tui::compat::embedded_list(),
             identify: link().identify,
             link_timeout: link().link_timeout,
             read: CpsTiming {

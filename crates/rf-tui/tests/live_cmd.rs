@@ -70,6 +70,7 @@ fn run_on<T: Transport>(t: T, args: &[&str], input: &str, ttys: (bool, bool)) ->
     let cmd = parse(args);
     let mut reader = Cursor::new(input.as_bytes().to_vec());
     let mut env = LiveEnv {
+        known_good: rf_tui::compat::embedded_list(),
         timing: Timing::default(),
         timeout: T,
         input: answering(Tty::new(&mut reader as &mut dyn BufRead, ttys.0)),

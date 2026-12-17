@@ -292,6 +292,9 @@ pub struct WriteEnv<'a> {
     /// saying so on the writer given. What it returns is held until the command returns. The default is
     /// [`crate::awake::keep_awake`].
     pub keep_awake: KeepAwake<'a>,
+    /// The known-good list the write's access is decided by. The default is the embedded copy; the commands set the
+    /// list [`crate::known_good_fetch::ensure_fresh`] gave, the TUI the one it holds.
+    pub known_good: List,
 }
 
 impl Default for WriteEnv<'_> {
@@ -305,6 +308,7 @@ impl Default for WriteEnv<'_> {
             commit_ops: CommitOps::real(),
             data_dir: crate::data_dir::data_dir(),
             keep_awake: Box::new(|err| Box::new(crate::awake::keep_awake(err))),
+            known_good: embedded_list(),
         }
     }
 }
@@ -773,7 +777,7 @@ fn run_write_gates<T: Transport + Simulated>(
     let t: &mut dyn Transport = &mut ro;
 
     // --- gate 2: identify ---
-    let identified = match gate_identify(t, &env.identify, Area::Codeplug, &embedded_list(), err) {
+    let identified = match gate_identify(t, &env.identify, Area::Codeplug, &env.known_good, err) {
         Ok(i) => i,
         Err(c) => return c,
     };

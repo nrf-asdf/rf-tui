@@ -114,11 +114,21 @@ impl Op {
     /// [`Op::start`] with the data dir given (`None`: the default): for tests (and the TUI's own, which keep the real
     /// data dir out of them).
     pub fn start_in(cmd: OpCmd, session: Option<SimSession>, dir: Option<PathBuf>) -> Op {
+        Self::start_with(cmd, session, dir, crate::compat::embedded_list())
+    }
+
+    /// [`Op::start_in`] with the known-good list a codeplug write decides its access by (the TUI's current one).
+    pub fn start_with(
+        cmd: OpCmd,
+        session: Option<SimSession>,
+        dir: Option<PathBuf>,
+        list: crate::compat::List,
+    ) -> Op {
         let (events, events_rx) = mpsc::channel();
         let (answers, answers_rx) = mpsc::channel();
         std::thread::Builder::new()
             .name(WORKER_THREAD.into())
-            .spawn(move || work(cmd, session, dir, events, answers_rx))
+            .spawn(move || work(cmd, session, dir, list, events, answers_rx))
             .expect("the operation's thread could not be started");
         Op {
             events: events_rx,
@@ -142,6 +152,7 @@ fn work(
     cmd: OpCmd,
     session: Option<SimSession>,
     dir: Option<PathBuf>,
+    list: crate::compat::List,
     events: Sender<OpEvent>,
     answers: Receiver<Option<String>>,
 ) {
@@ -176,8 +187,8 @@ fn work(
                 err: &mut err,
             };
             OpDone::Codeplug(match &session {
-                Some(s) => codeplug_cmd::run_with_session_in(cmd, io, s, dir),
-                None => codeplug_cmd::run_with_in(cmd, io, dir),
+                Some(s) => codeplug_cmd::run_with_session_in(cmd, io, s, dir, list),
+                None => codeplug_cmd::run_with_in(cmd, io, dir, list),
             })
         }
         OpCmd::FindRadio(ports) => {

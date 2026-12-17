@@ -22,7 +22,12 @@ pub const AREAS: [Area; 3] = [Area::Codeplug, Area::Iddb, Area::Live];
 
 /// The embedded known-good list (`known-good.toml`, compiled in).
 pub fn embedded_list() -> List {
-    known_good::parse(KNOWN_GOOD_TOML).expect("the embedded known-good.toml is valid")
+    static PARSED: std::sync::OnceLock<List> = std::sync::OnceLock::new();
+    PARSED
+        .get_or_init(|| {
+            known_good::parse(KNOWN_GOOD_TOML).expect("the embedded known-good.toml is valid")
+        })
+        .clone()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

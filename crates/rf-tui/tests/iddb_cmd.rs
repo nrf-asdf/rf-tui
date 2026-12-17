@@ -104,6 +104,7 @@ fn env(stop_after: Option<usize>) -> IddbEnv<'static> {
     let mut n = 0usize;
     IddbEnv {
         write: WriteEnv {
+            known_good: rf_tui::compat::embedded_list(),
             identify: link().identify,
             link_timeout: link().link_timeout,
             read: CpsTiming {

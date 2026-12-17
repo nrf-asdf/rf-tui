@@ -1,0 +1,199 @@
+//! Fetching and caching the known-good list: a fake `Fetch` and temp dirs; no network, no real data dir.
+
+use std::cell::{Cell, RefCell};
+use std::path::Path;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use rf_tui::compat::embedded_list;
+use rf_tui::known_good_fetch::{
+    CACHE_FILE, Fetch, LIST_URL, current, ensure_fresh, refresh, summary,
+};
+
+/// A list text with the given `updated` and upstream head (a few lines of epochs are enough).
+fn text(updated: &str, head: &str) -> String {
+    format!(
+        "format = 1\nupdated = \"{updated}\"\nupstream_head = \"{head}\"\n\
+         [[epoch]]\narea = \"codeplug\"\nid = \"codeplug-1\"\nfrom = \"{head}\"\ngits = [\"{}\"]\nheld_at = \"\"\nclosed_by = \"\"\n",
+        &head[..8]
+    )
+}
+
+const HEAD_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+/// `YYYY-MM-DDTHH:MM:SSZ` of `t` (UTC).
+fn stamp(t: SystemTime) -> String {
+    let secs = t.duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+    let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    // civil_from_days (Hinnant)
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+        rem / 3600,
+        rem / 60 % 60,
+        rem % 60
+    )
+}
+
+fn now() -> SystemTime {
+    // after the embedded list's date, so a cache stamped relative to it is newer than the embedded copy
+    UNIX_EPOCH + Duration::from_secs(1_800_000_000 + 86_400 * 365)
+}
+
+struct Fake {
+    answer: Result<String, String>,
+    calls: Cell<u32>,
+    timeouts: RefCell<Vec<Duration>>,
+    urls: RefCell<Vec<String>>,
+}
+
+impl Fake {
+    fn new(answer: Result<String, String>) -> Self {
+        Fake {
+            answer,
+            calls: Cell::new(0),
+            timeouts: RefCell::new(Vec::new()),
+            urls: RefCell::new(Vec::new()),
+        }
+    }
+}
+
+impl Fetch for Fake {
+    fn get(&self, url: &str, timeout: Duration) -> Result<Vec<u8>, String> {
+        self.calls.set(self.calls.get() + 1);
+        self.timeouts.borrow_mut().push(timeout);
+        self.urls.borrow_mut().push(url.to_string());
+        self.answer.clone().map(String::into_bytes)
+    }
+}
+
+/// A fetch that must not be called.
+struct Never;
+impl Fetch for Never {
+    fn get(&self, _: &str, _: Duration) -> Result<Vec<u8>, String> {
+        panic!("the list must not be fetched");
+    }
+}
+
+fn put_cache(dir: &Path, body: &str) {
+    std::fs::write(dir.join(CACHE_FILE), body).unwrap();
+}
+
+#[test]
+fn offline_uses_embedded() {
+    let d = tempfile::tempdir().unwrap();
+    let f = Fake::new(Err("no route to host".into()));
+    let mut err = Vec::new();
+    let list = ensure_fresh(d.path(), &f, now(), &mut err);
+    assert_eq!(list, embedded_list());
+    let err = String::from_utf8(err).unwrap();
+    assert_eq!(err.lines().count(), 1, "{err}");
+    assert!(
+        err.starts_with(
+            "note: known-good list not refreshed (no route to host); using the list of 2026-"
+        ),
+        "{err}"
+    );
+    assert!(!d.path().join(CACHE_FILE).exists());
+    assert_eq!(f.calls.get(), 1);
+}
+
+#[test]
+fn cache_newer_than_embedded_used() {
+    let d = tempfile::tempdir().unwrap();
+    let t = stamp(now() - Duration::from_secs(3600));
+    put_cache(d.path(), &text(&t, HEAD_A));
+    let list = current(d.path());
+    assert_eq!(list.updated, t);
+    assert_eq!(list.upstream_head, HEAD_A);
+}
+
+#[test]
+fn cache_older_than_embedded_loses() {
+    let d = tempfile::tempdir().unwrap();
+    put_cache(d.path(), &text("2020-01-01T00:00:00Z", HEAD_A));
+    assert_eq!(current(d.path()), embedded_list());
+}
+
+#[test]
+fn malformed_download_ignored_cache_kept() {
+    let d = tempfile::tempdir().unwrap();
+    let t = stamp(now() - Duration::from_secs(30 * 3600));
+    let good = text(&t, HEAD_A);
+    put_cache(d.path(), &good);
+    let f = Fake::new(Ok("format = 7\nthis is not a list".into()));
+    let mut err = Vec::new();
+    let list = ensure_fresh(d.path(), &f, now(), &mut err);
+    assert_eq!(f.calls.get(), 1);
+    assert_eq!(list.updated, t);
+    assert_eq!(
+        std::fs::read_to_string(d.path().join(CACHE_FILE)).unwrap(),
+        good
+    );
+    assert!(
+        String::from_utf8(err)
+            .unwrap()
+            .starts_with("note: known-good list not refreshed (")
+    );
+    // no partial file left behind
+    let names: Vec<_> = std::fs::read_dir(d.path()).unwrap().collect();
+    assert_eq!(names.len(), 1);
+}
+
+#[test]
+fn fresh_cache_no_fetch() {
+    let d = tempfile::tempdir().unwrap();
+    let t = stamp(now() - Duration::from_secs(3600));
+    put_cache(d.path(), &text(&t, HEAD_A));
+    let mut err = Vec::new();
+    let list = ensure_fresh(d.path(), &Never, now(), &mut err);
+    assert_eq!(list.updated, t);
+    assert!(err.is_empty());
+}
+
+#[test]
+fn stale_cache_refetched() {
+    let d = tempfile::tempdir().unwrap();
+    let old = stamp(now() - Duration::from_secs(25 * 3600));
+    put_cache(d.path(), &text(&old, HEAD_A));
+    let new = stamp(now() - Duration::from_secs(60));
+    let f = Fake::new(Ok(text(&new, HEAD_A)));
+    let mut err = Vec::new();
+    let list = ensure_fresh(d.path(), &f, now(), &mut err);
+    assert_eq!(f.calls.get(), 1);
+    assert_eq!(list.updated, new);
+    assert!(err.is_empty());
+    assert_eq!(f.urls.borrow()[0], LIST_URL);
+    // the cache was replaced
+    assert_eq!(current(d.path()).updated, new);
+}
+
+#[test]
+fn refresh_timeout_is_3s() {
+    let d = tempfile::tempdir().unwrap();
+    let f = Fake::new(Err("timed out".into()));
+    let mut err = Vec::new();
+    ensure_fresh(d.path(), &f, now(), &mut err);
+    assert_eq!(*f.timeouts.borrow(), vec![Duration::from_secs(3)]);
+}
+
+#[test]
+fn refresh_writes_cache_and_summary_counts_builds() {
+    let d = tempfile::tempdir().unwrap();
+    let new = stamp(now());
+    let f = Fake::new(Ok(text(&new, HEAD_A)));
+    let list = refresh(d.path(), &f, Duration::from_secs(5)).unwrap();
+    assert_eq!(*f.timeouts.borrow(), vec![Duration::from_secs(5)]);
+    assert_eq!(
+        summary(&list),
+        format!("known-good list {new}, upstream head aaaaaaaa, 1 builds")
+    );
+    assert!(d.path().join(CACHE_FILE).exists());
+}

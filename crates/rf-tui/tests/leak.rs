@@ -410,6 +410,7 @@ fn write_on_sim_with(
     cfg.faults = faults;
     let sim = dm32_sim::SimRadio::new(cfg);
     let mut env = WriteEnv {
+        known_good: rf_tui::compat::embedded_list(),
         data_dir: None,
         pacing: rf_tui::write::Pacing {
             delay: Box::new(|_| {}),

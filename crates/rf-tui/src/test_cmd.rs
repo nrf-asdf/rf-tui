@@ -99,6 +99,7 @@ pub fn run(cmd: TestCmd, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         poll: Duration::from_millis(250),
         stop: &onair::interrupted,
         on_confirmed: &onair::install_interrupt_handler,
+        known_good: crate::known_good_fetch::ensure_fresh_real(err),
     };
     run_test_with(open_readonly, &cmd, &mut env, out, err)
 }
@@ -138,7 +139,7 @@ pub fn run_test_with<T: Transport>(
             return EXIT_REFUSED;
         }
     };
-    let id = match identify_live(&mut port, &env.timing, &crate::compat::embedded_list()) {
+    let id = match identify_live(&mut port, &env.timing, &env.known_good) {
         Ok(id) => id,
         Err(e) => return session_exit(e, false, err),
     };

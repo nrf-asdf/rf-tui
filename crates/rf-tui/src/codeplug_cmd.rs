@@ -1922,11 +1922,15 @@ fn run_write(a: WriteArgs, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     } else {
         &mut none
     };
+    let mut env = crate::gates::WriteEnv {
+        known_good: crate::known_good_fetch::ensure_fresh_real(err),
+        ..crate::gates::WriteEnv::default()
+    };
     crate::gates::run_write_with(
         dm32_proto::serial::open_readonly,
         &port,
         &req,
-        &mut crate::gates::WriteEnv::default(),
+        &mut env,
         confirm,
         out,
         err,
@@ -2062,7 +2066,7 @@ fn tui_only(cmd: &CodeplugCmd, err: &mut dyn Write) -> Result<(), i32> {
 /// `io.confirm` (end of input: no answer, a dry run), never with `--yes` and never as a scripted write, and its
 /// [`WriteOutcome`] is returned beside the exit code. Any other subcommand (and `write --yes`) is a usage error, exit 2.
 pub fn run_with(cmd: CodeplugCmd, io: CodeplugIo<'_>) -> CodeplugDone {
-    run_with_in(cmd, io, None)
+    run_with_in(cmd, io, None, crate::compat::embedded_list())
 }
 
 /// [`run_with`] with the data dir given (`None`: the default one, as the CLI's write uses): for the
@@ -2071,6 +2075,7 @@ pub(crate) fn run_with_in(
     cmd: CodeplugCmd,
     io: CodeplugIo<'_>,
     dir: Option<PathBuf>,
+    list: crate::compat::List,
 ) -> CodeplugDone {
     if let Err(code) = tui_only(&cmd, io.err) {
         return CodeplugDone::code(code);
@@ -2088,7 +2093,10 @@ pub(crate) fn run_with_in(
         )),
         CodeplugCmd::Write(a) => {
             let (port, req) = write_request(a, false, false, true);
-            let mut env = crate::gates::WriteEnv::default();
+            let mut env = crate::gates::WriteEnv {
+                known_good: list,
+                ..crate::gates::WriteEnv::default()
+            };
             if let Some(d) = dir {
                 env.data_dir = Some(d);
             }
@@ -2115,7 +2123,7 @@ pub(crate) fn run_with_in(
 /// [`crate::flash_cmd::run_with_session`]); a real port, or other options, is a usage error, exit 2, nothing sent.
 /// The write's default backup goes under `<data_dir>/sim/radios/<UID>/backups`, never the real data dir.
 pub fn run_with_session(cmd: CodeplugCmd, io: CodeplugIo<'_>, s: &SimSession) -> CodeplugDone {
-    run_with_session_in(cmd, io, s, None)
+    run_with_session_in(cmd, io, s, None, crate::compat::embedded_list())
 }
 
 /// [`run_with_session`] with the data dir given (`None`: the default one; the session's is `sim` under it).
@@ -2124,6 +2132,7 @@ pub(crate) fn run_with_session_in(
     io: CodeplugIo<'_>,
     s: &SimSession,
     dir: Option<PathBuf>,
+    list: crate::compat::List,
 ) -> CodeplugDone {
     if let Err(code) = tui_only(&cmd, io.err) {
         return CodeplugDone::code(code);
@@ -2162,6 +2171,7 @@ pub(crate) fn run_with_session_in(
                 data_dir: Some(base.join(SIM_DIR)),
                 // a simulated radio: nothing to keep awake for
                 keep_awake: Box::new(|_| Box::new(())),
+                known_good: list,
                 ..crate::gates::WriteEnv::default()
             };
             let (code, outcome) = s.with_port(false, |p| {

@@ -40,6 +40,7 @@ fn run(t: ScriptedTransport, json: bool) -> (i32, String, String) {
         "fake",
         json,
         &fast(),
+        &rf_tui::compat::embedded_list(),
         &mut out,
         &mut err,
     );
@@ -107,6 +108,7 @@ fn open_error_exit3() {
         "x",
         false,
         &fast(),
+        &rf_tui::compat::embedded_list(),
         &mut out,
         &mut err,
     );

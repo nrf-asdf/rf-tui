@@ -183,6 +183,7 @@ fn env<'a>(
     stop: &'a dyn Fn() -> bool,
 ) -> LiveEnv<'a> {
     LiveEnv {
+        known_good: rf_tui::compat::embedded_list(),
         timing: Timing::default(),
         timeout: T,
         input: match ANSWER_AFTER.with(Cell::get) {

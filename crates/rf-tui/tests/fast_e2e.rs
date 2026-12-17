@@ -295,6 +295,7 @@ fn read_on<T: Transport + 'static>(t: T, path: &Path, cps: bool) -> Done {
 
 fn env() -> WriteEnv<'static> {
     WriteEnv {
+        known_good: rf_tui::compat::embedded_list(),
         identify: Timing {
             reply: Duration::from_millis(300),
             stock_gap: Duration::from_millis(50),

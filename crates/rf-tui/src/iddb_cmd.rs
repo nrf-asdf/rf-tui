@@ -664,11 +664,13 @@ fn run_write(a: WriteArgs, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     } else {
         &mut none
     };
+    let mut env = IddbEnv::default();
+    env.write.known_good = crate::known_good_fetch::ensure_fresh_real(err);
     run_iddb_write_with(
         dm32_proto::serial::open_readonly,
         &a.port,
         &req,
-        &mut IddbEnv::default(),
+        &mut env,
         confirm,
         out,
         err,

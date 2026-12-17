@@ -58,6 +58,16 @@ const UPSTREAM_CORPUS: &[u8] = include_bytes!("../../../conformance/codeplug-ups
 
 /// A dry-run `codeplug write --touch 0x3000` on a sim with `cfg` holding `corpus`: (exit code, stdout, stderr).
 fn touch_dry_run(cfg: SimConfig, corpus: &[u8], name: &str) -> (i32, String, String) {
+    touch_dry_run_with(cfg, corpus, name, embedded_list())
+}
+
+/// [`touch_dry_run`] deciding by `list` (what `WriteEnv::known_good` carries).
+fn touch_dry_run_with(
+    cfg: SimConfig,
+    corpus: &[u8],
+    name: &str,
+    list: known_good::List,
+) -> (i32, String, String) {
     let cfg = cfg.with_codeplug(corpus);
     let d = scratch(name);
     let req = WriteRequest {
@@ -76,6 +86,7 @@ fn touch_dry_run(cfg: SimConfig, corpus: &[u8], name: &str) -> (i32, String, Str
     };
     let sim = SimRadio::new(cfg);
     let mut env = WriteEnv {
+        known_good: list,
         data_dir: None,
         pacing: rf_tui::write::Pacing {
             delay: Box::new(|_| {}),
@@ -233,6 +244,7 @@ fn identify_shows_each_area() {
             "sim",
             json,
             &Timing::default(),
+            &rf_tui::compat::embedded_list(),
             &mut o,
             &mut e,
         );
@@ -268,4 +280,28 @@ fn identify_shows_each_area() {
         assert!(out.contains("areas:  read & write\n"), "{out}");
         assert!(!out.contains("read-only"), "{out}");
     }
+}
+
+/// The write decides by the list the env carries, not by the embedded one: the same build is refused when the
+/// downloaded list no longer holds it.
+#[test]
+fn write_env_list_decides_codeplug_access() {
+    let mut without = embedded_list();
+    without.epochs.clear();
+    let (code, out, err) = touch_dry_run_with(
+        upstream("dd35ee19"),
+        UPSTREAM_CORPUS,
+        "env-list-empty",
+        without,
+    );
+    assert_eq!(code, rf_tui::gates::EXIT_REFUSED, "{out}{err}");
+    assert!(
+        err.contains("read-only for codeplug: upstream build dd35ee19"),
+        "{out}{err}"
+    );
+    let (_, out, err) = touch_dry_run(upstream("dd35ee19"), UPSTREAM_CORPUS, "env-list-embedded");
+    assert!(
+        !err.contains("not on rf-tui's known-good list"),
+        "{out}{err}"
+    );
 }

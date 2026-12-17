@@ -195,6 +195,7 @@ const PIPED: (bool, bool) = (false, false);
 
 fn env<'a>(reader: &'a mut Cursor<Vec<u8>>, ttys: (bool, bool)) -> LiveEnv<'a> {
     LiveEnv {
+        known_good: rf_tui::compat::embedded_list(),
         timing: Timing::default(),
         timeout: T,
         // a person who read the plan: the answer a couple of seconds after the prompt

@@ -146,25 +146,34 @@ pub fn upstream_tag(tag: &str) -> Option<UpstreamTag> {
 pub const USER_AGENT: &str = concat!("rf-tui/", env!("CARGO_PKG_VERSION"));
 
 fn agent() -> ureq::Agent {
-    let t = Some(Duration::from_secs(10));
+    agent_with(Duration::from_secs(10), Duration::from_secs(120))
+}
+
+/// An HTTPS-only agent: `step` limits each phase (resolve, connect, first response), `total` the whole request.
+pub(crate) fn agent_with(step: Duration, total: Duration) -> ureq::Agent {
+    let t = Some(step);
     ureq::Agent::config_builder()
         .user_agent(USER_AGENT)
         .timeout_resolve(t)
         .timeout_connect(t)
         .timeout_recv_response(t)
         // a whole download, so a stalled body ends too
-        .timeout_global(Some(Duration::from_secs(120)))
+        .timeout_global(Some(total))
         // a redirect to plain HTTP is refused too
         .https_only(true)
         .build()
         .into()
 }
 
-fn http_get(url: &str, accept: Option<&str>) -> Result<Vec<u8>, String> {
+pub(crate) fn http_get(
+    agent: &ureq::Agent,
+    url: &str,
+    accept: Option<&str>,
+) -> Result<Vec<u8>, String> {
     if !url.starts_with("https://") {
         return Err(format!("refusing a non-HTTPS URL: {url}"));
     }
-    let mut req = agent().get(url);
+    let mut req = agent.get(url);
     if let Some(a) = accept {
         req = req.header("Accept", a);
     }
@@ -282,13 +291,14 @@ impl ReleaseSource for GitHub {
     fn list(&self) -> Result<Vec<Release>, String> {
         list_paged_for(self.family, &|n| {
             http_get(
+                &agent(),
                 &page_url_of(self.repo, n)?,
                 Some("application/vnd.github+json"),
             )
         })
     }
     fn fetch(&self, url: &str) -> Result<Vec<u8>, String> {
-        http_get(url, None)
+        http_get(&agent(), url, None)
     }
 }
 

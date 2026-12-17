@@ -15,7 +15,7 @@ use dm32_proto::transport::Transport;
 use serde::Serialize;
 
 use crate::codeplug_cmd::{self, CodeplugCmd};
-use crate::compat::{Access, access_by_area, access_for, describe, embedded_list, radio_family};
+use crate::compat::{Access, Area, List, access_by_area, access_for_area, describe, radio_family};
 use crate::dump::{DumpRange, run_dump_with};
 use crate::live_cmd::LiveCmd;
 use crate::test_cmd::TestCmd;
@@ -52,6 +52,16 @@ pub enum Command {
     /// first (the DM-32's cable, a read-only identify); `--port sim` is the simulated radio.
     #[command(subcommand)]
     Flash(crate::flash_cmd::FlashCmd),
+    /// The known-good list of upstream builds: download it now (rf-tui otherwise fetches it at most once a day).
+    #[command(name = "known-good", subcommand)]
+    KnownGood(KnownGoodCmd),
+}
+
+#[derive(Subcommand)]
+pub enum KnownGoodCmd {
+    /// Download the list now and keep it; says which list is in use. Exits 3 when the download fails (the cached or
+    /// embedded list stays in use).
+    Refresh,
 }
 
 const CODEPLUG_EXIT_CODES: &str = "\
@@ -89,6 +99,33 @@ pub struct IdentifyArgs {
     pub json: bool,
 }
 
+/// `known-good refresh`: fetch the list now (3 s limit), cache it, say which list is in use. Exit 0, or 3 when the
+/// download failed (nothing is lost: the cached or embedded list is still the one in use, and the line says which).
+fn run_known_good_refresh(out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    use crate::known_good_fetch::{Https, current_real, refresh, summary};
+    let Some(dir) = crate::data_dir::data_dir() else {
+        let _ = writeln!(
+            err,
+            "no data directory (no home directory): nothing to cache the list in"
+        );
+        return EXIT_OPEN_ERROR;
+    };
+    match refresh(&dir, &Https, crate::known_good_fetch::TIMEOUT) {
+        Ok(list) => {
+            let _ = writeln!(out, "{}", summary(&list));
+            0
+        }
+        Err(why) => {
+            let _ = writeln!(
+                err,
+                "known-good list not refreshed ({why}); using the list of {}",
+                current_real().updated.get(..10).unwrap_or("")
+            );
+            EXIT_OPEN_ERROR
+        }
+    }
+}
+
 pub const EXIT_NO_ANSWER: i32 = 2;
 pub const EXIT_OPEN_ERROR: i32 = 3;
 
@@ -97,14 +134,19 @@ pub fn run(cmd: Command) -> i32 {
     let (mut out, mut err) = (stdout.lock(), stderr.lock());
     match cmd {
         Command::Ports { json } => run_ports(&list_ports(), json, &mut out),
-        Command::Identify(a) => run_identify_with(
-            |p| Ok(Box::new(open_readonly(p)?) as Box<dyn Transport>),
-            &a.port,
-            a.json,
-            &Timing::default(),
-            &mut out,
-            &mut err,
-        ),
+        Command::Identify(a) => {
+            let list = crate::known_good_fetch::ensure_fresh_real(&mut err);
+            run_identify_with(
+                |p| Ok(Box::new(open_readonly(p)?) as Box<dyn Transport>),
+                &a.port,
+                a.json,
+                &Timing::default(),
+                &list,
+                &mut out,
+                &mut err,
+            )
+        }
+        Command::KnownGood(KnownGoodCmd::Refresh) => run_known_good_refresh(&mut out, &mut err),
         Command::Info(a) => run_info_with(
             |p| Ok(Box::new(open_readonly(p)?) as Box<dyn Transport>),
             &a.port,
@@ -232,6 +274,7 @@ pub fn run_identify_with(
     port: &str,
     json: bool,
     timing: &Timing,
+    list: &List,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> i32 {
@@ -253,12 +296,11 @@ pub fn run_identify_with(
             return EXIT_OPEN_ERROR;
         }
     };
-    let list = embedded_list();
-    let access = access_for(&fw);
+    let access = access_for_area(&fw, Area::Codeplug, list);
     let desc = describe(&access);
     let fam = radio_family(&fw);
     // each area's, on open firmware (stock is read-only in all of them, and `access` says so)
-    let areas = matches!(fw, Firmware::OpenFw { .. }).then(|| access_by_area(&fw, &list));
+    let areas = matches!(fw, Firmware::OpenFw { .. }).then(|| access_by_area(&fw, list));
 
     if json {
         let mut j = match &fw {

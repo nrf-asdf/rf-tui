@@ -76,7 +76,7 @@ use super::{
 };
 mod fast;
 
-use crate::compat::{Area, embedded_list};
+use crate::compat::Area;
 use crate::fast_path::{read_secs, stream_len, write_secs};
 use crate::iddb_cmd::{check_openfw_end, describe, describe_file, file_reader, fit_of, page_addr};
 use crate::write::{
@@ -513,8 +513,13 @@ pub fn run_iddb_write_with<T: Transport + Simulated>(
         }
     };
     let t: &mut dyn Transport = &mut ro;
-    let identified = match gate_identify(t, &env.write.identify, Area::Iddb, &embedded_list(), err)
-    {
+    let identified = match gate_identify(
+        t,
+        &env.write.identify,
+        Area::Iddb,
+        &env.write.known_good,
+        err,
+    ) {
         Ok(i) => i,
         Err(c) => return c,
     };

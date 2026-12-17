@@ -12,7 +12,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Duration;
 
 use crate::codeplug_cmd::CodeplugCmd;
-use crate::compat::{Access, Area, access_by_area, access_for, embedded_list};
+use crate::compat::{Access, Area, List, access_by_area, access_for_area, embedded_list};
 use crate::flash_cmd::{FlashCmd, SimSession, sim_session_with_codeplug};
 use crate::gates::flash::Flashed;
 use crate::radio_search::Found;
@@ -163,6 +163,11 @@ pub struct App {
     pub upstream_releases: SharedSource,
     /// Network work on its worker (the release list, a release's firmwares, a download), while it runs.
     pub fetching: Option<NetJob>,
+    /// The known-good list every access shown and decided here uses: the embedded copy or the cache at start, the
+    /// download when the background refresh ([`App::start_known_good_refresh`]) brings a newer one.
+    pub known_good: List,
+    /// The background refresh of the list, while it runs.
+    known_good_rx: Option<Receiver<List>>,
     /// The identify that refreshes the status bar and Radio tab after an operation, while it runs.
     pub identifying: Option<Receiver<Result<Firmware, String>>>,
     pub input: InputLine,
@@ -403,6 +408,8 @@ impl App {
             releases: releases.into(),
             upstream_releases: Arc::new(NoUpstream),
             fetching: None,
+            known_good: embedded_list(),
+            known_good_rx: None,
             op: None,
             log: Vec::new(),
             log_dropped: 0,
@@ -529,8 +536,8 @@ impl App {
 
     /// `fw` identified: its access, each area's, and the Radio tab.
     fn set_firmware(&mut self, fw: Firmware) {
-        self.access = Some(access_for(&fw));
-        self.areas = Some(access_by_area(&fw, &embedded_list()));
+        self.access = Some(access_for_area(&fw, Area::Codeplug, &self.known_good));
+        self.areas = Some(access_by_area(&fw, &self.known_good));
         self.firmware = Some(fw);
         self.screen = Screen::Identity;
     }
@@ -539,7 +546,12 @@ impl App {
         self.close_op_input();
         self.flasher.progress = None;
         self.flasher.rom_box.clear();
-        let op = Op::start_in(cmd, self.session.clone(), self.data_dir.clone());
+        let op = Op::start_with(
+            cmd,
+            self.session.clone(),
+            self.data_dir.clone(),
+            self.known_good.clone(),
+        );
         self.op = Some(RunningOp {
             op,
             job,
@@ -657,6 +669,53 @@ impl App {
         self.identifying = Some(rx);
     }
 
+    /// Fetch the known-good list on its own thread, so the first frame never waits for the network: the data dir's
+    /// cache (a read of one small file) is what the app starts with ([`crate::known_good_fetch::current`]); when
+    /// the download answers, [`App::drain_events`] takes it, and the access shown is decided again.
+    pub fn start_known_good_refresh(
+        &mut self,
+        data_dir: PathBuf,
+        fetch: Box<dyn crate::known_good_fetch::Fetch + Send>,
+    ) {
+        self.known_good = crate::known_good_fetch::current(&data_dir);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut quiet = std::io::sink();
+            let list = crate::known_good_fetch::ensure_fresh(
+                &data_dir,
+                &*fetch,
+                std::time::SystemTime::now(),
+                &mut quiet,
+            );
+            let _ = tx.send(list);
+        });
+        self.known_good_rx = Some(rx);
+    }
+
+    /// Take the background refresh's list when it has answered, and decide the access of the identified radio again
+    /// by it.
+    fn poll_known_good(&mut self) {
+        let Some(rx) = &self.known_good_rx else {
+            return;
+        };
+        let list = match rx.try_recv() {
+            Ok(l) => l,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => {
+                self.known_good_rx = None;
+                return;
+            }
+        };
+        self.known_good_rx = None;
+        if list != self.known_good {
+            self.known_good = list;
+            if let Some(fw) = self.firmware.clone() {
+                self.access = Some(access_for_area(&fw, Area::Codeplug, &self.known_good));
+                self.areas = Some(access_by_area(&fw, &self.known_good));
+            }
+        }
+    }
+
     fn poll_identity(&mut self) {
         let Some(rx) = &self.identifying else { return };
         let got = match rx.try_recv() {
@@ -687,6 +746,7 @@ impl App {
         editor_ui::tick(self);
         self.poll_identity();
         picker::poll(self);
+        self.poll_known_good();
         loop {
             let Some(run) = &self.op else { return };
             let ev = match run.op.events.try_recv() {

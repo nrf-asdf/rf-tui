@@ -239,6 +239,8 @@ pub struct LiveEnv<'a> {
     /// The on-air tests: run right after the operator typed the word (the real commands install the Ctrl-C handler
     /// there, so Ctrl-C at the prompt still ends the program). An `Err` refuses the test.
     pub on_confirmed: &'a dyn Fn() -> Result<(), String>,
+    /// The known-good list live control is decided by ([`crate::known_good_fetch::ensure_fresh`]'s in the commands).
+    pub known_good: crate::compat::List,
 }
 
 impl LiveCmd {
@@ -268,6 +270,7 @@ pub fn run(cmd: LiveCmd, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         poll: Duration::from_millis(250),
         stop: &onair::interrupted,
         on_confirmed: &onair::install_interrupt_handler,
+        known_good: crate::known_good_fetch::ensure_fresh_real(err),
     };
     run_live_with(open_readonly, &cmd, &mut env, out, err)
 }
@@ -317,7 +320,7 @@ pub fn run_live_with<T: Transport>(
             return EXIT_REFUSED;
         }
     };
-    let id = match identify_live(&mut port, &env.timing, &crate::compat::embedded_list()) {
+    let id = match identify_live(&mut port, &env.timing, &env.known_good) {
         Ok(id) => id,
         Err(e) => return session_exit(e, false, err),
     };
