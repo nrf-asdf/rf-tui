@@ -654,7 +654,8 @@ pub(crate) struct SimOpts {
     latency_ms: u32,
 }
 
-/// `sim` or `sim:OPTION,...`: the radio's options. `Err`: what is wrong (empty: not a simulator port).
+/// `sim` or `sim:OPTION,...`: the radio's options. `Err`: what is wrong (empty: not a simulator port). Options that
+/// name both the fork's build and upstream's are an error, not the last one winning.
 pub(crate) fn parse_sim(port: &str) -> Result<SimOpts, String> {
     let rest = if port == "sim" {
         ""
@@ -664,8 +665,10 @@ pub(crate) fn parse_sim(port: &str) -> Result<SimOpts, String> {
         return Err(String::new());
     };
     let mut o = SimOpts::default();
+    let mut fork = false;
     for opt in rest.split(',').filter(|o| !o.is_empty()) {
         if opt == "dm32-144fc773" {
+            fork = true;
             continue;
         }
         if opt == "upstream" || opt == "dm32-dd35ee19" {
@@ -681,6 +684,11 @@ pub(crate) fn parse_sim(port: &str) -> Result<SimOpts, String> {
                 "unknown simulator option {opt:?} in --port {port} (known: dm32-144fc773, upstream, dm32-dd35ee19, cut=N, latency=MS)"
             ));
         }
+    }
+    if fork && o.upstream {
+        return Err(format!(
+            "--port {port} names two builds, the fork's (dm32-144fc773) and upstream's (upstream, dm32-dd35ee19): give one"
+        ));
     }
     Ok(o)
 }

@@ -657,7 +657,8 @@ Scripted writes take `--yes --expect-plan` and `RFTUI_ALLOW_SCRIPTED_WRITE=1` ex
 
 **Stage 6 built and proved the flasher against the simulator; stage 7a lets it take a real port.** Every `flash`
 command except `check` and `bench` takes `--port P`: `sim[:cut=N,latency=MS]` is one fresh simulated radio per process (`sim:upstream` is the upstream RadioFoundry radio,
-whose VERSION is synthetic until a capture from a real radio exists; the options combine, `sim:upstream,cut=3`)
+whose VERSION is synthetic until a capture from a real radio exists; the options combine, `sim:upstream,cut=3`, but
+naming both builds, `sim:upstream,dm32-144fc773`, is a usage error, exit 2)
 (`cut=N` cuts the power during the N+1th sector write, to try `recover`), and a real port is checked first (the DM-32's
 cable, 1a86:7523 unless `--any-cable`; a read-only identify must find the open firmware; stock firmware is refused).
 The real-radio ladder (stage 7a): every rung, 1 to 7, passed on a real DM-32UV on 2026-12-03, and the radio ended on release 144fc773, as it started.

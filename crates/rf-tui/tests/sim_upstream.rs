@@ -69,6 +69,32 @@ fn sim_upstream_unknown_option_lists_upstream() {
     assert!(err.contains("dm32-144fc773"), "{err}");
 }
 
+/// Options that name two different builds (the fork's and upstream's) are a usage error, not the last one winning.
+#[test]
+fn sim_two_builds_is_a_usage_error() {
+    for port in [
+        "sim:upstream,dm32-144fc773",
+        "sim:dm32-144fc773,upstream",
+        "sim:dm32-dd35ee19,dm32-144fc773",
+    ] {
+        let b = isolated::bin()
+            .args(["flash", "backup", "--port", port])
+            .output()
+            .expect("run rf-tui");
+        let err = String::from_utf8(b.stderr).unwrap();
+        assert_eq!(b.status.code(), Some(2), "{port}: {err}");
+        assert!(err.contains("two builds"), "{port}: {err}");
+        assert!(sim_session(port).is_err(), "{port}");
+    }
+    // the same build named twice is fine
+    assert_eq!(
+        sim_session("sim:upstream,dm32-dd35ee19")
+            .unwrap()
+            .dir_name(),
+        "sim-upstream"
+    );
+}
+
 #[test]
 fn tui_sim_upstream_flag_requires_sim() {
     let out = isolated::bin()
@@ -80,7 +106,7 @@ fn tui_sim_upstream_flag_requires_sim() {
     assert!(err.contains("--sim"), "{err}");
     // with a subcommand too: nothing runs
     let out = isolated::bin()
-        .args(["--upstream", "identify", "--port", "x"])
+        .args(["--upstream", "ports"])
         .output()
         .expect("run rf-tui");
     assert_eq!(out.status.code(), Some(2));
