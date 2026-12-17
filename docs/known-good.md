@@ -23,11 +23,16 @@ upstream commit link and the waiver to paste. A hold that already has an open is
 The run is two jobs. `check` does the walk above, which runs upstream's editor, so it has no write access and its
 output is not trusted. `publish` holds the write token and runs nothing from upstream: it builds main's `known-good`
 crate itself and runs `known-good-job --validate-update`, which refuses anything the walk cannot produce. The epochs'
-ids, areas, `from` and `closed_by` must be unchanged. Each `gits` may only grow, and only by commits on upstream's main
-line that the walk examined. `upstream_head` may only move forward along upstream main, and `held_at` may only clear or
-move to an examined commit. The waivers must be exactly as they were, and `updated` may not go back or be more than 10
-minutes in the future. Each held line must name a real hold, with short reasons, and there are at most 20 of them. On
-any violation the run fails, nothing is committed and no issue is opened.
+ids, areas, `from` and `closed_by` must be unchanged, and a closed epoch (one with `closed_by` set) must be exactly as
+it was. Each open epoch's `gits` may only grow, and only by commits on upstream's main line that the walk examined.
+`upstream_head` may only move forward along upstream main. A new hold must be at an examined commit, and an existing
+hold may be cleared or moved on only when the list already has a waiver for that area naming the held commit (the
+same rule the walk uses: the full hash or a prefix of at least 8 hex characters). The waivers must be exactly as they
+were, and `updated` may not go back or be more than 10 minutes in the future. Each held line must name a real hold,
+with short reasons, and there are at most 20 of them. On any violation the run fails, nothing is committed and no
+issue is opened. What `publish` commits is not `check`'s file itself but the list the validator read, written out
+again by main's code (`known-good-job --canonical`), so a comment or an unknown key in `check`'s file never reaches
+the branch.
 
 `check` also records the `known-good` commit it read. That record is untrusted like the rest, so `publish` fetches
 `known-good` from origin and goes on only when the branch's tip is exactly that commit; it then validates against the

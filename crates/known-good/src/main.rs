@@ -15,6 +15,10 @@
 //! ([`known_good::validate_held`]). `updated` may be at most 10 minutes ahead of this machine's clock. Only git reads
 //! DIR: nothing in it is built or run.
 //!
+//! `known-good-job --canonical FILE`: prints the list in FILE as [`known_good::to_toml`] writes it. [`parse`] keeps
+//! reading lists with keys it does not know (older clients must read newer lists), so TOML comments and unknown keys
+//! in `check`'s output would pass the validator untouched; `publish` commits this form of the validated list instead.
+//!
 //! Exits 0 on success, 2 for bad arguments or an unreadable list, 3 when git or the behaviour check can't run (nothing
 //! is written then), or when `--validate-update` refuses the update.
 
@@ -50,6 +54,7 @@ struct Validate {
 enum Mode {
     Walk(Args),
     Validate(Validate),
+    Canonical(PathBuf),
 }
 
 /// How far ahead of this machine's clock a list's `updated` may be when `--validate-update` checks it.
@@ -58,7 +63,8 @@ const UPDATED_MARGIN_SECS: u64 = 10 * 60;
 fn usage() -> ! {
     eprintln!(
         "usage: known-good-job --upstream DIR --list FILE [--regen FILE] [--dry-run]\n       \
-         known-good-job --validate-update OLD NEW --held FILE --upstream DIR"
+         known-good-job --validate-update OLD NEW --held FILE --upstream DIR\n       \
+         known-good-job --canonical FILE"
     );
     exit(2)
 }
@@ -68,6 +74,7 @@ fn args() -> Mode {
     let mut list = None;
     let mut validate = None;
     let mut held = None;
+    let mut canonical = None;
     let mut regen =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/upstream/regen.sh");
     let mut dry_run = false;
@@ -83,8 +90,15 @@ fn args() -> Mode {
             "--dry-run" => dry_run = true,
             "--validate-update" => validate = Some((next(&mut it), next(&mut it))),
             "--held" => held = Some(next(&mut it)),
+            "--canonical" => canonical = Some(next(&mut it)),
             _ => usage(),
         }
+    }
+    if let Some(file) = canonical {
+        return match (upstream, list, validate, held, dry_run) {
+            (None, None, None, None, false) => Mode::Canonical(file),
+            _ => usage(),
+        };
     }
     match (upstream, list, validate, held) {
         (Some(upstream), Some(list), None, None) => Mode::Walk(Args {
@@ -389,6 +403,17 @@ fn main() {
         Mode::Walk(a) => a,
         Mode::Validate(v) => {
             validate(&v);
+            return;
+        }
+        Mode::Canonical(file) => {
+            let list = std::fs::read_to_string(&file)
+                .map_err(|e| e.to_string())
+                .and_then(|t| parse(&t))
+                .unwrap_or_else(|e| {
+                    eprintln!("known-good-job: {}: {e}", file.display());
+                    exit(2)
+                });
+            print!("{}", to_toml(&list));
             return;
         }
     };

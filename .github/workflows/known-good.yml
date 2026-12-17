@@ -5,7 +5,8 @@
 # editor under Node, via regen.sh) with read-only permissions and no credentials; `publish` holds the write token and
 # runs nothing from upstream. `check`'s output is untrusted (upstream's code ran there), so `publish` builds main's
 # known-good crate itself (no cache from `check`) and runs `known-good-job --validate-update`, which lets through only
-# the changes the walk can make, before it commits or opens an issue.
+# the changes the walk can make, before it commits or opens an issue. It commits the validated list as main's code
+# writes it (`known-good-job --canonical`), never `check`'s file as such.
 # `check` records the `known-good` commit it read. `publish` fetches the branch from origin and goes on only when
 # its tip is exactly that commit (`check`'s record is untrusted too, so it is never checked out on its own word), then
 # validates against it, commits on top of it and pushes without force. If someone pushed to `known-good` meanwhile (a
@@ -152,16 +153,23 @@ jobs:
             --validate-update list/known-good.toml "$RUNNER_TEMP/out/known-good.toml" \
             --held "$RUNNER_TEMP/out/held.jsonl" \
             --upstream "$RUNNER_TEMP/upstream"
+      # what is committed is the list the validator read, written out again by main's code: a TOML comment or a key
+      # it does not know in check's file (which parse lets through, so that older clients read newer lists) is dropped
+      - name: The list's canonical form
+        run: |
+          set -euo pipefail
+          src/target/release/known-good-job --canonical "$RUNNER_TEMP/out/known-good.toml" \
+            > "$RUNNER_TEMP/known-good.canonical.toml"
       - name: Commit the list
         working-directory: list
         run: |
           set -euo pipefail
           # `updated` moves on every run; a commit is only worth making when something else changed
-          if diff -I'^updated = ' known-good.toml "$RUNNER_TEMP/out/known-good.toml" >/dev/null; then
+          if diff -I'^updated = ' known-good.toml "$RUNNER_TEMP/known-good.canonical.toml" >/dev/null; then
             echo "no change to the list"
             exit 0
           fi
-          cp "$RUNNER_TEMP/out/known-good.toml" known-good.toml
+          cp "$RUNNER_TEMP/known-good.canonical.toml" known-good.toml
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git add known-good.toml

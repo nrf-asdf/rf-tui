@@ -570,3 +570,129 @@ fn publish_bases_on_the_branch_tip_only() {
         String::from_utf8_lossy(&o.stdout)
     );
 }
+
+/// `known-good-job --canonical FILE`: the list as [`known_good::to_toml`] writes it. What `check` wrote may carry TOML
+/// comments and keys this build does not know; `parse` lets them through (older clients must read newer lists), so
+/// `publish` commits only the canonical form of what it validated.
+#[test]
+fn canonical_drops_what_the_validator_did_not_read() {
+    let d = dir("canonical");
+    let head = "a".repeat(40);
+    let text = format!(
+        "# check could write anything here\nformat = 1\nupdated = \"2026-12-17T00:00:00Z\"\nupstream_head = \"{head}\"\n\
+         smuggled = \"top level\"\n\
+         [[epoch]]\narea = \"codeplug\"\nid = \"codeplug-1\"\nfrom = \"{head}\"\ngits = [\"aaaaaaaa\"]\nheld_at = \"\"\nclosed_by = \"\"\n\
+         extra = 1 # in an epoch\n\
+         [[waiver]]\narea = \"codeplug\"\ncommit = \"aaaaaaaa\"\nby = \"nrf-asdf\"\nnote = \"t\"\nalso = true\n"
+    );
+    let f = d.join("new.toml");
+    std::fs::write(&f, &text).unwrap();
+    let o = Command::new(env!("CARGO_BIN_EXE_known-good-job"))
+        .arg("--canonical")
+        .arg(&f)
+        .output()
+        .unwrap();
+    let out = stdout(&o);
+    let parsed = known_good::parse(&text).unwrap();
+    assert_eq!(out, known_good::to_toml(&parsed));
+    for gone in ["#", "smuggled", "extra", "also"] {
+        assert!(!out.contains(gone), "{gone} kept: {out}");
+    }
+    // a file that is not a list: nothing on stdout, exit 2
+    std::fs::write(&f, "format = ").unwrap();
+    let o = Command::new(env!("CARGO_BIN_EXE_known-good-job"))
+        .arg("--canonical")
+        .arg(&f)
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(2));
+    assert!(o.stdout.is_empty());
+}
+
+/// `publish`'s own steps, after the validator: the list it pushes to `known-good` is the canonical form of `check`'s
+/// file, not the file itself.
+#[test]
+fn publish_commits_the_canonical_list() {
+    let head = "b".repeat(40);
+    let base = format!(
+        "format = 1\nupdated = \"2026-12-17T00:00:00Z\"\nupstream_head = \"{head}\"\n\
+         [[epoch]]\narea = \"live\"\nid = \"live-1\"\nfrom = \"{head}\"\ngits = [\"bbbbbbbb\"]\nheld_at = \"\"\nclosed_by = \"\"\n"
+    );
+    // origin's known-good, as a job run left it (canonical)
+    let work = dir("publish-work");
+    git(&work, BOT, &["init", "-q", "-b", "known-good"]);
+    write(
+        &work,
+        "known-good.toml",
+        &known_good::to_toml(&known_good::parse(&base).unwrap()),
+    );
+    git(&work, BOT, &["add", "-A"]);
+    git(&work, BOT, &["commit", "-qm", "k0"]);
+    let origin = dir("publish-origin");
+    git(&origin, BOT, &["init", "-q", "--bare"]);
+    git(
+        &work,
+        BOT,
+        &[
+            "push",
+            "-q",
+            origin.to_str().unwrap(),
+            "known-good:refs/heads/known-good",
+        ],
+    );
+    // publish's workspace: the validator at src/target/release, the list cloned at list/
+    let ws = dir("publish-ws");
+    std::fs::create_dir_all(ws.join("src/target/release")).unwrap();
+    std::fs::copy(
+        env!("CARGO_BIN_EXE_known-good-job"),
+        ws.join("src/target/release/known-good-job"),
+    )
+    .unwrap();
+    git(
+        &ws,
+        BOT,
+        &[
+            "clone",
+            "-q",
+            "--branch",
+            "known-good",
+            origin.to_str().unwrap(),
+            "list",
+        ],
+    );
+    // check's output: one more git, a comment and an unknown key
+    let temp = dir("publish-temp");
+    std::fs::create_dir_all(temp.join("out")).unwrap();
+    let new = base
+        .replacen("2026-12-17T00:00:00Z", "2026-12-18T00:00:00Z", 1)
+        .replacen(
+            "gits = [\"bbbbbbbb\"]",
+            "gits = [\"bbbbbbbb\", \"cccccccc\"]",
+            1,
+        )
+        + "# a comment\nsmuggled = 1\n";
+    std::fs::write(temp.join("out/known-good.toml"), &new).unwrap();
+    let ok = |o: Output, what: &str| {
+        assert!(
+            o.status.success(),
+            "{what}: {}{}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        );
+    };
+    ok(
+        run_step(&workflow_step("The list's canonical form"), &ws, &temp),
+        "canonical",
+    );
+    ok(
+        run_step(&workflow_step("Commit the list"), &ws.join("list"), &temp),
+        "commit",
+    );
+    let pushed = git(&origin, BOT, &["show", "known-good:known-good.toml"]);
+    let want = known_good::to_toml(&known_good::parse(&new).unwrap());
+    assert_eq!(pushed, want.trim_end());
+    assert!(
+        !pushed.contains("smuggled") && !pushed.contains('#'),
+        "{pushed}"
+    );
+}
