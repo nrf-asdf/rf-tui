@@ -6,8 +6,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rf_tui::compat::embedded_list;
 use rf_tui::known_good_fetch::{
-    CACHE_FILE, FETCHED_FILE, Fetch, FetchError, LIST_URL, current_at, ensure_fresh, refresh,
-    summary,
+    CACHE_FILE, FETCHED_FILE, Fetch, FetchError, LIST_URL, current_at, ensure_fresh,
+    ensure_fresh_or_offline, is_offline, refresh, summary,
 };
 
 /// A list text with the given `updated` and upstream head (a few lines of epochs are enough).
@@ -425,4 +425,33 @@ fn valid_list_recorded_only_after_the_cache_is_written() {
         !d.path().join(FETCHED_FILE).exists(),
         "a fetch was recorded though the list was not kept"
     );
+}
+
+/// `RF_TUI_OFFLINE` (any non-empty value): no fetch at all, no record of one and no note; the newest of the cache and
+/// the embedded list is used as it is, however stale.
+#[test]
+fn offline_switch_fetches_nothing() {
+    let d = tempfile::tempdir().unwrap();
+    // stale on every count: no cache, no record of a fetch
+    let mut err = Vec::new();
+    let list = ensure_fresh_or_offline(d.path(), &Never, now(), &mut err, true);
+    assert_eq!(list, embedded_list());
+    assert!(err.is_empty(), "{}", String::from_utf8_lossy(&err));
+    assert!(!d.path().join(FETCHED_FILE).exists());
+    assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 0);
+    // a cache is still read
+    let t = stamp(now() - Duration::from_secs(72 * 3600));
+    put_cache(d.path(), &text(&t, HEAD_A));
+    let list = ensure_fresh_or_offline(d.path(), &Never, now(), &mut err, true);
+    assert_eq!(list.updated, t);
+    assert!(!d.path().join(FETCHED_FILE).exists());
+    // without the switch the same stale dir is fetched
+    let f = Fake::new(Err("no route to host".into()));
+    ensure_fresh_or_offline(d.path(), &f, now(), &mut err, false);
+    assert_eq!(f.calls.get(), 1);
+    // the variable: set and non-empty
+    assert!(is_offline(Some(std::ffi::OsStr::new("1"))));
+    assert!(is_offline(Some(std::ffi::OsStr::new("yes"))));
+    assert!(!is_offline(Some(std::ffi::OsStr::new(""))));
+    assert!(!is_offline(None));
 }

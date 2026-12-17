@@ -1,6 +1,6 @@
 //! The only way a test runs the rf-tui binary: `HOME` and `LOCALAPPDATA` always point into a temp dir, so
 //! the start-up data dir migration (and anything else that reads the data dir) never sees the user's real
-//! `~/.local/share` (tests/data_dir.rs `binary_spawns_go_through_the_isolated_helper` holds every test file to this).
+//! `~/.local/share`, and `RF_TUI_OFFLINE` is set, so the binary never reaches the network (tests/data_dir.rs `binary_spawns_go_through_the_isolated_helper` holds every test file to this).
 
 #![allow(dead_code)] // each test file that includes this uses some of it
 
@@ -13,7 +13,9 @@ use std::process::Command;
 pub fn bin_at(home: &Path) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_rf-tui"));
     c.env("HOME", home)
-        .env("LOCALAPPDATA", home.join(".local").join("share"));
+        .env("LOCALAPPDATA", home.join(".local").join("share"))
+        // tests never reach the network: no known-good refresh, no release list
+        .env("RF_TUI_OFFLINE", "1");
     c
 }
 

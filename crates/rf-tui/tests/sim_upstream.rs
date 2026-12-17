@@ -141,3 +141,30 @@ fn sim_data_dirs_separate() {
     assert_eq!(up.ports.len(), 1);
     assert_eq!(up.ports[0].path, sim::SIM_PORT_UPSTREAM);
 }
+
+/// The binary as every test runs it (`RF_TUI_OFFLINE` set by the helper): a command that decides access fetches no
+/// known-good list and records no fetch, and `known-good refresh` says the network is off.
+#[test]
+fn binary_offline_reaches_no_network() {
+    let home = tempfile::tempdir().unwrap();
+    // identify decides by the list before it opens the port; the port is a path that does not exist
+    let missing = home.path().join("no-such-port");
+    let o = isolated::bin_at(home.path())
+        .args(["identify", "--port", missing.to_str().unwrap()])
+        .output()
+        .expect("run rf-tui");
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("no such port"), "{err}");
+    assert!(!err.contains("note: known-good"), "{err}");
+    let data = home.path().join(".local/share/rf-tui");
+    assert!(!data.join("known-good.fetched").exists());
+    assert!(!data.join("known-good.toml").exists());
+    let o = isolated::bin_at(home.path())
+        .args(["known-good", "refresh"])
+        .output()
+        .expect("run rf-tui");
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(3), "{err}");
+    assert!(err.contains("RF_TUI_OFFLINE is set"), "{err}");
+    assert!(!data.join("known-good.fetched").exists());
+}

@@ -273,6 +273,9 @@ affected (it still comes from `compat.toml`).
   build (they still need the debug link, a DM-32, programming not locked and a family rf-tui can tell); every
   subcommand that sends a control request (`tx-fence off` included), and `test`, needs the `live` area. Nothing here
   changes the fork.
+- **Offline mode.** With `RF_TUI_OFFLINE` set to any non-empty value, rf-tui does not use the network at all: no
+  known-good refresh (the cached and compiled-in lists decide, with no note), no background refresh in the terminal
+  UI, and no release list or download. `rf-tui known-good refresh` then exits 3 and says so.
 - `rf-tui known-good refresh` fetches it now and prints `known-good list <updated>, upstream head <8hex>, N builds`.
   The About tab shows the upstream repo, which list is in use (`embedded` or `downloaded`), its date, upstream head and
   how many builds it holds. For an upstream radio, `identify` and the Radio tab add `upstream <git>, known-good (list

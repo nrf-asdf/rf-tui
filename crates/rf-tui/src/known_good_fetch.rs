@@ -242,11 +242,40 @@ pub fn ensure_fresh(data_dir: &Path, f: &dyn Fetch, now: SystemTime, err: &mut d
     }
 }
 
-/// [`ensure_fresh`] on the real data dir, over HTTPS, at the current time. With no data dir there is nothing to cache
-/// and nobody to ask: the embedded list.
+/// The environment variable that turns rf-tui's network use off: set to anything non-empty, nothing is fetched (no
+/// known-good refresh, no release list or download) and the lists already on this machine are used. For a machine
+/// with no network, and for the tests, which must never reach it.
+pub const OFFLINE_VAR: &str = "RF_TUI_OFFLINE";
+
+/// Whether a value of [`OFFLINE_VAR`] turns the network off: set and non-empty.
+pub fn is_offline(v: Option<&std::ffi::OsStr>) -> bool {
+    v.is_some_and(|v| !v.is_empty())
+}
+
+/// Whether [`OFFLINE_VAR`] is set (non-empty) in this process's environment.
+pub fn offline() -> bool {
+    is_offline(std::env::var_os(OFFLINE_VAR).as_deref())
+}
+
+/// [`ensure_fresh`], unless `offline`: then [`current_at`] as it is, with no fetch, no record of one and no note.
+pub fn ensure_fresh_or_offline(
+    data_dir: &Path,
+    f: &dyn Fetch,
+    now: SystemTime,
+    err: &mut dyn Write,
+    offline: bool,
+) -> List {
+    if offline {
+        return current_at(data_dir, now);
+    }
+    ensure_fresh(data_dir, f, now, err)
+}
+
+/// [`ensure_fresh`] on the real data dir, over HTTPS, at the current time, or no fetch at all when [`OFFLINE_VAR`] is
+/// set. With no data dir there is nothing to cache and nobody to ask: the embedded list.
 pub fn ensure_fresh_real(err: &mut dyn Write) -> List {
     match crate::data_dir::data_dir() {
-        Some(d) => ensure_fresh(&d, &Https, SystemTime::now(), err),
+        Some(d) => ensure_fresh_or_offline(&d, &Https, SystemTime::now(), err, offline()),
         None => embedded_list(),
     }
 }

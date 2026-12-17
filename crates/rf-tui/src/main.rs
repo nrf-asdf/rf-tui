@@ -84,7 +84,9 @@ fn run_tui(sim: bool, sim_upstream: bool) -> io::Result<()> {
         app = app.with_sim_upstream();
     }
     // the known-good list: the cache now, the download when it arrives; never in the way of the first frame
-    if let Some(dir) = rf_tui::data_dir::data_dir() {
+    // (none with RF_TUI_OFFLINE set)
+    if let Some(dir) = rf_tui::data_dir::data_dir().filter(|_| !rf_tui::known_good_fetch::offline())
+    {
         app.start_known_good_refresh(dir, Box::new(rf_tui::known_good_fetch::Https));
     }
     // a draft left by a crash or a quit asks whether to restore it

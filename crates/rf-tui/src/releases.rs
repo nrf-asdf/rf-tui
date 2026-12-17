@@ -183,6 +183,16 @@ pub(crate) fn http_get_status(
     if !url.starts_with("https://") {
         return Err((format!("refusing a non-HTTPS URL: {url}"), None));
     }
+    // every request rf-tui makes comes through here: with the network turned off, none goes out
+    if crate::known_good_fetch::offline() {
+        return Err((
+            format!(
+                "{} is set: rf-tui does not use the network",
+                crate::known_good_fetch::OFFLINE_VAR
+            ),
+            None,
+        ));
+    }
     let mut req = agent.get(url);
     if let Some(a) = accept {
         req = req.header("Accept", a);
