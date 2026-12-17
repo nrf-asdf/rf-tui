@@ -20,7 +20,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use known_good::{List, newest, parse};
+use known_good::{List, newest, parse, stamp_secs};
 
 use crate::compat::embedded_list;
 
@@ -36,7 +36,7 @@ pub const CACHE_FILE: &str = "known-good.toml";
 /// The sidecar holding when this machine last fetched the list (`YYYY-MM-DDTHH:MM:SSZ`), which decides staleness.
 pub const FETCHED_FILE: &str = "known-good.fetched";
 /// How far ahead of this machine's clock a list's `updated` may be before the list is ignored.
-pub const MAX_AHEAD: Duration = Duration::from_secs(24 * 3600);
+pub const MAX_AHEAD: Duration = Duration::from_secs(known_good::MAX_AHEAD_SECS);
 
 /// Where the list text comes from: [`Https`] in the binary, a fake in tests.
 pub trait Fetch {
@@ -64,9 +64,7 @@ fn secs(t: SystemTime) -> u64 {
 
 /// Why `list` is refused at `now`: its `updated` more than [`MAX_AHEAD`] in the future.
 fn too_far_ahead(list: &List, now: SystemTime) -> Option<String> {
-    let updated = stamp_secs(&list.updated)?;
-    (updated > secs(now) + MAX_AHEAD.as_secs())
-        .then(|| format!("its updated {} is in the future", list.updated))
+    known_good::too_far_ahead(list, secs(now))
 }
 
 /// The cache, when there is one, it parses and its `updated` is not too far ahead of `now`.
@@ -142,21 +140,6 @@ pub fn refresh(
         &known_good::utc_stamp(secs(now)),
     );
     Ok(current_at(data_dir, now))
-}
-
-/// Seconds since the epoch of `YYYY-MM-DDTHH:MM:SSZ` (what [`known_good::parse`] guarantees `updated` to be).
-fn stamp_secs(s: &str) -> Option<u64> {
-    let n = |a: usize, b: usize| s.get(a..b)?.parse::<i64>().ok();
-    let (y, m, d) = (n(0, 4)?, n(5, 7)?, n(8, 10)?);
-    let (hh, mm, ss) = (n(11, 13)?, n(14, 16)?, n(17, 19)?);
-    // days from civil (Hinnant)
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
-    u64::try_from(days * 86_400 + hh * 3600 + mm * 60 + ss).ok()
 }
 
 /// Whether the list must be fetched again: no usable cache, no record of a fetch, the last fetch more than

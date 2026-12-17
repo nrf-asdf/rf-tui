@@ -26,8 +26,10 @@ fn main() {
 }
 
 /// Copies the known-good list to OUT_DIR for `include_str!` (compat.rs). The committed seed, unless `KNOWN_GOOD_FILE`
-/// names a valid list whose `updated` is newer: the release workflow sets it to the daily job's file. An unset
-/// variable, a missing or malformed file, or an older list all mean the committed seed (never a failed build).
+/// names a valid list whose `updated` is newer and not more than a day ahead of the build's clock (the rule a client
+/// applies to every list it reads: [`known_good::embed_choice`]): the release workflow sets it to the daily job's file.
+/// An unset variable, a missing or malformed file, an older list or a future-dated one all mean the committed seed,
+/// with a `cargo:warning` (never a failed build).
 fn embed_known_good() {
     let seed_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("known-good.toml");
     println!("cargo:rerun-if-changed={}", seed_path.display());
@@ -36,20 +38,20 @@ fn embed_known_good() {
     let mut chosen = seed.clone();
     if let Some(path) = std::env::var_os("KNOWN_GOOD_FILE").filter(|p| !p.is_empty()) {
         println!("cargo:rerun-if-changed={}", PathBuf::from(&path).display());
-        let newer = fs::read_to_string(&path)
-            .map_err(|e| e.to_string())
-            .and_then(|t| known_good::parse(&t).map(|l| (t, l)))
-            .and_then(|(t, l)| {
-                let committed = known_good::parse(&seed).map_err(|e| e.to_string())?;
-                Ok((l.updated > committed.updated).then_some(t))
-            });
-        match newer {
-            Ok(Some(text)) => {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let text = fs::read_to_string(&path).map_err(|e| e.to_string());
+        match text.and_then(|t| known_good::embed_choice(&seed, &t, now).map(|c| (t, c))) {
+            Ok((text, known_good::Embed::Candidate)) => {
                 chosen = text;
                 println!("cargo:rustc-env=RF_KNOWN_GOOD_OVERRIDE=1");
             }
-            Ok(None) => println!(
+            Ok((_, known_good::Embed::NotNewer)) => println!(
                 "cargo:warning=KNOWN_GOOD_FILE is not newer than the committed known-good.toml; using the committed one"
+            ),
+            Ok((_, known_good::Embed::Future(why))) => println!(
+                "cargo:warning=KNOWN_GOOD_FILE ignored ({why}: more than a day ahead of this build's clock); using the committed known-good.toml"
             ),
             Err(e) => println!(
                 "cargo:warning=KNOWN_GOOD_FILE ignored ({}); using the committed known-good.toml",

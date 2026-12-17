@@ -639,6 +639,63 @@ pub fn to_toml(list: &List) -> String {
     toml::to_string(list).expect("a List always serialises")
 }
 
+/// How far ahead of the clock a list's `updated` may be before the list is ignored: a typo or a poisoned value would
+/// otherwise win every comparison by `updated` until then. A client applies it to every list it reads, and build.rs
+/// to the list it is asked to embed.
+pub const MAX_AHEAD_SECS: u64 = 24 * 3600;
+
+/// Why `list` is refused at `now` (Unix seconds): its `updated` more than [`MAX_AHEAD_SECS`] ahead of it.
+pub fn too_far_ahead(list: &List, now: u64) -> Option<String> {
+    let updated = stamp_secs(&list.updated)?;
+    (updated > now + MAX_AHEAD_SECS)
+        .then(|| format!("its updated {} is in the future", list.updated))
+}
+
+/// What build.rs embeds, given the committed seed and a list handed in through `KNOWN_GOOD_FILE`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Embed {
+    /// The candidate: it parses, is newer than the seed and not too far ahead of the build's clock.
+    Candidate,
+    /// The seed: the candidate is not newer.
+    NotNewer,
+    /// The seed: the candidate is dated more than [`MAX_AHEAD_SECS`] ahead of the build's clock (why).
+    Future(String),
+}
+
+/// Which list a build embeds at `now` (Unix seconds): the candidate only when it parses, its `updated` is later than
+/// the seed's, and it is not more than a day ahead of `now`. `Err`: the candidate (or the seed) is not a list.
+pub fn embed_choice(seed: &str, candidate: &str, now: u64) -> Result<Embed, String> {
+    let cand = parse(candidate)?;
+    let seed = parse(seed)?;
+    if let Some(why) = too_far_ahead(&cand, now) {
+        return Ok(Embed::Future(why));
+    }
+    Ok(if cand.updated > seed.updated {
+        Embed::Candidate
+    } else {
+        Embed::NotNewer
+    })
+}
+
+/// Unix seconds of a `YYYY-MM-DDTHH:MM:SSZ` stamp (what [`parse`] guarantees `updated` to be), or `None` when it is
+/// not one.
+pub fn stamp_secs(s: &str) -> Option<u64> {
+    if !is_utc_stamp(s) {
+        return None;
+    }
+    let n = |a: usize, b: usize| s.get(a..b)?.parse::<i64>().ok();
+    let (y, m, d) = (n(0, 4)?, n(5, 7)?, n(8, 10)?);
+    let (hh, mm, ss) = (n(11, 13)?, n(14, 16)?, n(17, 19)?);
+    // days from civil (Hinnant)
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    u64::try_from(days * 86_400 + hh * 3600 + mm * 60 + ss).ok()
+}
+
 /// Now, as `YYYY-MM-DDTHH:MM:SSZ` in UTC.
 pub fn utc_now() -> String {
     let secs = std::time::SystemTime::now()
@@ -1144,6 +1201,42 @@ mod tests {
         // twenty lines is the limit, not over it
         let twenty = vec![ok("\"r\""); HELD_MAX_LINES].join("\n");
         assert_eq!(validate_held(&twenty, &n), Ok(()));
+    }
+
+    /// build.rs embeds a list handed in through `KNOWN_GOOD_FILE` only when it is newer than the committed seed and
+    /// not more than a day ahead of the build's clock (the rule a client applies to a list it reads).
+    #[test]
+    fn embed_choice_refuses_a_future_list() {
+        let seed = include_str!("../../rf-tui/known-good.toml");
+        let seed_updated = parse(seed).unwrap().updated;
+        let at = |secs: u64| list(&utc_stamp(secs), "");
+        let s = stamp_secs(&seed_updated).unwrap();
+        let now = s + 3600;
+        // newer than the seed and not ahead of now: embedded
+        assert_eq!(embed_choice(seed, &at(s + 60), now), Ok(Embed::Candidate));
+        // up to a day ahead (a clock a little behind) is still taken
+        assert_eq!(
+            embed_choice(seed, &at(now + MAX_AHEAD_SECS), now),
+            Ok(Embed::Candidate)
+        );
+        // more than a day ahead: the seed, with the reason
+        match embed_choice(seed, &at(now + MAX_AHEAD_SECS + 1), now) {
+            Ok(Embed::Future(why)) => assert!(why.contains("in the future"), "{why}"),
+            other => panic!("a list two days ahead was not refused: {other:?}"),
+        }
+        // the seed's own date, or older: not newer
+        assert_eq!(embed_choice(seed, &at(s), now), Ok(Embed::NotNewer));
+        assert_eq!(embed_choice(seed, &at(s - 1), now), Ok(Embed::NotNewer));
+        // not a list
+        assert!(embed_choice(seed, "format = ", now).is_err());
+    }
+
+    #[test]
+    fn stamp_secs_inverts_utc_stamp() {
+        for secs in [0, 951_782_400, 1_797_465_600 + 6 * 3600 + 61, 4_102_444_799] {
+            assert_eq!(stamp_secs(&utc_stamp(secs)), Some(secs));
+        }
+        assert_eq!(stamp_secs("2026-12-17"), None);
     }
 
     #[test]
