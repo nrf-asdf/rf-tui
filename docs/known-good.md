@@ -27,8 +27,9 @@ crate itself and runs `known-good-job --validate-update`, which refuses anything
 ids, areas, `from` and `closed_by` must be unchanged, and a closed epoch (one with `closed_by` set) must be exactly as
 it was. Each open epoch's `gits` may only grow, and only by commits on upstream's main line that the walk examined.
 `upstream_head` may only move forward along upstream main. A new hold must be at an examined commit, and an existing
-hold may be cleared or moved on only when the list already has a waiver for that area naming the held commit (the
-same rule the walk uses: the full hash or a prefix of at least 8 hex characters). Until it has one, the held epoch
+hold may be cleared or moved on only when the list already has a waiver for that area naming the held commit that you
+added (the same rule the walk uses: the full hash or a prefix of at least 8 hex characters, and the same author
+check, read from the `known-good` branch's history). Until it has one, the held epoch
 may not gain the held commit or any later one, whatever `held_at` says. The waivers must be exactly as they
 were, and `updated` may not go back or be more than 10 minutes in the future. `publish` also re-checks the holds
 itself rather than trusting `check` to have set them: for every commit added to an epoch it reads again, from git

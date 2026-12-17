@@ -422,12 +422,8 @@ fn validate(v: &Validate) {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let latest = utc_stamp(now + UPDATED_MARGIN_SECS);
-    if let Err(e) = validate_update(&old, &new, &range, &latest) {
-        fail(format!("refused: {}: {e}", v.new.display()));
-    }
-    // the walk's holds, re-checked here: every added git's rule (a) hits, from git alone, and the waivers' authors
-    // from OLD's own history (the `known-good` branch, which must be whole: a shallow clone's one commit would read as
-    // the author of every waiver)
+    // the waivers' authors come from OLD's own history (the `known-good` branch, which must be whole: a shallow
+    // clone's one commit would read as the author of every waiver); a hold is released only by a waiver that passes
     let (list_dir, list_name) = list_location(&v.old);
     if git_or_fail(list_dir, &["rev-parse", "--is-shallow-repository"]).trim() != "false" {
         fail(format!(
@@ -435,6 +431,11 @@ fn validate(v: &Validate) {
             v.old.display()
         ));
     }
+    let waivers_ok = |w: &Waiver| waiver_ok(list_dir, &list_name, w);
+    if let Err(e) = validate_update(&old, &new, &range, &latest, &waivers_ok) {
+        fail(format!("refused: {}: {e}", v.new.display()));
+    }
+    // the walk's holds, re-checked: every added git's rule (a) hits, from git alone
     let read: RefCell<HashMap<String, (Commit, Commit)>> = RefCell::new(HashMap::new());
     let hits_at = |area: Area, sha: &str| -> Vec<String> {
         if !read.borrow().contains_key(sha) {
@@ -453,7 +454,6 @@ fn validate(v: &Validate) {
         let (prev, c) = &read[sha];
         hits(area, prev, c)
     };
-    let waivers_ok = |w: &Waiver| waiver_ok(list_dir, &list_name, w);
     if let Err(e) = validate_hits(&old, &new, &range, &hits_at, &waivers_ok) {
         fail(format!("refused: {}: {e}", v.new.display()));
     }

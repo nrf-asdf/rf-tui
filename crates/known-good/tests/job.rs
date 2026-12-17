@@ -840,15 +840,17 @@ fn recheck_refuses_a_waiver_whose_author_check_fails() {
     let edit = codeplug_edit("/* edited */\n");
     for email in ["someone@example.com", BOT] {
         let (up, shas) = upstream("recheck-author-up", &[&edit]);
+        // no hold in OLD (so only the re-check stands between c1 and the list), but a waiver naming c1 that someone
+        // other than the maintainer added: a hold held there would refuse the release itself
         let old = list_repo(
             "recheck-author-list",
-            &shas[1],
-            &epoch("codeplug-1", &shas[0], &shas[1]),
+            &shas[0],
+            &epoch("codeplug-1", &shas[0], ""),
         );
         add_waiver(&old, email, &shas[1]);
         let (new, held) = changed(&old, |l| {
             add_gits(l, "codeplug-1", &[&shas[1]]);
-            l.epochs[0].held_at.clear();
+            l.upstream_head = shas[1].clone();
         });
         refused(
             &validate(&up, &old, &new, &held),
@@ -1021,4 +1023,47 @@ fn publish_checks_out_the_whole_list_history() {
         .find(|s| s.starts_with("actions/checkout@") && s.contains("path: list"))
         .expect("publish checks out the list");
     assert!(list.contains("fetch-depth: 0"), "{list}");
+}
+
+/// A hold is released only by a waiver the maintainer added, as the walk reads it: one naming the hold that fails the
+/// author check lets `check` neither clear the hold nor move it on, with or without adding a commit after it.
+#[test]
+fn hold_release_needs_an_author_checked_waiver() {
+    let edit = codeplug_edit("/* edited */\n");
+    let two = |d: &Path| write(d, "README.md", "2\n");
+    let again = codeplug_edit("/* edited again */\n");
+    for email in ["someone@example.com", BOT] {
+        let (up, shas) = upstream("release-author-up", &[&edit, &two, &again]);
+        let old = list_repo(
+            "release-author-list",
+            &shas[1],
+            &epoch("codeplug-1", &shas[0], &shas[1]),
+        );
+        add_waiver(&old, email, &shas[1]);
+        type Change<'a> = Box<dyn Fn(&mut known_good::List) + 'a>;
+        let cases: [(&str, Change); 3] = [
+            ("cleared", Box::new(|l| l.epochs[0].held_at.clear())),
+            (
+                "moved on",
+                Box::new(|l| l.epochs[0].held_at = shas[3].clone()),
+            ),
+            (
+                "cleared, a later commit added",
+                Box::new(|l| {
+                    l.epochs[0].held_at.clear();
+                    add_gits(l, "codeplug-1", &[&shas[2]]);
+                }),
+            ),
+        ];
+        for (what, f) in cases {
+            let (new, held) = changed(&old, |l| {
+                f(l);
+                l.upstream_head = shas[3].clone();
+            });
+            let o = validate(&up, &old, &new, &held);
+            let err = String::from_utf8_lossy(&o.stderr);
+            assert_eq!(o.status.code(), Some(3), "{email} {what}: {err}");
+            assert!(err.contains(&shas[1]), "{email} {what}: {err}");
+        }
+    }
 }

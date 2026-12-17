@@ -464,7 +464,8 @@ pub fn waiver_author_ok(log: &str) -> bool {
 /// grows (the old ones first, in order) and every added git is the 8-hex prefix of a commit in `range`; `held_at`
 /// unchanged, set where it was empty to a commit in `range`, or, when one of `old`'s waivers for the epoch's area names
 /// the old `held_at` (its `commit` a prefix of at least 8 hex, as the walk reads it), cleared or moved to a commit in
-/// `range` (a hold is released only by a waiver); while that waiver is missing, no git of the held commit or of one
+/// `range` (a hold is released only by a waiver, and only one that passes `waivers_ok`: the walk's author check);
+/// while that waiver is missing, no git of the held commit or of one
 /// after it in `range` added to the epoch (of any commit, when the held commit is not in `range`); `upstream_head` unchanged or a commit in
 /// `range`; the waivers identical, field by field and in order (the job rewrites the file with [`to_toml`], so the
 /// maintainer's own formatting of a waiver is not kept byte for byte); `updated` no earlier than `old`'s and no later
@@ -474,7 +475,14 @@ pub fn validate_update(
     new: &List,
     range: &[String],
     latest: &str,
+    waivers_ok: &dyn Fn(&Waiver) -> bool,
 ) -> Result<(), String> {
+    // a hold is released only as the walk releases it: by a waiver for its area naming it that passes `waivers_ok`
+    let releases = |area: Area, held_at: &str| {
+        old.waivers
+            .iter()
+            .any(|w| w.area == area && waiver_names(w, held_at) && waivers_ok(w))
+    };
     let in_range = |sha: &str| range.iter().any(|r| r == sha);
     if new.format != old.format {
         return Err(format!(
@@ -511,12 +519,8 @@ pub fn validate_update(
         }
         // spec 4.1.2: a held epoch admits nothing from its held commit on until a waiver names the hold (access reads
         // only `gits`, so a hold that stays in `held_at` while `gits` grows past it would be no hold at all)
-        let unwaived_hold = (!o.held_at.is_empty()
-            && !old
-                .waivers
-                .iter()
-                .any(|w| w.area == o.area && waiver_names(w, &o.held_at)))
-        .then(|| range.iter().position(|r| *r == o.held_at));
+        let unwaived_hold = (!o.held_at.is_empty() && !releases(o.area, &o.held_at))
+            .then(|| range.iter().position(|r| *r == o.held_at));
         for (i, g) in n.gits.iter().enumerate().skip(o.gits.len()) {
             if let Some(held) = unwaived_hold {
                 let past = range
@@ -525,7 +529,7 @@ pub fn validate_update(
                     .any(|(k, r)| r.starts_with(g.as_str()) && held.is_none_or(|h| k >= h));
                 if past {
                     return Err(format!(
-                        "epoch {} is held at {} with no waiver naming it, but added {g}, at or after the hold",
+                        "epoch {} is held at {} with no waiver the maintainer added naming it, but added {g}, at or after the hold",
                         o.id, o.held_at
                     ));
                 }
@@ -540,15 +544,9 @@ pub fn validate_update(
                 ));
             }
         }
-        if n.held_at != o.held_at
-            && !o.held_at.is_empty()
-            && !old
-                .waivers
-                .iter()
-                .any(|w| w.area == o.area && waiver_names(w, &o.held_at))
-        {
+        if n.held_at != o.held_at && !o.held_at.is_empty() && !releases(o.area, &o.held_at) {
             return Err(format!(
-                "epoch {}'s hold at {} was released, but the list has no {} waiver naming it",
+                "epoch {}'s hold at {} was released, but the list has no {} waiver the maintainer added naming it",
                 o.id,
                 o.held_at,
                 o.area.name()
@@ -797,6 +795,11 @@ pub fn utc_stamp(secs: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// The unit tests take every waiver as the maintainer's; job.rs checks the author lookup through git.
+    fn any_author(_: &Waiver) -> bool {
+        true
+    }
+
     use super::*;
 
     fn list(updated: &str, epochs: &str) -> String {
@@ -1038,19 +1041,25 @@ mod tests {
     #[test]
     fn validate_update_accepts_a_walk() {
         assert_eq!(
-            validate_update(&old_list(), &walked(), &range(), LATEST),
+            validate_update(&old_list(), &walked(), &range(), LATEST, &any_author),
             Ok(())
         );
         // nothing new upstream: only updated moved
         let mut n = old_list();
         n.updated = "2026-12-18T06:00:00Z".into();
-        assert_eq!(validate_update(&old_list(), &n, &[], LATEST), Ok(()));
+        assert_eq!(
+            validate_update(&old_list(), &n, &[], LATEST, &any_author),
+            Ok(())
+        );
         // a hold cleared: OLD has the waiver that names it
         let o = held_with_waiver("33333333");
         let mut n = o.clone();
         n.epochs[1].held_at.clear();
         n.epochs[1].gits.push("33333333".into());
-        assert_eq!(validate_update(&o, &n, &range(), LATEST), Ok(()));
+        assert_eq!(
+            validate_update(&o, &n, &range(), LATEST, &any_author),
+            Ok(())
+        );
     }
 
     /// [`walked`] (live held at H2) as the list the next run reads, with the maintainer's live waiver for `commit`.
@@ -1085,19 +1094,19 @@ mod tests {
         // no waiver at all (OLD's only waiver is for another commit)
         let o = walked();
         for (what, n) in [("cleared", cleared(&o)), ("moved", moved(&o))] {
-            let e = validate_update(&o, &n, &range3(), LATEST)
+            let e = validate_update(&o, &n, &range3(), LATEST, &any_author)
                 .expect_err(&format!("a hold {what} with no waiver was let through"));
             assert!(e.contains("waiver"), "{what}: {e}");
         }
         // a waiver for the commit, but in another area
         let mut o = held_with_waiver("33333333");
         o.waivers.last_mut().unwrap().area = Area::Codeplug;
-        assert!(validate_update(&o, &cleared(&o), &range3(), LATEST).is_err());
+        assert!(validate_update(&o, &cleared(&o), &range3(), LATEST, &any_author).is_err());
         // a prefix shorter than 8 hex does not name it, nor does another commit's
         for commit in ["3333333", "33333334"] {
             let o = held_with_waiver(commit);
             assert!(
-                validate_update(&o, &cleared(&o), &range3(), LATEST).is_err(),
+                validate_update(&o, &cleared(&o), &range3(), LATEST, &any_author).is_err(),
                 "{commit}"
             );
         }
@@ -1105,12 +1114,12 @@ mod tests {
         for commit in [H2, "33333333", "333333333333"] {
             let o = held_with_waiver(commit);
             assert_eq!(
-                validate_update(&o, &cleared(&o), &range3(), LATEST),
+                validate_update(&o, &cleared(&o), &range3(), LATEST, &any_author),
                 Ok(()),
                 "{commit}"
             );
             assert_eq!(
-                validate_update(&o, &moved(&o), &range3(), LATEST),
+                validate_update(&o, &moved(&o), &range3(), LATEST, &any_author),
                 Ok(()),
                 "{commit}"
             );
@@ -1119,9 +1128,15 @@ mod tests {
         let o = walked();
         let mut n = o.clone();
         n.updated = "2026-12-18T06:05:00Z".into();
-        assert_eq!(validate_update(&o, &n, &range3(), LATEST), Ok(()));
+        assert_eq!(
+            validate_update(&o, &n, &range3(), LATEST, &any_author),
+            Ok(())
+        );
         n.epochs[0].held_at = h3.into();
-        assert_eq!(validate_update(&o, &n, &range3(), LATEST), Ok(()));
+        assert_eq!(
+            validate_update(&o, &n, &range3(), LATEST, &any_author),
+            Ok(())
+        );
     }
 
     /// Spec 4.1.2: while an epoch is held, later commits are examined but not added. Access reads only `gits`, so a
@@ -1140,7 +1155,7 @@ mod tests {
         ] {
             let mut n = o.clone();
             n.epochs[1].gits.extend(add.iter().map(|g| g.to_string()));
-            let e = validate_update(&o, &n, &range3(), LATEST).expect_err(&format!(
+            let e = validate_update(&o, &n, &range3(), LATEST, &any_author).expect_err(&format!(
                 "{what} added past an unwaived hold was let through"
             ));
             assert!(e.contains("held"), "{what}: {e}");
@@ -1150,13 +1165,16 @@ mod tests {
         o2.epochs[1].held_at = "f".repeat(40);
         let mut n = o2.clone();
         n.epochs[1].gits.push("33333333".into());
-        assert!(validate_update(&o2, &n, &range3(), LATEST).is_err());
+        assert!(validate_update(&o2, &n, &range3(), LATEST, &any_author).is_err());
         // a commit before the hold, added in the same run, is fine
         let mut o3 = walked();
         o3.epochs[1].gits.truncate(1);
         let mut n = o3.clone();
         n.epochs[1].gits.push("22222222".into());
-        assert_eq!(validate_update(&o3, &n, &range3(), LATEST), Ok(()));
+        assert_eq!(
+            validate_update(&o3, &n, &range3(), LATEST, &any_author),
+            Ok(())
+        );
         // with the maintainer's waiver for the hold: released, and the walk goes on past it
         let o = held_with_waiver("33333333");
         let mut n = o.clone();
@@ -1164,12 +1182,18 @@ mod tests {
             .gits
             .extend(["33333333".into(), "44444444".into()]);
         n.epochs[1].held_at.clear();
-        assert_eq!(validate_update(&o, &n, &range3(), LATEST), Ok(()));
+        assert_eq!(
+            validate_update(&o, &n, &range3(), LATEST, &any_author),
+            Ok(())
+        );
         // the other epochs are not held: they grow as before
         let o = walked();
         let mut n = o.clone();
         n.epochs[0].gits.push("44444444".into());
-        assert_eq!(validate_update(&o, &n, &range3(), LATEST), Ok(()));
+        assert_eq!(
+            validate_update(&o, &n, &range3(), LATEST, &any_author),
+            Ok(())
+        );
     }
 
     /// A closed epoch (`closed_by` set) is left exactly as it is: its `gits` and `held_at` do not change.
@@ -1191,7 +1215,7 @@ mod tests {
         for (what, change) in cases {
             let mut n = o.clone();
             change(&mut n);
-            let e = validate_update(&o, &n, &range3, LATEST)
+            let e = validate_update(&o, &n, &range3, LATEST, &any_author)
                 .expect_err(&format!("a closed epoch's {what} was let through"));
             assert!(e.contains("closed"), "{what}: {e}");
         }
@@ -1200,9 +1224,12 @@ mod tests {
         o.epochs[1].closed_by = H1.into();
         let mut n = o.clone();
         n.epochs[1].held_at.clear();
-        assert!(validate_update(&o, &n, &range3, LATEST).is_err());
+        assert!(validate_update(&o, &n, &range3, LATEST, &any_author).is_err());
         // untouched, it passes
-        assert_eq!(validate_update(&o, &o.clone(), &range3, LATEST), Ok(()));
+        assert_eq!(
+            validate_update(&o, &o.clone(), &range3, LATEST, &any_author),
+            Ok(())
+        );
     }
 
     /// One edit to a walked list.
@@ -1263,7 +1290,7 @@ mod tests {
             let mut n = walked();
             change(&mut n);
             assert!(
-                validate_update(&old_list(), &n, &range(), LATEST).is_err(),
+                validate_update(&old_list(), &n, &range(), LATEST, &any_author).is_err(),
                 "{what} was let through"
             );
         }
