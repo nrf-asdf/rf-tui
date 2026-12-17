@@ -8,3 +8,8 @@ publish = false
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
+
+# the daily job (spec 4.1): shells out to git and conformance/upstream/regen.sh; no extra dependencies
+[[bin]]
+name = "known-good-job"
+path = "src/main.rs"

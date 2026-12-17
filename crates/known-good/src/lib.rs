@@ -7,10 +7,12 @@
 //!
 //! [`parse`] takes a file whole or not at all: a malformed file is never partly applied.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+
+pub mod watch;
 
 /// What an epoch gates.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Area {
     /// Codeplug writes (CLI, TUI, CSV import into a write).
@@ -33,7 +35,7 @@ impl Area {
 }
 
 /// The list, as [`parse`] accepts it.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct List {
     /// Always 1: [`parse`] refuses any other.
     pub format: u32,
@@ -42,14 +44,14 @@ pub struct List {
     pub updated: String,
     /// The newest upstream commit the job examined.
     pub upstream_head: String,
-    #[serde(rename = "epoch", default)]
+    #[serde(rename = "epoch", default, skip_serializing_if = "Vec::is_empty")]
     pub epochs: Vec<Epoch>,
-    #[serde(rename = "waiver", default)]
+    #[serde(rename = "waiver", default, skip_serializing_if = "Vec::is_empty")]
     pub waivers: Vec<Waiver>,
 }
 
 /// A run of upstream commits that keep one area's format.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Epoch {
     pub area: Area,
     /// `<area>-<n>`: an rf-tui build supports a fixed set of ids.
@@ -65,7 +67,7 @@ pub struct Epoch {
 }
 
 /// A reviewed rule (a) hit that is not a format change.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Waiver {
     pub area: Area,
     pub commit: String,
@@ -74,7 +76,8 @@ pub struct Waiver {
 }
 
 /// The list in `text`, or why it is refused: not TOML of this shape, `format` other than 1, an area this crate does
-/// not know, `updated` not `YYYY-MM-DDTHH:MM:SSZ`, or an epoch git that is not 8 lowercase hex.
+/// not know, `updated` not `YYYY-MM-DDTHH:MM:SSZ`, an epoch git that is not 8 lowercase hex, or an epoch id that does
+/// not start with its area's name and a dash (`live` with `codeplug-1` would open the wrong area).
 pub fn parse(text: &str) -> Result<List, String> {
     let list: List =
         toml::from_str(text).map_err(|e| format!("the known-good list is malformed: {e}"))?;
@@ -91,6 +94,14 @@ pub fn parse(text: &str) -> Result<List, String> {
         ));
     }
     for e in &list.epochs {
+        if !e.id.starts_with(&format!("{}-", e.area.name())) {
+            return Err(format!(
+                "the known-good list's epoch {:?} is in area {}: its id must start \"{}-\"",
+                e.id,
+                e.area.name(),
+                e.area.name()
+            ));
+        }
         if let Some(g) = e.gits.iter().find(|g| !is_git8(g)) {
             return Err(format!(
                 "the known-good list's epoch {} holds {g:?}, not 8 lowercase hex",
@@ -128,6 +139,309 @@ pub fn is_known_good(list: &List, area: Area, git8: &str, supported: &[&str]) ->
     list.epochs.iter().any(|e| {
         e.area == area && supported.contains(&e.id.as_str()) && e.gits.iter().any(|g| g == git8)
     })
+}
+
+/// The author a waiver must have been added by (global constraints): the maintainer's GitHub noreply address.
+pub const WAIVER_AUTHOR: &str = "364610958+nrf-asdf@users.noreply.github.com";
+
+/// The DM-32's flash map values (`boards/dm32/board.c` `board_flash_map`), checked by value (spec 4.1.1): an edit
+/// elsewhere in `board.c` is not a break.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FlashMap {
+    pub settings_addr: u32,
+    pub settings_size: u32,
+    pub journal_addr: u32,
+    pub openfw_flash: u32,
+    pub openfw_end: u32,
+    pub native_addr: u32,
+}
+
+impl FlashMap {
+    fn fields(&self) -> [(&'static str, u32); 6] {
+        [
+            ("settings_addr", self.settings_addr),
+            ("settings_size", self.settings_size),
+            ("journal_addr", self.journal_addr),
+            ("openfw_flash", self.openfw_flash),
+            ("openfw_end", self.openfw_end),
+            ("native_addr", self.native_addr),
+        ]
+    }
+}
+
+/// One upstream commit as the walk sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Commit {
+    /// 40 hex.
+    pub sha: String,
+    /// The paths it changed (against its first parent).
+    pub changed: Vec<String>,
+    /// The `docs/spec/debuglink.md` headings its hunks fall under (`3.13 STORAGE`), old and new side.
+    pub debuglink_sections: Vec<String>,
+    /// The functions its hunks touch in [`watch::FUNCTION_FILES`], as `path:function` (`(file scope)` outside every
+    /// function).
+    pub functions: Vec<String>,
+    /// The DM-32's flash map at this commit; all zero when `board.c` could not be read.
+    pub flash_map: FlashMap,
+}
+
+/// An epoch held at a commit, for the job to report (one issue per held commit).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Held {
+    pub area: Area,
+    pub sha: String,
+    /// The paths, sections, functions or flash map fields that hit, or `behaviour`.
+    pub reasons: Vec<String>,
+}
+
+/// Why `c` breaks `area`'s epoch under rule (a), given the commit before it: the watched paths it changed, the
+/// watched `debuglink.md` sections and handler functions it touched, and the flash map fields whose value changed.
+/// Empty when it doesn't.
+pub fn hits(area: Area, prev: &Commit, c: &Commit) -> Vec<String> {
+    let mut out: Vec<String> = c
+        .changed
+        .iter()
+        .filter(|p| watch::path_watched(area, p))
+        .cloned()
+        .collect();
+    out.extend(
+        c.debuglink_sections
+            .iter()
+            .filter(|s| watch::section_watched(area, s))
+            .map(|s| format!("docs/spec/debuglink.md {s}")),
+    );
+    out.extend(
+        c.functions
+            .iter()
+            .filter(|f| watch::function_watched(area, f))
+            .cloned(),
+    );
+    if watch::watches_flash_map(area) {
+        if c.flash_map == FlashMap::default() {
+            out.push("flash map: boards/dm32/board.c's board_flash_map not readable".into());
+        } else {
+            for ((name, was), (_, now)) in prev
+                .flash_map
+                .fields()
+                .into_iter()
+                .zip(c.flash_map.fields())
+            {
+                if was != now {
+                    out.push(format!("flash map {name} {was:#x} -> {now:#x}"));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The walk of [`update_at`], stamped with the current UTC time.
+pub fn update(
+    list: &List,
+    history: &[Commit],
+    behaviour_ok: &dyn Fn(&str) -> bool,
+    waivers_ok: &dyn Fn(&Waiver) -> bool,
+) -> (List, Vec<Held>) {
+    update_at(list, history, behaviour_ok, waivers_ok, &utc_now())
+}
+
+/// Extends or holds each open epoch over `history` and returns the new list and every epoch held after the walk.
+///
+/// `history` is oldest first and contiguous. `history[0]` is the baseline: already examined, never walked, only the
+/// commit before `history[1]` (its flash map is the one `history[1]`'s is compared with). The job starts it at
+/// `upstream_head`, or before the oldest open `held_at` so a waiver can release a held commit.
+///
+/// - An epoch covers the commits after its `from` and before the next epoch's `from` (by position in `history`; a
+///   `from` not in it is taken to be at or before the baseline). Epochs of an area are ordered that way, ties in list
+///   order.
+/// - Closed epochs (`closed_by`) are left exactly as they are.
+/// - Walking oldest first, a commit already in `gits` is skipped. A commit with [`hits`] holds the epoch unless a
+///   waiver for (area, commit) passes `waivers_ok`; one without is admitted. A held epoch admits nothing after its
+///   `held_at`: the walk stops there. At an existing `held_at` with no rule (a) hit the hold was the behaviour check's,
+///   which a waiver does not clear (spec 4.1.2 waives rule (a) hits): it stays held and is not checked again.
+/// - Codeplug only, and only the newest codeplug epoch (rf-tui's committed goldens are its port, so an older epoch's
+///   commits would always differ): `behaviour_ok` runs at the last commit the walk admitted; if it fails, a bisect
+///   over the commits admitted in this walk finds the first failing one, which holds the epoch with reason `behaviour`, and it and
+///   everything after it are not admitted.
+/// - `upstream_head` becomes the last commit of `history`, and `updated` becomes `now` (or stays, if it is later).
+pub fn update_at(
+    list: &List,
+    history: &[Commit],
+    behaviour_ok: &dyn Fn(&str) -> bool,
+    waivers_ok: &dyn Fn(&Waiver) -> bool,
+    now: &str,
+) -> (List, Vec<Held>) {
+    let mut out = list.clone();
+    let mut held = Vec::new();
+    if history.is_empty() {
+        return (out, held);
+    }
+    let pos = |sha: &str| history.iter().position(|c| c.sha == sha).unwrap_or(0);
+    for area in [Area::Codeplug, Area::Iddb, Area::Live] {
+        // this area's epochs, ordered by from
+        let mut order: Vec<usize> = (0..out.epochs.len())
+            .filter(|&i| out.epochs[i].area == area)
+            .collect();
+        order.sort_by_key(|&i| pos(&out.epochs[i].from));
+        for (k, &ei) in order.iter().enumerate() {
+            if !out.epochs[ei].closed_by.is_empty() {
+                continue;
+            }
+            let start = pos(&out.epochs[ei].from) + 1;
+            let end = order
+                .get(k + 1)
+                .map_or(history.len(), |&n| pos(&out.epochs[n].from));
+            let e = &out.epochs[ei];
+            let (admitted, hold) = walk(
+                area,
+                e,
+                history,
+                start.max(1),
+                end,
+                &list.waivers,
+                waivers_ok,
+            );
+            // the committed goldens are the newest codeplug epoch's port: only its commits are checked against them
+            let newest = k + 1 == order.len();
+            let (admitted, hold) = match (area, admitted.last()) {
+                (Area::Codeplug, Some(&last)) if newest && !behaviour_ok(&history[last].sha) => {
+                    // bisect: admitted[hi] fails; find the first that does
+                    let (mut lo, mut hi) = (0, admitted.len() - 1);
+                    while lo < hi {
+                        let mid = (lo + hi) / 2;
+                        if behaviour_ok(&history[admitted[mid]].sha) {
+                            lo = mid + 1;
+                        } else {
+                            hi = mid;
+                        }
+                    }
+                    let bad = history[admitted[hi]].sha.clone();
+                    (
+                        admitted[..hi].to_vec(),
+                        Some((bad, vec!["behaviour".to_string()])),
+                    )
+                }
+                _ => (admitted, hold),
+            };
+            let e = &mut out.epochs[ei];
+            for i in admitted {
+                let g = git8(&history[i].sha);
+                if !e.gits.contains(&g) {
+                    e.gits.push(g);
+                }
+            }
+            match hold {
+                Some((sha, reasons)) => {
+                    e.held_at = sha.clone();
+                    held.push(Held { area, sha, reasons });
+                }
+                None => e.held_at.clear(),
+            }
+        }
+    }
+    if let Some(last) = history.last() {
+        out.upstream_head = last.sha.clone();
+    }
+    if now > out.updated.as_str() {
+        out.updated = now.to_string();
+    }
+    (out, held)
+}
+
+/// One epoch's walk over `history[start..end]`: the indices newly admitted, and the hold (commit, reasons) if any.
+fn walk(
+    area: Area,
+    e: &Epoch,
+    history: &[Commit],
+    start: usize,
+    end: usize,
+    waivers: &[Waiver],
+    waivers_ok: &dyn Fn(&Waiver) -> bool,
+) -> (Vec<usize>, Option<(String, Vec<String>)>) {
+    let mut admitted = Vec::new();
+    if !e.held_at.is_empty()
+        && !history[start.min(history.len())..end.max(start)]
+            .iter()
+            .any(|c| c.sha == e.held_at)
+    {
+        // held at a commit this history doesn't reach: stays held, nothing admitted
+        return (
+            admitted,
+            Some((e.held_at.clone(), vec!["held (not in this history)".into()])),
+        );
+    }
+    for i in start..end {
+        let c = &history[i];
+        if e.gits.contains(&git8(&c.sha)) {
+            continue;
+        }
+        let reasons = hits(area, &history[i - 1], c);
+        if reasons.is_empty() {
+            if c.sha == e.held_at {
+                return (admitted, Some((c.sha.clone(), vec!["behaviour".into()])));
+            }
+            admitted.push(i);
+        } else if waivers
+            .iter()
+            .any(|w| w.area == area && waiver_names(w, &c.sha) && waivers_ok(w))
+        {
+            admitted.push(i);
+        } else {
+            return (admitted, Some((c.sha.clone(), reasons)));
+        }
+    }
+    (admitted, None)
+}
+
+/// Whether the waiver's `commit` names `sha`: the full hash, or a prefix of at least 8 hex.
+fn waiver_names(w: &Waiver, sha: &str) -> bool {
+    w.commit.len() >= 8 && sha.starts_with(&w.commit)
+}
+
+/// A commit's 8-hex git, as VERSION's `git=` reports it.
+fn git8(sha: &str) -> String {
+    sha.chars().take(8).collect::<String>().to_ascii_lowercase()
+}
+
+/// Whether a waiver counts, from the author emails of the commits on the list's branch that added or removed its
+/// `commit = "..."` line, newest first (`git log --format=%ae -G...`): the oldest, the one that added it, must be
+/// [`WAIVER_AUTHOR`]. A waiver the job (or anyone else) added is ignored, even if the maintainer edited it later.
+pub fn waiver_author_ok(log: &str) -> bool {
+    log.lines().map(str::trim).rfind(|l| !l.is_empty()) == Some(WAIVER_AUTHOR)
+}
+
+/// The list as TOML [`parse`] reads back.
+pub fn to_toml(list: &List) -> String {
+    toml::to_string(list).expect("a List always serialises")
+}
+
+/// Now, as `YYYY-MM-DDTHH:MM:SSZ` in UTC.
+pub fn utc_now() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    utc_stamp(secs)
+}
+
+/// Unix seconds as `YYYY-MM-DDTHH:MM:SSZ` (civil from days, H. Hinnant's algorithm).
+fn utc_stamp(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+        rem / 3600,
+        rem % 3600 / 60,
+        rem % 60
+    )
 }
 
 #[cfg(test)]
@@ -259,6 +573,57 @@ mod tests {
             "deadbeef",
             &["codeplug-1", "codeplug-9"]
         ));
+    }
+
+    #[test]
+    fn parse_rejects_id_of_another_area() {
+        // a mislabelled entry would open the wrong area
+        let text = list(
+            "2026-12-17T00:00:00Z",
+            &epoch("live", "codeplug-1", "\"dd35ee19\""),
+        );
+        let e = parse(&text).unwrap_err();
+        assert!(e.contains("codeplug-1") && e.contains("live"), "{e}");
+        // the prefix is the whole area name and its dash
+        for bad in ["live1", "liv-1", "", "iddb-1"] {
+            let text = list("2026-12-17T00:00:00Z", &epoch("live", bad, "\"dd35ee19\""));
+            assert!(parse(&text).is_err(), "{bad}");
+        }
+        let text = list(
+            "2026-12-17T00:00:00Z",
+            &epoch("live", "live-1", "\"dd35ee19\""),
+        );
+        assert!(parse(&text).is_ok());
+        // the embedded seed complies
+        assert!(parse(include_str!("../../rf-tui/known-good.toml")).is_ok());
+    }
+
+    #[test]
+    fn utc_stamps() {
+        assert_eq!(utc_stamp(0), "1970-01-01T00:00:00Z");
+        assert_eq!(
+            utc_stamp(1_797_465_600 + 6 * 3600 + 61),
+            "2026-12-17T06:01:01Z"
+        );
+        assert_eq!(utc_stamp(951_782_400), "2000-02-29T00:00:00Z");
+        assert!(is_utc_stamp(&utc_now()));
+    }
+
+    #[test]
+    fn to_toml_round_trips() {
+        let text = list(
+            "2026-12-17T00:00:00Z",
+            &epoch("iddb", "iddb-1", "\"dd35ee19\""),
+        ) + "[[waiver]]\narea = \"iddb\"\ncommit = \"3059a85d\"\nby = \"nrf-asdf\"\nnote = \"no change\"\n";
+        let l = parse(&text).unwrap();
+        assert_eq!(parse(&to_toml(&l)).unwrap(), l);
+        let seed = parse(include_str!("../../rf-tui/known-good.toml")).unwrap();
+        let text = to_toml(&seed);
+        assert_eq!(parse(&text).unwrap(), seed);
+        // the maintainer adds a waiver by appending a [[waiver]] table: no `waiver = []` may be in the way
+        let waived = text
+            + "[[waiver]]\narea = \"live\"\ncommit = \"3059a85d\"\nby = \"nrf-asdf\"\nnote = \"x\"\n";
+        assert_eq!(parse(&waived).unwrap().waivers.len(), 1);
     }
 
     #[test]

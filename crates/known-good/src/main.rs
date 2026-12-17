@@ -1,0 +1,313 @@
+//! `known-good-job --upstream DIR --list FILE [--regen FILE] [--dry-run]`: the daily job's walk (spec 4.1).
+//!
+//! Reads the list, reads upstream's history in DIR (a clone with `upstream/main` fetched) from the list's
+//! `upstream_head` (or from before the oldest open `held_at`, so a waiver can release it) to `upstream/main`, walks it
+//! with [`known_good::update`], writes the list back (not with `--dry-run`) and prints each held epoch as one JSON
+//! line on stdout. The behaviour check is `regen.sh --check-at COMMIT` (default: this checkout's
+//! `conformance/upstream/regen.sh`). A waiver counts only if the commit on the list's branch that added its `commit =`
+//! line is the maintainer's ([`known_good::waiver_author_ok`]).
+//!
+//! Exits 0 on success, 2 for bad arguments or an unreadable list, 3 when git or the behaviour check can't run (nothing
+//! is written then).
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::{Command, exit};
+
+use known_good::watch::{self, FUNCTION_FILES, Hunk};
+use known_good::{Commit, Held, List, Waiver, parse, to_toml, update, waiver_author_ok};
+
+const DEBUGLINK_MD: &str = "docs/spec/debuglink.md";
+const BOARD_C: &str = "boards/dm32/board.c";
+
+struct Args {
+    upstream: PathBuf,
+    list: PathBuf,
+    regen: PathBuf,
+    dry_run: bool,
+}
+
+fn usage() -> ! {
+    eprintln!("usage: known-good-job --upstream DIR --list FILE [--regen FILE] [--dry-run]");
+    exit(2)
+}
+
+fn args() -> Args {
+    let mut upstream = None;
+    let mut list = None;
+    let mut regen =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/upstream/regen.sh");
+    let mut dry_run = false;
+    let mut it = std::env::args().skip(1);
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--upstream" => upstream = Some(PathBuf::from(it.next().unwrap_or_else(|| usage()))),
+            "--list" => list = Some(PathBuf::from(it.next().unwrap_or_else(|| usage()))),
+            "--regen" => regen = PathBuf::from(it.next().unwrap_or_else(|| usage())),
+            "--dry-run" => dry_run = true,
+            _ => usage(),
+        }
+    }
+    match (upstream, list) {
+        (Some(upstream), Some(list)) => Args {
+            upstream,
+            list,
+            regen,
+            dry_run,
+        },
+        _ => usage(),
+    }
+}
+
+fn fail(msg: impl std::fmt::Display) -> ! {
+    eprintln!("known-good-job: {msg}");
+    exit(3)
+}
+
+/// `git -C dir args...`'s stdout, or `None` when it fails.
+fn git(dir: &Path, args: &[&str]) -> Option<String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn git_or_fail(dir: &Path, args: &[&str]) -> String {
+    git(dir, args).unwrap_or_else(|| {
+        fail(format!(
+            "git {} failed in {}",
+            args.join(" "),
+            dir.display()
+        ))
+    })
+}
+
+fn is_ancestor(dir: &Path, a: &str, b: &str) -> bool {
+    git(dir, &["merge-base", "--is-ancestor", a, b]).is_some()
+}
+
+/// Where the walk's history starts (its baseline, `history[0]`): `upstream_head`, or the parent of the oldest
+/// `held_at` of an open epoch when that is older.
+fn baseline(dir: &Path, list: &List) -> String {
+    let mut base = list.upstream_head.clone();
+    for e in list
+        .epochs
+        .iter()
+        .filter(|e| e.closed_by.is_empty() && !e.held_at.is_empty())
+    {
+        if let Some(parent) = git(dir, &["rev-parse", &format!("{}^", e.held_at)]) {
+            let parent = parent.trim().to_string();
+            if parent != base && is_ancestor(dir, &parent, &base) {
+                base = parent;
+            }
+        }
+    }
+    base
+}
+
+/// The commits after `base` up to `head`, oldest first, along the first-parent line, with the paths each changed
+/// against its first parent.
+fn log(dir: &Path, base: &str, head: &str) -> Vec<(String, Vec<String>)> {
+    let range = format!("{base}..{head}");
+    let text = git_or_fail(
+        dir,
+        &[
+            "log",
+            "--reverse",
+            "--first-parent",
+            "--diff-merges=first-parent",
+            "--format=%x00%H",
+            "--name-only",
+            &range,
+        ],
+    );
+    text.split('\0')
+        .filter_map(|block| {
+            let mut lines = block.lines().map(str::trim).filter(|l| !l.is_empty());
+            let sha = lines.next()?.to_string();
+            Some((sha, lines.map(String::from).collect()))
+        })
+        .collect()
+}
+
+fn show(dir: &Path, rev: &str, path: &str) -> Option<String> {
+    git(dir, &["show", &format!("{rev}:{path}")])
+}
+
+fn diff_hunks(dir: &Path, sha: &str, path: &str) -> Vec<Hunk> {
+    let d = git(
+        dir,
+        &[
+            "show",
+            "-U0",
+            "--format=",
+            "--diff-merges=first-parent",
+            sha,
+            "--",
+            path,
+        ],
+    )
+    .unwrap_or_default();
+    watch::hunks(&d)
+}
+
+/// Reads one side of a diff: (that side's file, the hunks, whether it is the old side) to names.
+type Reader<'a> = dyn Fn(&str, &[Hunk], bool) -> Vec<String> + 'a;
+
+/// A commit as the walk needs it: its flash map, and for the files it changed, the debuglink sections and watched
+/// functions its hunks touch (old side read at its first parent, new side at itself).
+fn commit(dir: &Path, sha: &str, changed: Vec<String>) -> Commit {
+    let flash_map = show(dir, sha, BOARD_C)
+        .and_then(|t| watch::parse_flash_map(&t))
+        .unwrap_or_default();
+    let parent = format!("{sha}^");
+    let sides = |path: &str, read: &Reader| -> Vec<String> {
+        let hunks = diff_hunks(dir, sha, path);
+        let mut out = Vec::new();
+        for (rev, old) in [(parent.as_str(), true), (sha, false)] {
+            if let Some(text) = show(dir, rev, path) {
+                for s in read(&text, &hunks, old) {
+                    if !out.contains(&s) {
+                        out.push(s);
+                    }
+                }
+            }
+        }
+        out
+    };
+    let debuglink_sections = if changed.iter().any(|p| p == DEBUGLINK_MD) {
+        sides(DEBUGLINK_MD, &|t, h, old| watch::headings_at(t, h, old))
+    } else {
+        vec![]
+    };
+    let mut functions = Vec::new();
+    for f in FUNCTION_FILES
+        .iter()
+        .filter(|f| changed.iter().any(|p| p == *f))
+    {
+        for s in sides(f, &|t, h, old| watch::functions_at(f, t, h, old)) {
+            if !functions.contains(&s) {
+                functions.push(s);
+            }
+        }
+    }
+    Commit {
+        sha: sha.to_string(),
+        changed,
+        debuglink_sections,
+        functions,
+        flash_map,
+    }
+}
+
+fn json_str(s: &str) -> String {
+    let mut o = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => o.push_str("\\\""),
+            '\\' => o.push_str("\\\\"),
+            c if (c as u32) < 0x20 => o.push_str(&format!("\\u{:04x}", c as u32)),
+            c => o.push(c),
+        }
+    }
+    o.push('"');
+    o
+}
+
+fn held_json(h: &Held) -> String {
+    let reasons: Vec<String> = h.reasons.iter().map(|r| json_str(r)).collect();
+    format!(
+        "{{\"area\":{},\"sha\":{},\"reasons\":[{}]}}",
+        json_str(h.area.name()),
+        json_str(&h.sha),
+        reasons.join(",")
+    )
+}
+
+fn main() {
+    let a = args();
+    let text = std::fs::read_to_string(&a.list).unwrap_or_else(|e| {
+        eprintln!("known-good-job: {}: {e}", a.list.display());
+        exit(2)
+    });
+    let list = parse(&text).unwrap_or_else(|e| {
+        eprintln!("known-good-job: {}: {e}", a.list.display());
+        exit(2)
+    });
+    let dir = a.upstream.as_path();
+    let head = git_or_fail(dir, &["rev-parse", "upstream/main"])
+        .trim()
+        .to_string();
+    let base = baseline(dir, &list);
+    if !is_ancestor(dir, &base, &head) {
+        fail(format!("{base} is not an ancestor of upstream/main {head}"));
+    }
+    let mut history = vec![commit(dir, &base, vec![])];
+    for (sha, changed) in log(dir, &base, &head) {
+        history.push(commit(dir, &sha, changed));
+    }
+
+    // the behaviour check, once per commit
+    let checked: RefCell<HashMap<String, bool>> = RefCell::new(HashMap::new());
+    let behaviour_ok = |sha: &str| -> bool {
+        if let Some(&r) = checked.borrow().get(sha) {
+            return r;
+        }
+        let status = Command::new(&a.regen)
+            .arg("--check-at")
+            .arg(sha)
+            .env("DM32_UPSTREAM_DIR", dir)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap_or_else(|e| fail(format!("{}: {e}", a.regen.display())));
+        let r = match status.code() {
+            Some(0) => true,
+            Some(1) => false,
+            _ => fail(format!(
+                "{} --check-at {sha} could not run ({status})",
+                a.regen.display()
+            )),
+        };
+        checked.borrow_mut().insert(sha.to_string(), r);
+        r
+    };
+
+    // a waiver counts if the maintainer's commit added its `commit = "..."` line on the list's branch
+    let list_dir = a
+        .list
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let list_name = a
+        .list
+        .file_name()
+        .unwrap_or_else(|| usage())
+        .to_string_lossy()
+        .into_owned();
+    let waivers_ok = |w: &Waiver| -> bool {
+        if !w.commit.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return false;
+        }
+        let pattern = format!("commit *= *\"{}", w.commit);
+        git(
+            list_dir,
+            &["log", "--format=%ae", "-G", &pattern, "--", &list_name],
+        )
+        .is_some_and(|out| waiver_author_ok(&out))
+    };
+
+    let (out, held) = update(&list, &history, &behaviour_ok, &waivers_ok);
+    if !a.dry_run {
+        std::fs::write(&a.list, to_toml(&out))
+            .unwrap_or_else(|e| fail(format!("{}: {e}", a.list.display())));
+    }
+    for h in &held {
+        println!("{}", held_json(h));
+    }
+}
