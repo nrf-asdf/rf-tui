@@ -7,8 +7,16 @@
 //! `conformance/upstream/regen.sh`). A waiver counts only if the commit on the list's branch that added its `commit =`
 //! line is the maintainer's ([`known_good::waiver_author_ok`]).
 //!
+//! `known-good-job --validate-update OLD NEW --held FILE --upstream DIR`: the workflow's `publish` job checks what
+//! `check` wrote before it commits anything or opens an issue. `check` runs upstream's code, so its output is
+//! untrusted. NEW must be a change the walk can make to OLD ([`known_good::validate_update`]): the commits it may add
+//! are those on DIR's `upstream/main` first-parent line after the walk's baseline up to NEW's `upstream_head`, which
+//! must be at or after OLD's and on `upstream/main`. FILE must be held lines the walk can print for NEW
+//! ([`known_good::validate_held`]). `updated` may be at most 10 minutes ahead of this machine's clock. Only git reads
+//! DIR: nothing in it is built or run.
+//!
 //! Exits 0 on success, 2 for bad arguments or an unreadable list, 3 when git or the behaviour check can't run (nothing
-//! is written then).
+//! is written then), or when `--validate-update` refuses the update.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -16,7 +24,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, exit};
 
 use known_good::watch::{self, FUNCTION_FILES, Hunk};
-use known_good::{Area, Commit, Held, List, Waiver, parse, to_toml, update, waiver_author_ok};
+use known_good::{
+    Area, Commit, Held, List, Waiver, parse, to_toml, update, utc_stamp, validate_held,
+    validate_update, waiver_author_ok,
+};
 
 const DEBUGLINK_MD: &str = "docs/spec/debuglink.md";
 const BOARD_C: &str = "boards/dm32/board.c";
@@ -28,34 +39,68 @@ struct Args {
     dry_run: bool,
 }
 
+/// `--validate-update OLD NEW --held FILE --upstream DIR`.
+struct Validate {
+    upstream: PathBuf,
+    old: PathBuf,
+    new: PathBuf,
+    held: PathBuf,
+}
+
+enum Mode {
+    Walk(Args),
+    Validate(Validate),
+}
+
+/// How far ahead of this machine's clock a list's `updated` may be when `--validate-update` checks it.
+const UPDATED_MARGIN_SECS: u64 = 10 * 60;
+
 fn usage() -> ! {
-    eprintln!("usage: known-good-job --upstream DIR --list FILE [--regen FILE] [--dry-run]");
+    eprintln!(
+        "usage: known-good-job --upstream DIR --list FILE [--regen FILE] [--dry-run]\n       \
+         known-good-job --validate-update OLD NEW --held FILE --upstream DIR"
+    );
     exit(2)
 }
 
-fn args() -> Args {
+fn args() -> Mode {
     let mut upstream = None;
     let mut list = None;
+    let mut validate = None;
+    let mut held = None;
     let mut regen =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/upstream/regen.sh");
     let mut dry_run = false;
     let mut it = std::env::args().skip(1);
+    let next = |it: &mut std::iter::Skip<std::env::Args>| {
+        PathBuf::from(it.next().unwrap_or_else(|| usage()))
+    };
     while let Some(a) = it.next() {
         match a.as_str() {
-            "--upstream" => upstream = Some(PathBuf::from(it.next().unwrap_or_else(|| usage()))),
-            "--list" => list = Some(PathBuf::from(it.next().unwrap_or_else(|| usage()))),
-            "--regen" => regen = PathBuf::from(it.next().unwrap_or_else(|| usage())),
+            "--upstream" => upstream = Some(next(&mut it)),
+            "--list" => list = Some(next(&mut it)),
+            "--regen" => regen = next(&mut it),
             "--dry-run" => dry_run = true,
+            "--validate-update" => validate = Some((next(&mut it), next(&mut it))),
+            "--held" => held = Some(next(&mut it)),
             _ => usage(),
         }
     }
-    match (upstream, list) {
-        (Some(upstream), Some(list)) => Args {
+    match (upstream, list, validate, held) {
+        (Some(upstream), Some(list), None, None) => Mode::Walk(Args {
             upstream,
             list,
             regen,
             dry_run,
-        },
+        }),
+        (Some(upstream), None, Some((old, new)), Some(held)) if !dry_run => {
+            Mode::Validate(Validate {
+                upstream,
+                old,
+                new,
+                held,
+            })
+        }
         _ => usage(),
     }
 }
@@ -277,8 +322,76 @@ fn held_json(h: &Held) -> String {
     )
 }
 
+/// `--validate-update`: exits 3 with the reason when NEW is not a change the walk can make to OLD, or the held lines
+/// are not ones it can print.
+fn validate(v: &Validate) {
+    let read = |p: &Path| -> List {
+        let text =
+            std::fs::read_to_string(p).unwrap_or_else(|e| fail(format!("{}: {e}", p.display())));
+        parse(&text).unwrap_or_else(|e| fail(format!("{}: {e}", p.display())))
+    };
+    let (old, new) = (read(&v.old), read(&v.new));
+    let held = std::fs::read_to_string(&v.held)
+        .unwrap_or_else(|e| fail(format!("{}: {e}", v.held.display())));
+    let dir = v.upstream.as_path();
+    let main = git_or_fail(dir, &["rev-parse", "upstream/main"])
+        .trim()
+        .to_string();
+    for sha in [&old.upstream_head, &new.upstream_head] {
+        if sha.len() != 40 || !sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            fail(format!(
+                "refused: upstream_head {sha:?} is not 40 lowercase hex"
+            ));
+        }
+    }
+    if !is_ancestor(dir, &new.upstream_head, &main) {
+        fail(format!(
+            "refused: the new upstream_head {} is not on upstream/main {main}",
+            new.upstream_head
+        ));
+    }
+    if !is_ancestor(dir, &old.upstream_head, &new.upstream_head) {
+        fail(format!(
+            "refused: the new upstream_head {} is not at or after the old one {}",
+            new.upstream_head, old.upstream_head
+        ));
+    }
+    // the commits the walk could have examined: from its baseline (before the oldest open hold, as `main` computes
+    // it, so a waiver's release of a commit before the old head is allowed) to the new head, first-parent
+    let base = baseline(dir, &old);
+    let range: Vec<String> = git_or_fail(
+        dir,
+        &[
+            "rev-list",
+            "--first-parent",
+            &format!("{base}..{}", new.upstream_head),
+        ],
+    )
+    .lines()
+    .map(|l| l.trim().to_string())
+    .filter(|l| !l.is_empty())
+    .collect();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let latest = utc_stamp(now + UPDATED_MARGIN_SECS);
+    if let Err(e) = validate_update(&old, &new, &range, &latest) {
+        fail(format!("refused: {}: {e}", v.new.display()));
+    }
+    if let Err(e) = validate_held(&held, &new) {
+        fail(format!("refused: {}: {e}", v.held.display()));
+    }
+    eprintln!("known-good-job: the update is one the walk can make");
+}
+
 fn main() {
-    let a = args();
+    let a = match args() {
+        Mode::Walk(a) => a,
+        Mode::Validate(v) => {
+            validate(&v);
+            return;
+        }
+    };
     let text = std::fs::read_to_string(&a.list).unwrap_or_else(|e| {
         eprintln!("known-good-job: {}: {e}", a.list.display());
         exit(2)

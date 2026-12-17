@@ -20,6 +20,19 @@ The list is `known-good.toml` on the `known-good` branch. The job commits only t
 never pushes to `main`. Each hold opens one issue titled `known-good: <area> held at <sha8>`, with the reasons, the
 upstream commit link and the waiver to paste. A hold that already has an open issue gets no second one.
 
+The run is two jobs. `check` does the walk above, which runs upstream's editor, so it has no write access and its
+output is not trusted. `publish` holds the write token and runs nothing from upstream: it builds main's `known-good`
+crate itself and runs `known-good-job --validate-update`, which refuses anything the walk cannot produce. The epochs'
+ids, areas, `from` and `closed_by` must be unchanged. Each `gits` may only grow, and only by commits on upstream's main
+line that the walk examined. `upstream_head` may only move forward along upstream main, and `held_at` may only clear or
+move to an examined commit. The waivers must be exactly as they were, and `updated` may not go back or be more than 10
+minutes in the future. Each held line must name a real hold, with short reasons, and there are at most 20 of them. On
+any violation the run fails, nothing is committed and no issue is opened.
+
+`publish` commits on top of exactly the `known-good` commit `check` read, and pushes without force. If you push a
+waiver while a run is in progress, that run's push is not a fast-forward and fails (the run shows red); your waiver is
+kept, and the next run starts from it. Run the job by hand if you do not want to wait a day.
+
 If the job cannot be sure (an epoch it cannot place, a diff it cannot read, a behaviour check that cannot run) it exits
 3, the run fails and the list is left as it was. Look at the run's log; do not edit the list to make it pass.
 

@@ -448,6 +448,167 @@ pub fn waiver_author_ok(log: &str) -> bool {
     log.lines().map(str::trim).rfind(|l| !l.is_empty()) == Some(WAIVER_AUTHOR)
 }
 
+/// Checks a list the daily job's `check` step wrote (`new`) against the one it read (`old`), before `publish` commits
+/// it. `check` runs upstream's code, so `new` is untrusted: only the changes the walk can make are allowed.
+///
+/// `range` is every upstream commit (40 hex) the walk could have examined: `upstream/main`'s first-parent line after
+/// the walk's baseline (the job's `baseline`: `old.upstream_head`, or before the oldest open `held_at` when that is
+/// older, so a waiver can release a held commit) up to `new.upstream_head`. The caller checks the ancestry (old head at
+/// or before new head, new head on `upstream/main`). `latest` is the latest `updated` allowed (now plus a margin).
+///
+/// Allowed: `format` unchanged; the same epochs in the same order with the same id, area, `from` and `closed_by`;
+/// each epoch's `gits` only grows (the old ones first, in order) and every added git is the 8-hex prefix of a commit in
+/// `range`; `held_at` unchanged, cleared, or moved to a commit in `range`; `upstream_head` unchanged or a commit in
+/// `range`; the waivers identical, field by field and in order (the job rewrites the file with [`to_toml`], so the
+/// maintainer's own formatting of a waiver is not kept byte for byte); `updated` no earlier than `old`'s and no later
+/// than `latest`.
+pub fn validate_update(
+    old: &List,
+    new: &List,
+    range: &[String],
+    latest: &str,
+) -> Result<(), String> {
+    let in_range = |sha: &str| range.iter().any(|r| r == sha);
+    if new.format != old.format {
+        return Err(format!(
+            "format changed from {} to {}",
+            old.format, new.format
+        ));
+    }
+    if new.epochs.len() != old.epochs.len() {
+        return Err(format!(
+            "the epochs changed: {} before, {} after",
+            old.epochs.len(),
+            new.epochs.len()
+        ));
+    }
+    for (o, n) in old.epochs.iter().zip(&new.epochs) {
+        if (o.area, &o.id, &o.from, &o.closed_by) != (n.area, &n.id, &n.from, &n.closed_by) {
+            return Err(format!(
+                "epoch {} changed its id, area, from or closed_by (now {} {} from {} closed_by {:?})",
+                o.id,
+                n.id,
+                n.area.name(),
+                n.from,
+                n.closed_by
+            ));
+        }
+        if n.gits.len() < o.gits.len() || n.gits[..o.gits.len()] != o.gits[..] {
+            return Err(format!("epoch {}'s gits lost or reordered an entry", o.id));
+        }
+        for (i, g) in n.gits.iter().enumerate().skip(o.gits.len()) {
+            if n.gits[..i].contains(g) {
+                return Err(format!("epoch {} lists {g} twice", o.id));
+            }
+            if !range.iter().any(|r| r.starts_with(g.as_str())) {
+                return Err(format!(
+                    "epoch {} added {g}, which is not an upstream commit the walk examined",
+                    o.id
+                ));
+            }
+        }
+        if n.held_at != o.held_at && !n.held_at.is_empty() && !in_range(&n.held_at) {
+            return Err(format!(
+                "epoch {}'s held_at moved to {:?}, which is not an upstream commit the walk examined",
+                o.id, n.held_at
+            ));
+        }
+    }
+    if new.upstream_head != old.upstream_head && !in_range(&new.upstream_head) {
+        return Err(format!(
+            "upstream_head moved to {:?}, which is not after {} on upstream/main",
+            new.upstream_head, old.upstream_head
+        ));
+    }
+    if new.waivers != old.waivers {
+        return Err("the waivers changed: the job never writes a waiver".into());
+    }
+    if new.updated < old.updated {
+        return Err(format!(
+            "updated went back from {} to {}",
+            old.updated, new.updated
+        ));
+    }
+    if new.updated.as_str() > latest {
+        return Err(format!("updated {} is later than {latest}", new.updated));
+    }
+    Ok(())
+}
+
+/// The most lines `held.jsonl` may have: more than this many holds in one run is not a believable walk.
+pub const HELD_MAX_LINES: usize = 20;
+/// The longest reason a held line may give, in characters.
+pub const HELD_REASON_MAX: usize = 200;
+/// The most reasons one held line may give.
+pub const HELD_REASONS_MAX: usize = 50;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HeldLine {
+    area: Area,
+    sha: String,
+    reasons: Vec<String>,
+}
+
+/// Checks the job's `held.jsonl` (one JSON object per line, as the job prints them) before `publish` opens issues
+/// from it: every line parses as `{"area", "sha", "reasons"}` and nothing else; `area` is codeplug, iddb or live;
+/// `sha` is 40 lowercase hex and is the `held_at` of an epoch of that area in `new`; each reason is a short string
+/// ([`HELD_REASON_MAX`] characters, no control characters, no backtick: the issue quotes it in one); at most
+/// [`HELD_MAX_LINES`] lines. A blank line is refused, except that the file may end with a newline.
+pub fn validate_held(text: &str, new: &List) -> Result<(), String> {
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.len() > HELD_MAX_LINES {
+        return Err(format!(
+            "held.jsonl has {} lines; at most {HELD_MAX_LINES}",
+            lines.len()
+        ));
+    }
+    for (i, line) in lines.iter().enumerate() {
+        let n = i + 1;
+        let h: HeldLine =
+            serde_json::from_str(line).map_err(|e| format!("held.jsonl line {n}: {e}"))?;
+        if h.sha.len() != 40
+            || !h
+                .sha
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err(format!(
+                "held.jsonl line {n}: sha {:?} is not 40 lowercase hex",
+                h.sha
+            ));
+        }
+        if !new
+            .epochs
+            .iter()
+            .any(|e| e.area == h.area && e.held_at == h.sha)
+        {
+            return Err(format!(
+                "held.jsonl line {n}: no {} epoch in the new list is held at {}",
+                h.area.name(),
+                h.sha
+            ));
+        }
+        if h.reasons.len() > HELD_REASONS_MAX {
+            return Err(format!(
+                "held.jsonl line {n}: {} reasons; at most {HELD_REASONS_MAX}",
+                h.reasons.len()
+            ));
+        }
+        for r in &h.reasons {
+            if r.is_empty()
+                || r.chars().count() > HELD_REASON_MAX
+                || r.chars().any(|c| c.is_control() || c == '`')
+            {
+                return Err(format!(
+                    "held.jsonl line {n}: reason {r:?} is not a short plain string"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The list as TOML [`parse`] reads back.
 pub fn to_toml(list: &List) -> String {
     toml::to_string(list).expect("a List always serialises")
@@ -462,7 +623,7 @@ pub fn utc_now() -> String {
 }
 
 /// Unix seconds as `YYYY-MM-DDTHH:MM:SSZ` (civil from days, H. Hinnant's algorithm).
-fn utc_stamp(secs: u64) -> String {
+pub fn utc_stamp(secs: u64) -> String {
     let days = (secs / 86_400) as i64;
     let rem = secs % 86_400;
     let z = days + 719_468;
@@ -672,6 +833,177 @@ mod tests {
         let waived = text
             + "[[waiver]]\narea = \"live\"\ncommit = \"3059a85d\"\nby = \"nrf-asdf\"\nnote = \"x\"\n";
         assert_eq!(parse(&waived).unwrap().waivers.len(), 1);
+    }
+
+    // ---- validate_update / validate_held: what `publish` lets through from `check` ----
+
+    const H0: &str = "1111111111111111111111111111111111111111";
+    const H1: &str = "2222222222222222222222222222222222222222";
+    const H2: &str = "3333333333333333333333333333333333333333";
+    const LATEST: &str = "2026-12-18T06:10:00Z";
+
+    fn old_list() -> List {
+        parse(&format!(
+            "format = 1\nupdated = \"2026-12-17T06:00:00Z\"\nupstream_head = \"{H0}\"\n\
+             [[epoch]]\narea = \"codeplug\"\nid = \"codeplug-1\"\nfrom = \"{H0}\"\ngits = [\"11111111\"]\n\
+             held_at = \"\"\nclosed_by = \"\"\n\
+             [[epoch]]\narea = \"live\"\nid = \"live-1\"\nfrom = \"{H0}\"\ngits = [\"11111111\"]\n\
+             held_at = \"\"\nclosed_by = \"\"\n\
+             [[waiver]]\narea = \"live\"\ncommit = \"0badc0de\"\nby = \"nrf-asdf\"\nnote = \"reviewed\"\n"
+        ))
+        .unwrap()
+    }
+
+    /// What a walk over H1, H2 gives: codeplug admits both, live is held at H2.
+    fn walked() -> List {
+        let mut n = old_list();
+        n.updated = "2026-12-18T06:00:00Z".into();
+        n.upstream_head = H2.into();
+        n.epochs[0]
+            .gits
+            .extend(["22222222".into(), "33333333".into()]);
+        n.epochs[1].gits.push("22222222".into());
+        n.epochs[1].held_at = H2.into();
+        n
+    }
+
+    fn range() -> Vec<String> {
+        vec![H1.into(), H2.into()]
+    }
+
+    #[test]
+    fn validate_update_accepts_a_walk() {
+        assert_eq!(
+            validate_update(&old_list(), &walked(), &range(), LATEST),
+            Ok(())
+        );
+        // nothing new upstream: only updated moved
+        let mut n = old_list();
+        n.updated = "2026-12-18T06:00:00Z".into();
+        assert_eq!(validate_update(&old_list(), &n, &[], LATEST), Ok(()));
+        // a hold cleared
+        let mut o = walked();
+        o.updated = "2026-12-18T06:00:00Z".into();
+        let mut n = o.clone();
+        n.epochs[1].held_at.clear();
+        n.epochs[1].gits.push("33333333".into());
+        assert_eq!(validate_update(&o, &n, &range(), LATEST), Ok(()));
+    }
+
+    /// One edit to a walked list.
+    type Change = fn(&mut List);
+
+    #[test]
+    fn validate_update_rejects_each_change_the_walk_cannot_make() {
+        let cases: Vec<(&str, Change)> = vec![
+            ("format", |l| l.format = 2),
+            ("epochs", |l| {
+                l.epochs.pop();
+            }),
+            ("epochs", |l| {
+                let e = l.epochs[0].clone();
+                l.epochs.push(Epoch {
+                    id: "codeplug-2".into(),
+                    ..e
+                });
+            }),
+            ("id", |l| l.epochs[0].id = "codeplug-9".into()),
+            ("area", |l| {
+                l.epochs[1].area = Area::Iddb;
+                l.epochs[1].id = "iddb-1".into();
+            }),
+            ("from", |l| l.epochs[0].from = H1.into()),
+            ("closed_by", |l| l.epochs[0].closed_by = H1.into()),
+            ("gits lost", |l| {
+                l.epochs[0].gits.remove(0);
+            }),
+            ("gits reordered", |l| l.epochs[0].gits.swap(0, 1)),
+            ("git not examined", |l| {
+                l.epochs[0].gits.push("0badc0de".into())
+            }),
+            ("git twice", |l| l.epochs[0].gits.push("22222222".into())),
+            ("held_at elsewhere", |l| {
+                l.epochs[0].held_at = "f".repeat(40)
+            }),
+            ("upstream_head elsewhere", |l| {
+                l.upstream_head = "f".repeat(40)
+            }),
+            ("waiver edited", |l| l.waivers[0].note = "x".into()),
+            ("waiver dropped", |l| l.waivers.clear()),
+            ("waiver added", |l| {
+                let w = l.waivers[0].clone();
+                l.waivers.push(Waiver {
+                    area: Area::Codeplug,
+                    ..w
+                });
+            }),
+            ("updated back", |l| {
+                l.updated = "2026-12-16T00:00:00Z".into()
+            }),
+            ("updated future", |l| {
+                l.updated = "2026-12-18T06:10:01Z".into()
+            }),
+        ];
+        for (what, change) in cases {
+            let mut n = walked();
+            change(&mut n);
+            assert!(
+                validate_update(&old_list(), &n, &range(), LATEST).is_err(),
+                "{what} was let through"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_held_accepts_the_jobs_lines() {
+        let n = walked();
+        let line = format!(
+            "{{\"area\":\"live\",\"sha\":\"{H2}\",\"reasons\":[\"docs/spec/debuglink.md 3.13 STORAGE\",\"flash map openfw_end 0xf00000 -> 0xf10000\"]}}\n"
+        );
+        assert_eq!(validate_held(&line, &n), Ok(()));
+        assert_eq!(validate_held("", &n), Ok(()));
+    }
+
+    #[test]
+    fn validate_held_rejects_bad_lines() {
+        let n = walked();
+        let ok = |reasons: &str| {
+            format!("{{\"area\":\"live\",\"sha\":\"{H2}\",\"reasons\":[{reasons}]}}")
+        };
+        let long = format!("\"{}\"", "a".repeat(HELD_REASON_MAX + 1));
+        let many = vec!["\"r\""; HELD_REASONS_MAX + 1].join(",");
+        let bad = [
+            ("not json", "held".to_string()),
+            ("blank line", format!("\n{}", ok("\"r\""))),
+            ("area", ok("\"r\"").replace("\"live\"", "\"settings\"")),
+            ("short sha", ok("\"r\"").replace(H2, "33333333")),
+            ("upper sha", ok("\"r\"").replace(H2, &H2.replace('3', "A"))),
+            ("sha not held", ok("\"r\"").replace(H2, H1)),
+            (
+                "area not held there",
+                ok("\"r\"").replace("\"live\"", "\"codeplug\""),
+            ),
+            ("extra key", ok("\"r\"").replace("{", "{\"title\":\"x\",")),
+            ("reason not a string", ok("1")),
+            ("empty reason", ok("\"\"")),
+            ("long reason", ok(&long)),
+            ("too many reasons", ok(&many)),
+            ("control char", ok("\"a\\nb\"")),
+            ("backtick", ok("\"a`b\"")),
+            (
+                "too many lines",
+                vec![ok("\"r\""); HELD_MAX_LINES + 1].join("\n"),
+            ),
+        ];
+        for (what, text) in bad {
+            assert!(
+                validate_held(&text, &n).is_err(),
+                "{what} was let through: {text}"
+            );
+        }
+        // twenty lines is the limit, not over it
+        let twenty = vec![ok("\"r\""); HELD_MAX_LINES].join("\n");
+        assert_eq!(validate_held(&twenty, &n), Ok(()));
     }
 
     #[test]

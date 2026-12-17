@@ -2,8 +2,13 @@
 # decide which builds it may write to. The list lives on the `known-good` branch as known-good.toml; this job commits
 # only there and never pushes to main.
 # Two jobs, so that no write token is anywhere near code from upstream: `check` runs the job (and with it upstream's
-# editor under Node, via regen.sh) with read-only permissions and no credentials; `publish` holds the write token, only
-# handles the files `check` produced, and builds and runs nothing.
+# editor under Node, via regen.sh) with read-only permissions and no credentials; `publish` holds the write token and
+# runs nothing from upstream. `check`'s output is untrusted (upstream's code ran there), so `publish` builds main's
+# known-good crate itself (no cache from `check`) and runs `known-good-job --validate-update`, which lets through only
+# the changes the walk can make, before it commits or opens an issue.
+# `check` records the `known-good` commit it read; `publish` commits on top of exactly that commit and pushes without
+# force. If someone pushed to `known-good` meanwhile (a waiver, say), the push is not a fast-forward and fails loudly,
+# and the next run starts again from the new branch tip. Nothing ever overwrites a commit it did not read.
 # A commit that needs a human look holds its area and opens one issue (see docs/known-good.md for how the maintainer
 # reviews it).
 # known-good-job exits 3 when it cannot be sure (an epoch it cannot place, an unreadable diff, a behaviour check that
@@ -39,6 +44,11 @@ jobs:
           path: list
           fetch-depth: 0
           persist-credentials: false
+      # the list commit this run read: `publish` commits on top of exactly this one
+      - name: Record the list commit
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"
+          git -C list rev-parse HEAD > "$RUNNER_TEMP/out/list-sha"
       - name: Clone upstream
         run: git clone --filter=blob:none --origin upstream "$UPSTREAM_URL" "$RUNNER_TEMP/upstream"
       # conformance.yml's Node version; the behaviour check (regen.sh --check-at) runs upstream's editor under it
@@ -61,7 +71,6 @@ jobs:
         # the job succeeded
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/out"
           DM32_UPSTREAM_DIR="$RUNNER_TEMP/upstream" target/release/known-good-job \
             --upstream "$RUNNER_TEMP/upstream" \
             --list list/known-good.toml \
@@ -80,26 +89,63 @@ jobs:
     needs: check
     if: github.repository == 'nrf-asdf/rf-tui'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     permissions:
       contents: write
       issues: write
     env:
       GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}   # gh runs outside a checkout of this repo
       UPSTREAM_URL: https://github.com/RadioFoundry/RadioFoundry
     steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: known-good
-          fetch-depth: 0
       - uses: actions/download-artifact@v4
         with:
           name: known-good-result
           path: ${{ runner.temp }}/out
-      - name: Commit the list
+      - name: The list commit check read
+        id: base
         run: |
+          set -euo pipefail
+          sha="$(cat "$RUNNER_TEMP/out/list-sha")"
+          if ! [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::list-sha is not a commit hash"
+            exit 1
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+      # the validator, from main, built here: nothing from `check` (its cache included) is run
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          path: src
+          persist-credentials: false
+      - name: Toolchain
+        working-directory: src
+        run: rustup toolchain install
+      - name: Build the validator
+        working-directory: src
+        run: cargo build --release --locked -p known-good
+      # the list at exactly the commit `check` read; the push below is a fast-forward of it or nothing
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.base.outputs.sha }}
+          path: list
+      # cloned for its history only: nothing in it is checked out, built or run
+      - name: Clone upstream
+        run: git clone --filter=blob:none --no-checkout --origin upstream "$UPSTREAM_URL" "$RUNNER_TEMP/upstream"
+      - name: Validate check's output
+        # any change the walk cannot make (an epoch edited, a waiver touched, a git upstream/main does not have, a
+        # held line that is not a hold) fails the run here: nothing is committed and no issue is opened
+        run: |
+          src/target/release/known-good-job \
+            --validate-update list/known-good.toml "$RUNNER_TEMP/out/known-good.toml" \
+            --held "$RUNNER_TEMP/out/held.jsonl" \
+            --upstream "$RUNNER_TEMP/upstream"
+      - name: Commit the list
+        working-directory: list
+        run: |
+          set -euo pipefail
           # `updated` moves on every run; a commit is only worth making when something else changed
-          if diff -q -I'^updated = ' known-good.toml "$RUNNER_TEMP/out/known-good.toml" >/dev/null; then
+          if diff -I'^updated = ' known-good.toml "$RUNNER_TEMP/out/known-good.toml" >/dev/null; then
             echo "no change to the list"
             exit 0
           fi
@@ -109,8 +155,8 @@ jobs:
           git add known-good.toml
           head="$(sed -n 's/^upstream_head = "\(.\{8\}\).*/\1/p' known-good.toml)"
           git commit -m "known-good: upstream at $head"
-          git pull --rebase origin known-good
-          git push origin HEAD:known-good
+          # no rebase and no force: if `known-good` moved since `check` read it, this is not a fast-forward and fails
+          git push origin HEAD:refs/heads/known-good
       - name: Open an issue for each held commit
         run: |
           set -euo pipefail

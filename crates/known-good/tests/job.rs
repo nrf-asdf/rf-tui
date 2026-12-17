@@ -238,3 +238,139 @@ fn unplaceable_epoch_fails() {
     );
     stdout(&job(&up, &list));
 }
+
+/// `known-good-job --validate-update OLD NEW --held FILE --upstream DIR`: `publish`'s check of what `check` wrote.
+fn validate(upstream: &Path, old: &Path, new: &Path, held: &Path) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_known-good-job"))
+        .arg("--validate-update")
+        .arg(old)
+        .arg(new)
+        .arg("--held")
+        .arg(held)
+        .arg("--upstream")
+        .arg(upstream)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .unwrap()
+}
+
+/// The job run for real (it writes the list back): its held lines.
+fn job_writes(upstream: &Path, list: &Path) -> String {
+    let o = Command::new(env!("CARGO_BIN_EXE_known-good-job"))
+        .arg("--upstream")
+        .arg(upstream)
+        .arg("--list")
+        .arg(list)
+        .args(["--regen", "true"])
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .unwrap();
+    stdout(&o)
+}
+
+/// An upstream whose commit 1 edits a codeplug file and 2 and 3 do not; the old list examined up to commit 2 and holds
+/// codeplug-1 at 1, with the maintainer's waiver for it. The job releases 1 and admits 1 to 3 (1 and 2 are at or
+/// before the old `upstream_head`: the walk starts before the oldest hold). Returns (upstream, shas, OLD, NEW, held).
+fn walked_release(name: &str) -> (PathBuf, Vec<String>, PathBuf, PathBuf, PathBuf) {
+    let edit = |d: &Path| write(d, "core/codeplug/codeplug_tag.c", "/* edited */\n");
+    let two = |d: &Path| write(d, "README.md", "2\n");
+    let three = |d: &Path| write(d, "README.md", "3\n");
+    let (up, shas) = upstream(&format!("{name}-up"), &[&edit, &two, &three]);
+    let list = list_repo(
+        &format!("{name}-list"),
+        &shas[2],
+        &epoch("codeplug-1", &shas[0], &shas[1]),
+    );
+    add_waiver(&list, MAINTAINER, &shas[1]);
+    let old = list.with_file_name("old.toml");
+    std::fs::copy(&list, &old).unwrap();
+    let held_lines = job_writes(&up, &list);
+    let held = list.with_file_name("held.jsonl");
+    std::fs::write(&held, held_lines).unwrap();
+    (up, shas, old, list, held)
+}
+
+#[test]
+fn validate_update_accepts_the_walk_and_a_waiver_release() {
+    let (up, shas, old, new, held) = walked_release("validate-ok");
+    let text = std::fs::read_to_string(&new).unwrap();
+    for s in &shas[1..] {
+        assert!(text.contains(&s[..8]), "{s} admitted: {text}");
+    }
+    let o = validate(&up, &old, &new, &held);
+    assert!(
+        o.status.success(),
+        "exit {:?}: {}",
+        o.status.code(),
+        String::from_utf8_lossy(&o.stderr)
+    );
+}
+
+#[test]
+fn validate_update_rejects_what_the_walk_cannot_write() {
+    let (up, shas, old, new, held) = walked_release("validate-bad");
+    let walked = std::fs::read_to_string(&new).unwrap();
+    // a commit off upstream/main's first-parent line
+    let tree = git(
+        &up,
+        "u@example.com",
+        &["rev-parse", &format!("{}^{{tree}}", shas[0])],
+    );
+    let side = git(
+        &up,
+        "u@example.com",
+        &["commit-tree", &tree, "-p", &shas[0], "-m", "side"],
+    );
+    let bad = |what: &str, why: &str, text: String, held_text: Option<&str>| {
+        let n = new.with_file_name("bad.toml");
+        std::fs::write(&n, text).unwrap();
+        let h = new.with_file_name("bad-held.jsonl");
+        std::fs::write(
+            &h,
+            held_text.map_or_else(|| std::fs::read_to_string(&held).unwrap(), String::from),
+        )
+        .unwrap();
+        let o = validate(&up, &old, &n, &h);
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(o.status.code(), Some(3), "{what}: {err}");
+        assert!(err.contains(why), "{what}: {err}");
+    };
+    bad(
+        "a git off upstream/main",
+        "not an upstream commit the walk examined",
+        walked.replacen(
+            &format!("\"{}\"", &shas[3][..8]),
+            &format!("\"{}\", \"{}\"", &shas[3][..8], &side[..8]),
+            1,
+        ),
+        None,
+    );
+    bad(
+        "upstream_head off upstream/main",
+        "is not on upstream/main",
+        walked.replacen(
+            &format!("upstream_head = \"{}\"", shas[3]),
+            &format!("upstream_head = \"{side}\""),
+            1,
+        ),
+        None,
+    );
+    bad(
+        "a waiver dropped",
+        "the waivers changed",
+        walked[..walked.find("[[waiver]]").unwrap()].to_string(),
+        None,
+    );
+    bad("not a list", "malformed", "format = ".into(), None);
+    bad(
+        "a held line for no hold",
+        "no codeplug epoch in the new list is held at",
+        walked.clone(),
+        Some(&format!(
+            "{{\"area\":\"codeplug\",\"sha\":\"{}\",\"reasons\":[\"r\"]}}\n",
+            shas[2]
+        )),
+    );
+}
