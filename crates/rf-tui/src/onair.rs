@@ -11,8 +11,10 @@
 //! Over an open [`ControlSession`] (the fence blocking and confirmed):
 //!
 //! 1. **Read-only checks** (exit 3, nothing but reads sent): the views read (`core`, `channel`, `dmr`, `dmr_call`,
-//!    `link`, the four pending sections, VERSION and `voice_cap`); the radio idle, on a channel, at the plan's
-//!    frequency and mode, not RX-only; the talk target the plan's and not the radio's own ID; nothing the radio
+//!    `link`, the four pending sections, VERSION and `voice_cap`); the radio idle, where the plan's [`Place`] says
+//!    (a channel the test chose, never the VFO; or, for a test that keys where the radio already is, the same
+//!    channel or VFO, the same RX frequency, and talkaround / reverse off), at the plan's frequency and mode, not
+//!    RX-only; the talk target the plan's and not the radio's own ID; nothing the radio
 //!    would send by itself pending (`data.*`, `em.state`, `aprs.*`, `roam.*`); the PTT and fence frames sendable
 //!    (a value whose bytes form a stream hazard is refused, never sent).
 //! 2. **Low power**: RADIO op 7 stepped down, each step read back, until the view shows the lowest level.
@@ -36,8 +38,22 @@
 //!    the fence blocked again (`emergency`), the fence confirmed, then the panic goes on): PTT
 //!    released first (one retry), then the fence re-blocked (one retry), then the test tone off, then the fence
 //!    confirmed blocking in the `core` view ([`ControlSession::ensure_fence`], which sets it again if it is not).
-//!    Re-blocking is never relied on to cut RF: the firmware checks the fence once, at DMR PTT down, so a keying it
-//!    already armed runs on until PTT is released (and then its tail, up to ~1.74 s). What could not be done is
+//!    Re-blocking is never relied on to cut RF: the firmware checks the fence when it keys, not while it transmits
+//!    (below), so a keying it already armed runs on until PTT is released (and then its tail, up to ~1.74 s in DMR).
+//!
+//! # Where the firmware checks the fence
+//!
+//! In the tree the radio runs (`DM32-nxdn-p25/build/current`, paths relative to it): the debug link's PTT
+//! (debuglink.c:397-414 `cmd_ptt`) holds the PTT key's line (input_task.c:421-441 `input_inject_ptt`), so it reaches
+//! the radio core's `ptt_down` (radio_sm.c:7817) as the PTT key does. There `tx_check` (:7893; :1799-1872) denies PTT
+//! when `tx_limit_allows(view.ch.tx_hz)` is false (:1817, counted at :7895-7896), FM and DMR alike, before either
+//! keys. Then every keying of the transmitter goes through `key_rf` (:1732-1748), which checks the limit again on the
+//! frequency it is about to key: FM's `fm_key` (:7747) and DMR's `dmr_ptt_down` through `key_tx` (:3001, :1750).
+//! On the VFO, `load_vfo` copies the VFO into `view.ch` (:1431-1450), so the same checks read the VFO's own TX
+//! frequency; the `core` view's `tx_hz` is that same `view.ch.tx_hz` (debuglink_view.c:114). The exception is a
+//! trunked channel (P25 / NXDN, :1814-1817), checked on the system's frequency when the grant keys it: the frame
+//! keys only FM and DMR. The fork has no talkaround or reverse (no `split` key in the `core` view); where a build
+//! shows one on, a test that keys where the radio is refuses ([`split_refusal`]). What could not be done is
 //!    reported; the radio's own PTT time-out (`max_ms`) is the net under a release that could not be sent.
 //!
 //! `TxGuard` has no drop guard: step 6 is entirely this file's. The test's own judgement (the parrot's echo)
@@ -90,7 +106,7 @@ const SLICE: Duration = Duration::from_millis(20);
 /// Status reads after a power step before giving up on seeing it.
 const TRIES: u32 = 6;
 
-/// Exit codes of the on-air tests (`test parrot`, `live probe-refused-ptt`).
+/// Exit codes of the on-air tests (`test parrot`, `test key`, `live probe-refused-ptt`).
 pub const EXIT_PASS: i32 = 0;
 pub const EXIT_REFUSED: i32 = 3;
 pub const EXIT_NOT_CONFIRMED: i32 = 5;
@@ -195,6 +211,24 @@ pub enum Audio {
     Mic,
     /// None: the test never keys (the refused-PTT probe), so no audio is chosen and no tone is armed.
     None,
+    /// The microphone, as the test was asked (`test key` without `--tone`).
+    MicChosen,
+}
+
+/// Where the radio must be for the test, checked before and after the operator's answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    /// A channel (the test moved the radio there, as the parrot does): the VFO is refused.
+    Channel,
+    /// Where the radio was when the plan was made, not moved: the VFO or that channel (zone index, position and
+    /// number), on the same RX frequency, with talkaround / reverse off.
+    AsFound {
+        rx_hz: u32,
+        vfo: bool,
+        zone_index: u32,
+        zone_pos: u32,
+        channel_number: u32,
+    },
 }
 
 /// What the frame does with the fence.
@@ -228,6 +262,7 @@ pub struct TxPlan {
     pub keyups: u32,
     pub audio: Audio,
     pub fence: PlanFence,
+    pub place: Place,
 }
 
 /// The parrot's PTT time-out: `seconds` x 1000 + 300, refused above the firmware's 10 000.
@@ -285,6 +320,14 @@ impl fmt::Display for TxPlan {
                 mhz(self.hz)
             )?,
         }
+        if let Place::AsFound { rx_hz, vfo, .. } = self.place {
+            writeln!(
+                f,
+                "  receive:     {} MHz ({}; the radio is not moved, it keys on the frequency above)",
+                mhz(rx_hz),
+                if vfo { "the VFO" } else { "the channel" }
+            )?;
+        }
         writeln!(f, "  power:       {}", self.power)?;
         write!(f, "  mode:        {}", self.mode)?;
         if let (Some(c), Some(t)) = (self.cc, self.ts) {
@@ -312,6 +355,10 @@ impl fmt::Display for TxPlan {
                 f,
                 "  audio:       none: the probe never keys (the fence stays blocking); no test tone is armed"
             )?,
+            Audio::MicChosen => writeln!(
+                f,
+                "  audio:       the microphone: what the mic hears goes on air"
+            )?,
         }
         writeln!(
             f,
@@ -322,6 +369,13 @@ impl fmt::Display for TxPlan {
             self.max_ms
         )?;
         match self.fence {
+            PlanFence::OneFrequency if self.mode == "fm" => writeln!(
+                f,
+                "  on air:      PTT {} (cut by the radio at {} ms) + the radio's FM tail after release, if it is set \
+                 to send one (a roger beep or end tone, an MDC-1200 ID, a DCS tail)",
+                secs(self.hold_ms),
+                self.max_ms
+            )?,
             PlanFence::OneFrequency => writeln!(
                 f,
                 "  on air:      at most about {} per key-up: PTT {} (cut by the radio at {} ms) + up to ~{} DMR tail \
@@ -410,6 +464,9 @@ pub struct Evidence {
     /// Ctrl-C ended the hold.
     pub interrupted: bool,
     pub cleanup: Cleanup,
+    /// The first and the last hold poll whose `core` view showed `state=tx` (host time), and how many did.
+    pub tx_seen: Option<(Instant, Instant)>,
+    pub tx_polls: u32,
 }
 
 /// What the output says when the test tone could not be turned off.
@@ -425,6 +482,13 @@ impl Evidence {
     /// The `core` view showed the radio transmitting during the hold.
     pub fn saw_tx(&self) -> bool {
         self.states.iter().any(|s| s == "tx")
+    }
+
+    /// Host time from the first to the last hold poll that showed `state=tx` (0 with one such poll).
+    pub fn tx_seen_ms(&self) -> Option<u64> {
+        self.tx_seen.map(|(a, b)| {
+            u64::try_from(b.saturating_duration_since(a).as_millis()).unwrap_or(u64::MAX)
+        })
     }
 }
 
@@ -856,6 +920,11 @@ pub fn key_up<T: Transport>(
         polls += 1;
         match view::read_core(tx, timeout) {
             Ok(c) => {
+                if c.state == "tx" {
+                    let at = Instant::now();
+                    ev.tx_seen = Some((ev.tx_seen.map_or(at, |(first, _)| first), at));
+                    ev.tx_polls += 1;
+                }
                 if ev.states.last() != Some(&c.state) {
                     ev.states.push(c.state.clone());
                 }
@@ -1057,10 +1126,56 @@ fn where_plan_says<T: Transport>(
     plan: &TxPlan,
     low_power: bool,
 ) -> Result<(), OnAirError> {
-    if st.vfo {
-        return Err(refused(
-            "the radio is on the VFO: an on-air test runs on a channel",
-        ));
+    match plan.place {
+        Place::Channel => {
+            if st.vfo {
+                return Err(refused(
+                    "the radio is on the VFO: an on-air test runs on a channel",
+                ));
+            }
+        }
+        Place::AsFound {
+            rx_hz,
+            vfo,
+            zone_index,
+            zone_pos,
+            channel_number,
+        } => {
+            match (vfo, st.vfo) {
+                (true, false) => {
+                    return Err(refused(
+                        "the radio left the VFO for a channel: the plan was the VFO",
+                    ));
+                }
+                (false, true) => {
+                    return Err(refused(
+                        "the radio is on the VFO now: the plan was a channel",
+                    ));
+                }
+                (false, false)
+                    if (st.zone_index, st.zone_pos, st.channel_number)
+                        != (zone_index, zone_pos, channel_number) =>
+                {
+                    return Err(refused(
+                        "the radio is on another channel than the plan's: run the test again there",
+                    ));
+                }
+                _ => {}
+            }
+            if st.rx_hz != rx_hz {
+                return Err(refused(format!(
+                    "the radio receives on {} MHz, the plan says {} MHz",
+                    mhz(st.rx_hz),
+                    mhz(rx_hz)
+                )));
+            }
+            let timeout = s.timeout();
+            let core = view::read_section(s.port(), timeout, view::SECTION_CORE, "core")
+                .map_err(view_err)?;
+            if let Some(why) = split_refusal(&core) {
+                return Err(refused(why));
+            }
+        }
     }
     if st.state != "idle" {
         return Err(refused(format!(
@@ -1121,6 +1236,25 @@ fn where_plan_says<T: Transport>(
         }
     }
     Ok(())
+}
+
+/// The `core` view's `split` (talkaround or reverse, upstream's radio-features.md 6.3), for a test that keys where
+/// the radio is: either moves the transmitter off the channel's own pair, and the firmware the radio runs (the fork)
+/// has neither, so how it reaches the fence could not be checked: refused. No `split` key (the fork) or `0`: off. A
+/// value rf-tui does not know is refused, never taken as off.
+pub fn split_refusal(core: &view::Section) -> Option<String> {
+    let what = match core.get("split") {
+        None | Some("0") => return None,
+        Some("1") => "talkaround is on (split=1)".to_string(),
+        Some("2") => "reverse is on (split=2)".to_string(),
+        Some(v) => {
+            format!("the view's talkaround / reverse state is `split={v}`, not one rf-tui knows")
+        }
+    };
+    Some(format!(
+        "{what}: the frequency the radio keys with it on was not checked against the TX fence; turn it off at the \
+         radio first"
+    ))
 }
 
 /// Nothing the radio would send by itself waiting: the fence's one-frequency list lets any keying through while it

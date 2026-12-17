@@ -19,7 +19,7 @@ use crate::control::{ControlSession, Identified, SessionError, identify_live};
 use crate::live_cmd::{FENCE_LEFT, FENCE_UNKNOWN, LiveEnv, fence_text, session_exit};
 use crate::onair::{
     self, Audio, EXIT_ABORTED, EXIT_FAIL, EXIT_FENCE, EXIT_PASS, EXIT_REFUSED, Evidence,
-    OnAirError, OperatorOk, PlanFence, TxPlan, key_up, run_onair,
+    OnAirError, OperatorOk, Place, PlanFence, TxPlan, key_up, run_onair,
 };
 
 pub const TEST_EXIT_CODES: &str = "\
@@ -28,14 +28,15 @@ Exit codes:
   3  refused before anything was transmitted: the port, identify, stdin or stdout not a terminal, a channel that
      does not exist or is not DMR (parrot) or is receive-only, traffic of the radio's own pending or a beacon or
      registration due during the test, the power not settable to the lowest level, --compare without voice capture
-     and the test tone,
+     and the test tone, a mode other than FM or DMR or talkaround / reverse on (key), --tone in FM or without the
+     test tone in the build (key), the radio moved after the plan was shown (key),
      or Ctrl-C after the word but before the fence was lifted
   5  the typed answer was not `transmit`: nothing was transmitted
   8  the TX fence could not be confirmed blocking at the end (or at the start): it may be off. The program checks
      once more before it exits and says whether it is now confirmed blocking. Check it with
      `rf-tui live tx-fence status`, or power-cycle the radio
   9  fail: the test transmitted, and the radio's evidence does not show a pass (the output says what was and was
-     not heard)
+     not heard; for key: the radio not seen transmitting during the hold, or a keying the TX fence refused)
  10  an error during the test, after the TX fence was lifted (a transport error, Ctrl-C, a fault): PTT was released
      and the fence re-blocked and confirmed (the output says each step); also when the test tone could not be
      turned off (the radio is left on it)
@@ -55,12 +56,37 @@ Named on-air tests, operator-confirmed: each one sets the lowest power, shows yo
 talk target, PTT time, how long it can be on air) and transmits only after you type `transmit` at a terminal.
 That confirmation guards against accidents, not against a determined caller.";
 
+const KEY_ABOUT: &str = "\
+Key up where the radio is now (its channel or the VFO, FM or DMR; it is not moved) for a bench test into a dummy
+load: the TX fence opened to the one TX frequency the radio keys on (the plan shows it and the RX frequency), the
+lowest power, PTT held --seconds, then released and the fence blocked again. Passes when the radio's own view
+showed it transmitting during the hold and the TX fence refused nothing. On the VFO the lowest power is the VFO's
+own setting and stays after the test.";
+
 #[derive(Subcommand, Debug, Clone)]
 #[command(about = TEST_ABOUT)]
 pub enum TestCmd {
     /// Key up on a DMR channel whose talk target is a parrot (an echo service, e.g. 9990) and pass when the radio
     /// receives and plays the echo from it.
     Parrot(ParrotArgs),
+    /// Key up where the radio is now (its channel or the VFO, FM or DMR) for a bench test into a dummy load, and pass
+    /// when the radio's own view shows it transmitting.
+    #[command(long_about = KEY_ABOUT)]
+    Key(KeyArgs),
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct KeyArgs {
+    /// The radio's serial port.
+    #[arg(long)]
+    pub port: String,
+    /// How long to hold PTT, 1-9 s (the radio's own PTT time-out is that + 300 ms).
+    #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u32).range(1..=9))]
+    pub seconds: u32,
+    /// Send the DMR test tone in place of the microphone. DMR only, and only when the build has it (refused
+    /// otherwise, nothing sent).
+    #[arg(long)]
+    pub tone: bool,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -84,6 +110,7 @@ impl TestCmd {
     fn port(&self) -> &str {
         match self {
             TestCmd::Parrot(a) => &a.port,
+            TestCmd::Key(a) => &a.port,
         }
     }
 }
@@ -145,6 +172,7 @@ pub fn run_test_with<T: Transport>(
     };
     match cmd {
         TestCmd::Parrot(a) => crate::parrot::parrot(port, id, a, env, out, err),
+        TestCmd::Key(a) => crate::key::key(port, id, a, env, out, err),
     }
 }
 
@@ -287,6 +315,7 @@ fn probe<T: Transport>(
         keyups: 1,
         audio: Audio::None,
         fence: PlanFence::StaysBlocking,
+        place: Place::Channel,
     };
     let stop = env.stop;
     let r = run_onair(

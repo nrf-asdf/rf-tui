@@ -383,7 +383,10 @@ fn ptt_max_ms_is_seconds_plus_300_capped() {
     let TestCmd::Parrot(a) =
         TestCli::try_parse_from(["test", "parrot", "--port", "sim", "--channel", "1"])
             .unwrap()
-            .cmd;
+            .cmd
+    else {
+        unreachable!("parsed as parrot")
+    };
     assert_eq!(a.seconds, 3);
     // and the frame a run sends: PTT down with 2300 = 0x08FC
     let (mut r, h) = dmr_radio();
@@ -1336,7 +1339,9 @@ fn probe_refused_ptt_needs_the_word() {
 mod frame {
     use super::*;
     use rf_tui::control::ControlSession;
-    use rf_tui::onair::{Audio, Evidence, OnAirError, OperatorOk, PlanFence, key_up, run_onair};
+    use rf_tui::onair::{
+        Audio, Evidence, OnAirError, OperatorOk, Place, PlanFence, key_up, run_onair,
+    };
     use std::cell::RefCell;
 
     fn session<'a>(r: &'a mut SimRadio) -> ControlSession<Line<'a>> {
@@ -1372,6 +1377,7 @@ mod frame {
             keyups: 1,
             audio: Audio::TestTone,
             fence: PlanFence::OneFrequency,
+            place: Place::Channel,
         }
     }
 
@@ -1642,7 +1648,7 @@ mod judgement {
     use super::*;
     use dm32_proto::view::{Call, DmrStats, Fence, LastCall};
     use rf_tui::control::LiveStatus;
-    use rf_tui::onair::{Audio, Evidence, PlanFence};
+    use rf_tui::onair::{Audio, Evidence, Place, PlanFence};
     use rf_tui::parrot::{After, Before, Followed, Heard, judge};
 
     fn status(pos: u32, uptime: u64) -> LiveStatus {
@@ -1687,6 +1693,7 @@ mod judgement {
             keyups: 1,
             audio: Audio::TestTone,
             fence: PlanFence::OneFrequency,
+            place: Place::Channel,
         }
     }
 

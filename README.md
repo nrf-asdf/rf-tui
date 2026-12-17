@@ -69,6 +69,7 @@ Upstream revisions are pinned in `UPSTREAM.lock`; `rf-tui --version` names the o
     rf-tui codeplug write --port PATH --file NEW.bin [--keep-identity] [--backup PATH] [--dry-run] [--replace-keys] [--family fork|upstream] [--accept-clear-transmit] [--accept-unknown-build] [--yes --expect-plan SHA256]
     rf-tui live status|channel|zone|vfo|mode|power|key|watch|tx-fence ... --port PATH   # see `live` below
     rf-tui test parrot --port PATH --channel N|NAME [--seconds S] [--compare]   # TRANSMITS: see `test` below
+    rf-tui test key --port PATH [--seconds S] [--tone]                         # TRANSMITS: see `test` below
     rf-tui iddb build --csv user.csv [--countries LIST] --out DB [--port PATH | --openfw-end ADDR]
     rf-tui iddb show (--port PATH | --file DB [--samples N])
     rf-tui iddb lookup --port PATH ID...
@@ -785,23 +786,46 @@ The same table is in `rf-tui live --help`.
 terminal.
 
     rf-tui test parrot --port PATH --channel N|NAME [--seconds S] [--compare]
+    rf-tui test key --port PATH [--seconds S] [--tone]
 
 `parrot` keys up on a DMR channel of the current zone (by position or name) whose talk target is a parrot (an echo
 service such as 9990), for `--seconds` (2-8, default 3), and passes only on the radio's own evidence that it
-received and played the echo. Every test runs the same frame:
+received and played the echo.
 
-1. Read-only checks: the radio idle on a channel (DMR for `parrot`), not receive-only, the talk target not the
+`key` keys up **where the radio is now**, for a bench test into a dummy load: its channel or the VFO, FM or DMR. It
+does not move the radio. PTT is held for `--seconds` (1-9, default 3; the radio's own PTT time-out is that plus
+300 ms), on the microphone, or with `--tone` on the DMR test tone (DMR only, and only when the build has the test
+tone; refused otherwise, exit 3, nothing sent). The fence opens to the one frequency the radio keys on, the TX
+frequency in the radio's view (on a repeater channel not the RX frequency: the plan shows both). It passes (exit 0)
+when the radio's `core` view showed it transmitting (`state=tx`) during the hold and the fence refused nothing
+(`txlim.refused` unchanged); otherwise it fails (exit 9) and says what was and was not seen. The output gives the TX
+frequency, mode, power, how long the radio was seen transmitting (timed by the host's own polls, about every
+250 ms) and the fence's state at the end. Refused with nothing sent: a mode other than FM or DMR, talkaround or
+reverse on, no TX frequency. Between the plan and PTT down the radio must stay where it was (the same channel or the
+VFO, the same RX and TX frequency, mode and power): moved, the test is refused (exit 3). **On the VFO** the power
+level is the VFO's own setting: the test sets it to the lowest, and the VFO keeps that after the test (set it again
+with `live power`). On a channel the lowest power is temporary, as after `parrot`.
+
+The firmware's TX fence gates every keying `key` can make: PTT (from the debug link as from the radio's own key) is
+denied when the fence does not allow the view's TX frequency, in FM and DMR, on a channel and on the VFO (the VFO is
+the radio's working channel while it is in use), and every keying of the transmitter checks the fence again on the
+frequency it keys.
+
+Every test runs the same frame:
+
+1. Read-only checks: the radio idle on a channel (DMR for `parrot`; for `key`, the channel or VFO it is on), not
+   receive-only, the talk target not the
    radio's own ID, and nothing of the radio's own waiting to go out (DMR data, an emergency, APRS, roaming).
 2. The power set to the lowest level (stepped down, each step read back).
-3. **The plan**: frequency, power, mode, CC / TS, talk target, test tone or microphone, how long PTT is held and the
-   radio's own PTT time-out (hold + 300 ms), **how long it can be on air** (the time-out plus up to ~1.8 s of DMR
-   tail after release), the number of key-ups, and that you are responsible for the transmission. You type
+3. **The plan**: frequency (and, for `key`, the RX frequency), power, mode, CC / TS, talk target, test tone or
+   microphone, how long PTT is held and the radio's own PTT time-out (hold + 300 ms), **how long it can be on air**
+   (the time-out plus up to ~1.8 s of DMR tail after release; in FM, plus whatever FM tail the radio is set to send), the number of key-ups, and that you are responsible for the transmission. You type
    `transmit` (stdin and stdout must be terminals; no `--yes`, no environment variable, no scripted form; this
    guards against accidents, not against a determined caller).
 4. Checked again after your answer (the frequency, mode, colour code, time slot, talk target and the lowest power),
    plus: no APRS beacon or ARS registration due within the test's window + 10 s.
-5. The TX fence lifted to the channel's TX frequency only (read back), the DMR test tone on (or the microphone, said
-   in the plan, when the build has none). Right before PTT down: no scan running, the radio's clock not gone back
+5. The TX fence lifted to the channel's (or the VFO's) TX frequency only (read back), the DMR test tone on (or the
+   microphone, said in the plan: `parrot` when the build has none, `key` without `--tone`). Right before PTT down: no scan running, the radio's clock not gone back
    since the last fence check (a restart clears the fence and reverts the test's low power), and, read last, the
    radio idle with the fence as lifted and the power still the lowest; otherwise no PTT (exit 10). Then PTT down,
    held, with the `core` and `link` views read throughout.
@@ -816,7 +840,7 @@ received and played the echo. Every test runs the same frame:
    `live` control command re-blocks it (`live tx-fence status` shows it), and the DMR test tone (RADIO op 33, RAM
    only) stays selected in place of the microphone until a power cycle. Ctrl-C after you type the word but before the fence is lifted stops with nothing lifted
    (exit 3).
-7. With the fence blocking again, the radio's call view is read about every 250 ms for 10 s (and 2 s more, so an
+7. `parrot`: with the fence blocking again, the radio's call view is read about every 250 ms for 10 s (and 2 s more, so an
    echo ending just too late is named as late). **Pass** needs, on the
    same channel with no restart: the radio seen transmitting (`core` `state=tx`) during the hold and no keying
    refused by the fence over the test (`txlim.refused` unchanged); the played-call count up; a played **private
@@ -833,7 +857,7 @@ pattern, and the pass does not depend on it.
 | code | meaning |
 |------|---------|
 | 0 | pass |
-| 3 | refused before anything was transmitted (the port, identify, not a terminal, the channel, pending traffic or a timer due, the power, `--compare` unsupported) |
+| 3 | refused before anything was transmitted (the port, identify, not a terminal, the channel, pending traffic or a timer due, the power, `--compare` unsupported; `key`: not FM or DMR, talkaround / reverse on, `--tone` in FM or without the test tone, the radio moved after the plan) |
 | 5 | the typed answer was not `transmit` |
 | 8 | the TX fence could not be confirmed blocking at the end (it may be open): check with `live tx-fence status` or power-cycle |
 | 9 | fail: it transmitted, and the radio's evidence does not show a pass |
@@ -854,7 +878,7 @@ pseudo-terminal. The rule is that only the operator runs a test, when they direc
 `"likely_cable": true`). Use the path it shows on this plug-in: a device path such as `/dev/cu.usbserial-…` can
 change when the cable is moved to another socket or another hub.
 
-**Run on-air tests from your own terminal.** `test parrot` and `live probe-refused-ptt` refuse (exit 3, nothing
+**Run on-air tests from your own terminal.** `test parrot`, `test key` and `live probe-refused-ptt` refuse (exit 3, nothing
 sent, the port not even opened) when stdin or stdout is not a terminal. Do not run them through a script, a pipe or
 another program; read the plan they print, then type the word yourself.
 
@@ -887,11 +911,13 @@ instead):
   running `live` command sees the restart (the fence off, or the radio's clock gone back) and sets the fence again
   before its next request, or stops with exit 8.
 
-**How long a test can be on air (the on-air bound).** Per key-up: PTT is held for `--seconds` (2-8, default 3), the
-radio's own PTT time-out is that plus 300 ms, and after release a DMR over can stay on air up to ~1.8 s more (the
-firmware's tail: up to 4 superframes plus 5 bursts, 1.74 s). So the default parrot test is on air at most about
-3.3 + 1.8 = 5.1 s, and the longest (8 s) about 10.1 s. The plan printed before the question states the bound for
-that run. Each test keys up exactly once, at the lowest power.
+**How long a test can be on air (the on-air bound).** Per key-up: PTT is held for `--seconds` (`parrot` 2-8, `key`
+1-9, default 3), the radio's own PTT time-out is that plus 300 ms, and after release a DMR over can stay on air up
+to ~1.8 s more (the firmware's tail: up to 4 superframes plus 5 bursts, 1.74 s). So the default parrot test is on
+air at most about 3.3 + 1.8 = 5.1 s, the longest parrot (8 s) about 10.1 s, and the longest DMR `key` (9 s) about
+11.1 s. An FM `key` adds whatever FM tail the radio is set to send after release (a roger beep or end tone, an
+MDC-1200 ID, a DCS tail). The plan printed before the question states the bound for that run. Each test keys up
+exactly once, at the lowest power.
 
 **Exit codes at a glance** (the full tables are above, and in `--help`):
 
@@ -903,7 +929,7 @@ that run. Each test keys up exactly once, at the lowest power.
 | 5 | `tx-fence off`: wrong word | wrong word, nothing transmitted |
 | 6 | sent, the view does not show it | |
 | 8 | the fence could not be confirmed blocking: check `tx-fence status`, or power-cycle | the same |
-| 9 | | fail: transmitted, no valid echo |
+| 9 | | fail: transmitted, no valid echo (`key`: not seen transmitting, or the fence refused a keying) |
 | 10 | | an error after the fence was lifted: released, re-blocked and confirmed (each step printed) |
 
 The real-radio rungs (read-only probe; control without TX; the refused key-up; the parrot) and these failure modes

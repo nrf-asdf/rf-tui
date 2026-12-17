@@ -35,8 +35,8 @@ use dm32_proto::view::{self, DmrStats, LastCall};
 use crate::control::{ControlSession, Identified, LiveStatus, read_status};
 use crate::live_cmd::{LiveEnv, go_to_channel, where_text};
 use crate::onair::{
-    Audio, EXIT_ABORTED, EXIT_FAIL, EXIT_PASS, EXIT_REFUSED, Evidence, OnAirError, PlanFence,
-    TONE_LEFT_ON, TxPlan, key_up, mhz, parrot_max_ms, run_onair,
+    Audio, EXIT_ABORTED, EXIT_FAIL, EXIT_PASS, EXIT_REFUSED, Evidence, OnAirError, Place,
+    PlanFence, TONE_LEFT_ON, TxPlan, key_up, mhz, parrot_max_ms, run_onair,
 };
 use crate::test_cmd::{ParrotArgs, ask, finish, open_session, report_error};
 
@@ -452,6 +452,7 @@ fn print_evidence(
             Audio::TestTone => "the DMR test tone",
             Audio::Mic => "the microphone (no test tone in this build)",
             Audio::None => "none (nothing keys)",
+            Audio::MicChosen => "the microphone",
         }
     );
     let refused = after
@@ -597,6 +598,7 @@ fn run<T: Transport>(
         keyups: 1,
         audio,
         fence: PlanFence::OneFrequency,
+        place: Place::Channel,
     };
     if a.compare
         && let Err(e) = s.command(|g| g.radio(RadioOp::VoiceCapture(CAPTURE_FRAMES)))

@@ -18,6 +18,7 @@ pub mod fast_path;
 pub mod flash_cmd;
 pub mod gates;
 pub mod iddb_cmd;
+pub mod key;
 pub mod known_good_fetch;
 pub mod live_cmd;
 pub mod onair;
