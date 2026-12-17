@@ -180,7 +180,16 @@ fn three_sectors() -> Vec<Run> {
 
 #[test]
 fn hotspot_writes_verifies_and_closes() {
-    let (r, h) = fw(SimConfig::firmware_dm32());
+    hotspot_writes_verifies_and_closes_on(SimConfig::firmware_dm32);
+}
+
+#[test]
+fn hotspot_writes_verifies_and_closes_upstream() {
+    hotspot_writes_verifies_and_closes_on(SimConfig::upstream);
+}
+
+fn hotspot_writes_verifies_and_closes_on(mk: fn() -> SimConfig) {
+    let (r, h) = fw(mk());
     let before = h.image();
     let runs = hotspot();
     let mut g = guard(r, &runs);
@@ -243,7 +252,16 @@ fn hotspot_writes_verifies_and_closes() {
 
 #[test]
 fn three_sectors_in_ascending_order() {
-    let (r, h) = fw(SimConfig::firmware_dm32());
+    three_sectors_in_ascending_order_on(SimConfig::firmware_dm32);
+}
+
+#[test]
+fn three_sectors_in_ascending_order_upstream() {
+    three_sectors_in_ascending_order_on(SimConfig::upstream);
+}
+
+fn three_sectors_in_ascending_order_on(mk: fn() -> SimConfig) {
+    let (r, h) = fw(mk());
     let before = h.image();
     let runs = three_sectors();
     let mut g = guard(r, &runs);
@@ -304,7 +322,16 @@ fn three_sectors_in_ascending_order() {
 
 #[test]
 fn a_badly_ordered_or_unframeable_plan_sends_nothing() {
-    let (r, h) = fw(SimConfig::firmware_dm32());
+    a_badly_ordered_or_unframeable_plan_sends_nothing_on(SimConfig::firmware_dm32);
+}
+
+#[test]
+fn a_badly_ordered_or_unframeable_plan_sends_nothing_upstream() {
+    a_badly_ordered_or_unframeable_plan_sends_nothing_on(SimConfig::upstream);
+}
+
+fn a_badly_ordered_or_unframeable_plan_sends_nothing_on(mk: fn() -> SimConfig) {
+    let (r, h) = fw(mk());
     let mut runs = three_sectors();
     runs.swap(0, 2);
     let mut g = guard(r, &runs);
@@ -331,8 +358,17 @@ fn a_badly_ordered_or_unframeable_plan_sends_nothing() {
 /// the sector and no committed one; after a boot the sector is old or new, and a re-run converges.
 #[test]
 fn power_cut_at_every_journal_step_then_rerun_converges() {
+    power_cut_at_every_journal_step_then_rerun_converges_on(SimConfig::firmware_dm32);
+}
+
+#[test]
+fn power_cut_at_every_journal_step_then_rerun_converges_upstream() {
+    power_cut_at_every_journal_step_then_rerun_converges_on(SimConfig::upstream);
+}
+
+fn power_cut_at_every_journal_step_then_rerun_converges_on(mk: fn() -> SimConfig) {
     for step in JournalStep::ALL {
-        let (r, h) = fw(SimConfig::firmware_dm32());
+        let (r, h) = fw(mk());
         let before = h.image();
         let runs = hotspot();
         let want = applied(&before, &runs);

@@ -29,6 +29,7 @@ use rf_tui::live_cmd::{LiveCmd, LiveEnv, run_live_with};
 use rf_tui::test_cmd::{TestCmd, run_test_with};
 
 const CORPUS: &[u8] = include_bytes!("../../../conformance/codeplug/corpus.bin");
+const CORPUS_UPSTREAM: &[u8] = include_bytes!("../../../conformance/codeplug-upstream/corpus.bin");
 const T: Duration = Duration::from_millis(400);
 
 const GET_VIEW: u8 = 0x09;
@@ -40,6 +41,9 @@ const RELEASE: [u8; 3] = [0x00, 0x10, 0x27];
 const BLOCK: [u8; 3] = [35, 1, 0];
 const FENCE_OFF: [u8; 3] = [35, 0, 0];
 const OWN_ID: u32 = 9_990_001;
+/// What the upstream corpus differs in from the fork's: its own ID and its zone count.
+const OWN_ID_UPSTREAM: u32 = 9_990_201;
+const ZONES_UPSTREAM: usize = 4;
 const TG: u32 = 91;
 /// The hotspot channel of the rehearsal (the real rung names its own).
 const HOTSPOT: &str = "DMR TS1";
@@ -253,8 +257,19 @@ fn test<X: Transport>(t: X, args: &[&str], input: &str) -> Run {
     }
 }
 
-fn radio() -> (SimRadio, SimHandle, Rc<RefCell<Vec<Seen>>>) {
-    let r = SimRadio::new(SimConfig::firmware_dm32().with_codeplug(CORPUS));
+type Rig = (SimRadio, SimHandle, Rc<RefCell<Vec<Seen>>>);
+
+fn radio() -> Rig {
+    rig(SimConfig::firmware_dm32().with_codeplug(CORPUS))
+}
+
+/// The upstream RadioFoundry simulated radio, with the upstream corpus.
+fn radio_upstream() -> Rig {
+    rig(SimConfig::upstream().with_codeplug(CORPUS_UPSTREAM))
+}
+
+fn rig(cfg: SimConfig) -> Rig {
+    let r = SimRadio::new(cfg);
     let h = r.handle();
     // a radio that has been on a while, as the real one will be when the rungs run
     h.advance(120_000);
@@ -308,7 +323,16 @@ fn block_all() -> Fence {
 /// counter as it was, and what was printed is what the radio holds.
 #[test]
 fn rung_d_read_only_probe() {
-    let (mut r, h, seen) = radio();
+    rung_d_read_only_probe_on(radio(), 3);
+}
+
+#[test]
+fn rung_d_read_only_probe_upstream() {
+    rung_d_read_only_probe_on(radio_upstream(), ZONES_UPSTREAM);
+}
+
+fn rung_d_read_only_probe_on(rig: Rig, zones: usize) {
+    let (mut r, h, seen) = rig;
     h.set_features(true, false);
     let before = counters(&h);
     let rx_hz: u64 = core_key(&mut r, "rx_hz").parse().unwrap();
@@ -316,7 +340,11 @@ fn rung_d_read_only_probe() {
 
     let o = live(Wire::new(&mut r, &seen), &["status"], "", PIPED);
     assert_eq!(o.code, 0, "{}", o.text());
-    assert!(o.out.contains("zone:     1/3 Local FM"), "{}", o.out);
+    assert!(
+        o.out.contains(&format!("zone:     1/{zones} Local FM")),
+        "{}",
+        o.out
+    );
     assert!(o.out.contains("channel:  1/6 Simplex 1 (#1)"), "{}", o.out);
     let mhz = format!("rx / tx:  {}.{:06}", rx_hz / 1_000_000, rx_hz % 1_000_000);
     assert!(o.out.contains(&mhz), "{mhz}: {}", o.out);
@@ -390,7 +418,16 @@ fn rung_d_read_only_probe() {
 /// frame that could transmit; no keying attempted, refused or made.
 #[test]
 fn rung_e_control_without_tx() {
-    let (mut r, h, seen) = radio();
+    rung_e_control_without_tx_on(radio());
+}
+
+#[test]
+fn rung_e_control_without_tx_upstream() {
+    rung_e_control_without_tx_on(radio_upstream());
+}
+
+fn rung_e_control_without_tx_on(rig: Rig) {
+    let (mut r, h, seen) = rig;
     let before = counters(&h);
 
     let o = live(Wire::new(&mut r, &seen), &["status"], "", PIPED);
@@ -509,7 +546,16 @@ fn rung_e_control_without_tx() {
 /// nothing is keyed, and no frame that could open the fence or key the tone is ever sent.
 #[test]
 fn rung_f_refused_ptt() {
-    let (mut r, h, seen) = radio();
+    rung_f_refused_ptt_on(radio());
+}
+
+#[test]
+fn rung_f_refused_ptt_upstream() {
+    rung_f_refused_ptt_on(radio_upstream());
+}
+
+fn rung_f_refused_ptt_on(rig: Rig) {
+    let (mut r, h, seen) = rig;
     assert_eq!(h.fence(), Fence::default(), "starts with the fence off");
     let before = counters(&h);
     let n = frames(&h).len();
@@ -574,7 +620,16 @@ fn rung_f_refused_ptt() {
 /// that one frequency; one keying, on that frequency, within the on-air bound; no keying refused.
 #[test]
 fn rung_g_parrot_exact_frames() {
-    let (mut r, h, seen) = radio();
+    rung_g_parrot_exact_frames_on(radio(), OWN_ID);
+}
+
+#[test]
+fn rung_g_parrot_exact_frames_upstream() {
+    rung_g_parrot_exact_frames_on(radio_upstream(), OWN_ID_UPSTREAM);
+}
+
+fn rung_g_parrot_exact_frames_on(rig: Rig, own_id: u32) {
+    let (mut r, h, seen) = rig;
     echoing(&h);
     let before = counters(&h);
 
@@ -615,7 +670,7 @@ fn rung_g_parrot_exact_frames() {
     assert_eq!(o.code, 0, "{}", o.text());
     assert!(o.out.contains("parrot: PASS"), "{}", o.out);
     assert!(
-        o.out.contains(&format!("src={TG} dst={OWN_ID} private")),
+        o.out.contains(&format!("src={TG} dst={own_id} private")),
         "{}",
         o.out
     );

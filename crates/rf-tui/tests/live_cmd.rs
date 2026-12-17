@@ -20,6 +20,7 @@ use rf_tui::control::ControlSession;
 use rf_tui::live_cmd::{LiveCmd, LiveEnv, run_live_with};
 
 const CORPUS: &[u8] = include_bytes!("../../../conformance/codeplug/corpus.bin");
+const CORPUS_UPSTREAM: &[u8] = include_bytes!("../../../conformance/codeplug-upstream/corpus.bin");
 const T: Duration = Duration::from_millis(400);
 
 const KEY: u8 = 0x06;
@@ -30,6 +31,21 @@ fn radio() -> (SimRadio, SimHandle) {
     let r = SimRadio::new(SimConfig::firmware_dm32().with_codeplug(CORPUS));
     let h = r.handle();
     (r, h)
+}
+
+fn radio_upstream() -> (SimRadio, SimHandle) {
+    let r = SimRadio::new(SimConfig::upstream().with_codeplug(CORPUS_UPSTREAM));
+    let h = r.handle();
+    (r, h)
+}
+
+/// A list that admits no build at all.
+fn empty_list() -> known_good::List {
+    known_good::List {
+        epochs: Vec::new(),
+        waivers: Vec::new(),
+        ..rf_tui::compat::embedded_list()
+    }
 }
 
 #[derive(Parser)]
@@ -67,10 +83,21 @@ struct Run {
 
 /// One `live` command over `t`, with stdin and stdout as given.
 fn run_on<T: Transport>(t: T, args: &[&str], input: &str, ttys: (bool, bool)) -> Run {
+    run_on_list(t, args, input, ttys, rf_tui::compat::embedded_list())
+}
+
+/// [`run_on`] against a given known-good list.
+fn run_on_list<T: Transport>(
+    t: T,
+    args: &[&str],
+    input: &str,
+    ttys: (bool, bool),
+    list: known_good::List,
+) -> Run {
     let cmd = parse(args);
     let mut reader = Cursor::new(input.as_bytes().to_vec());
     let mut env = LiveEnv {
-        known_good: rf_tui::compat::embedded_list(),
+        known_good: list,
         timing: Timing::default(),
         timeout: T,
         input: answering(Tty::new(&mut reader as &mut dyn BufRead, ttys.0)),
@@ -153,6 +180,73 @@ fn open_blocks_and_confirms_fence() {
             .any(|x| x.0 == 0x09 && x.1 == [view::SECTION_CORE]),
         "the core view read back after the fence"
     );
+}
+
+#[test]
+fn open_blocks_and_confirms_fence_upstream() {
+    let (r, h) = radio_upstream();
+    assert!(!h.fence().block);
+    let mut s = ControlSession::open(
+        ReadOnlyGuard::new(r),
+        &Timing::default(),
+        &rf_tui::compat::embedded_list(),
+        T,
+    )
+    .unwrap_or_else(|e| panic!("open: {e}"));
+    assert!(h.fence().block);
+    assert_eq!(s.status().unwrap().fence, Fence::BlockAll);
+    let f = frames(&h);
+    let block = f.iter().position(is_fence_block).expect("fence sent");
+    assert!(f[..block].iter().all(|x| !is_control(x)));
+}
+
+/// The refusal twin: a list that does not admit the upstream build refuses live control before anything is sent.
+#[test]
+fn live_refused_on_unlisted_build_upstream() {
+    let (r, h) = radio_upstream();
+    let o = run_on_list(r, &["channel", "2"], "", (false, false), empty_list());
+    assert_eq!(o.code, 3, "{}{}", o.out, o.err);
+    assert!(
+        o.err.contains("read-only for live") && o.err.contains("dd35ee19"),
+        "{}",
+        o.err
+    );
+    let f = frames(&h);
+    assert!(!f.iter().any(is_fence_block) && f.iter().all(|x| !is_control(x)));
+    assert!(!h.fence().block);
+    assert_eq!(h.channel(), 1);
+}
+
+#[test]
+fn key_refused_off_home_screen_upstream() {
+    let (r, h) = radio_upstream();
+    h.set_screen("menu");
+    let o = run(r, &["key", "down"]);
+    assert_eq!(o.code, 3, "{}", o.err);
+    assert!(o.err.contains("menu"), "the screen is named: {}", o.err);
+    let f = frames(&h);
+    assert!(f.iter().all(|x| !is_control(x)), "no control frame");
+    assert!(!f.iter().any(is_fence_block), "nothing sent at all");
+    assert_eq!(h.channel(), 1);
+}
+
+#[test]
+fn channel_by_name_confirmed_in_view_upstream() {
+    let (r, h) = radio_upstream();
+    let o = run(r, &["channel", "--name", "DCS Normal"]);
+    assert_eq!(o.code, 0, "{}{}", o.out, o.err);
+    assert_eq!(h.channel(), 3);
+    assert!(o.out.contains("DCS Normal"), "{}", o.out);
+    assert!(h.fence().block);
+}
+
+#[test]
+fn zone_by_name_confirmed_in_view_upstream() {
+    let (r, h) = radio_upstream();
+    let o = run(r, &["zone", "--name", "Digital"]);
+    assert_eq!(o.code, 0, "{}{}", o.out, o.err);
+    assert_eq!(h.zone(), 1);
+    assert_eq!(h.channel(), 7);
 }
 
 /// A radio that restarts (clearing the fence) whenever a view is read after a fence frame: the fence can never be

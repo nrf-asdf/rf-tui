@@ -36,6 +36,7 @@ mod sim_ports;
 use sim_ports::{NotSimPort, Shared};
 
 const CORPUS: &[u8] = include_bytes!("../../../conformance/codeplug/corpus.bin");
+const CORPUS_UPSTREAM: &[u8] = include_bytes!("../../../conformance/codeplug-upstream/corpus.bin");
 /// Database page 0 (the header), physical: area 1's start, image 0x50000 (iddb-compact.md 2).
 const P0: u32 = 0x75_0000;
 /// The firmware's sector journal (two sectors): the one place outside the database pages a write changes.
@@ -266,12 +267,23 @@ fn wreq(file: &Path, d: &Path) -> IddbWriteRequest {
 }
 
 fn write_on<T: Transport + Simulated>(t: T, r: &IddbWriteRequest) -> Done {
+    write_on_list(t, r, rf_tui::compat::embedded_list())
+}
+
+/// [`write_on`] against a given known-good list.
+fn write_on_list<T: Transport + Simulated>(
+    t: T,
+    r: &IddbWriteRequest,
+    list: known_good::List,
+) -> Done {
     let (mut o, mut e) = (Vec::new(), Vec::new());
+    let mut env = env();
+    env.write.known_good = list;
     let code = run_iddb_write_with(
         move |_| Ok(ReadOnlyGuard::new(t)),
         "sim",
         r,
-        &mut env(),
+        &mut env,
         &mut Cursor::new(Vec::new()),
         &mut o,
         &mut e,
@@ -328,6 +340,11 @@ fn quiet(_: &[u8], _: &SimHandle) {}
 /// A typical operator's radio: the corpus codeplug, the firmware's answers.
 fn radio() -> Shared {
     Shared::new(SimConfig::firmware_dm32().with_codeplug(CORPUS))
+}
+
+/// The same on the upstream RadioFoundry simulated radio, with the upstream corpus.
+fn radio_upstream() -> Shared {
+    Shared::new(SimConfig::upstream().with_codeplug(CORPUS_UPSTREAM))
 }
 
 // --- what reached the radio ---
@@ -508,8 +525,16 @@ fn count_of(users: &[User]) -> usize {
 
 #[test]
 fn full_flow_build_dry_run_scripted_write_lookups() {
-    let d = scratch("full");
-    let radio = radio();
+    full_flow_on("full", radio());
+}
+
+#[test]
+fn full_flow_build_dry_run_scripted_write_lookups_upstream() {
+    full_flow_on("full-upstream", radio_upstream());
+}
+
+fn full_flow_on(name: &str, radio: Shared) {
+    let d = scratch(name);
     // a few thousand users: the page writes are paced in real time (120 ms a frame), so area 2 is rehearsed by the
     // refresh below, not here
     let users = population(3_000, 3_100_001, 3);
@@ -1191,9 +1216,21 @@ fn repeated_restarts_stop_the_write_clearly_and_a_rerun_converges() {
 /// radio: no write, no session end, not even the fresh read of the database pages.
 #[test]
 fn too_big_for_a_lowered_openfw_end_is_refused_before_anything_is_sent() {
-    let d = scratch("big");
+    too_big_on("big", SimConfig::firmware_dm32().with_codeplug(CORPUS));
+}
+
+#[test]
+fn too_big_for_a_lowered_openfw_end_is_refused_before_anything_is_sent_upstream() {
+    too_big_on(
+        "big-upstream",
+        SimConfig::upstream().with_codeplug(CORPUS_UPSTREAM),
+    );
+}
+
+fn too_big_on(name: &str, cfg: SimConfig) {
+    let d = scratch(name);
     let radio = Shared::new({
-        let mut c = SimConfig::firmware_dm32().with_codeplug(CORPUS);
+        let mut c = cfg;
         c.flash_map.as_mut().unwrap().openfw_end = 0x7D_9000;
         c
     });
@@ -1276,7 +1313,16 @@ fn too_big_for_a_lowered_openfw_end_is_refused_before_anything_is_sent() {
 /// reaches either. Then (R3, R4) the format C write replaces the format N database and the lookups show it.
 #[test]
 fn r1_read_only_then_format_n_replaced() {
-    let d = scratch("r1");
+    r1_on("r1", radio);
+}
+
+#[test]
+fn r1_read_only_then_format_n_replaced_upstream() {
+    r1_on("r1-upstream", radio_upstream);
+}
+
+fn r1_on(name: &str, radio: fn() -> Shared) {
+    let d = scratch(name);
     let info = |radio: &Shared| {
         let (mut o, mut e) = (Vec::new(), Vec::new());
         let p = radio.port(quiet);
@@ -1490,4 +1536,31 @@ fn iddb_backup_in_radio_folder() {
         "{saved:?}"
     );
     assert!(!data.join("backups").exists() && !data.join("unsorted").exists());
+}
+
+/// The area's refusal twin: a list that does not admit the upstream build leaves the database write refused before
+/// anything is sent or read, with the area named.
+#[test]
+fn iddb_write_refused_on_unlisted_build_upstream() {
+    let d = scratch("unlisted-upstream");
+    let radio = radio_upstream();
+    let users = population(200, 3_100_001, 3);
+    let (file, _) = build(&radio, &d, &users, &[], "c");
+    let r = wreq(&file, &d);
+    let bk = r.backup.clone().unwrap();
+    let empty = known_good::List {
+        epochs: Vec::new(),
+        waivers: Vec::new(),
+        ..rf_tui::compat::embedded_list()
+    };
+    let w = write_on_list(radio.port(quiet), &r, empty);
+    assert_eq!(w.code, EXIT_REFUSED, "{}", w.text());
+    assert!(
+        w.err.contains("dd35ee19") && w.err.contains("known-good"),
+        "{}",
+        w.text()
+    );
+    assert_eq!(writes(&radio.h), 0, "nothing that writes was sent");
+    assert!(!bk.exists(), "refused before the backup");
+    assert_holds(&radio, Holds::None, &[], &users, 0, "refused");
 }

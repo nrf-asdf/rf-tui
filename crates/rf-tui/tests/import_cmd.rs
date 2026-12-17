@@ -10,6 +10,7 @@ use dm32_codeplug::validate::EncodeRefused;
 use rf_tui::codeplug_cmd::{EXIT_ENCODE_REFUSED, refusal_exit};
 
 const CORPUS: &[u8] = include_bytes!("../../../conformance/codeplug/corpus.bin");
+const CORPUS_UPSTREAM: &[u8] = include_bytes!("../../../conformance/codeplug-upstream/corpus.bin");
 const MODES: &[u8] = include_bytes!("../../../conformance/codeplug/modes-corpus.bin");
 
 fn scratch(name: &str) -> PathBuf {
@@ -42,8 +43,15 @@ fn file(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
 }
 
 fn export(img: &Path) -> PathBuf {
+    export_as(img, &[])
+}
+
+/// [`export`] with extra arguments (`--family upstream`).
+fn export_as(img: &Path, extra: &[&str]) -> PathBuf {
     let dir = scratch("csv").join("csv");
-    let (c, _, e) = run(&["codeplug", "export-csv", "--file", s(img), "--out", s(&dir)]);
+    let mut args = vec!["codeplug", "export-csv", "--file", s(img), "--out", s(&dir)];
+    args.extend_from_slice(extra);
+    let (c, _, e) = run(&args);
     assert_eq!(c, 0, "{e}");
     dir
 }
@@ -78,6 +86,38 @@ fn clean_corpus() -> Vec<u8> {
     cp.encode_in_place().expect("encodes").bytes().to_vec()
 }
 
+/// [`clean_corpus`] for the upstream corpus: what its CSV cannot carry (a channel naming an APRS record that is not
+/// stored, a channel of a kind the CSV has no name for) is dropped, so the base round-trips.
+fn clean_corpus_upstream() -> Vec<u8> {
+    let mut cp = decode(&Image::from_bytes(CORPUS_UPSTREAM), Family::Upstream);
+    let aprs2: Vec<u16> = cp
+        .channels()
+        .iter()
+        .filter(|c| c.channel.aprs() == 2)
+        .map(|c| c.channel.number())
+        .collect();
+    for n in aprs2 {
+        cp.set_aprs(n, None).unwrap();
+    }
+    let unknown: Vec<u16> = cp
+        .channels()
+        .iter()
+        .filter(|c| c.kind_id().is_some() && c.kind().is_none())
+        .map(|c| c.channel.number())
+        .collect();
+    for n in unknown {
+        cp.remove_channel(n).unwrap();
+    }
+    // the corpus's "Dangling" zone names channel 77, which is not stored: an import drops it
+    let dangling = cp
+        .zones()
+        .iter()
+        .position(|z| z.name == "Dangling")
+        .expect("the corpus has the Dangling zone");
+    cp.set_zone_channels(dangling, vec![1]).unwrap();
+    cp.encode_in_place().expect("encodes").bytes().to_vec()
+}
+
 /// An image whose model has an error-level problem (`key_duplicate`: two keys with one ID).
 fn bad_image(dir: &Path) -> PathBuf {
     let mut cp = decode(&Image::from_bytes(MODES), Family::Fork);
@@ -89,12 +129,26 @@ fn bad_image(dir: &Path) -> PathBuf {
     file(dir, "bad.bin", img.bytes())
 }
 
+/// [`bad_image`] on the upstream corpus: an error-level problem the upstream decode shows (a channel with no name;
+/// the upstream corpus keeps no keyring to duplicate a key in).
+fn bad_image_upstream(dir: &Path) -> PathBuf {
+    let mut cp = decode(&Image::from_bytes(CORPUS_UPSTREAM), Family::Upstream);
+    cp.edit_channel(2, |c| c.name.clear()).unwrap();
+    let img = cp.encode_in_place().expect("encodes");
+    file(dir, "bad.bin", img.bytes())
+}
+
 fn round_trip(bytes: &[u8]) {
+    round_trip_as(bytes, &[]);
+}
+
+/// [`round_trip`] with extra arguments (`--family upstream`) on both commands.
+fn round_trip_as(bytes: &[u8], extra: &[&str]) {
     let d = scratch("rt");
     let img = file(&d, "in.bin", bytes);
-    let csv = export(&img);
+    let csv = export_as(&img, extra);
     let out = d.join("out.bin");
-    let (c, o, e) = run(&[
+    let mut args = vec![
         "codeplug",
         "import-csv",
         "--file",
@@ -103,7 +157,9 @@ fn round_trip(bytes: &[u8]) {
         s(&csv),
         "--out",
         s(&out),
-    ]);
+    ];
+    args.extend_from_slice(extra);
+    let (c, o, e) = run(&args);
     assert_eq!(c, 0, "{o}\n{e}");
     let got = std::fs::read(&out).unwrap();
     assert!(
@@ -116,6 +172,11 @@ fn round_trip(bytes: &[u8]) {
 #[test]
 fn export_then_import_is_byte_identical_on_the_corpus() {
     round_trip(&clean_corpus());
+}
+
+#[test]
+fn export_then_import_is_byte_identical_on_the_corpus_upstream() {
+    round_trip_as(&clean_corpus_upstream(), &["--family", "upstream"]);
 }
 
 #[test]
@@ -232,6 +293,57 @@ fn an_error_level_problem_refuses_exit_3_and_writes_nothing() {
     assert!(o.contains("key_duplicate"), "{o}\n{e}");
     assert!(!out.exists());
     assert!(!PathBuf::from(format!("{}.partial", out.display())).exists());
+}
+
+#[test]
+fn an_error_level_problem_refuses_exit_3_and_writes_nothing_upstream() {
+    let d = scratch("refuse-upstream");
+    let bad = bad_image_upstream(&d);
+    let ok = file(&d, "ok.bin", &clean_corpus_upstream());
+    let csv = export_as(&ok, &["--family", "upstream"]);
+    let out = d.join("out.bin");
+    let (c, o, e) = run(&[
+        "codeplug",
+        "import-csv",
+        "--file",
+        s(&bad),
+        "--csv",
+        s(&csv.join("zones.csv")),
+        "--out",
+        s(&out),
+        "--family",
+        "upstream",
+    ]);
+    assert_eq!(c, 3, "{o}\n{e}");
+    assert!(o.contains("no_name"), "{o}\n{e}");
+    assert!(!out.exists());
+    assert!(!PathBuf::from(format!("{}.partial", out.display())).exists());
+}
+
+#[test]
+fn validate_exit_codes_upstream() {
+    let d = scratch("val-upstream");
+    let good = file(&d, "good.bin", &clean_corpus_upstream());
+    let bad = bad_image_upstream(&d);
+    let (c, o, _) = run(&[
+        "codeplug",
+        "validate",
+        "--file",
+        s(&good),
+        "--family",
+        "upstream",
+    ]);
+    assert_eq!(c, 0, "{o}");
+    let (c, o, _) = run(&[
+        "codeplug",
+        "validate",
+        "--file",
+        s(&bad),
+        "--family",
+        "upstream",
+    ]);
+    assert_eq!(c, 3);
+    assert!(o.contains("no_name"), "{o}");
 }
 
 #[test]

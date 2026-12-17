@@ -53,6 +53,47 @@ fn info_json() {
     assert!(v["board"].is_string() && v["git"].is_string());
 }
 
+fn run_upstream(json: bool) -> (i32, String, String) {
+    let (mut o, mut e) = (Vec::new(), Vec::new());
+    let t = Timing {
+        reply: Duration::from_millis(100),
+        stock_gap: Duration::from_millis(50),
+    };
+    let code = run_info_with(
+        |_| Ok(Box::new(SimRadio::new(SimConfig::upstream())) as Box<dyn Transport>),
+        "fake",
+        json,
+        &t,
+        Duration::from_millis(300),
+        &mut o,
+        &mut e,
+    );
+    (
+        code,
+        String::from_utf8(o).unwrap(),
+        String::from_utf8(e).unwrap(),
+    )
+}
+
+#[test]
+fn info_prints_uid_and_storage_upstream() {
+    let (code, out, err) = run_upstream(false);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("uid: "), "{out}");
+    assert!(out.contains("storage: "), "{out}");
+    assert!(out.contains("flash id: 0x4018"), "{out}");
+}
+
+#[test]
+fn info_json_upstream() {
+    let (code, out, err) = run_upstream(true);
+    assert_eq!(code, 0, "{err}");
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert!(v["uid"].is_string(), "{v}");
+    assert_eq!(v["flash_id"], "0x4018");
+    assert_eq!(v["git"], "dd35ee19", "{v}");
+}
+
 fn run_with(t: Box<dyn Transport>, json: bool) -> (i32, String, String) {
     let (mut o, mut e) = (Vec::new(), Vec::new());
     let tm = Timing {
@@ -153,4 +194,14 @@ fn info_debug_link_error_exits_3() {
         err.contains("debug link: no reply to command 0x0B"),
         "{err}"
     );
+}
+
+#[test]
+fn info_shim_only_exits_3_upstream() {
+    let mut cfg = SimConfig::upstream();
+    cfg.debug_link = false;
+    let (code, out, err) = run_with(Box::new(SimRadio::new(cfg)), false);
+    assert_eq!(code, 3, "{err}");
+    assert!(out.is_empty(), "{out}");
+    assert!(err.contains("CPS shim"), "{err}");
 }

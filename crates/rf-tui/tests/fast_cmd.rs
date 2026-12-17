@@ -26,6 +26,7 @@ mod sim_ports;
 use sim_ports::Shared;
 
 const CORPUS: &[u8] = include_bytes!("../../../conformance/codeplug/corpus.bin");
+const CORPUS_UPSTREAM: &[u8] = include_bytes!("../../../conformance/codeplug-upstream/corpus.bin");
 const BASE: usize = 0x70_0000;
 const F438600: [u8; 3] = [0x00, 0x86, 0x43];
 const F432775: [u8; 3] = [0x75, 0x27, 0x43];
@@ -39,9 +40,38 @@ fn scratch(name: &str) -> PathBuf {
     d
 }
 
+/// The upstream corpus without the two records only the fork's signs mark (a channel of a kind upstream has no name
+/// for, and the fork-format key), so the image shows one family only and a write of it is not refused as mixed.
+fn upstream_only() -> Vec<u8> {
+    use dm32_codeplug::image::Image;
+    use dm32_codeplug::model::decode;
+    let mut cp = decode(&Image::from_bytes(CORPUS_UPSTREAM), Family::Fork);
+    for n in [46, 52] {
+        cp.remove_channel(n).unwrap();
+    }
+    while !cp.keyring().keys().is_empty() {
+        cp.remove_key(0).unwrap();
+    }
+    let b = cp.encode_in_place().unwrap().bytes().to_vec();
+    assert!(matches!(
+        dm32_codeplug::family::image_family(&Image::from_bytes(&b)),
+        dm32_codeplug::family::ImageFamily::Upstream { .. }
+    ));
+    b
+}
+
 /// The corpus with channel 1 at `f` (RX and TX).
 fn corpus_at(f: [u8; 3]) -> Vec<u8> {
-    let mut b = CORPUS.to_vec();
+    corpus_at_for(f, false)
+}
+
+/// [`corpus_at`] of the fork's corpus, or of the upstream RadioFoundry one.
+fn corpus_at_for(f: [u8; 3], upstream: bool) -> Vec<u8> {
+    let mut b = if upstream {
+        upstream_only()
+    } else {
+        CORPUS.to_vec()
+    };
     b[0x37A1..0x37A4].copy_from_slice(&f);
     b[0x37A5..0x37A8].copy_from_slice(&f);
     b
@@ -49,13 +79,22 @@ fn corpus_at(f: [u8; 3]) -> Vec<u8> {
 
 /// A radio like the real one: the corpus with channel 1 at 438.600, a VFO set (so reads overlay VFO A).
 fn radio_cfg() -> SimConfig {
-    SimConfig::firmware_dm32()
-        .with_codeplug(&corpus_at(F438600))
-        .with_vfo(VfoSettings {
-            rx_hz: 145_500_000,
-            tx_hz: 145_500_000,
-            ..VfoSettings::default()
-        })
+    radio_cfg_for(false)
+}
+
+/// [`radio_cfg`] as the fork's radio, or as the upstream RadioFoundry one (with its own corpus).
+fn radio_cfg_for(upstream: bool) -> SimConfig {
+    if upstream {
+        SimConfig::upstream()
+    } else {
+        SimConfig::firmware_dm32()
+    }
+    .with_codeplug(&corpus_at_for(F438600, upstream))
+    .with_vfo(VfoSettings {
+        rx_hz: 145_500_000,
+        tx_hz: 145_500_000,
+        ..VfoSettings::default()
+    })
 }
 
 struct Done {
@@ -101,9 +140,18 @@ fn fast_ops(h: &SimHandle, op: u8) -> u32 {
 
 #[test]
 fn fast_read_gives_the_x_paths_bytes() {
+    fast_read_gives_the_x_paths_bytes_on(false);
+}
+
+#[test]
+fn fast_read_gives_the_x_paths_bytes_upstream() {
+    fast_read_gives_the_x_paths_bytes_on(true);
+}
+
+fn fast_read_gives_the_x_paths_bytes_on(upstream: bool) {
     let d = scratch("read");
     let (fast, x) = (d.join("fast.bin"), d.join("x.bin"));
-    let r = SimRadio::new(radio_cfg());
+    let r = SimRadio::new(radio_cfg_for(upstream));
     let h = r.handle();
     let done = read_on(r, &fast, false);
     assert_eq!(done.code, 0, "{}", done.text());
@@ -120,7 +168,7 @@ fn fast_read_gives_the_x_paths_bytes() {
         .collect();
     assert!(r1.is_empty(), "no R 1 read on the fast path: {r1:02X?}");
     assert!(done.err.contains("read (fast):"), "{}", done.text());
-    let r = SimRadio::new(radio_cfg());
+    let r = SimRadio::new(radio_cfg_for(upstream));
     let hx = r.handle();
     let done = read_on(r, &x, true);
     assert_eq!(done.code, 0, "{}", done.text());
@@ -276,10 +324,19 @@ fn plan_sectors(out: &str) -> Vec<u32> {
 /// A file that changes channel 1 (sector 0x3000), the boot text (0x7000, which holds the live VFO A: the plan carries
 /// the radio's own window) and the settings area (0xE000: a key added, so the firmware's keep rule judges it).
 fn three_block_file(d: &Path) -> PathBuf {
+    three_block_file_for(d, false)
+}
+
+fn three_block_file_for(d: &Path, upstream: bool) -> PathBuf {
     use dm32_codeplug::image::Image;
     use dm32_codeplug::keyring::{Key, KeyAlg};
     use dm32_codeplug::model::decode;
-    let mut m = decode(&Image::from_bytes(&corpus_at(F432775)), Family::Fork);
+    let fam = if upstream {
+        Family::Upstream
+    } else {
+        Family::Fork
+    };
+    let mut m = decode(&Image::from_bytes(&corpus_at_for(F432775, upstream)), fam);
     m.general.boot_line1 = "FAST PATH".into();
     m.add_key(Key::new(KeyAlg::Dmr, 33, 0, &"5ee5".repeat(16)))
         .unwrap();
@@ -293,17 +350,31 @@ fn three_block_file(d: &Path) -> PathBuf {
 /// keep rule. Nothing outside the planned blocks changes.
 #[test]
 fn settings_block_and_vfo_rules() {
+    settings_block_and_vfo_rules_on(false);
+}
+
+#[test]
+fn settings_block_and_vfo_rules_upstream() {
+    settings_block_and_vfo_rules_on(true);
+}
+
+fn settings_block_and_vfo_rules_on(upstream: bool) {
     let d = scratch("rules");
-    let file = three_block_file(&d);
-    let fast = Shared::new(radio_cfg());
+    let file = three_block_file_for(&d, upstream);
+    let fast = Shared::new(radio_cfg_for(upstream));
     let live = fast.h.live_vfo();
     assert!(live.is_some(), "a VFO is set, so reads overlay VFO A");
     let before = fast.h.flash();
     let done = write_on(fast.port(quiet), &req(&file, &d, false), &mut env());
     assert_eq!(done.code, 0, "{}", done.text());
     let planned = plan_sectors(&done.out);
-    for s in [0x3000, 0x7000, 0xE000] {
-        assert!(planned.contains(&s), "0x{s:05X} planned: {}", done.text());
+    let want: &[u32] = if upstream {
+        &[0x3000, 0x7000]
+    } else {
+        &[0x3000, 0x7000, 0xE000]
+    };
+    for s in want {
+        assert!(planned.contains(s), "0x{s:05X} planned: {}", done.text());
     }
     assert!(
         done.out
@@ -330,7 +401,7 @@ fn settings_block_and_vfo_rules() {
     assert_eq!(fast.h.live_vfo(), live);
     assert_eq!(fast.h.kv_kept(), 0);
     // the X path, same radio, same file
-    let x = Shared::new(radio_cfg());
+    let x = Shared::new(radio_cfg_for(upstream));
     let done = write_on(x.port(quiet), &req(&file, &d, true), &mut env());
     assert_eq!(done.code, 0, "{}", done.text());
     assert_eq!(x.h.fast_requests(4), 0);
@@ -353,9 +424,18 @@ fn settings_block_and_vfo_rules() {
 /// A radio without CPS_FAST (or whose INFO fails) is written on the X path, with a one-line note, to the same flash.
 #[test]
 fn falls_back_without_cps_fast() {
+    falls_back_without_cps_fast_on(false);
+}
+
+#[test]
+fn falls_back_without_cps_fast_upstream() {
+    falls_back_without_cps_fast_on(true);
+}
+
+fn falls_back_without_cps_fast_on(upstream: bool) {
     let d = scratch("fallback");
-    let file = three_block_file(&d);
-    let mut cfg = radio_cfg();
+    let file = three_block_file_for(&d, upstream);
+    let mut cfg = radio_cfg_for(upstream);
     cfg.version_text = cfg.version_text.replace("CPS_FAST", "NO_FAST");
     assert!(!cfg.version_text.contains("CPS_FAST"));
     let a = Shared::new(cfg);
@@ -370,7 +450,7 @@ fn falls_back_without_cps_fast() {
     assert_eq!(a.h.fast_requests(0), 0, "not even INFO for the path");
     assert!(a.h.x_requests() > 0);
     // INFO failing (built without the engine): the same
-    let mut cfg = radio_cfg();
+    let mut cfg = radio_cfg_for(upstream);
     cfg.cps_fast = false;
     let b = Shared::new(cfg);
     let done = write_on(b.port(quiet), &req(&file, &d, false), &mut env());
@@ -381,7 +461,7 @@ fn falls_back_without_cps_fast() {
         done.text()
     );
     assert_eq!(b.h.fast_requests(4), 0);
-    let fast = Shared::new(radio_cfg());
+    let fast = Shared::new(radio_cfg_for(upstream));
     assert_eq!(
         write_on(fast.port(quiet), &req(&file, &d, false), &mut env()).code,
         0
@@ -577,7 +657,15 @@ fn db_file(d: &Path, name: &str, pages: &[[u8; PAGE]]) -> PathBuf {
 
 /// A radio holding `pages` as its database.
 fn radio_with_db(pages: &[[u8; PAGE]]) -> Shared {
-    let r = Shared::new(SimConfig::firmware_dm32());
+    radio_with_db_for(false, pages)
+}
+
+fn radio_with_db_for(upstream: bool, pages: &[[u8; PAGE]]) -> Shared {
+    let r = Shared::new(if upstream {
+        SimConfig::upstream()
+    } else {
+        SimConfig::firmware_dm32()
+    });
     for (p, b) in pages.iter().enumerate() {
         r.h.poke(BASE as u32 + page_addr(p), b);
     }
@@ -648,12 +736,21 @@ fn x1_sectors(h: &SimHandle) -> Vec<u32> {
 /// each verified by SUMS before its COMMIT; the same flash as the X path; and the same file again sends no BLOCK.
 #[test]
 fn iddb_fast_write_in_three_sessions_and_a_rewrite_sends_no_block() {
+    iddb_fast_write_in_three_sessions_and_a_rewrite_sends_no_block_on(false);
+}
+
+#[test]
+fn iddb_fast_write_in_three_sessions_and_a_rewrite_sends_no_block_upstream() {
+    iddb_fast_write_in_three_sessions_and_a_rewrite_sends_no_block_on(true);
+}
+
+fn iddb_fast_write_in_three_sessions_and_a_rewrite_sends_no_block_on(upstream: bool) {
     let d = scratch("iddb");
     let old = db_pages(&users(300, 3_100_001));
     let recs = users(400, 3_200_001);
     let new = db_pages(&recs);
     let file = db_file(&d, "new.iddb", &new);
-    let radio = radio_with_db(&old);
+    let radio = radio_with_db_for(upstream, &old);
     assert_eq!(radio.h.heard(3_100_001).0, b'C');
     let before = radio.h.flash();
     let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
@@ -695,7 +792,7 @@ fn iddb_fast_write_in_three_sessions_and_a_rewrite_sends_no_block() {
         assert!(db.contains(&b), "block 0x{b:06X} changed");
     }
     // the X path from the same start: the same flash
-    let x = radio_with_db(&old);
+    let x = radio_with_db_for(upstream, &old);
     let done = iwrite(x.port(quiet), &ireq(&file, &d, true));
     assert_eq!(done.code, 0, "{}", done.text());
     assert!(no_journal(&x.h.flash()) == no_journal(&after));

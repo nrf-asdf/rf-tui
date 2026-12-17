@@ -1,10 +1,12 @@
 use dm32_proto::cps::R9_REQUEST;
 use dm32_proto::crc::crc16_ccitt_false;
 use dm32_proto::debuglink::{CMD_VERSION, encode};
+use dm32_proto::identify::Timing;
 use dm32_proto::serial::OpenError;
 use dm32_proto::stock::PSEARCH;
 use dm32_proto::testutil::ScriptedTransport;
 use dm32_proto::transport::Transport;
+use dm32_sim::{SimConfig, SimRadio};
 use rf_tui::cli::run_identify_with;
 use std::time::Duration;
 
@@ -61,6 +63,76 @@ fn openfw_known_exit0() {
     assert!(out.contains("144fc773"), "{out}");
     assert!(out.contains("DM-32UV"), "{out}");
     assert!(out.contains("access: read & write"), "{out}");
+}
+
+fn run_sim(cfg: SimConfig, list: &known_good::List, json: bool) -> (i32, String, String) {
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = run_identify_with(
+        move |_| Ok(Box::new(SimRadio::new(cfg)) as Box<dyn Transport>),
+        "fake",
+        json,
+        &Timing {
+            reply: Duration::from_millis(300),
+            stock_gap: Duration::from_millis(50),
+        },
+        list,
+        &mut out,
+        &mut err,
+    );
+    (
+        code,
+        String::from_utf8(out).unwrap(),
+        String::from_utf8(err).unwrap(),
+    )
+}
+
+/// A list that admits no build at all.
+fn empty_list() -> known_good::List {
+    known_good::List {
+        epochs: Vec::new(),
+        waivers: Vec::new(),
+        ..rf_tui::compat::embedded_list()
+    }
+}
+
+#[test]
+fn openfw_known_exit0_upstream() {
+    let (code, out, err) = run_sim(
+        SimConfig::upstream(),
+        &rf_tui::compat::embedded_list(),
+        false,
+    );
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("dd35ee19"), "{out}");
+    assert!(out.contains("family:   upstream RadioFoundry\n"), "{out}");
+    assert!(out.contains("access: read & write"), "{out}");
+}
+
+#[test]
+fn openfw_json_upstream() {
+    let (code, out, err) = run_sim(
+        SimConfig::upstream(),
+        &rf_tui::compat::embedded_list(),
+        true,
+    );
+    assert_eq!(code, 0, "{err}");
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["firmware"], "openfw");
+    assert_eq!(v["family"], "upstream");
+    assert_eq!(v["git"], "dd35ee19");
+    assert_eq!(v["access"], "read-write");
+    assert!(v.get("reason").is_none());
+}
+
+/// The refusal twin: a list that does not admit the upstream build leaves it read-only, and says why.
+#[test]
+fn unlisted_build_read_only_upstream() {
+    let (code, out, err) = run_sim(SimConfig::upstream(), &empty_list(), true);
+    assert_eq!(code, 0, "{err}");
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["family"], "upstream");
+    assert_eq!(v["access"], "read-only", "{v}");
+    assert!(v["reason"].is_string(), "{v}");
 }
 
 #[test]
