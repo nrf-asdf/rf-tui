@@ -770,7 +770,7 @@ const RESTORE_SAME_DRY: &str = "\
 backup saved: $DIR/dry/radios/11111111-22222222-33333333/backups/BACKUP.zip
 calibration: found (page id 2) at data flash 0x005000
 radio: Baofeng DM-32UV through the debug link, chip UID 11111111-22222222-33333333
-restore: $DIR/made/radios/11111111-22222222-33333333/backups/BACKUP.zip (made $CREATED, rf-tui 0.1.0), program memory SHA-256 81e6e18f84267d857a5c3bbdb1e7f6cdc5a836c41e0ecedf7d0d523c103be973: the application area and the codec slot, never the bootloader
+restore: $DIR/made/radios/11111111-22222222-33333333/backups/BACKUP.zip (made $CREATED, rf-tui $VERSION), program memory SHA-256 81e6e18f84267d857a5c3bbdb1e7f6cdc5a836c41e0ecedf7d0d523c103be973: the application area and the codec slot, never the bootloader
 which radio: the backup's chip UID is this radio's
 backup: made now, $DIR/dry/radios/11111111-22222222-33333333/backups/BACKUP.zip
 plan: 1 of 244 sectors differ: 4096 bytes to write, about 3 s; the first application sector last
@@ -783,7 +783,7 @@ const RESTORE_SAME_WRITE: &str = "\
 backup saved: $DIR/write/radios/11111111-22222222-33333333/backups/BACKUP.zip
 calibration: found (page id 2) at data flash 0x005000
 radio: Baofeng DM-32UV through the debug link, chip UID 11111111-22222222-33333333
-restore: $DIR/made/radios/11111111-22222222-33333333/backups/BACKUP.zip (made $CREATED, rf-tui 0.1.0), program memory SHA-256 81e6e18f84267d857a5c3bbdb1e7f6cdc5a836c41e0ecedf7d0d523c103be973: the application area and the codec slot, never the bootloader
+restore: $DIR/made/radios/11111111-22222222-33333333/backups/BACKUP.zip (made $CREATED, rf-tui $VERSION), program memory SHA-256 81e6e18f84267d857a5c3bbdb1e7f6cdc5a836c41e0ecedf7d0d523c103be973: the application area and the codec slot, never the bootloader
 which radio: the backup's chip UID is this radio's
 backup: made now, $DIR/write/radios/11111111-22222222-33333333/backups/BACKUP.zip
 plan: 1 of 244 sectors differ: 4096 bytes to write, about 3 s; the first application sector last
@@ -812,7 +812,10 @@ fn restore_same_family_byte_identical() {
     let created = |out: &str| {
         let s = normalised(out, &d);
         match (s.find("(made "), s.find(", rf-tui ")) {
-            (Some(a), Some(b)) => format!("{}(made $CREATED{}", &s[..a], &s[b..]),
+            (Some(a), Some(b)) => format!("{}(made $CREATED{}", &s[..a], &s[b..]).replace(
+                concat!("rf-tui ", env!("CARGO_PKG_VERSION")),
+                "rf-tui $VERSION",
+            ),
             _ => s,
         }
     };
