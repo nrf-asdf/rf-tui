@@ -572,11 +572,36 @@ fn status_bar_shows_family() {
     assert!(matches!(app.screen, Screen::Identity), "{:?}", app.screen);
     let lines = text(&app);
     let status = &lines[29];
-    for s in ["fw dd35ee19", "upstream", "read & write"] {
+    let date = rf_tui::compat::embedded_list().updated[..10].to_string();
+    for s in ["fw dd35ee19", "upstream", &format!("known-good {date}")] {
         assert!(status.contains(s), "missing {s}: {status}");
     }
     let all = lines.join("\n");
     assert!(all.contains("family:   upstream RadioFoundry"), "{all}");
+    assert!(all.contains("areas:  read & write"), "{all}");
+    assert!(
+        all.contains(&format!("upstream dd35ee19, known-good (list {date})")),
+        "{all}"
+    );
+    // not on the list: the Radio tab and the status bar say the codeplug is writable after a round-trip check
+    let mut app = App::new(true, no_net());
+    app.known_good.epochs.clear();
+    update(&mut app, Action::Select, &mut upstream);
+    let lines = text(&app);
+    let all = lines.join("\n");
+    assert!(
+        all.contains("upstream dd35ee19, not on the known-good list"),
+        "{all}"
+    );
+    assert!(
+        all.contains("areas:  read-only (codeplug writable after a round-trip check)"),
+        "{all}"
+    );
+    assert!(
+        lines[29].contains("read-only (codeplug writable"),
+        "{}",
+        lines[29]
+    );
 
     let mut app = App::new(true, no_net());
     update(&mut app, Action::Select, &mut sim::connect);
@@ -620,10 +645,11 @@ fn status_bar_fits_80_columns_with_family() {
         let up = upstream();
         update(&mut app, Action::Select, &mut |_| Ok(up.clone()));
         let status = text_at(&app, 80, 24)[23].clone();
+        let date = &rf_tui::compat::embedded_list().updated[..10];
         assert!(
             status
                 .trim_end()
-                .ends_with("fw dd35ee19 full · upstream · read & write"),
+                .ends_with(&format!("fw dd35ee19 full · upstream · known-good {date}")),
             "{path}: {status}"
         );
         assert!(status.contains(" port …"), "{path}: {status}");
@@ -691,4 +717,40 @@ fn known_good_refresh_updates_the_list_in_the_background() {
     }
     assert!(!rf_tui::known_good_fetch::is_embedded(&app.known_good));
     assert!(dir.path().join("known-good.toml").exists());
+}
+
+/// About shows how many builds the list holds; a background refresh that fails says so in the status line (once),
+/// rather than nowhere.
+#[test]
+fn about_counts_builds_and_a_failed_refresh_is_noted() {
+    use rf_tui::known_good_fetch::Fetch;
+    use std::time::Duration;
+    struct Down;
+    impl Fetch for Down {
+        fn get(&self, _: &str, _: Duration) -> Result<Vec<u8>, String> {
+            Err("no route to host".into())
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::new(false, no_net());
+    app.tab = Tab::About;
+    let builds = rf_tui::known_good_fetch::summary(&app.known_good)
+        .rsplit(", ")
+        .next()
+        .unwrap()
+        .to_string();
+    let all = text(&app).join("\n");
+    assert!(all.contains(&builds), "missing {builds}: {all}");
+    app.start_known_good_refresh(dir.path().to_path_buf(), Box::new(Down));
+    let t0 = std::time::Instant::now();
+    while app.message.is_none() {
+        assert!(t0.elapsed() < Duration::from_secs(10), "no note came");
+        app.drain_events();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let msg = app.message.clone().unwrap();
+    assert!(
+        msg.contains("known-good list not refreshed (no route to host)"),
+        "{msg}"
+    );
 }

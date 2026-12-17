@@ -207,19 +207,22 @@ pub fn current_real() -> List {
     crate::data_dir::data_dir().map_or_else(embedded_list, |d| current(&d))
 }
 
-/// `known-good list <updated>, upstream head <8hex>, N builds`.
-pub fn summary(list: &List) -> String {
-    // distinct builds: one build is usually in an epoch of every area
-    let builds = list
-        .epochs
+/// How many distinct builds the list admits (one build is usually in an epoch of every area).
+pub fn builds(list: &List) -> usize {
+    list.epochs
         .iter()
         .flat_map(|e| e.gits.iter())
         .collect::<std::collections::BTreeSet<_>>()
-        .len();
+        .len()
+}
+
+/// `known-good list <updated>, upstream head <8hex>, N builds`.
+pub fn summary(list: &List) -> String {
     format!(
-        "known-good list {}, upstream head {}, {builds} builds",
+        "known-good list {}, upstream head {}, {} builds",
         list.updated,
-        head8(list)
+        head8(list),
+        builds(list)
     )
 }
 

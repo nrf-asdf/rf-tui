@@ -1,7 +1,15 @@
 use dm32_proto::cps::RadioInfo;
 use dm32_proto::identify::{Firmware, Link};
 use dm32_proto::version::{RadioFamily, VersionInfo};
-use rf_tui::compat::{Access, ReadOnlyReason, access_for, describe, known_gits, radio_family};
+use rf_tui::compat::{
+    Access, Area, ReadOnlyReason, access_for_area, describe, embedded_list, known_gits,
+    radio_family,
+};
+
+/// Codeplug access against the embedded list.
+fn access_for(fw: &Firmware) -> Access {
+    access_for_area(fw, Area::Codeplug, &embedded_list())
+}
 
 /// A debug-link answer from the fork (a fork-only token in `features=`, as every fork build sends).
 fn openfw(git: &str, locked: bool) -> Firmware {

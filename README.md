@@ -271,7 +271,11 @@ affected (it still comes from `compat.toml`).
   debug link, a DM-32, programming not locked and a family rf-tui can tell); every subcommand that sends a control
   request, and `test`, needs the `live` area. Nothing here changes the fork.
 - `rf-tui known-good refresh` fetches it now and prints `known-good list <updated>, upstream head <8hex>, N builds`.
-  The About tab shows the upstream repo and which list is in use (`embedded` or `downloaded`).
+  The About tab shows the upstream repo, which list is in use (`embedded` or `downloaded`), its date, upstream head and
+  how many builds it holds. For an upstream radio, `identify` and the Radio tab add `upstream <git>, known-good (list
+  <date>)` (or `known-good for codeplug`, or `not on the known-good list`), and the status bar shows `known-good
+  <date>` in place of `read & write`. A build not on the list shows `read-only (codeplug writable after a round-trip
+  check)`. In the terminal UI a failed background refresh is noted in the status line.
 
 ### Exit codes (`identify`, `info`, `dump`, `codeplug`)
 

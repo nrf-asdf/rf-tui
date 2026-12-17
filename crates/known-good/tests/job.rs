@@ -374,3 +374,28 @@ fn validate_update_rejects_what_the_walk_cannot_write() {
         )),
     );
 }
+
+/// Through git: a `board.c` the job cannot parse holds codeplug and iddb at that commit, not live.
+#[test]
+fn unparseable_board_c_holds() {
+    let garble = |d: &Path| write(d, "boards/dm32/board.c", "/* the map moved elsewhere */\n");
+    let (up, shas) = upstream("board-up", &[&garble]);
+    let list = list_repo(
+        "board-list",
+        &shas[0],
+        &(epoch("codeplug-1", &shas[0], "")
+            + &epoch("iddb-1", &shas[0], "")
+            + &epoch("live-1", &shas[0], "")),
+    );
+    let out = stdout(&job(&up, &list));
+    for area in ["codeplug", "iddb"] {
+        assert!(
+            out.lines()
+                .any(|l| l.contains(&format!("\"area\":\"{area}\""))
+                    && l.contains(&shas[1])
+                    && l.contains("not readable")),
+            "{area}: {out}"
+        );
+    }
+    assert!(!out.contains("\"live\""), "{out}");
+}

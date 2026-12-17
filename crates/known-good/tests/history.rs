@@ -204,6 +204,37 @@ fn flash_map_value_change_holds_but_other_board_c_edit_does_not() {
     }
 }
 
+/// `board.c` unreadable or unparseable at a commit (its flash map all zero): that commit holds codeplug and iddb. Once
+/// a waiver releases it, the next commit, whose map reads again, holds too: against the zero map every field changed.
+#[test]
+fn unreadable_flash_map_holds_and_so_does_the_next_readable_one() {
+    let l = list(&three());
+    let mut h = clean(2);
+    h[1].flash_map = FlashMap::default();
+    let no_waiver = |_: &known_good::Waiver| false;
+    let (out, held) = update_at(&l, &h, &ok, &no_waiver, NOW);
+    for (id, area) in [("codeplug-1", Area::Codeplug), ("iddb-1", Area::Iddb)] {
+        assert_eq!(get(&out, id).held_at, sha(1), "{id}");
+        assert_eq!(get(&out, id).gits, gits(&[0]), "{id}");
+        let r = &held_for(&held, area).unwrap().reasons;
+        assert!(r.iter().any(|r| r.contains("not readable")), "{id}: {r:?}");
+    }
+    assert_eq!(get(&out, "live-1").gits, gits(&[0, 1, 2]));
+    // a waiver for commit 1 only: 1 is admitted, 2 (readable again) reads as every field changed and holds
+    let l = list(&[three(), vec![waiver("codeplug", 1), waiver("iddb", 1)]].concat());
+    let (out, held) = update_at(&l, &h, &ok, &any_waiver, NOW);
+    for (id, area) in [("codeplug-1", Area::Codeplug), ("iddb-1", Area::Iddb)] {
+        assert_eq!(get(&out, id).gits, gits(&[0, 1]), "{id}");
+        assert_eq!(get(&out, id).held_at, sha(2), "{id}");
+        let r = &held_for(&held, area).unwrap().reasons;
+        assert_eq!(
+            r.iter().filter(|r| r.starts_with("flash map ")).count(),
+            6,
+            "{id}: {r:?}"
+        );
+    }
+}
+
 #[test]
 fn debuglink_other_section_no_hit() {
     let l = list(&three());

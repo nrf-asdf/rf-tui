@@ -288,6 +288,55 @@ fn identify_shows_each_area() {
     }
 }
 
+/// Spec 4.1, "What is shown": identify names an upstream build's standing on the list, with the list's date.
+#[test]
+fn identify_says_known_good_with_the_list_date() {
+    let run = |cfg: SimConfig, list: known_good::List| {
+        let (mut o, mut e) = (Vec::new(), Vec::new());
+        let code = rf_tui::cli::run_identify_with(
+            move |_| Ok(Box::new(SimRadio::new(cfg))),
+            "sim",
+            false,
+            &Timing::default(),
+            &list,
+            &mut o,
+            &mut e,
+        );
+        assert_eq!(code, 0, "{}", String::from_utf8_lossy(&e));
+        String::from_utf8(o).unwrap()
+    };
+    let date = embedded_list().updated[..10].to_string();
+    let out = run(SimConfig::upstream(), embedded_list());
+    assert!(
+        out.contains(&format!("upstream dd35ee19, known-good (list {date})\n")),
+        "{out}"
+    );
+    let out = run(upstream("7cdaf075"), embedded_list());
+    assert!(
+        out.contains(&format!(
+            "upstream 7cdaf075, known-good for codeplug (list {date})\n"
+        )),
+        "{out}"
+    );
+    // not on the list: said so, and the codeplug is writable after the round-trip check, not a bare read-only
+    let empty = known_good::List {
+        epochs: Vec::new(),
+        ..embedded_list()
+    };
+    let out = run(SimConfig::upstream(), empty);
+    assert!(
+        out.contains("upstream dd35ee19, not on the known-good list\n"),
+        "{out}"
+    );
+    assert!(
+        out.contains("areas:  read-only (codeplug writable after a round-trip check)\n"),
+        "{out}"
+    );
+    // the fork has no such line
+    let out = run(SimConfig::firmware_dm32(), embedded_list());
+    assert!(!out.contains("known-good"), "{out}");
+}
+
 /// The write decides by the list the env carries, not by the embedded one: the same build takes the fallback when the
 /// downloaded list no longer holds it.
 #[test]

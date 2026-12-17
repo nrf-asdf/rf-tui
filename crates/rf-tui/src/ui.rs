@@ -108,14 +108,15 @@ fn about(app: &App, frame: &mut Frame, body: Rect) {
         Line::from(format!("release repo: {}", env!("DM32_FW_REPO"))),
         Line::from(format!("upstream repo: {}", crate::releases::UPSTREAM_REPO)),
         Line::from(format!(
-            "known-good list: {} {}, upstream head {}",
+            "known-good list: {} {}, upstream head {}, {} builds",
             if crate::known_good_fetch::is_embedded(&app.known_good) {
                 "embedded"
             } else {
                 "downloaded"
             },
             app.known_good.updated,
-            crate::known_good_fetch::head8(&app.known_good)
+            crate::known_good_fetch::head8(&app.known_good),
+            crate::known_good_fetch::builds(&app.known_good)
         )),
         Line::from(format!("data dir: {data}")),
     ];
@@ -194,6 +195,13 @@ fn identity(app: &App, frame: &mut Frame, area: Rect) {
     if let Some(areas) = &app.areas {
         lines.push(Line::from(format!("areas:  {}", describe_areas(areas))));
     }
+    if let Some(line) = app
+        .firmware
+        .as_ref()
+        .and_then(|fw| crate::compat::known_good_line(fw, &app.known_good))
+    {
+        lines.push(Line::from(line));
+    }
     lines.push(Line::from(""));
     lines.push(Line::from("Esc: back   q: quit"));
     frame.render_widget(
@@ -252,7 +260,19 @@ pub fn status_text(app: &App) -> String {
         Some(Firmware::Stock { .. }) => f.push("stock".into()),
         None => {}
     }
+    // an upstream build on the list in every area: the list's date stands for `read & write` (spec 4.1)
+    let known_good = app.firmware.as_ref().and_then(|fw| {
+        crate::compat::known_good_areas(fw, &app.known_good)
+            .filter(|rw| rw.len() == crate::compat::AREAS.len())
+    });
     match (&app.areas, &app.access) {
+        (Some(_), _) if known_good.is_some() => f.push(format!(
+            "known-good {}",
+            app.known_good
+                .updated
+                .get(..10)
+                .unwrap_or(&app.known_good.updated)
+        )),
         (Some(areas), _) => f.push(describe_areas(areas)),
         (None, Some(Access::ReadWrite)) => f.push("read & write".into()),
         (None, Some(Access::ReadOnly(_))) => f.push("read-only".into()),

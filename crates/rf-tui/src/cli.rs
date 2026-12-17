@@ -380,6 +380,9 @@ pub fn run_identify_with(
                 }
             }
         }
+        if let Some(line) = crate::compat::known_good_line(&fw, list) {
+            let _ = writeln!(out, "{line}");
+        }
     }
     0
 }

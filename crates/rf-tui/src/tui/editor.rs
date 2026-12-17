@@ -649,6 +649,13 @@ impl Draft {
             None => (decode(&image, family), true),
         };
         let source_image = source_image(&meta);
+        let answered = meta.family.is_none();
+        let mut meta = meta;
+        if answered {
+            // the answer is the draft's family from now on: a quit before any edit does not ask again
+            meta.family = Some(family.name().into());
+            let _ = self.put_meta(&meta);
+        }
         Ok(Editor::with(
             cp,
             EditorSource::Draft {
@@ -659,6 +666,17 @@ impl Draft {
             None,
             keys_missing,
         ))
+    }
+
+    /// Rewrites `current.json` alone (`.partial` + rename, mode 0600), `current.bin` untouched. Best effort: a draft
+    /// left without its family only asks again.
+    fn put_meta(&self, meta: &Meta) -> io::Result<()> {
+        let json = serde_json::to_vec_pretty(meta).map_err(io::Error::other)?;
+        let js = self.json();
+        let p = write_partial(&js, &json)?;
+        std::fs::rename(&p, &js).inspect_err(|_| {
+            let _ = std::fs::remove_file(&p);
+        })
     }
 
     /// Removes the draft (after a save or a written write). Nothing there is not an error.

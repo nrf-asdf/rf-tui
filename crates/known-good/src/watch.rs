@@ -35,6 +35,9 @@ const CODEPLUG: &[Rule] = &[
     Rule::File("docs/spec/open-firmware-cps.md"),
     // added: the mode records' layouts (nxdn-, p25-, ysf-, dmr-trunking-codeplug.md), stored in the image rf-tui writes
     Rule::Glob("docs/spec/", "", "-codeplug.md"),
+    // added: family detection reads FORK_ONLY_TOKENS / UPSTREAM_ONLY_TOKENS (dm32-proto version.rs) from this file's
+    // FEATURES switches: a switch renamed or moved between the families changes whether rf-tui knows the build at all
+    Rule::File("config/features.mk"),
 ];
 
 const IDDB: &[Rule] = &[
@@ -48,6 +51,9 @@ const IDDB: &[Rule] = &[
     Rule::File("core/codeplug/dmr_iddb.h"),
     // added: the command and STORAGE operation numbers (DL_CMD_*, DL_STORAGE_*)
     Rule::File("core/debuglink/debuglink_proto.h"),
+    // added: family detection reads FORK_ONLY_TOKENS / UPSTREAM_ONLY_TOKENS (dm32-proto version.rs) from this file's
+    // FEATURES switches: a switch renamed or moved between the families changes whether rf-tui knows the build at all
+    Rule::File("config/features.mk"),
 ];
 
 const LIVE: &[Rule] = &[
@@ -65,6 +71,9 @@ const LIVE: &[Rule] = &[
     Rule::File("core/debuglink/debuglink.h"),
     // added: the command numbers (DL_CMD_*) of every command live sends
     Rule::File("core/debuglink/debuglink_proto.h"),
+    // added: family detection reads FORK_ONLY_TOKENS / UPSTREAM_ONLY_TOKENS (dm32-proto version.rs) from this file's
+    // FEATURES switches: a switch renamed or moved between the families changes whether rf-tui knows the build at all
+    Rule::File("config/features.mk"),
 ];
 
 /// `debuglink.md` sections, by name (the number after `### ` changes when a section is inserted before it).
@@ -355,6 +364,16 @@ mod tests {
         assert!(!path_watched(Area::Codeplug, "boards/dm32/board.c"));
         assert!(path_watched(Area::Live, "core/radio/tx_limit.c"));
         assert!(!path_watched(Area::Live, "core/radio/radio_sm.c"));
+    }
+
+    /// Family detection reads `config/features.mk`'s switches (`FORK_ONLY_TOKENS`, `UPSTREAM_ONLY_TOKENS`): every
+    /// area depends on telling upstream from the fork.
+    #[test]
+    fn features_mk_watched_by_every_area() {
+        for area in [Area::Codeplug, Area::Iddb, Area::Live] {
+            assert!(path_watched(area, "config/features.mk"), "{}", area.name());
+            assert!(!path_watched(area, "config/other.mk"), "{}", area.name());
+        }
     }
 
     #[test]

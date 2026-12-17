@@ -1564,6 +1564,9 @@ pub enum EditError {
     /// As [`EditError::SettingsAreaUnreadable`] for an area newer firmware wrote (`Newer`), which this build never
     /// writes: the edit would be silently lost, so it is refused (the operator's ruling, 2026-12-15).
     SettingsAreaNewer,
+    /// A keyring edit on an upstream model: upstream firmware keeps no keyring (its traffic keys are its systems'
+    /// own), so the key would be dropped on encode.
+    NoKeyStorage,
 }
 
 /// A zone or RX-list member as the member setters take it: a record of the pool, or a member the list already holds
@@ -1625,6 +1628,7 @@ impl std::fmt::Display for EditError {
             EditError::SettingsAreaNewer => f.write_str(
                 "the settings area was written by newer firmware than this app knows, so this can't be stored in it",
             ),
+            EditError::NoKeyStorage => f.write_str("upstream firmware has no key storage"),
         }
     }
 }
@@ -2975,8 +2979,11 @@ impl Codeplug {
     }
 
     /// Add a key to the keyring (the editor's Add: any ID, which validate checks); its slot, if any, must be free.
-    /// Returns its index. `Full` at `KEY_MAX` keys.
+    /// Returns its index. `Full` at `KEY_MAX` keys; `NoKeyStorage` on an upstream model (it has no keyring).
     pub fn add_key(&mut self, k: Key) -> Result<usize, EditError> {
+        if self.family == Family::Upstream {
+            return Err(EditError::NoKeyStorage);
+        }
         let max = keyring::KEY_MAX as usize;
         if self.keyring.keys.len() >= max {
             return Err(EditError::Full {

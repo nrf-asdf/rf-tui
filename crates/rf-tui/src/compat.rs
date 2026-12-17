@@ -110,7 +110,7 @@ pub fn radio_family(fw: &Firmware) -> Option<RadioFamily> {
 
 /// The codeplug family to interpret an image with, from the radio's: fork and upstream map to themselves; `None` for an
 /// Unknown radio and for stock firmware (no family), where a read needs `--family` (spec §8.2) and a write never gets
-/// this far (`access_for` refuses it).
+/// this far ([`access_for_area`] refuses it).
 pub fn codeplug_family(f: Option<RadioFamily>) -> Option<Family> {
     match f {
         Some(RadioFamily::Fork) => Some(Family::Fork),
@@ -186,11 +186,6 @@ pub fn cross_family_warning(
             crate::codeplug_cmd::family_title(r),
         )
     })
-}
-
-/// Codeplug access against the embedded list: for callers that only show it.
-pub fn access_for(fw: &Firmware) -> Access {
-    access_for_area(fw, Area::Codeplug, &embedded_list())
 }
 
 /// Each area's access, in [`AREAS`] order.
@@ -278,24 +273,99 @@ pub fn describe(a: &Access) -> String {
 }
 
 /// Each area's access in one line: `read & write` or `read-only` when every area agrees, else
-/// `read & write: codeplug · read-only: iddb, live`.
+/// `read & write: codeplug · read-only: iddb, live`. A codeplug that is read-only only because the build is not on
+/// the known-good list says it is writable after a round-trip check (spec 4.2).
 pub fn describe_areas(areas: &[(Area, Access)]) -> String {
-    let names = |rw: bool| -> Vec<&str> {
-        areas
-            .iter()
-            .filter(|(_, a)| (*a == Access::ReadWrite) == rw)
-            .map(|(area, _)| area.name())
-            .collect()
+    let fallback = |a: &Access| {
+        matches!(
+            a,
+            Access::ReadOnly(ReadOnlyReason::NotKnownGood {
+                area: Area::Codeplug,
+                ..
+            })
+        )
     };
-    match (names(true), names(false)) {
-        (_, ro) if ro.is_empty() => "read & write".into(),
-        (rw, _) if rw.is_empty() => "read-only".into(),
-        (rw, ro) => format!(
+    let rw: Vec<&str> = areas
+        .iter()
+        .filter(|(_, a)| *a == Access::ReadWrite)
+        .map(|(area, _)| area.name())
+        .collect();
+    let ro: Vec<String> = areas
+        .iter()
+        .filter(|(_, a)| *a != Access::ReadWrite)
+        .map(|(area, a)| {
+            if fallback(a) {
+                format!("{} {ROUND_TRIP_NOTE}", area.name())
+            } else {
+                area.name().to_string()
+            }
+        })
+        .collect();
+    let any_fallback = areas.iter().any(|(_, a)| fallback(a));
+    match (rw.is_empty(), ro.is_empty()) {
+        (_, true) => "read & write".into(),
+        (true, _) if any_fallback => {
+            "read-only (codeplug writable after a round-trip check)".into()
+        }
+        (true, _) => "read-only".into(),
+        _ => format!(
             "read & write: {} · read-only: {}",
             rw.join(", "),
             ro.join(", ")
         ),
     }
+}
+
+/// What a codeplug read-only only for want of a list entry is: writable once the round trip passes.
+const ROUND_TRIP_NOTE: &str = "(writable after a round-trip check)";
+
+/// An upstream build's standing on the known-good list, as identify and the Radio tab show it (spec 4.1):
+/// `upstream <git>, known-good (list <date>)` when every area is on it, `upstream <git>, known-good for codeplug (list
+/// <date>)` when some are, `upstream <git>, not on the known-good list` when none is. `None` for the fork, stock
+/// firmware, and an upstream build read-only for another reason (programming locked, the CPS shim).
+pub fn known_good_line(fw: &Firmware, list: &List) -> Option<String> {
+    let rw = known_good_areas(fw, list)?;
+    let Firmware::OpenFw { version, .. } = fw else {
+        return None;
+    };
+    let date = list.updated.get(..10).unwrap_or(&list.updated);
+    let git = &version.git;
+    Some(if rw.len() == AREAS.len() {
+        format!("upstream {git}, known-good (list {date})")
+    } else if rw.is_empty() {
+        format!("upstream {git}, not on the known-good list")
+    } else {
+        let names: Vec<&str> = rw.iter().map(|a| a.name()).collect();
+        format!(
+            "upstream {git}, known-good for {} (list {date})",
+            names.join(", ")
+        )
+    })
+}
+
+/// The areas an upstream build is known-good for, when the list alone decides its access (every area read & write or
+/// not on the list); `None` otherwise.
+pub fn known_good_areas(fw: &Firmware, list: &List) -> Option<Vec<Area>> {
+    let Firmware::OpenFw { version, .. } = fw else {
+        return None;
+    };
+    if family(version) != RadioFamily::Upstream {
+        return None;
+    }
+    let areas = access_by_area(fw, list);
+    let by_list = areas.iter().all(|(_, a)| {
+        matches!(
+            a,
+            Access::ReadWrite | Access::ReadOnly(ReadOnlyReason::NotKnownGood { .. })
+        )
+    });
+    by_list.then(|| {
+        areas
+            .iter()
+            .filter(|(_, a)| *a == Access::ReadWrite)
+            .map(|(area, _)| *area)
+            .collect()
+    })
 }
 
 #[cfg(test)]
@@ -342,8 +412,36 @@ mod tests {
             "read-only"
         );
         assert_eq!(
-            describe_areas(&[(Area::Codeplug, rw), (Area::Iddb, ro()), (Area::Live, ro())]),
+            describe_areas(&[
+                (Area::Codeplug, rw.clone()),
+                (Area::Iddb, ro()),
+                (Area::Live, ro())
+            ]),
             "read & write: codeplug · read-only: iddb, live"
+        );
+        // a build not on the list keeps codeplug writes behind the round-trip check: said, not a bare read-only
+        let cp = || {
+            Access::ReadOnly(ReadOnlyReason::NotKnownGood {
+                area: Area::Codeplug,
+                radio_git: "0badc0de".into(),
+                list_updated: "2026-12-17T00:00:00Z".into(),
+            })
+        };
+        assert_eq!(
+            describe_areas(&[
+                (Area::Codeplug, cp()),
+                (Area::Iddb, ro()),
+                (Area::Live, ro())
+            ]),
+            "read-only (codeplug writable after a round-trip check)"
+        );
+        assert_eq!(
+            describe_areas(&[
+                (Area::Codeplug, cp()),
+                (Area::Iddb, rw.clone()),
+                (Area::Live, rw)
+            ]),
+            "read & write: iddb, live · read-only: codeplug (writable after a round-trip check)"
         );
     }
 

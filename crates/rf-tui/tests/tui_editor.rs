@@ -2276,11 +2276,15 @@ fn draft_without_family_asks() {
     editor_ui::flush(&mut app);
     drop(app);
     let json_p = drafts(&dir).join("current.json");
-    let mut meta: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&json_p).unwrap()).unwrap();
-    meta.as_object_mut().unwrap().remove("family");
-    std::fs::write(&json_p, meta.to_string()).unwrap();
+    // a draft from before R2: no family recorded (taken out again before each start: an answer writes it back)
+    let strip = || {
+        let mut meta: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&json_p).unwrap()).unwrap();
+        meta.as_object_mut().unwrap().remove("family");
+        std::fs::write(&json_p, meta.to_string()).unwrap();
+    };
     let start = || {
+        strip();
         let mut app = App::new(true, Box::new(NoNet));
         app.data_dir = Some(dir.clone());
         editor_ui::offer_draft(&mut app);
@@ -2304,6 +2308,40 @@ fn draft_without_family_asks() {
     real_ch(&mut app, 'n');
     assert!(app.editor.is_none());
     assert!(json_p.exists(), "the draft is left on disk");
+}
+
+/// The answer to f / u is written back into the draft's `current.json`, so a quit before any edit does not ask again
+/// at the next start.
+#[test]
+fn draft_family_answer_written_back() {
+    let (mut app, dir) = sim_app_open("draft-family-back", MODES_CORPUS);
+    rename_channel(&mut app, "Drafted");
+    editor_ui::flush(&mut app);
+    drop(app);
+    let json_p = drafts(&dir).join("current.json");
+    let mut meta: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&json_p).unwrap()).unwrap();
+    meta.as_object_mut().unwrap().remove("family");
+    std::fs::write(&json_p, meta.to_string()).unwrap();
+    let start = || {
+        let mut app = App::new(true, Box::new(NoNet));
+        app.data_dir = Some(dir.clone());
+        editor_ui::offer_draft(&mut app);
+        real_ch(&mut app, 'y');
+        app
+    };
+    let mut app = start();
+    real_ch(&mut app, 'u');
+    assert_eq!(ed(&app).cp().family(), Family::Upstream);
+    drop(app);
+    let meta: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&json_p).unwrap()).unwrap();
+    assert_eq!(meta["family"], "upstream", "{meta}");
+    // the next start restores it as upstream without asking
+    let app = start();
+    assert_eq!(app.codeplug.question, None);
+    assert_eq!(ed(&app).cp().family(), Family::Upstream);
+    assert_eq!(cell(&app, CsvTable::Channels, 0, "Name"), "Drafted");
 }
 
 /// Upstream's corpus without its two fork-marked records (channel 52, keyring key 3): upstream's signs only, its NXDN
@@ -2354,7 +2392,11 @@ fn unknown_sim_app(name: &str) -> (App, PathBuf) {
     })
     .unwrap();
     let fw = s.identify().unwrap();
-    app.access = Some(rf_tui::compat::access_for(&fw));
+    app.access = Some(rf_tui::compat::access_for_area(
+        &fw,
+        rf_tui::compat::Area::Codeplug,
+        &app.known_good,
+    ));
     app.firmware = Some(fw);
     app.port = Some(sim::SIM_PORT.into());
     app.session = Some(s);

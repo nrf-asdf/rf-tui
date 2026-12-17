@@ -171,7 +171,7 @@ pub struct App {
     /// download when the background refresh ([`App::start_known_good_refresh`]) brings a newer one.
     pub known_good: List,
     /// The background refresh of the list, while it runs.
-    known_good_rx: Option<Receiver<List>>,
+    known_good_rx: Option<Receiver<(List, Option<String>)>>,
     /// The identify that refreshes the status bar and Radio tab after an operation, while it runs.
     pub identifying: Option<Receiver<Result<Firmware, String>>>,
     pub input: InputLine,
@@ -704,14 +704,16 @@ impl App {
         self.known_good = crate::known_good_fetch::current(&data_dir);
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let mut quiet = std::io::sink();
+            // a failed refresh's one `note:` line goes to the status line, not to the terminal the UI owns
+            let mut note = Vec::new();
             let list = crate::known_good_fetch::ensure_fresh(
                 &data_dir,
                 &*fetch,
                 std::time::SystemTime::now(),
-                &mut quiet,
+                &mut note,
             );
-            let _ = tx.send(list);
+            let note = String::from_utf8_lossy(&note).trim().to_string();
+            let _ = tx.send((list, (!note.is_empty()).then_some(note)));
         });
         self.known_good_rx = Some(rx);
     }
@@ -722,7 +724,7 @@ impl App {
         let Some(rx) = &self.known_good_rx else {
             return;
         };
-        let list = match rx.try_recv() {
+        let (list, note) = match rx.try_recv() {
             Ok(l) => l,
             Err(TryRecvError::Empty) => return,
             Err(TryRecvError::Disconnected) => {
@@ -731,6 +733,11 @@ impl App {
             }
         };
         self.known_good_rx = None;
+        if let Some(note) = note
+            && self.message.is_none()
+        {
+            self.message = Some(note);
+        }
         if list != self.known_good {
             self.known_good = list;
             if let Some(fw) = self.firmware.clone() {

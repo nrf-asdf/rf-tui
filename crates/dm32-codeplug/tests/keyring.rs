@@ -808,3 +808,19 @@ fn a_keyless_key_before_an_explicit_slot_is_overwritten_as_in_js() {
     let out = encode(&cp).unwrap();
     assert!(value_at(&out, KEY_BASE + 10).unwrap()[2] == 51);
 }
+
+/// Upstream firmware keeps no keyring (its traffic keys are its systems' own): adding a key to an upstream model is
+/// refused, not accepted and then dropped on encode.
+#[test]
+fn add_key_refused_on_upstream() {
+    let img = Image::from_bytes(include_bytes!(
+        "../../../conformance/codeplug-upstream/corpus.bin"
+    ));
+    let mut cp = decode(&img, Family::Upstream);
+    let e = cp
+        .add_key(Key::new(KeyAlg::Arc4, 4, 0, "0102030405"))
+        .unwrap_err();
+    assert_eq!(e.to_string(), "upstream firmware has no key storage");
+    assert!(cp.keyring().keys().is_empty());
+    assert!(encode(&cp).unwrap() == img, "nothing changed");
+}
