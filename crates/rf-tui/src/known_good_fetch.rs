@@ -68,7 +68,12 @@ pub fn is_embedded(list: &List) -> bool {
 pub fn refresh(data_dir: &Path, f: &dyn Fetch, timeout: Duration) -> Result<List, String> {
     let bytes = f.get(LIST_URL, timeout)?;
     let text = String::from_utf8(bytes).map_err(|_| "the list is not UTF-8".to_string())?;
-    parse(&text).map_err(|e| format!("the downloaded list is refused: {e}"))?;
+    let downloaded = parse(&text).map_err(|e| format!("the downloaded list is refused: {e}"))?;
+    // a CDN may serve a list older than the cache: the newest `updated` wins, so an older download is not kept
+    // (it could undo a hold the cached list has)
+    if cached(data_dir).is_some_and(|c| downloaded.updated < c.updated) {
+        return Ok(current(data_dir));
+    }
     fs::create_dir_all(data_dir).map_err(|e| format!("{}: {e}", data_dir.display()))?;
     let path = cache_path(data_dir);
     let tmp = data_dir.join(format!("{CACHE_FILE}.{}.partial", std::process::id()));

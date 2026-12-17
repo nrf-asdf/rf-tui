@@ -197,3 +197,22 @@ fn refresh_writes_cache_and_summary_counts_builds() {
     );
     assert!(d.path().join(CACHE_FILE).exists());
 }
+
+#[test]
+fn older_download_does_not_replace_newer_cache() {
+    let d = tempfile::tempdir().unwrap();
+    let newer = text(&stamp(now() - Duration::from_secs(30 * 3600)), HEAD_A);
+    put_cache(d.path(), &newer);
+    let older = text(
+        &stamp(now() - Duration::from_secs(60 * 3600)),
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    );
+    let f = Fake::new(Ok(older));
+    let list = refresh(d.path(), &f, Duration::from_secs(3)).unwrap();
+    assert_eq!(f.calls.get(), 1);
+    assert_eq!(list.upstream_head, HEAD_A);
+    assert_eq!(
+        std::fs::read_to_string(d.path().join(CACHE_FILE)).unwrap(),
+        newer
+    );
+}
