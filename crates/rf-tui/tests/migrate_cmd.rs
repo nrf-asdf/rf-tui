@@ -195,7 +195,7 @@ fn neutral_needs_family_flag() {
     );
 }
 
-/// Ruling R13: show, validate, export-csv and import-csv read a file with no family's sign as the fork's, with a note.
+/// Ruling R13: show, validate and export-csv read a file with no family's sign as the fork's, with a note.
 #[test]
 fn neutral_reads_as_fork_with_a_note() {
     let f = file("neutral", &neutral());
@@ -212,24 +212,47 @@ fn neutral_reads_as_fork_with_a_note() {
     let (code, _, err) = run(&["codeplug", "export-csv", "--file", s(&f), "--out", s(&dir)]);
     assert_eq!(code, 0, "{err}");
     assert!(err.contains(NEUTRAL_NOTE), "{err}");
-    let out = scratch("imp").join("new.bin");
-    let (code, _, err) = run(&[
-        "codeplug",
-        "import-csv",
-        "--file",
-        s(&f),
-        "--csv",
-        s(&dir),
-        "--out",
-        s(&out),
-    ]);
-    assert_eq!(code, 0, "{err}");
-    assert!(err.contains(NEUTRAL_NOTE), "{err}");
     // --family upstream: read as upstream's, no note
     let (code, out, err) = run(&["codeplug", "show", "--file", s(&f), "--family", "upstream"]);
     assert_eq!(code, 0, "{err}");
     assert!(out.contains("Simplex"), "{out}");
     assert!(!err.contains(NEUTRAL_NOTE), "{err}");
+}
+
+/// `import-csv` of a file with no family's sign refuses before writing anything, naming `--family`; with
+/// `--family fork` or `--family upstream` it imports as before.
+#[test]
+fn import_csv_neutral_needs_family() {
+    let f = file("neutral-imp", &neutral());
+    let dir = scratch("csv-imp").join("out");
+    let (code, _, err) = run(&["codeplug", "export-csv", "--file", s(&f), "--out", s(&dir)]);
+    assert_eq!(code, 0, "{err}");
+    let out = scratch("imp").join("new.bin");
+    let args = |extra: &[&'static str]| {
+        let mut a = vec![
+            "codeplug",
+            "import-csv",
+            "--file",
+            s(&f),
+            "--csv",
+            s(&dir),
+            "--out",
+            s(&out),
+        ];
+        a.extend_from_slice(extra);
+        a
+    };
+    let (code, o, err) = run(&args(&[]));
+    assert_eq!(code, EXIT_NEEDS_FAMILY, "{o}{err}");
+    assert!(err.contains("--family"), "{err}");
+    assert!(!out.exists(), "nothing written");
+    assert!(!out.with_extension("bin.partial").exists());
+    for fam in ["fork", "upstream"] {
+        let _ = std::fs::remove_file(&out);
+        let (code, _, err) = run(&args(&["--family", fam]));
+        assert_eq!(code, 0, "{fam}: {err}");
+        assert!(out.exists(), "{fam}");
+    }
 }
 
 #[test]

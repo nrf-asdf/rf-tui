@@ -266,7 +266,7 @@ fn csv_round_trip(img: &Path, dir: &Path, out: &Path, edit: impl FnOnce(&Path)) 
         out,
         false,
         false,
-        None,
+        Some(dm32_codeplug::Family::Fork),
         &CommitOps::real(),
         &mut o,
         &mut e,

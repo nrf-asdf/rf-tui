@@ -733,7 +733,7 @@ pub const NEUTRAL_NOTE: &str = "note: the file shows no sign of either firmware 
 /// The family the image is read with (spec §8.2-8.3): `flag` (`--family`) when given; over a port (`probe`), the
 /// radio's, which an Unknown radio does not give; for a file, the family the image's markers show. A file with no
 /// marker (Neutral) is read as the fork's with a note when `neutral` is [`Neutral::Fork`] (ruling R13: show, validate,
-/// export-csv, import-csv), else refused. A file with both families' markers (Mixed), or a radio of an unknown family,
+/// export-csv), else refused (import-csv writes a file, so it asks rather than guess). A file with both families' markers (Mixed), or a radio of an unknown family,
 /// without `--family` is refused ([`EXIT_NEEDS_FAMILY`]).
 fn choose_family(
     img: &Image,
@@ -1486,7 +1486,7 @@ pub fn run_import_csv_with(
         Ok(i) => i,
         Err(c) => return c,
     };
-    let family = match choose_family(&image, None, family, Neutral::Fork, err) {
+    let family = match choose_family(&image, None, family, Neutral::Refuse, err) {
         Ok(f) => f,
         Err(c) => return c,
     };

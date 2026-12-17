@@ -111,12 +111,8 @@ pub fn label_text(k: Known) -> &'static str {
 }
 
 /// What the Install form says before Run about a release this rf-tui does not know: the newer label of the global
-/// constraints (the fork list, `known_gits(RadioFamily::Fork)`, in brackets), or the same sentence with "older" or "not known to".
-pub fn warning(labels: &[Known]) -> Option<String> {
-    warning_for(RadioFamily::Fork, labels)
-}
-
-/// [`warning`] against `family`'s known list (the release source's family).
+/// constraints (`family`'s known list, `known_gits(family)`, in brackets), or the same sentence with "older" or
+/// "not known to"; `family` is the release source's.
 pub fn warning_for(family: RadioFamily, labels: &[Known]) -> Option<String> {
     let what = labels.iter().find_map(|k| match k {
         Known::Newer => Some("newer than this rf-tui knows"),

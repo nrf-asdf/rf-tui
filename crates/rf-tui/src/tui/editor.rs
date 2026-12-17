@@ -451,6 +451,9 @@ pub struct DraftInfo {
     /// Why it cannot be restored, when `current.json` says something this build cannot read (a family it does not
     /// know): the offer says so and the files are left on disk.
     pub problem: Option<String>,
+    /// `current.json` records no family (a draft from before R2): the restore asks which, f or u, and
+    /// [`Draft::restore_as`] reads the answer.
+    pub needs_family: bool,
 }
 
 /// `current.json`.
@@ -469,7 +472,7 @@ struct Meta {
     #[serde(default)]
     keys_restorable: bool,
     /// The firmware family the model was read as: `fork` or `upstream` (spec 8.3: drafts record their family). Absent
-    /// (a draft from before R2, when every model was the fork's): the fork's.
+    /// (a draft from before R2): not known, so a restore asks (never the fork's by default).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     family: Option<String>,
     /// This save blanked bytes of a Bad or Newer settings area (stage 8a2): `current.bin`'s area is erased and a
@@ -492,11 +495,12 @@ impl Meta {
         }
     }
 
-    /// The family the draft's model was read as.
-    fn family(&self) -> Result<Family, String> {
+    /// The family the draft's model was read as; `None`: it records none.
+    fn family(&self) -> Result<Option<Family>, String> {
         match self.family.as_deref() {
-            None | Some("fork") => Ok(Family::Fork),
-            Some("upstream") => Ok(Family::Upstream),
+            None => Ok(None),
+            Some("fork") => Ok(Some(Family::Fork)),
+            Some("upstream") => Ok(Some(Family::Upstream)),
             Some(f) => Err(format!("current.json: unknown family {f:?}")),
         }
     }
@@ -577,16 +581,28 @@ impl Draft {
     pub fn offer(&self) -> Option<DraftInfo> {
         let (meta, image) = self.load().ok()?;
         let source = meta.source().ok()?;
-        let (keys_ok, problem) = match meta.family() {
-            Ok(family) => (secrets_back(&meta, &image, family).is_some(), None),
-            Err(e) => (false, Some(e)),
+        let (keys_ok, problem, needs_family) = match meta.family() {
+            Ok(Some(family)) => (secrets_back(&meta, &image, family).is_some(), None, false),
+            // the keys are checked as the family is answered; the offer's words go by the fork's reading
+            Ok(None) => (
+                secrets_back(&meta, &image, Family::Fork).is_some(),
+                None,
+                true,
+            ),
+            Err(e) => (false, Some(e), false),
         };
         Some(DraftInfo {
             at: super::local_time::from_utc_stamp(&meta.at),
             source: source.describe(),
             keys_ok,
             problem,
+            needs_family,
         })
+    }
+
+    /// Where the draft's model came from, when `current.json` reads.
+    pub fn source(&self) -> Option<EditorSource> {
+        self.load().ok()?.0.source().ok()
     }
 
     fn load(&self) -> Result<(Meta, Image), String> {
@@ -608,9 +624,26 @@ impl Draft {
     /// The editor the draft holds, dirty, its source `Draft { from }`. Its secrets come back from the source image
     /// when that still exists with the same SHA-256; otherwise it is [`Editor::keys_missing`].
     pub fn restore(&self) -> Result<Editor, String> {
+        self.restore_with(None)
+    }
+
+    /// [`restore`](Self::restore) of a draft that records no family, read as `family` (the answer to f / u).
+    pub fn restore_as(&self, family: Family) -> Result<Editor, String> {
+        self.restore_with(Some(family))
+    }
+
+    fn restore_with(&self, asked: Option<Family>) -> Result<Editor, String> {
         let (meta, image) = self.load()?;
         let from = meta.source()?;
-        let family = meta.family()?;
+        let family = match (meta.family()?, asked) {
+            (Some(f), _) => f,
+            (None, Some(f)) => f,
+            (None, None) => {
+                return Err(
+                    "current.json: the draft records no family; say which, fork or upstream".into(),
+                );
+            }
+        };
         let (cp, keys_missing) = match secrets_back(&meta, &image, family) {
             Some(cp) => (cp, false),
             None => (decode(&image, family), true),

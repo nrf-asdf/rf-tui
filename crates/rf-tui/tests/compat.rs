@@ -232,7 +232,7 @@ fn shim_family_from_git() {
 #[test]
 fn fork_picker_ignores_upstream_git() {
     use rf_tui::releases::Known;
-    use rf_tui::tui::picker::warning;
-    let w = warning(&[Known::Newer]).unwrap();
+    use rf_tui::tui::picker::warning_for;
+    let w = warning_for(dm32_proto::version::RadioFamily::Fork, &[Known::Newer]).unwrap();
     assert!(w.contains("144fc773") && !w.contains("dd35ee19"), "{w}");
 }

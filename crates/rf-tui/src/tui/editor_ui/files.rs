@@ -390,6 +390,9 @@ fn open_default(app: &App) -> Family {
 
 /// f or u at [`Question::OpenFamily`]: `source` opened as `family`.
 pub(super) fn open_family_answered(app: &mut App, source: EditorSource, family: Family) {
+    if matches!(source, EditorSource::Draft { .. }) {
+        return restore_draft_as(app, family);
+    }
     match open_with(app, source, family) {
         Ok(m) => say(app, m),
         Err(e) => say(app, format!("not opened: {e}; the codeplug is unchanged")),
@@ -778,7 +781,30 @@ pub fn offer_draft(app: &mut App) {
 /// `y` to the draft: the editor it holds (secrets back from the source image when it can).
 pub(super) fn restore_draft(app: &mut App) {
     let Some(dir) = drafts_dir(app) else { return };
-    match (Draft { dir }).restore() {
+    let draft = Draft { dir };
+    // a draft that records no family is not read as the fork's: the editor's own f / u question asks
+    if draft.offer().is_some_and(|i| i.needs_family)
+        && let Some(from) = draft.source()
+    {
+        app.codeplug.question = Some(Question::OpenFamily {
+            source: EditorSource::Draft {
+                from: Box::new(from),
+            },
+            why: "the draft records no firmware family (it was saved by an older rf-tui)".into(),
+        });
+        return;
+    }
+    restored(app, draft.restore());
+}
+
+/// f or u to a draft that records no family.
+fn restore_draft_as(app: &mut App, family: Family) {
+    let Some(dir) = drafts_dir(app) else { return };
+    restored(app, (Draft { dir }).restore_as(family));
+}
+
+fn restored(app: &mut App, r: Result<Editor, String>) {
+    match r {
         Ok(ed) => {
             let m = if ed.keys_missing() {
                 "draft restored without key bytes: it can be edited, not saved or written; open from the radio, then \

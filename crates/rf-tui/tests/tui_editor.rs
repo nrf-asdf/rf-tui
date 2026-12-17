@@ -2265,13 +2265,45 @@ fn draft_family_kept() {
     real(&mut app, KeyCode::Esc, KeyModifiers::NONE);
     wait_idle(&mut app);
     drop(app);
+}
 
-    // a draft that records no family (made before R2): the fork's
-    let mut meta = meta;
+/// A draft that records no family (made before R2) is not read as the fork's: restoring it asks f/u, as an
+/// unknown radio does; either answer restores it as that family, n restores nothing.
+#[test]
+fn draft_without_family_asks() {
+    let (mut app, dir) = sim_app_open("draft-no-family", MODES_CORPUS);
+    rename_channel(&mut app, "Drafted");
+    editor_ui::flush(&mut app);
+    drop(app);
+    let json_p = drafts(&dir).join("current.json");
+    let mut meta: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&json_p).unwrap()).unwrap();
     meta.as_object_mut().unwrap().remove("family");
-    std::fs::write(drafts(&dir).join("current.json"), meta.to_string()).unwrap();
-    let app = start();
-    assert_eq!(ed(&app).cp().family(), Family::Fork);
+    std::fs::write(&json_p, meta.to_string()).unwrap();
+    let start = || {
+        let mut app = App::new(true, Box::new(NoNet));
+        app.data_dir = Some(dir.clone());
+        editor_ui::offer_draft(&mut app);
+        real_ch(&mut app, 'y');
+        app
+    };
+    for (key, want) in [('f', Family::Fork), ('u', Family::Upstream)] {
+        let mut app = start();
+        assert!(app.editor.is_none(), "not restored before the answer");
+        assert!(
+            matches!(app.codeplug.question, Some(Question::OpenFamily { .. })),
+            "{:?}",
+            app.codeplug.question
+        );
+        real_ch(&mut app, key);
+        assert_eq!(app.codeplug.question, None);
+        assert_eq!(ed(&app).cp().family(), want);
+        assert_eq!(cell(&app, CsvTable::Channels, 0, "Name"), "Drafted");
+    }
+    let mut app = start();
+    real_ch(&mut app, 'n');
+    assert!(app.editor.is_none());
+    assert!(json_p.exists(), "the draft is left on disk");
 }
 
 /// Upstream's corpus without its two fork-marked records (channel 52, keyring key 3): upstream's signs only, its NXDN

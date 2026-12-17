@@ -139,7 +139,7 @@ arrows move, Enter picks or runs, Esc goes back, `r` refreshes, PgUp/PgDn scroll
   field; Esc leaves the field as it was. Delete or Backspace on a `manifest` field (they are optional) clears it.
   Folders named by a chip UID are drawn as `...XXXX` everywhere in the picker. Restore's `bundle`, and the `backup` fields, still cycle the saved backups.
 - **Install** takes its firmware from one of three sources (Enter on `source` switches; the first Enter goes to the
-  radio's family's releases, then it cycles; the form opens on custom file so nothing is fetched until a release source is picked):
+  radio's family's releases (upstream's when the radio's family is not known), then it cycles; the form opens on custom file so nothing is fetched until a release source is picked):
   - **release**: the fork's GitHub releases (`UPSTREAM.lock` `[firmware] repo`), fetched when you pick this source
     or press `r`, never on a timer: pages of 100 until one holds a release this rf-tui knows, at most ten. Each
     release shows its tag, date, git and labels (on the radio, known to this rf-tui, newer or older than this
@@ -229,7 +229,7 @@ arrows move, Enter picks or runs, Esc goes back, `r` refreshes, PgUp/PgDn scroll
     the edits, and so is one whose edits moved a Basic Privacy channel's number (a renumber, a duplicate, a delete
     then a new channel at that number), whose key could not be put back for certain. The draft records the family
     the codeplug was read as and comes back as that family's whatever the radio runs then, so writing it to a radio
-    of the other family runs the migration check (a draft from before R2 records none and is the fork's). A draft
+    of the other family runs the migration check (a draft from before R2 records none: restoring it asks f or u, the fork or upstream, never assuming the fork). A draft
     declined at start stays on disk until your next edit replaces it; an undo back to the state saved or written
     removes it. The draft file
     starts with a `DM32-TUI DRAFT, NO KEY BYTES` line: every `codeplug --file` command (and `f`) refuses a copy of it
@@ -329,7 +329,8 @@ Two firmware families read some codeplug bytes differently: the DM32-nxdn-p25 fo
 `show`, `export-csv`, `validate` and `import-csv` take `--family fork|upstream`. Without it, over `--port` the
 radio's family is used (identify first; a radio whose family this build cannot tell needs `--family`), and for
 `--file` the family the image's contents show. A file that shows neither (a plain FM/DMR codeplug) is read as the
-fork's, with a note on stderr naming `--family upstream`. A file that shows both is refused (exit 2) until
+fork's by `show`, `export-csv` and `validate`, with a note on stderr naming `--family upstream`; `import-csv` writes
+a file, so it refuses (exit 2, nothing written) until `--family fork|upstream` says which. A file that shows both is refused (exit 2) until
 `--family` says which.
 
 A fork channel in a listen band (65-137 MHz) that allows transmit, read as upstream's, is shown receive-only (TX

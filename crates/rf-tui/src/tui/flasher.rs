@@ -130,11 +130,12 @@ impl Source {
     }
 
     /// The source Enter on `source` goes to: the radio's family's release first, then the custom file, then the other
-    /// family's release (the first Enter, from the untouched form, lands on the radio's own).
+    /// family's release (the first Enter, from the untouched form, lands on the radio's own). A radio whose family
+    /// is not known goes as an upstream one does: upstream is not second to the fork.
     fn next(self, radio: Option<RadioFamily>, touched: bool) -> Source {
         let own = match radio {
-            Some(RadioFamily::Upstream) => Source::UpstreamRelease,
-            _ => Source::ForkRelease,
+            Some(RadioFamily::Fork) => Source::ForkRelease,
+            _ => Source::UpstreamRelease,
         };
         let other = if own == Source::ForkRelease {
             Source::UpstreamRelease
@@ -971,5 +972,33 @@ pub fn check_refused(f: &Flashed, errors: Vec<String>) -> StepResult {
         text: format!("flash check refused it (exit {}): nothing was sent", f.code),
         errors,
         ok: false,
+    }
+}
+
+#[cfg(test)]
+mod source_order_tests {
+    use super::*;
+
+    /// No radio identified (family unknown): the first Enter lands on upstream's releases, then custom, then the fork's.
+    #[test]
+    fn flasher_no_radio_upstream_first() {
+        assert_eq!(
+            Source::CustomFile.next(None, false),
+            Source::UpstreamRelease
+        );
+        let mut s = Source::UpstreamRelease;
+        let mut seen = vec![];
+        for _ in 0..3 {
+            s = s.next(None, true);
+            seen.push(s);
+        }
+        assert_eq!(
+            seen,
+            [
+                Source::CustomFile,
+                Source::ForkRelease,
+                Source::UpstreamRelease
+            ]
+        );
     }
 }
