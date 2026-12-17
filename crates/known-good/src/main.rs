@@ -370,13 +370,15 @@ fn validate(v: &Validate) {
             new.upstream_head, old.upstream_head
         ));
     }
-    // the commits the walk could have examined: from its baseline (before the oldest open hold, as `main` computes
-    // it, so a waiver's release of a commit before the old head is allowed) to the new head, first-parent
+    // the commits the walk could have examined, oldest first (validate_update places a hold by its position): from its
+    // baseline (before the oldest open hold, as `main` computes it, so a waiver's release of a commit before the old
+    // head is allowed) to the new head, first-parent
     let base = baseline(dir, &old);
     let range: Vec<String> = git_or_fail(
         dir,
         &[
             "rev-list",
+            "--reverse",
             "--first-parent",
             &format!("{base}..{}", new.upstream_head),
         ],

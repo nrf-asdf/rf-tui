@@ -375,6 +375,48 @@ fn validate_update_rejects_what_the_walk_cannot_write() {
     );
 }
 
+/// Through the binary (and so `range` as git lists it): a held epoch with no waiver for its hold may not gain the held
+/// commit or a later one, even with `held_at` left as it was.
+#[test]
+fn validate_update_refuses_gits_past_an_unwaived_hold() {
+    let edit = |d: &Path| write(d, "core/codeplug/codeplug_tag.c", "/* edited */\n");
+    let two = |d: &Path| write(d, "README.md", "2\n");
+    let three = |d: &Path| write(d, "README.md", "3\n");
+    let (up, shas) = upstream("unwaived-up", &[&edit, &two, &three]);
+    let list = list_repo(
+        "unwaived-list",
+        &shas[2],
+        &epoch("codeplug-1", &shas[0], &shas[1]),
+    );
+    let old = std::fs::read_to_string(&list).unwrap();
+    let held = list.with_file_name("held.jsonl");
+    std::fs::write(&held, "").unwrap();
+    let new = list.with_file_name("new.toml");
+    for added in [vec![1], vec![3], vec![1, 2, 3]] {
+        let gits: Vec<String> = std::iter::once(&shas[0])
+            .chain(added.iter().map(|&i| &shas[i]))
+            .map(|s| format!("\"{}\"", &s[..8]))
+            .collect();
+        let text = old
+            .replacen(
+                &format!("gits = [\"{}\"]", &shas[0][..8]),
+                &format!("gits = [{}]", gits.join(", ")),
+                1,
+            )
+            .replacen(
+                &format!("upstream_head = \"{}\"", shas[2]),
+                &format!("upstream_head = \"{}\"", shas[3]),
+                1,
+            );
+        assert_ne!(text, old);
+        std::fs::write(&new, text).unwrap();
+        let o = validate(&up, &list, &new, &held);
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(o.status.code(), Some(3), "{added:?}: {err}");
+        assert!(err.contains("at or after the hold"), "{added:?}: {err}");
+    }
+}
+
 /// Through git: a `board.c` the job cannot parse holds codeplug and iddb at that commit, not live.
 #[test]
 fn unparseable_board_c_holds() {

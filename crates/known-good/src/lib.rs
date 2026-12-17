@@ -453,7 +453,8 @@ pub fn waiver_author_ok(log: &str) -> bool {
 /// Checks a list the daily job's `check` step wrote (`new`) against the one it read (`old`), before `publish` commits
 /// it. `check` runs upstream's code, so `new` is untrusted: only the changes the walk can make are allowed.
 ///
-/// `range` is every upstream commit (40 hex) the walk could have examined: `upstream/main`'s first-parent line after
+/// `range` is every upstream commit (40 hex) the walk could have examined, oldest first: `upstream/main`'s first-parent
+/// line after
 /// the walk's baseline (the job's `baseline`: `old.upstream_head`, or before the oldest open `held_at` when that is
 /// older, so a waiver can release a held commit) up to `new.upstream_head`. The caller checks the ancestry (old head at
 /// or before new head, new head on `upstream/main`). `latest` is the latest `updated` allowed (now plus a margin).
@@ -463,7 +464,8 @@ pub fn waiver_author_ok(log: &str) -> bool {
 /// grows (the old ones first, in order) and every added git is the 8-hex prefix of a commit in `range`; `held_at`
 /// unchanged, set where it was empty to a commit in `range`, or, when one of `old`'s waivers for the epoch's area names
 /// the old `held_at` (its `commit` a prefix of at least 8 hex, as the walk reads it), cleared or moved to a commit in
-/// `range` (a hold is released only by a waiver); `upstream_head` unchanged or a commit in
+/// `range` (a hold is released only by a waiver); while that waiver is missing, no git of the held commit or of one
+/// after it in `range` added to the epoch (of any commit, when the held commit is not in `range`); `upstream_head` unchanged or a commit in
 /// `range`; the waivers identical, field by field and in order (the job rewrites the file with [`to_toml`], so the
 /// maintainer's own formatting of a waiver is not kept byte for byte); `updated` no earlier than `old`'s and no later
 /// than `latest`.
@@ -507,7 +509,27 @@ pub fn validate_update(
         if n.gits.len() < o.gits.len() || n.gits[..o.gits.len()] != o.gits[..] {
             return Err(format!("epoch {}'s gits lost or reordered an entry", o.id));
         }
+        // spec 4.1.2: a held epoch admits nothing from its held commit on until a waiver names the hold (access reads
+        // only `gits`, so a hold that stays in `held_at` while `gits` grows past it would be no hold at all)
+        let unwaived_hold = (!o.held_at.is_empty()
+            && !old
+                .waivers
+                .iter()
+                .any(|w| w.area == o.area && waiver_names(w, &o.held_at)))
+        .then(|| range.iter().position(|r| *r == o.held_at));
         for (i, g) in n.gits.iter().enumerate().skip(o.gits.len()) {
+            if let Some(held) = unwaived_hold {
+                let past = range
+                    .iter()
+                    .enumerate()
+                    .any(|(k, r)| r.starts_with(g.as_str()) && held.is_none_or(|h| k >= h));
+                if past {
+                    return Err(format!(
+                        "epoch {} is held at {} with no waiver naming it, but added {g}, at or after the hold",
+                        o.id, o.held_at
+                    ));
+                }
+            }
             if n.gits[..i].contains(g) {
                 return Err(format!("epoch {} lists {g} twice", o.id));
             }
@@ -1051,6 +1073,54 @@ mod tests {
         n.updated = "2026-12-18T06:05:00Z".into();
         assert_eq!(validate_update(&o, &n, &range3(), LATEST), Ok(()));
         n.epochs[0].held_at = h3.into();
+        assert_eq!(validate_update(&o, &n, &range3(), LATEST), Ok(()));
+    }
+
+    /// Spec 4.1.2: while an epoch is held, later commits are examined but not added. Access reads only `gits`, so a
+    /// held epoch may not gain the held commit or any after it unless OLD has a waiver naming the hold, even when
+    /// `held_at` itself is left as it was.
+    #[test]
+    fn validate_update_adds_nothing_past_an_unwaived_hold() {
+        let h3 = "4444444444444444444444444444444444444444";
+        let range3 = || vec![H1.to_string(), H2.to_string(), h3.to_string()];
+        // live-1 held at H2 (walked()); OLD has no waiver naming it
+        let o = walked();
+        for (what, add) in [
+            ("the held commit", vec!["33333333"]),
+            ("a commit after it", vec!["44444444"]),
+            ("both", vec!["33333333", "44444444"]),
+        ] {
+            let mut n = o.clone();
+            n.epochs[1].gits.extend(add.iter().map(|g| g.to_string()));
+            let e = validate_update(&o, &n, &range3(), LATEST).expect_err(&format!(
+                "{what} added past an unwaived hold was let through"
+            ));
+            assert!(e.contains("held"), "{what}: {e}");
+        }
+        // a hold at a commit the range does not reach: nothing may be added to that epoch
+        let mut o2 = walked();
+        o2.epochs[1].held_at = "f".repeat(40);
+        let mut n = o2.clone();
+        n.epochs[1].gits.push("33333333".into());
+        assert!(validate_update(&o2, &n, &range3(), LATEST).is_err());
+        // a commit before the hold, added in the same run, is fine
+        let mut o3 = walked();
+        o3.epochs[1].gits.truncate(1);
+        let mut n = o3.clone();
+        n.epochs[1].gits.push("22222222".into());
+        assert_eq!(validate_update(&o3, &n, &range3(), LATEST), Ok(()));
+        // with the maintainer's waiver for the hold: released, and the walk goes on past it
+        let o = held_with_waiver("33333333");
+        let mut n = o.clone();
+        n.epochs[1]
+            .gits
+            .extend(["33333333".into(), "44444444".into()]);
+        n.epochs[1].held_at.clear();
+        assert_eq!(validate_update(&o, &n, &range3(), LATEST), Ok(()));
+        // the other epochs are not held: they grow as before
+        let o = walked();
+        let mut n = o.clone();
+        n.epochs[0].gits.push("44444444".into());
         assert_eq!(validate_update(&o, &n, &range3(), LATEST), Ok(()));
     }
 
