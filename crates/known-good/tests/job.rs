@@ -1293,3 +1293,37 @@ fn recheck_keeps_a_hold_outside_its_span() {
     });
     refused(&validate(&up, &old, &new, &held), &["codeplug-1", &shas[1]]);
 }
+
+/// NEW's `upstream_head` must be on upstream/main's first-parent line from the baseline: a side-branch commit merged
+/// later is an ancestor of upstream/main, but the walk never examines it, and a list stopped there would wedge every
+/// later run.
+#[test]
+fn validate_refuses_a_new_head_off_the_first_parent_line() {
+    let (up, shas) = upstream("newhead-fp-up", &[]);
+    let u = "u@example.com";
+    git(&up, u, &["checkout", "-q", "-b", "side"]);
+    write(&up, "side.md", "s\n");
+    git(&up, u, &["add", "-A"]);
+    git(&up, u, &["commit", "-qm", "s1"]);
+    let s1 = git(&up, u, &["rev-parse", "HEAD"]);
+    git(&up, u, &["checkout", "-q", "main"]);
+    write(&up, "README.md", "1\n");
+    git(&up, u, &["add", "-A"]);
+    git(&up, u, &["commit", "-qm", "c1"]);
+    git(&up, u, &["merge", "-q", "--no-ff", "side", "-m", "m"]);
+    git(
+        &up,
+        u,
+        &["update-ref", "refs/remotes/upstream/main", "HEAD"],
+    );
+    let old = list_repo(
+        "newhead-fp-list",
+        &shas[0],
+        &epoch("codeplug-1", &shas[0], ""),
+    );
+    let (new, held) = changed(&old, |l| {
+        add_gits(l, "codeplug-1", &[&s1]);
+        l.upstream_head = s1.clone();
+    });
+    refused(&validate(&up, &old, &new, &held), &["first-parent", &s1]);
+}

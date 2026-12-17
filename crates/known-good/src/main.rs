@@ -445,6 +445,22 @@ fn validate(v: &Validate) {
             ));
         }
     }
+    // NEW's head is where this walk stopped: the baseline or a commit on upstream/main's first-parent line after it (an
+    // ancestor of upstream/main merged in from a side branch is one the walk never examines)
+    if new.upstream_head != base
+        && !git_or_fail(
+            dir,
+            &["rev-list", "--first-parent", &format!("{base}..{main}")],
+        )
+        .lines()
+        .any(|l| l.trim() == new.upstream_head)
+    {
+        fail(format!(
+            "refused: the new upstream_head {} is not on upstream/main's first-parent line after the walk's baseline \
+             {base}",
+            new.upstream_head
+        ));
+    }
     // OLD's head is where the last walk stopped: on the line the walk examines, at the baseline or after it
     if old.upstream_head != base && !range.contains(&old.upstream_head) {
         fail(format!(
