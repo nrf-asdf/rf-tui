@@ -2,8 +2,9 @@
 //! key the transmitter.
 //!
 //! **The licensed operator is in charge. Nothing transmits unless they direct that test at that time**, by typing
-//! `transmit` at a real terminal (stdin and stdout both terminals; no `--yes`, no environment variable, no scripted
-//! form). That confirmation guards against accidents, not against a determined caller (spec 1): anything run under a
+//! `transmit` at a real terminal (stdin and stdout both terminals; no `--yes`, no environment variable), or, for
+//! `test key` only, by giving `--transmit` on its command line ([`OperatorOk::from_transmit_flag`]: the operator's
+//! choice for bench scripts into a dummy load, which removes the at-a-terminal guard). That confirmation guards against accidents, not against a determined caller (spec 1): anything run under a
 //! pseudo-terminal can type the word, and the firmware's own `rfoundry_debug.py` can key the radio without rf-tui.
 //!
 //! # The frame, as built ([`run_onair`])
@@ -63,7 +64,8 @@
 //! # What makes the permit hard to mint
 //!
 //! `Typed`, the one `OperatorConfirmed`, is private to this file and built only in [`permit`], which takes an
-//! [`OperatorOk`]. An `OperatorOk` comes from [`confirm_transmit`] (the typed word at a terminal) or, with feature
+//! [`OperatorOk`]. An `OperatorOk` comes from [`confirm_transmit`] (the typed word at a terminal), from
+//! [`OperatorOk::from_transmit_flag`] (`test key --transmit` only, held there by the same scan), or, with feature
 //! `test-util` only, `OperatorOk::for_test`, which `dm32-proto/tests/permit_callers.rs` keeps out of every shipped
 //! file and out of any target that names a real port. As with the other permits, this stops a careless caller, not a
 //! determined one.
@@ -132,6 +134,15 @@ impl OperatorOk {
     }
 }
 
+impl OperatorOk {
+    /// `test key --transmit`: the operator put the confirmation on the command line (their choice, for a bench script
+    /// keying into a dummy load). It removes the operator-at-a-terminal guard. Called only from `test key`'s
+    /// `--transmit` path (`dm32-proto/tests/permit_callers.rs` holds every other file, tests included, to that).
+    pub fn from_transmit_flag() -> Self {
+        Self { _sealed: () }
+    }
+}
+
 impl fmt::Debug for OperatorOk {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("OperatorOk")
@@ -154,8 +165,8 @@ struct Typed {
 }
 
 // SAFETY (the trait's contract: radio safety and the operator's licence): a `Typed` is built only in `permit`, which
-// takes an `OperatorOk`, which only `confirm_transmit` (the typed word at a terminal) builds outside the test-only
-// constructor.
+// takes an `OperatorOk`, which only `confirm_transmit` (the typed word at a terminal) and `from_transmit_flag` (the
+// operator's `test key --transmit`, by their own choice) build outside the test-only constructor.
 #[allow(unsafe_code)]
 unsafe impl OperatorConfirmed for Typed {}
 

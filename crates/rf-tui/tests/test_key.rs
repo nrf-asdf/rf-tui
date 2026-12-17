@@ -713,3 +713,329 @@ mod frame {
         assert!(!frames(&h).iter().any(is_tx_class));
     }
 }
+
+// ---- `--transmit`: the confirmation on the command line, and the transmit log ----
+
+mod transmit_flag {
+    use super::*;
+    use rf_tui::test_cmd::{TransmitLog, run_test_logged};
+    use std::cell::Cell;
+    use std::path::Path;
+
+    struct Logged {
+        run: Run,
+        handler_installs: u32,
+    }
+
+    /// `test key <args> --port sim` with the transmit log at `log`, `stop` as the interrupt flag.
+    fn key_logged<X: Transport>(
+        t: X,
+        args: &[&str],
+        input: &str,
+        ttys: (bool, bool),
+        log: TransmitLog,
+        stop: &dyn Fn() -> bool,
+    ) -> Logged {
+        let mut v = vec!["test", "key"];
+        v.extend_from_slice(args);
+        v.extend_from_slice(&["--port", "sim"]);
+        let cmd = TestCli::try_parse_from(v).expect("parses").cmd;
+        let mut reader = Cursor::new(input.as_bytes().to_vec());
+        let installs = Cell::new(0u32);
+        let on_confirmed = || {
+            installs.set(installs.get() + 1);
+            Ok(())
+        };
+        let mut e = env(&mut reader, ttys, stop);
+        e.on_confirmed = &on_confirmed;
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = run_test_logged(
+            |_| Ok(ReadOnlyGuard::new(t)),
+            &cmd,
+            &mut e,
+            log,
+            &mut out,
+            &mut err,
+        );
+        Logged {
+            run: Run {
+                code,
+                out: String::from_utf8(out).unwrap(),
+                err: String::from_utf8(err).unwrap(),
+            },
+            handler_installs: installs.get(),
+        }
+    }
+
+    fn lines(dir: &Path) -> Vec<serde_json::Value> {
+        match std::fs::read_to_string(dir.join("transmit-log.jsonl")) {
+            Ok(t) => t
+                .lines()
+                .map(|l| serde_json::from_str(l).expect("one JSON object per line"))
+                .collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    fn tmp() -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .prefix("rftui-txlog")
+            .tempdir()
+            .unwrap()
+    }
+
+    #[test]
+    fn transmit_without_a_terminal_keys_and_passes() {
+        let d = tmp();
+        let (mut r, h) = fm_radio();
+        let o = key_logged(
+            Line::new(&mut r),
+            &["--seconds", "1", "--transmit"],
+            "",
+            (false, false),
+            TransmitLog::At(d.path().to_path_buf()),
+            &|| false,
+        );
+        assert_eq!(o.run.code, 0, "{}", o.run.text());
+        // the plan printed in full, then said to be confirmed by the flag; no prompt
+        assert!(o.run.out.contains("On-air test: key on"), "{}", o.run.out);
+        assert!(o.run.out.contains("power:       L-"), "{}", o.run.out);
+        assert!(
+            o.run.out.contains("confirmed by --transmit"),
+            "{}",
+            o.run.out
+        );
+        assert!(!o.run.out.contains("Type `transmit`"), "{}", o.run.out);
+        assert!(o.run.out.contains("key: PASS"), "{}", o.run.out);
+        // the interrupt handler installed at the confirmation, as for the typed word
+        assert_eq!(o.handler_installs, 1);
+        assert_eq!(h.tx_log().len(), 1);
+        assert_released_then_reblocked(&h);
+        let l = lines(d.path());
+        assert_eq!(l.len(), 1, "{l:?}");
+        let v = &l[0];
+        assert_eq!(v["confirmed_by"], "flag");
+        assert_eq!(v["exit_code"], 0);
+        assert_eq!(v["port"], "sim");
+        assert_eq!(v["tx_hz"], 146_520_000);
+        assert_eq!(v["rx_hz"], 146_520_000);
+        assert_eq!(v["mode"], "fm");
+        assert_eq!(v["seconds"], 1);
+        assert!(v["power"].as_str().unwrap().starts_with("L-"), "{v}");
+        assert!(v["tx_seen_ms"].is_u64(), "{v}");
+        let t = v["time_utc"].as_str().unwrap();
+        assert!(t.ends_with('Z') && t.len() >= 20, "{t}");
+    }
+
+    #[test]
+    fn parrot_has_no_transmit_flag() {
+        assert!(
+            TestCli::try_parse_from([
+                "test",
+                "parrot",
+                "--port",
+                "sim",
+                "--channel",
+                "1",
+                "--transmit"
+            ])
+            .is_err()
+        );
+        assert!(
+            LiveCli::try_parse_from(["live", "probe-refused-ptt", "--port", "sim", "--transmit"])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn a_typed_pass_is_logged_as_typed() {
+        let d = tmp();
+        let (mut r, _h) = fm_radio();
+        let o = key_logged(
+            Line::new(&mut r),
+            &["--seconds", "1"],
+            "transmit\n",
+            (true, true),
+            TransmitLog::At(d.path().to_path_buf()),
+            &|| false,
+        );
+        assert_eq!(o.run.code, 0, "{}", o.run.text());
+        let l = lines(d.path());
+        assert_eq!(l.len(), 1);
+        assert_eq!(l[0]["confirmed_by"], "typed");
+        assert_eq!(l[0]["exit_code"], 0);
+    }
+
+    #[test]
+    fn a_declined_run_is_logged() {
+        let d = tmp();
+        let (mut r, h) = fm_radio();
+        let o = key_logged(
+            Line::new(&mut r),
+            &[],
+            "no\n",
+            (true, true),
+            TransmitLog::At(d.path().to_path_buf()),
+            &|| false,
+        );
+        assert_eq!(o.run.code, 5, "{}", o.run.text());
+        assert!(h.tx_log().is_empty());
+        let l = lines(d.path());
+        assert_eq!(l.len(), 1);
+        assert_eq!(l[0]["confirmed_by"], "declined");
+        assert_eq!(l[0]["exit_code"], 5);
+        assert!(l[0]["tx_seen_ms"].is_null());
+        assert_eq!(l[0]["seconds"], 3);
+    }
+
+    /// Refused after the plan was shown (the VFO retuned while it was read): logged with exit 3.
+    #[test]
+    fn a_run_refused_after_the_plan_is_logged() {
+        let d = tmp();
+        let (mut r, h) = fm_radio();
+        h.set_live_vfo(Some(LiveVfo {
+            rx_hz: 145_500_000,
+            tx_hz: 145_500_000,
+            ..LiveVfo::default()
+        }));
+        let o = key_logged(
+            Line::with(&mut r, |f, h| {
+                if f.0 == RADIO && f.1 == [7, 0xFF] {
+                    h.set_live_vfo(Some(LiveVfo {
+                        rx_hz: 145_550_000,
+                        tx_hz: 145_550_000,
+                        ..LiveVfo::default()
+                    }));
+                    h.set_power(0);
+                }
+            }),
+            &["--transmit"],
+            "",
+            (false, false),
+            TransmitLog::At(d.path().to_path_buf()),
+            &|| false,
+        );
+        assert_eq!(o.run.code, 3, "{}", o.run.text());
+        assert!(h.tx_log().is_empty());
+        let l = lines(d.path());
+        assert_eq!(l.len(), 1);
+        assert_eq!(l[0]["confirmed_by"], "flag");
+        assert_eq!(l[0]["exit_code"], 3);
+        assert_eq!(l[0]["tx_hz"], 145_500_000, "the plan's frequency");
+    }
+
+    /// Refused before any plan (`--tone` in FM): nothing to log.
+    #[test]
+    fn a_run_refused_before_the_plan_is_not_logged() {
+        let d = tmp();
+        let (mut r, _h) = fm_radio();
+        let o = key_logged(
+            Line::new(&mut r),
+            &["--tone", "--transmit"],
+            "",
+            (false, false),
+            TransmitLog::At(d.path().to_path_buf()),
+            &|| false,
+        );
+        assert_eq!(o.run.code, 3, "{}", o.run.text());
+        assert!(lines(d.path()).is_empty());
+    }
+
+    #[test]
+    fn an_unwritable_log_warns_and_the_run_still_passes() {
+        let d = tmp();
+        // the data dir is a file: nothing can be created in it
+        let blocked = d.path().join("not-a-dir");
+        std::fs::write(&blocked, b"x").unwrap();
+        let (mut r, h) = fm_radio();
+        let o = key_logged(
+            Line::new(&mut r),
+            &["--seconds", "1", "--transmit"],
+            "",
+            (false, false),
+            TransmitLog::At(blocked.clone()),
+            &|| false,
+        );
+        assert_eq!(o.run.code, 0, "{}", o.run.text());
+        assert!(
+            o.run.err.contains("warning: the transmit log"),
+            "{}",
+            o.run.err
+        );
+        assert_eq!(h.tx_log().len(), 1);
+        // and a run with no data dir at all says so the same way
+        let (mut r2, _h2) = fm_radio();
+        let o2 = key_logged(
+            Line::new(&mut r2),
+            &["--seconds", "1", "--transmit"],
+            "",
+            (false, false),
+            TransmitLog::Unavailable("no HOME".into()),
+            &|| false,
+        );
+        assert_eq!(o2.run.code, 0, "{}", o2.run.text());
+        assert!(
+            o2.run.err.contains("warning: the transmit log"),
+            "{}",
+            o2.run.err
+        );
+    }
+
+    #[test]
+    fn without_transmit_and_without_a_terminal_it_is_still_refused() {
+        let d = tmp();
+        for ttys in [(false, true), (true, false), (false, false)] {
+            let (mut r, h) = fm_radio();
+            let o = key_logged(
+                Line::new(&mut r),
+                &[],
+                "transmit\n",
+                ttys,
+                TransmitLog::At(d.path().to_path_buf()),
+                &|| false,
+            );
+            assert_eq!(o.run.code, 3, "{}", o.run.text());
+            assert!(frames(&h).is_empty(), "the port never opened");
+        }
+        assert!(lines(d.path()).is_empty());
+    }
+
+    /// Ctrl-C (or a script's SIGTERM) after the start but before the lift: refused, nothing lifted or keyed.
+    #[test]
+    fn an_interrupt_before_the_lift_lifts_nothing_with_transmit() {
+        let d = tmp();
+        let (mut r, h) = fm_radio();
+        let o = key_logged(
+            Line::new(&mut r),
+            &["--transmit"],
+            "",
+            (false, false),
+            TransmitLog::At(d.path().to_path_buf()),
+            &|| true,
+        );
+        assert_eq!(o.run.code, 3, "{}", o.run.text());
+        assert!(o.run.err.contains("nothing was lifted"), "{}", o.run.err);
+        assert!(!frames(&h).iter().any(is_tx_class));
+        assert!(h.fence().block);
+    }
+
+    /// SIGTERM during the hold (the flag the frame polls): PTT released, then the fence re-blocked and confirmed.
+    #[test]
+    fn an_interrupt_during_the_hold_releases_and_reblocks_with_transmit() {
+        let d = tmp();
+        let (mut r, h) = fm_radio();
+        let h2 = h.clone();
+        let stop = move || h2.ptt_down();
+        let o = key_logged(
+            Line::new(&mut r),
+            &["--seconds", "3", "--transmit"],
+            "",
+            (false, false),
+            TransmitLog::At(d.path().to_path_buf()),
+            &stop,
+        );
+        assert_eq!(o.run.code, 10, "{}", o.run.text());
+        assert_released_then_reblocked(&h);
+        assert_eq!(lines(d.path())[0]["exit_code"], 10);
+    }
+}

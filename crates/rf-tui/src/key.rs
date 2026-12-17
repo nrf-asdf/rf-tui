@@ -10,6 +10,19 @@
 //! channel's fence check is on the system's frequency, not the view's), no TX frequency, talkaround or reverse on,
 //! `--tone` in FM, `--tone` on a build without the DMR test tone.
 //!
+//! **`--transmit`** (the operator's choice, for a bench script keying into a dummy load): the confirmation is the flag
+//! on the command line, not the typed word. No terminal is needed and nothing is asked; the plan is still printed in
+//! full, followed by a line saying it was confirmed by `--transmit`. It removes the operator-at-a-terminal guard and
+//! nothing else: every check, the lowest power, the one-frequency fence, the interrupt handler (installed at the
+//! confirmation, as for the typed word) and the cleanup are the same. The token it mints,
+//! [`OperatorOk::from_transmit_flag`], is called only in [`confirmed_by_flag`].
+//!
+//! **The transmit log**: every run that reaches the plan (it is shown, typed or by the flag) appends one JSON line to
+//! `<data dir>/transmit-log.jsonl` ([`TransmitLog`]) once the run has its exit code: `time_utc`, `port`, `tx_hz`,
+//! `rx_hz`, `mode`, `power`, `seconds`, `confirmed_by` (`typed`, `flag`, `declined`), `exit_code`, `tx_seen_ms`
+//! (null when transmitting was never seen). A log that cannot be written is a warning on stderr, never a change to
+//! the result.
+//!
 //! **Pass** (exit 0): the `core` view showed `state=tx` during the hold, and `txlim.refused` was the same before PTT
 //! down and after the fence was blocked again. Otherwise exit 9, with what was and was not seen.
 
@@ -19,13 +32,88 @@ use dm32_proto::guard::ReadOnlyGuard;
 use dm32_proto::transport::Transport;
 use dm32_proto::view;
 
+use crate::confirm::ConfirmError;
 use crate::control::{ControlSession, Identified, LiveStatus, read_status};
 use crate::live_cmd::{LiveEnv, fence_text, where_text};
 use crate::onair::{
-    Audio, EXIT_ABORTED, EXIT_FAIL, EXIT_PASS, EXIT_REFUSED, Evidence, Place, PlanFence,
-    TONE_LEFT_ON, TxPlan, key_up, mhz, parrot_max_ms, run_onair, split_refusal,
+    Audio, EXIT_ABORTED, EXIT_FAIL, EXIT_PASS, EXIT_REFUSED, Evidence, OnAirError, OperatorOk,
+    Place, PlanFence, TONE_LEFT_ON, TxPlan, key_up, mhz, parrot_max_ms, run_onair, split_refusal,
 };
-use crate::test_cmd::{KeyArgs, ask, finish, open_session, report_error};
+use crate::test_cmd::{KeyArgs, TransmitLog, ask, finish, open_session, report_error};
+
+/// What the transmit log records of a run that reached the plan; the exit code and time are added at the end.
+#[derive(Debug, Clone)]
+struct Entry {
+    tx_hz: u32,
+    rx_hz: u32,
+    mode: String,
+    power: String,
+    seconds: u32,
+    confirmed_by: &'static str,
+    tx_seen_ms: Option<u64>,
+}
+
+/// The file in the data dir.
+pub const TRANSMIT_LOG: &str = "transmit-log.jsonl";
+
+/// Appends `e` as one JSON line; a failure is a warning on `err`, never anything else.
+fn write_log(log: &TransmitLog, port: &str, e: &Entry, code: i32, err: &mut dyn Write) {
+    let line = serde_json::json!({
+        "time_utc": jiff::Timestamp::now().to_string(),
+        "port": port,
+        "tx_hz": e.tx_hz,
+        "rx_hz": e.rx_hz,
+        "mode": e.mode,
+        "power": e.power,
+        "seconds": e.seconds,
+        "confirmed_by": e.confirmed_by,
+        "exit_code": code,
+        "tx_seen_ms": e.tx_seen_ms,
+    });
+    let dir = match log {
+        TransmitLog::Off => return,
+        TransmitLog::Unavailable(why) => {
+            let _ = writeln!(
+                err,
+                "warning: the transmit log was not written ({why}); the run's result is unchanged"
+            );
+            return;
+        }
+        TransmitLog::At(d) => d,
+    };
+    let path = dir.join(TRANSMIT_LOG);
+    let r = std::fs::create_dir_all(dir).and_then(|()| {
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)?;
+        f.write_all(format!("{line}\n").as_bytes())
+    });
+    if let Err(x) = r {
+        let _ = writeln!(
+            err,
+            "warning: the transmit log could not be written ({}: {x}); the run's result is unchanged",
+            path.display()
+        );
+    }
+}
+
+/// `--transmit`: the plan printed in full, then that the flag confirmed it, then `env.on_confirmed` (the interrupt
+/// handler), as [`ask`] does after the typed word. The only call of [`OperatorOk::from_transmit_flag`].
+fn confirmed_by_flag(
+    plan: &TxPlan,
+    env: &mut LiveEnv<'_>,
+    out: &mut dyn Write,
+) -> Result<OperatorOk, ConfirmError> {
+    let _ = writeln!(out, "{plan}");
+    let _ = writeln!(
+        out,
+        "Transmission confirmed by --transmit on the command line: no prompt and no terminal check. You, the \
+         operator, are responsible for it."
+    );
+    (env.on_confirmed)().map_err(|e| ConfirmError::Io(std::io::Error::other(e)))?;
+    Ok(OperatorOk::from_transmit_flag())
+}
 
 fn refuse(err: &mut dyn Write, why: impl std::fmt::Display) -> i32 {
     let _ = writeln!(err, "refused: {why}; nothing was sent");
@@ -73,6 +161,7 @@ pub fn key<T: Transport>(
     id: Identified,
     a: &KeyArgs,
     env: &mut LiveEnv<'_>,
+    log: &TransmitLog,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> i32 {
@@ -95,8 +184,13 @@ pub fn key<T: Transport>(
         Ok(s) => s,
         Err(c) => return c,
     };
-    let code = run(&mut s, a, feats.test_tone, env, out, err);
-    finish(&mut s, code, err)
+    let mut entry = None;
+    let code = run(&mut s, a, feats.test_tone, env, &mut entry, out, err);
+    let code = finish(&mut s, code, err);
+    if let Some(e) = entry {
+        write_log(log, &a.port, &e, code, err);
+    }
+    code
 }
 
 fn run<T: Transport>(
@@ -104,6 +198,7 @@ fn run<T: Transport>(
     a: &KeyArgs,
     test_tone: bool,
     env: &mut LiveEnv<'_>,
+    entry: &mut Option<Entry>,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> i32 {
@@ -196,9 +291,39 @@ fn run<T: Transport>(
         s,
         &plan,
         stop,
-        |p| ask(p, env, out),
+        |p| {
+            let r = if a.transmit {
+                confirmed_by_flag(p, env, out)
+            } else {
+                ask(p, env, out)
+            };
+            *entry = Some(Entry {
+                tx_hz: p.hz,
+                rx_hz: st.rx_hz,
+                mode: p.mode.clone(),
+                power: p.power.clone(),
+                seconds: a.seconds,
+                confirmed_by: match (&r, a.transmit) {
+                    (Ok(_), true) => "flag",
+                    (Ok(_), false) => "typed",
+                    (Err(_), _) => "declined",
+                },
+                tx_seen_ms: None,
+            });
+            r
+        },
         |tx, armed| key_up(tx, armed, &plan, timeout, stop),
     );
+    let seen = match &r {
+        Ok(ev) => ev.tx_seen_ms(),
+        Err(OnAirError::Aborted { evidence, .. } | OnAirError::FenceUnknown { evidence, .. }) => {
+            evidence.tx_seen_ms()
+        }
+        Err(_) => None,
+    };
+    if let Some(e) = entry.as_mut() {
+        e.tx_seen_ms = seen;
+    }
     let ev = match r {
         Ok(ev) => ev,
         Err(e) => return report_error(&e, err),

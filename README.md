@@ -69,7 +69,7 @@ Upstream revisions are pinned in `UPSTREAM.lock`; `rf-tui --version` names the o
     rf-tui codeplug write --port PATH --file NEW.bin [--keep-identity] [--backup PATH] [--dry-run] [--replace-keys] [--family fork|upstream] [--accept-clear-transmit] [--accept-unknown-build] [--yes --expect-plan SHA256]
     rf-tui live status|channel|zone|vfo|mode|power|key|watch|tx-fence ... --port PATH   # see `live` below
     rf-tui test parrot --port PATH --channel N|NAME [--seconds S] [--compare]   # TRANSMITS: see `test` below
-    rf-tui test key --port PATH [--seconds S] [--tone]                         # TRANSMITS: see `test` below
+    rf-tui test key --port PATH [--seconds S] [--tone] [--transmit]            # TRANSMITS: see `test` below
     rf-tui iddb build --csv user.csv [--countries LIST] --out DB [--port PATH | --openfw-end ADDR]
     rf-tui iddb show (--port PATH | --file DB [--samples N])
     rf-tui iddb lookup --port PATH ID...
@@ -786,7 +786,7 @@ The same table is in `rf-tui live --help`.
 terminal.
 
     rf-tui test parrot --port PATH --channel N|NAME [--seconds S] [--compare]
-    rf-tui test key --port PATH [--seconds S] [--tone]
+    rf-tui test key --port PATH [--seconds S] [--tone] [--transmit]
 
 `parrot` keys up on a DMR channel of the current zone (by position or name) whose talk target is a parrot (an echo
 service such as 9990), for `--seconds` (2-8, default 3), and passes only on the radio's own evidence that it
@@ -808,6 +808,22 @@ blocked again and confirmed, and the test stops with exit 10. `--tone` is checke
 from. **On the VFO** the power level is the VFO's own setting: the test sets it to the lowest before it asks you, and
 the VFO keeps that after the test, even if you answer anything but `transmit` (set it again with `live power`). On a channel the lowest power is temporary, as after `parrot`.
 
+**`key --transmit` removes the operator-at-a-terminal guard.** It puts the confirmation on the command line, so a
+bench script can key the radio into a dummy load: no terminal is needed, nothing is asked, and whatever runs the
+command transmits. It is meant for bench use into a dummy load only, and **you, the licensed operator, stay
+responsible for every transmission it makes**, exactly as if you had typed the word. It gives up only the typed
+word: the plan is still printed in full (followed by a line saying it was confirmed by `--transmit`), and the
+lowest power, the fence opened to the one TX frequency, `--seconds` 1-9, every check before PTT, the interrupt
+handling (Ctrl-C or SIGTERM before the lift: nothing lifted; after it: PTT released, fence re-blocked and
+confirmed) and the exit codes are the same. `--transmit` exists on `test key` only: `parrot` and the refused-PTT
+probe always ask at a terminal.
+
+**The transmit log.** Every `key` run that reaches the plan (typed, `--transmit`, or declined) appends one JSON line
+to `transmit-log.jsonl` in the data dir: `time_utc`, `port`, `tx_hz`, `rx_hz`, `mode`, `power`, `seconds`,
+`confirmed_by` (`typed`, `flag` or `declined`), `exit_code` and `tx_seen_ms` (null when transmitting was never
+seen). A run refused before the plan is not logged. A log that cannot be written gives a warning on stderr and never
+changes the run or its exit code.
+
 The firmware's TX fence gates every keying `key` can make: PTT (from the debug link as from the radio's own key) is
 denied when the fence does not allow the view's TX frequency, in FM and DMR, on a channel and on the VFO (the VFO is
 the radio's working channel while it is in use), and every keying of the transmitter checks the fence again on the
@@ -822,8 +838,9 @@ Every test runs the same frame:
 3. **The plan**: frequency (and, for `key`, the RX frequency), power, mode, CC / TS, talk target, test tone or
    microphone, how long PTT is held and the radio's own PTT time-out (hold + 300 ms), **how long it can be on air**
    (the time-out plus up to ~1.8 s of DMR tail after release; in FM, plus whatever FM tail the radio is set to send), the number of key-ups, and that you are responsible for the transmission. You type
-   `transmit` (stdin and stdout must be terminals; no `--yes`, no environment variable, no scripted form; this
-   guards against accidents, not against a determined caller).
+   `transmit` (stdin and stdout must be terminals; no `--yes`, no environment variable; this guards against
+   accidents, not against a determined caller). The one exception is `key --transmit` (above), which takes the
+   flag as the confirmation and removes that guard.
 4. Checked again after your answer (the frequency, mode, colour code, time slot, talk target and the lowest power),
    plus: no APRS beacon or ARS registration due within the test's window + 10 s.
 5. The TX fence lifted to the channel's (or the VFO's) TX frequency only (read back), the DMR test tone on (or the
@@ -860,7 +877,7 @@ pattern, and the pass does not depend on it.
 | code | meaning |
 |------|---------|
 | 0 | pass |
-| 3 | refused before anything was transmitted (the port, identify, not a terminal, the channel, pending traffic or a timer due, the power, `--compare` unsupported; `key`: not FM or DMR, talkaround / reverse on, `--tone` in FM or without the test tone, the radio moved after the plan) |
+| 3 | refused before anything was transmitted (the port, identify, not a terminal (`key --transmit` needs none), the channel, pending traffic or a timer due, the power, `--compare` unsupported; `key`: not FM or DMR, talkaround / reverse on, `--tone` in FM or without the test tone, the radio moved after the plan) |
 | 5 | the typed answer was not `transmit` |
 | 8 | the TX fence could not be confirmed blocking at the end (it may be open): check with `live tx-fence status` or power-cycle |
 | 9 | fail: it transmitted, and the radio's evidence does not show a pass |
@@ -871,19 +888,23 @@ The same table is in `rf-tui test --help`. The fence is left blocking when the t
 ### Live control and on-air tests: the operator's rules
 
 **The operator rule.** The licensed operator is in charge. Nothing transmits unless they type `transmit` at a terminal
-(stdin and stdout both terminals) after reading the plan; there is no `--yes`, no environment variable, no plan hash
-and no scripted form. Be honest about what that is: it guards against accidents (a script, a pipe, a pasted
-command, an agent running commands), **not against a determined caller**, who can run anything under a
-pseudo-terminal. The rule is that only the operator runs a test, when they direct it.
+(stdin and stdout both terminals) after reading the plan; there is no `--yes`, no environment variable and no plan
+hash. Be honest about what that is: it guards against accidents (a script, a pipe, a pasted command, an agent
+running commands), **not against a determined caller**, who can run anything under a pseudo-terminal. The rule is
+that only the operator runs a test, when they direct it. **The one exception is `test key --transmit`**, the
+operator's choice for bench scripts into a dummy load: it takes the flag as the confirmation, so it removes even the
+accident guard. Anything that can run the command with that flag keys the radio. The operator stays responsible for
+every transmission it makes; use it only on a bench into a dummy load.
 
 **Pick the port by its USB ID, never by a remembered path.** `rf-tui ports` lists every serial port with its
 `VID:PID` and marks the programming cable (the CH340, `1a86:7523`) `[cable]`, first in the list (`--json`:
 `"likely_cable": true`). Use the path it shows on this plug-in: a device path such as `/dev/cu.usbserial-…` can
 change when the cable is moved to another socket or another hub.
 
-**Run on-air tests from your own terminal.** `test parrot`, `test key` and `live probe-refused-ptt` refuse (exit 3, nothing
-sent, the port not even opened) when stdin or stdout is not a terminal. Do not run them through a script, a pipe or
-another program; read the plan they print, then type the word yourself.
+**Run on-air tests from your own terminal.** `test parrot`, `test key` and `live probe-refused-ptt` refuse (exit 3,
+nothing sent, the port not even opened) when stdin or stdout is not a terminal. Do not run them through a script, a
+pipe or another program; read the plan they print, then type the word yourself. `test key --transmit` is the only
+form that runs without a terminal (above).
 
 **Which commands touch the fence.** `live status`, `live watch` and `live tx-fence status` only read: they never set
 or clear the fence. The first control command (`channel`, `zone`, `vfo`, `mode`, `power`, `key`) sets it to block

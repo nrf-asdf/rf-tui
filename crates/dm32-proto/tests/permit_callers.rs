@@ -674,8 +674,9 @@ fn no_target_calls_the_write_entry_with_a_port() {
 /// What can stand in for the operator's typed word: the commands' library entries (which ask for it through a
 /// `LiveEnv` the caller builds), the confirmation itself, a terminal on the caller's word (`Tty::new(reader, true)`)
 /// and the tests' answer timing.
-const CONFIRM_NEEDLES: [&str; 5] = [
+const CONFIRM_NEEDLES: [&str; 6] = [
     "run_test_with",
+    "run_test_logged",
     "run_live_with",
     "confirm_transmit",
     "Tty::new",
@@ -952,6 +953,112 @@ fn unsafe_code_lints_stay_in_place() {
         assert!(
             allowed.contains(&f.as_str()),
             "{f} allows unsafe code: add it to this list only with a reason"
+        );
+    }
+}
+
+/// `test key --transmit` (operator's choice, 2026-12-18): the confirmation on the command line. The token that stands
+/// for it, `OperatorOk::from_transmit_flag`, is defined once in the on-air frame and called once, from `test key`'s
+/// own file: never from the parrot, the refused-PTT probe, any `live` command, or a test.
+const TRANSMIT_FLAG_TOKEN: &str = "from_transmit_flag";
+const KEY: &str = "crates/rf-tui/src/key.rs";
+
+/// `(file, what)` for each breach: named outside onair.rs and key.rs (src or not), defined other than once in
+/// onair.rs, called other than once in key.rs, or called in key.rs outside the `--transmit` path.
+fn transmit_flag_violations(files: &[(String, String)]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for (f, text) in files {
+        if code_has(text, TRANSMIT_FLAG_TOKEN) && f != ONAIR && f != KEY {
+            out.push((f.clone(), "names the --transmit token".into()));
+        }
+    }
+    let text_of = |f: &str| {
+        files
+            .iter()
+            .find(|(g, _)| g == f)
+            .map(|(_, t)| flat(t))
+            .unwrap_or_default()
+    };
+    let onair = text_of(ONAIR);
+    if onair.matches("fn from_transmit_flag").count() != 1
+        || !onair.contains("pub fn from_transmit_flag() -> Self")
+    {
+        out.push((
+            ONAIR.into(),
+            "must define `pub fn from_transmit_flag() -> Self` once".into(),
+        ));
+    }
+    let key = text_of(KEY);
+    if key.matches(TRANSMIT_FLAG_TOKEN).count() != 1 {
+        out.push((
+            KEY.into(),
+            "must call the --transmit token exactly once".into(),
+        ));
+    }
+    // the one call is in `confirmed_by_flag`, which runs only when `--transmit` was given
+    let Some(start) = key.find("fn confirmed_by_flag") else {
+        out.push((KEY.into(), "has no `fn confirmed_by_flag`".into()));
+        return out;
+    };
+    let body = &key[start..];
+    let end = body[3..].find(" fn ").map_or(body.len(), |i| i + 3);
+    if !body[..end].contains(TRANSMIT_FLAG_TOKEN) {
+        out.push((
+            KEY.into(),
+            "calls the --transmit token outside `confirmed_by_flag`".into(),
+        ));
+    }
+    if key.matches("confirmed_by_flag(").count() != 2
+        || !key.contains("if a.transmit { confirmed_by_flag(")
+    {
+        out.push((
+            KEY.into(),
+            "`confirmed_by_flag` must be defined once and called once, as `if a.transmit { confirmed_by_flag(..`".into(),
+        ));
+    }
+    out
+}
+
+#[test]
+fn only_test_key_transmit_uses_the_flag_token() {
+    let v = transmit_flag_violations(&sources());
+    assert!(
+        v.is_empty(),
+        "{v:?}: an OperatorOk without the typed word comes only from `test key --transmit`"
+    );
+    // the rule has something to check
+    assert_eq!(
+        users(TRANSMIT_FLAG_TOKEN).len(),
+        2,
+        "{:?}",
+        users(TRANSMIT_FLAG_TOKEN)
+    );
+}
+
+/// The rule fires: the token planted in the parrot, the probe's file, a `live` command, the confirmation, the
+/// control session, the CLI or a test fails the scan; so does a second call in key.rs.
+#[test]
+fn a_planted_transmit_flag_token_fails_the_scan() {
+    let real = sources();
+    for file in [
+        "crates/rf-tui/src/parrot.rs",
+        "crates/rf-tui/src/test_cmd.rs",
+        "crates/rf-tui/src/live_cmd.rs",
+        "crates/rf-tui/src/confirm.rs",
+        "crates/rf-tui/src/control.rs",
+        "crates/rf-tui/src/cli.rs",
+        "crates/rf-tui/tests/zz_plant.rs",
+        KEY,
+    ] {
+        let mut copy = real.clone();
+        let line = "let ok = crate::onair::OperatorOk::from_transmit_flag();";
+        match copy.iter_mut().find(|(f, _)| f == file) {
+            Some((_, t)) => t.push_str(&format!("\nfn plant() {{\n    {line}\n}}\n")),
+            None => copy.push((file.to_string(), format!("fn f() {{\n    {line}\n}}\n"))),
+        }
+        assert!(
+            !transmit_flag_violations(&copy).is_empty(),
+            "a planted call in {file} was not caught"
         );
     }
 }

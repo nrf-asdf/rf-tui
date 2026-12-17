@@ -2,7 +2,8 @@
 //! hidden `live probe-refused-ptt` (rung F), which goes through the same frame and never lifts the fence.
 //!
 //! Before the port is opened, stdin and stdout must both be terminals (the operator will be asked to type
-//! `transmit`): a pipe or a script is refused with nothing sent.
+//! `transmit`): a pipe or a script is refused with nothing sent. The one exception is `test key --transmit`, the
+//! confirmation on the command line ([`crate::key`]).
 
 use std::io::Write;
 use std::time::Duration;
@@ -25,7 +26,8 @@ use crate::onair::{
 pub const TEST_EXIT_CODES: &str = "\
 Exit codes:
   0  pass: the radio's own evidence shows the test passed
-  3  refused before anything was transmitted: the port, identify, stdin or stdout not a terminal, a channel that
+  3  refused before anything was transmitted: the port, identify, stdin or stdout not a terminal (key --transmit
+     needs none), a channel that
      does not exist or is not DMR (parrot) or is receive-only, traffic of the radio's own pending or a beacon or
      registration due during the test, the power not settable to the lowest level, --compare without voice capture
      and the test tone, a mode other than FM or DMR or talkaround / reverse on (key), --tone in FM or without the
@@ -47,10 +49,22 @@ cannot catch (SIGKILL, power loss, on Windows closing the console window) or a p
 PTT time-out (the hold + 300 ms) to end the keying, the fence open on the test frequency until a power cycle or a
 later `live` command, and the DMR test tone (RAM only) selected until a power cycle.
 
-You type `transmit` at a terminal for every test: stdin and stdout must both be terminals, and there is no --yes,
-no environment variable and no scripted form. That guards against accidents (a script, a pipe, a pasted command),
-not against a determined caller, who can run anything under a pseudo-terminal. Run a test only when you, the
-licensed operator, direct it. The TX fence is blocking again when the test ends.";
+You type `transmit` at a terminal for every test: stdin and stdout must both be terminals, and there is no --yes
+and no environment variable. That guards against accidents (a script, a pipe, a pasted command), not against a
+determined caller, who can run anything under a pseudo-terminal. Run a test only when you, the licensed operator,
+direct it. The TX fence is blocking again when the test ends.
+
+The one exception: `test key --transmit` puts the confirmation on the command line, so a bench script can key the
+radio into a dummy load. It REMOVES the operator-at-a-terminal guard: no terminal, no prompt, and whatever runs the
+command transmits. Use it only on a bench into a dummy load; you, the licensed operator, stay responsible for every
+transmission it makes. Nothing else changes: the plan is printed (and says it was confirmed by --transmit), the
+lowest power, the fence open to the one TX frequency, every check before PTT, the release and re-block. Parrot and
+every other test keep the typed word.
+
+Every `test key` run that reaches the plan, typed or --transmit, appends one JSON line to
+<data dir>/transmit-log.jsonl: UTC time, port, TX and RX Hz, mode, power, seconds, how it was confirmed (typed,
+flag, declined), the exit code and how long transmitting was seen. A log that cannot be written is a warning, never a
+change to the result.";
 
 const TEST_ABOUT: &str = "\
 Named on-air tests, operator-confirmed: each one sets the lowest power, shows you the plan (frequency, power, mode,
@@ -62,7 +76,12 @@ Key up where the radio is now (its channel or the VFO, FM or DMR; it is not move
 load: the TX fence opened to the one TX frequency the radio keys on (the plan shows it and the RX frequency), the
 lowest power, PTT held --seconds, then released and the fence blocked again. Passes when the radio's own view
 showed it transmitting during the hold and the TX fence refused nothing. On the VFO the lowest power is the VFO's
-own setting and stays after the test.";
+own setting and stays after the test.
+
+--transmit takes the flag as your confirmation, for a bench script keying into a dummy load: no terminal, no prompt.
+It removes the operator-at-a-terminal guard: whatever runs the command transmits, and you, the licensed operator,
+stay responsible for every transmission it makes. Use it only on a bench into a dummy load. Everything else is the
+same. Each run that reaches the plan is logged to <data dir>/transmit-log.jsonl.";
 
 #[derive(Subcommand, Debug, Clone)]
 #[command(about = TEST_ABOUT)]
@@ -88,6 +107,13 @@ pub struct KeyArgs {
     /// otherwise, nothing sent).
     #[arg(long)]
     pub tone: bool,
+    /// The confirmation on the command line, for a bench script keying into a dummy load: no terminal needed and no
+    /// prompt (the plan is still printed in full). THIS REMOVES THE OPERATOR-AT-A-TERMINAL GUARD: whatever runs the
+    /// command keys the radio. Use it only on a bench, into a dummy load; the licensed operator stays responsible for
+    /// every transmission it makes. Every check, the lowest power, the one-frequency fence and the cleanup are the
+    /// same as without it.
+    #[arg(long)]
+    pub transmit: bool,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -129,7 +155,22 @@ pub fn run(cmd: TestCmd, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         on_confirmed: &onair::install_interrupt_handler,
         known_good: crate::known_good_fetch::ensure_fresh_real(err),
     };
-    run_test_with(open_readonly, &cmd, &mut env, out, err)
+    let log = match crate::data_dir::data_dir() {
+        Some(d) => TransmitLog::At(d),
+        None => TransmitLog::Unavailable("no data dir (HOME / LOCALAPPDATA not set)".into()),
+    };
+    run_test_logged(open_readonly, &cmd, &mut env, log, out, err)
+}
+
+/// Where `test key` appends its line to `transmit-log.jsonl` ([`crate::key`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransmitLog {
+    /// In this dir (the data dir; created if missing).
+    At(std::path::PathBuf),
+    /// No dir to log in: each run that reaches the plan warns on stderr with this reason.
+    Unavailable(String),
+    /// No log: [`run_test_with`], the library entry the tests drive.
+    Off,
 }
 
 /// Stdin or stdout not a terminal: refused before the port is opened (exit 3).
@@ -149,7 +190,8 @@ pub(crate) fn terminal_refusal(env: &LiveEnv<'_>, err: &mut dyn Write) -> Option
     Some(EXIT_REFUSED)
 }
 
-/// `test` over whatever `open` returns (the sim in tests). Returns the exit code ([`TEST_EXIT_CODES`]).
+/// `test` over whatever `open` returns (the sim in tests), with no transmit log. Returns the exit code
+/// ([`TEST_EXIT_CODES`]).
 pub fn run_test_with<T: Transport>(
     open: impl FnOnce(&str) -> Result<ReadOnlyGuard<T>, OpenError>,
     cmd: &TestCmd,
@@ -157,7 +199,21 @@ pub fn run_test_with<T: Transport>(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> i32 {
-    if let Some(code) = terminal_refusal(env, err) {
+    run_test_logged(open, cmd, env, TransmitLog::Off, out, err)
+}
+
+/// [`run_test_with`], with `test key`'s transmit log at `log` (the real command: the data dir).
+pub fn run_test_logged<T: Transport>(
+    open: impl FnOnce(&str) -> Result<ReadOnlyGuard<T>, OpenError>,
+    cmd: &TestCmd,
+    env: &mut LiveEnv<'_>,
+    log: TransmitLog,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    // `test key --transmit` is confirmed on the command line: no terminal needed. Every other test asks at one.
+    let flag = matches!(cmd, TestCmd::Key(a) if a.transmit);
+    if !flag && let Some(code) = terminal_refusal(env, err) {
         return code;
     }
     let mut port = match open(cmd.port()) {
@@ -173,7 +229,7 @@ pub fn run_test_with<T: Transport>(
     };
     match cmd {
         TestCmd::Parrot(a) => crate::parrot::parrot(port, id, a, env, out, err),
-        TestCmd::Key(a) => crate::key::key(port, id, a, env, out, err),
+        TestCmd::Key(a) => crate::key::key(port, id, a, env, &log, out, err),
     }
 }
 
