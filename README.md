@@ -802,9 +802,11 @@ when the radio's `core` view showed it transmitting (`state=tx`) during the hold
 frequency, mode, power, how long the radio was seen transmitting (timed by the host's own polls, about every
 250 ms) and the fence's state at the end. Refused with nothing sent: a mode other than FM or DMR, talkaround or
 reverse on, no TX frequency. Between the plan and PTT down the radio must stay where it was (the same channel or the
-VFO, the same RX and TX frequency, mode and power): moved, the test is refused (exit 3). **On the VFO** the power
-level is the VFO's own setting: the test sets it to the lowest, and the VFO keeps that after the test (set it again
-with `live power`). On a channel the lowest power is temporary, as after `parrot`.
+VFO, the same RX and TX frequency, mode and power): moved before the fence is lifted, the test is refused (exit 3,
+nothing transmitted); moved after it (seen in the last read right before PTT down), PTT is not sent, the fence is
+blocked again and confirmed, and the test stops with exit 10. `--tone` is checked again on the read the plan is built
+from. **On the VFO** the power level is the VFO's own setting: the test sets it to the lowest before it asks you, and
+the VFO keeps that after the test, even if you answer anything but `transmit` (set it again with `live power`). On a channel the lowest power is temporary, as after `parrot`.
 
 The firmware's TX fence gates every keying `key` can make: PTT (from the debug link as from the radio's own key) is
 denied when the fence does not allow the view's TX frequency, in FM and DMR, on a channel and on the VFO (the VFO is
@@ -827,7 +829,8 @@ Every test runs the same frame:
 5. The TX fence lifted to the channel's (or the VFO's) TX frequency only (read back), the DMR test tone on (or the
    microphone, said in the plan: `parrot` when the build has none, `key` without `--tone`). Right before PTT down: no scan running, the radio's clock not gone back
    since the last fence check (a restart clears the fence and reverts the test's low power), and, read last, the
-   radio idle with the fence as lifted and the power still the lowest; otherwise no PTT (exit 10). Then PTT down,
+   radio idle with the fence as lifted, the power still the lowest, and the same mode, TX frequency and place
+   (channel or VFO; for `key`, the same channel and RX frequency) as the plan; otherwise no PTT (exit 10). Then PTT down,
    held, with the `core` and `link` views read throughout.
 6. **On every way out the program controls** (done, an error, a transport failure, Ctrl-C, SIGTERM or SIGHUP such
    as a closed terminal or a dropped SSH session, a panic in the test): PTT released first, then the fence

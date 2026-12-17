@@ -15,7 +15,7 @@
 //!    (a channel the test chose, never the VFO; or, for a test that keys where the radio already is, the same
 //!    channel or VFO, the same RX frequency, and talkaround / reverse off), at the plan's frequency and mode, not
 //!    RX-only; the talk target the plan's and not the radio's own ID; nothing the radio
-//!    would send by itself pending (`data.*`, `em.state`, `aprs.*`, `roam.*`); the PTT and fence frames sendable
+//!    would send by itself pending (`data.*`, `em.state`, `aprs.*`, `roam.*`); the DMR test tone only in DMR; the PTT and fence frames sendable
 //!    (a value whose bytes form a stream hazard is refused, never sent).
 //! 2. **Low power**: RADIO op 7 stepped down, each step read back, until the view shows the lowest level.
 //! 3. **The plan** goes to the operator ([`TxPlan`]'s `Display`: frequency, power, mode, CC / TS, talk target, PTT
@@ -29,7 +29,7 @@
 //!    when the plan uses it, then the test's body ([`key_up`]). Right before PTT down, in this order: the `features`
 //!    view (no scan), the `link` view (the clock not gone back since the last fence check, [`Armed`]: a restart
 //!    clears the fence and reverts the test's low power), and last the `core` view (idle, the fence as the plan has
-//!    it, the power still the lowest). Any of those wrong: no PTT, the cleanup below, exit 10. Then PTT down with
+//!    it, the power still the lowest, the plan's mode, TX frequency and place: `place_now`). Any of those wrong: no PTT, the cleanup below, exit 10. Then PTT down with
 //!    `max_ms` = hold + 300, polling the `core` view and the interrupt flag, until the hold ends.
 //!    Ctrl-C (or SIGTERM / SIGHUP, the ctrlc crate's `termination`) after the word but before step 5 refuses with
 //!    nothing lifted.
@@ -373,7 +373,8 @@ impl fmt::Display for TxPlan {
             PlanFence::OneFrequency if self.mode == "fm" => writeln!(
                 f,
                 "  on air:      PTT {} (cut by the radio at {} ms) + the radio's FM tail after release, if it is set \
-                 to send one (a roger beep or end tone, an MDC-1200 ID, a DCS tail)",
+                 to send one (a roger beep or end tone, an MDC-1200 ID, a DCS tail): rf-tui does not bound that \
+                 tail, the radio's own settings do",
                 secs(self.hold_ms),
                 self.max_ms
             )?,
@@ -793,7 +794,8 @@ fn expect_fence(
 /// The key-up most tests make. Right before it, in this order (the idle read last, nearest PTT down): the
 /// `features` view must show no scan running; the `link` view's clock must not have gone back since the last fence
 /// check (`armed`: a restart clears the fence and reverts the test's low power); and the `core` view must show the
-/// radio idle, the fence as the plan has it and the power at the lowest level, as the frame set it. Anything else:
+/// radio idle, the fence as the plan has it, the power at the lowest level, as the frame set it, and the plan's mode,
+/// TX frequency and place ([`Place`]: the VFO or a channel; for `AsFound` the same channel and RX frequency). Anything else:
 /// no PTT, nothing keyed. Then PTT down with the plan's `max_ms`, held `hold_ms` while the `core` view is read about
 /// every 250 ms (the fence must stay as the plan has it: a restart clears it) and the `link` view about every second
 /// (the clock must not go back; each read moves the anchor PTT up is timed from); `stop` (Ctrl-C) is looked at
@@ -840,10 +842,17 @@ pub fn key_up<T: Transport>(
         }
     }
     let core = view::read_section(tx, timeout, view::SECTION_CORE, "core")
-        .and_then(|cs| view::parse_core(&cs).map(|c| (c, cs.get("power").map(str::to_string))));
+        .and_then(|cs| view::parse_core(&cs).map(|c| (c, cs)));
     match core {
-        Ok((c, power)) => {
+        Ok((c, cs)) => {
+            let power = cs.get("power").map(str::to_string);
             ev.refused_before = Some(c.refused);
+            if let Err(why) = place_now(&cs, plan) {
+                return Err(OnAirError::aborted(
+                    format!("{why} right before key-up: PTT not sent"),
+                    ev,
+                ));
+            }
             if c.state != "idle" {
                 return Err(OnAirError::aborted(
                     format!(
@@ -967,6 +976,77 @@ pub fn key_up<T: Transport>(
             }
         }
     }
+}
+
+/// The `core` view read right before PTT down against the plan: the mode and TX frequency (what the fence was lifted
+/// for), and the place (the VFO or a channel; for [`Place::AsFound`] the same channel, RX frequency, and talkaround /
+/// reverse off). A key that is missing or garbled is a mismatch, never a pass.
+fn place_now(cs: &view::Section, plan: &TxPlan) -> Result<(), String> {
+    let get = |k: &str| {
+        cs.get(k)
+            .ok_or_else(|| format!("the core view has no `{k}` key"))
+    };
+    let num = |k: &str| -> Result<u32, String> {
+        let v = get(k)?;
+        v.parse()
+            .map_err(|_| format!("the core view's `{k}` is `{v}`, not a number"))
+    };
+    let mode = get("mode")?;
+    if mode != plan.mode {
+        return Err(format!(
+            "the radio is in {mode} now, the plan says {}",
+            plan.mode
+        ));
+    }
+    let tx_hz = num("tx_hz")?;
+    if tx_hz != plan.hz {
+        return Err(format!(
+            "the radio's TX frequency is {} MHz now, the plan (and the fence) says {} MHz",
+            mhz(tx_hz),
+            mhz(plan.hz)
+        ));
+    }
+    let vfo = get("vfo")? != "0";
+    match plan.place {
+        Place::Channel => {
+            if vfo {
+                return Err("the radio is on the VFO now, the plan was a channel".into());
+            }
+        }
+        Place::AsFound {
+            rx_hz,
+            vfo: plan_vfo,
+            zone_index,
+            zone_pos,
+            channel_number,
+        } => {
+            match (plan_vfo, vfo) {
+                (true, false) => return Err("the radio left the VFO for a channel".into()),
+                (false, true) => {
+                    return Err("the radio is on the VFO now, the plan was a channel".into());
+                }
+                (false, false)
+                    if (num("zone_index")?, num("zone_pos")?, num("channel_number")?)
+                        != (zone_index, zone_pos, channel_number) =>
+                {
+                    return Err("the radio is on another channel than the plan's".into());
+                }
+                _ => {}
+            }
+            let rx = num("rx_hz")?;
+            if rx != rx_hz {
+                return Err(format!(
+                    "the radio receives on {} MHz now, the plan says {} MHz",
+                    mhz(rx),
+                    mhz(rx_hz)
+                ));
+            }
+            if let Some(why) = split_refusal(cs) {
+                return Err(why);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// What the `features` view says is scanning.
@@ -1098,6 +1178,14 @@ fn pre_checks<T: Transport>(s: &mut ControlSession<T>, plan: &TxPlan) -> Result<
     let timeout = s.timeout();
     scan_off(s.port(), timeout).map_err(refused)?;
     if plan.audio == Audio::TestTone {
+        // RADIO op 33 replaces the DMR encoder's input only (debuglink_view_radio.c:375-384): in any other mode the
+        // microphone would go on air under a plan that says test tone
+        if plan.mode != "dmr" {
+            return Err(refused(format!(
+                "the plan uses the DMR test tone, and the radio is in {}: the tone is DMR only",
+                plan.mode
+            )));
+        }
         let timeout = s.timeout();
         let f = view::read_features(s.port(), timeout).map_err(view_err)?;
         if !f.test_tone {
@@ -1231,9 +1319,14 @@ fn where_plan_says<T: Transport>(
             )));
         }
         if d.own_id == id {
-            return Err(refused(
-                "the talk target is the radio's own DMR ID: an echo could not be told from our own transmission",
-            ));
+            return Err(refused(match plan.place {
+                Place::Channel => {
+                    "the talk target is the radio's own DMR ID: an echo could not be told from our own transmission"
+                }
+                Place::AsFound { .. } => {
+                    "the talk target is the radio's own DMR ID: a call to itself; set another talk target first"
+                }
+            }));
         }
     }
     Ok(())

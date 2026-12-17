@@ -548,3 +548,168 @@ fn talkaround_or_reverse_is_refused() {
         "unknown is refused"
     );
 }
+
+// ---- the radio moved after the last check before the lift ----
+
+/// The VFO retuned by hand while the fence was being lifted: the read right before PTT down sees it, and PTT is
+/// never sent (no keying refused by the fence, nothing on air); the frame's cleanup runs (exit 10).
+#[test]
+fn the_vfo_retuned_at_the_fence_lift_sends_no_ptt() {
+    let (mut r, h) = fm_radio();
+    h.set_live_vfo(Some(LiveVfo {
+        rx_hz: 145_500_000,
+        tx_hz: 145_500_000,
+        ..LiveVfo::default()
+    }));
+    let o = key(
+        Line::with(&mut r, |f, h| {
+            if is_fence_one(f) {
+                h.set_live_vfo(Some(LiveVfo {
+                    rx_hz: 145_550_000,
+                    tx_hz: 145_550_000,
+                    ..LiveVfo::default()
+                }));
+                h.set_power(0);
+            }
+        }),
+        &["--seconds", "1"],
+    );
+    assert_eq!(o.code, 10, "{}", o.text());
+    assert!(o.err.contains("PTT not sent"), "{}", o.err);
+    assert!(!frames(&h).iter().any(is_ptt_down), "{:?}", frames(&h));
+    assert_eq!(h.refused_tx(), 0);
+    assert!(h.tx_log().is_empty());
+    assert!(h.fence().block);
+}
+
+/// The radio left the VFO for a channel on the same frequency at the fence lift: not where the plan said, no PTT.
+#[test]
+fn leaving_the_vfo_at_the_fence_lift_sends_no_ptt() {
+    let (mut r, h) = fm_radio();
+    h.set_live_vfo(Some(LiveVfo {
+        rx_hz: 146_520_000,
+        tx_hz: 146_520_000,
+        ..LiveVfo::default()
+    }));
+    let o = key(
+        Line::with(&mut r, |f, h| {
+            if is_fence_one(f) {
+                h.set_live_vfo(None);
+                h.set_power(0);
+            }
+        }),
+        &["--seconds", "1"],
+    );
+    assert_eq!(o.code, 10, "{}", o.text());
+    assert!(o.err.contains("PTT not sent"), "{}", o.err);
+    assert!(!frames(&h).iter().any(is_ptt_down));
+    assert!(h.tx_log().is_empty());
+}
+
+/// DMR when the command looked, FM by the time the session read the radio (switched by hand at the first fence
+/// block): `--tone` is refused on the read the plan is built from, and the tone op (which only feeds the DMR
+/// encoder) is never sent.
+#[test]
+fn a_switch_to_fm_before_the_plan_refuses_tone() {
+    let (mut r, h) = fm_radio();
+    h.set_live_vfo(Some(LiveVfo {
+        rx_hz: 439_000_000,
+        tx_hz: 439_000_000,
+        dmr: true,
+        target: Some((91, false)),
+        ..LiveVfo::default()
+    }));
+    let mut done = false;
+    let o = key(
+        Line::with(&mut r, move |f, h| {
+            if !done && is_block(f) {
+                done = true;
+                h.set_live_vfo(Some(LiveVfo {
+                    rx_hz: 439_000_000,
+                    tx_hz: 439_000_000,
+                    ..LiveVfo::default()
+                }));
+            }
+        }),
+        &["--seconds", "1", "--tone"],
+    );
+    assert_eq!(o.code, 3, "{}", o.text());
+    assert!(o.err.contains("DMR only"), "{}", o.err);
+    assert!(!frames(&h).iter().any(is_tx_class), "{:?}", frames(&h));
+    assert!(h.tx_log().is_empty());
+}
+
+/// On the VFO the power is stepped down before the question: the note says it stays even when the run is declined.
+#[test]
+fn the_vfo_note_says_the_power_stays_even_if_declined() {
+    let (mut r, h) = fm_radio();
+    h.set_live_vfo(Some(LiveVfo::default()));
+    let o = key_with(Line::new(&mut r), &[], "no\n", (true, true));
+    assert_eq!(o.code, 5, "{}", o.text());
+    assert!(o.out.contains("even if you do not go on"), "{}", o.out);
+    assert_eq!(core_key(&mut r, "power"), "0");
+}
+
+/// A talk target that is the radio's own ID: refused in words that fit the key test (no echo is involved).
+#[test]
+fn own_id_target_is_refused_in_key_words() {
+    let (mut r, h) = fm_radio();
+    h.set_live_vfo(Some(LiveVfo {
+        dmr: true,
+        target: Some((9_990_001, true)),
+        ..LiveVfo::default()
+    }));
+    let o = key(Line::new(&mut r), &[]);
+    assert_eq!(o.code, 3, "{}", o.text());
+    assert!(o.err.contains("own DMR ID"), "{}", o.err);
+    assert!(!o.err.contains("echo"), "{}", o.err);
+}
+
+/// The frame itself: a plan with the DMR test tone in FM is refused before anything is lifted (parrot is always
+/// DMR, so this only strengthens it).
+#[cfg(feature = "test-util")]
+mod frame {
+    use super::*;
+    use rf_tui::control::ControlSession;
+    use rf_tui::onair::{Audio, OperatorOk, Place, PlanFence, TxPlan, key_up, run_onair};
+
+    #[test]
+    fn the_test_tone_needs_dmr() {
+        let (mut r, h) = fm_radio();
+        let mut s = ControlSession::open(
+            ReadOnlyGuard::new(Line::new(&mut r)),
+            &Timing::default(),
+            &rf_tui::compat::embedded_list(),
+            T,
+        )
+        .unwrap();
+        let st = s.status().unwrap();
+        let plan = TxPlan {
+            test: "frame".into(),
+            hz: st.tx_hz,
+            power: "the lowest level".into(),
+            mode: st.mode.clone(),
+            cc: None,
+            ts: None,
+            target: None,
+            hold_ms: 1000,
+            max_ms: 1300,
+            keyups: 1,
+            audio: Audio::TestTone,
+            fence: PlanFence::OneFrequency,
+            place: Place::Channel,
+        };
+        let e = run_onair(
+            &mut s,
+            &plan,
+            &|| false,
+            |_| Ok(OperatorOk::for_test()),
+            |tx, armed| key_up(tx, armed, &plan, T, &|| false),
+        )
+        .unwrap_err();
+        assert_eq!(e.exit_code(), 3, "{e}");
+        assert!(e.to_string().contains("DMR"), "{e}");
+        drop(s);
+        assert!(!frames(&h).iter().any(is_tx_class));
+    }
+}

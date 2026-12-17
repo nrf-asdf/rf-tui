@@ -95,13 +95,14 @@ pub fn key<T: Transport>(
         Ok(s) => s,
         Err(c) => return c,
     };
-    let code = run(&mut s, a, env, out, err);
+    let code = run(&mut s, a, feats.test_tone, env, out, err);
     finish(&mut s, code, err)
 }
 
 fn run<T: Transport>(
     s: &mut ControlSession<T>,
     a: &KeyArgs,
+    test_tone: bool,
     env: &mut LiveEnv<'_>,
     out: &mut dyn Write,
     err: &mut dyn Write,
@@ -124,6 +125,21 @@ fn run<T: Transport>(
             return EXIT_REFUSED;
         }
     };
+    // the same checks again on the read the plan is built from: the radio may have changed since the first read
+    let core = match view::read_section(s.port(), timeout, view::SECTION_CORE, "core") {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = writeln!(
+                err,
+                "refused: reading the core view: {e}; nothing was transmitted"
+            );
+            return EXIT_REFUSED;
+        }
+    };
+    if let Some(why) = place_refusal(&st, &core, a.tone, test_tone) {
+        let _ = writeln!(err, "refused: {why}; nothing was transmitted");
+        return EXIT_REFUSED;
+    }
     let target = if st.mode == "dmr" {
         match view::read_dmr(s.port(), timeout) {
             Ok(d) => Some((d.target_id, d.target_private)),
@@ -170,8 +186,9 @@ fn run<T: Transport>(
     if st.vfo {
         let _ = writeln!(
             out,
-            "note: on the VFO the power level is the VFO's own setting: the test sets it to the lowest, and the VFO \
-             keeps that after the test (set it again with `rf-tui live power`)"
+            "note: on the VFO the power level is the VFO's own setting: the test sets it to the lowest before it \
+             asks you, and the VFO keeps that after the test, even if you do not go on (set it again with \
+             `rf-tui live power`)"
         );
     }
     let stop = env.stop;

@@ -29,7 +29,8 @@ Exit codes:
      does not exist or is not DMR (parrot) or is receive-only, traffic of the radio's own pending or a beacon or
      registration due during the test, the power not settable to the lowest level, --compare without voice capture
      and the test tone, a mode other than FM or DMR or talkaround / reverse on (key), --tone in FM or without the
-     test tone in the build (key), the radio moved after the plan was shown (key),
+     test tone in the build (key), the radio moved after the plan was shown and before the fence was lifted
+     (key; moved after the lift: no PTT, exit 10),
      or Ctrl-C after the word but before the fence was lifted
   5  the typed answer was not `transmit`: nothing was transmitted
   8  the TX fence could not be confirmed blocking at the end (or at the start): it may be off. The program checks
