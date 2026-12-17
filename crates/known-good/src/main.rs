@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, exit};
 
 use known_good::watch::{self, FUNCTION_FILES, Hunk};
-use known_good::{Commit, Held, List, Waiver, parse, to_toml, update, waiver_author_ok};
+use known_good::{Area, Commit, Held, List, Waiver, parse, to_toml, update, waiver_author_ok};
 
 const DEBUGLINK_MD: &str = "docs/spec/debuglink.md";
 const BOARD_C: &str = "boards/dm32/board.c";
@@ -122,6 +122,8 @@ fn log(dir: &Path, base: &str, head: &str) -> Vec<(String, Vec<String>)> {
             "--reverse",
             "--first-parent",
             "--diff-merges=first-parent",
+            // a rename is its old path deleted and its new path added: moving a watched file out is a hit
+            "--no-renames",
             "--format=%x00%H",
             "--name-only",
             &range,
@@ -140,21 +142,33 @@ fn show(dir: &Path, rev: &str, path: &str) -> Option<String> {
     git(dir, &["show", &format!("{rev}:{path}")])
 }
 
+/// The hunks of `path` in `sha`'s diff against its first parent; a diff git can't produce fails the job (exit 3)
+/// rather than reading as "no hunks", which would be no hit.
 fn diff_hunks(dir: &Path, sha: &str, path: &str) -> Vec<Hunk> {
-    let d = git(
+    let d = git_or_fail(
         dir,
         &[
             "show",
             "-U0",
             "--format=",
             "--diff-merges=first-parent",
+            "--no-renames",
             sha,
             "--",
             path,
         ],
-    )
-    .unwrap_or_default();
+    );
     watch::hunks(&d)
+}
+
+/// `path` at `rev`: `None` when the tree has no such file (added or deleted on this side); a file the tree has but
+/// git can't read fails the job (exit 3).
+fn show_side(dir: &Path, rev: &str, path: &str) -> Option<String> {
+    let listed = git_or_fail(dir, &["ls-tree", "--name-only", rev, "--", path]);
+    if listed.trim().is_empty() {
+        return None;
+    }
+    Some(show(dir, rev, path).unwrap_or_else(|| fail(format!("can't read {path} at {rev}"))))
 }
 
 /// Reads one side of a diff: (that side's file, the hunks, whether it is the old side) to names.
@@ -171,7 +185,7 @@ fn commit(dir: &Path, sha: &str, changed: Vec<String>) -> Commit {
         let hunks = diff_hunks(dir, sha, path);
         let mut out = Vec::new();
         for (rev, old) in [(parent.as_str(), true), (sha, false)] {
-            if let Some(text) = show(dir, rev, path) {
+            if let Some(text) = show_side(dir, rev, path) {
                 for s in read(&text, &hunks, old) {
                     if !out.contains(&s) {
                         out.push(s);
@@ -203,6 +217,39 @@ fn commit(dir: &Path, sha: &str, changed: Vec<String>) -> Commit {
         debuglink_sections,
         functions,
         flash_map,
+    }
+}
+
+/// Fails the job (exit 3) unless every epoch's `from` can be placed: on upstream/main, at or before the baseline or on
+/// the walked first-parent line, and, within an area, in the order of the ids' numbers (the order
+/// [`known_good::update`] walks them in), each `from` at or after the previous one.
+fn place_epochs(dir: &Path, list: &List, base: &str, head: &str, history: &[Commit]) {
+    for e in &list.epochs {
+        if !is_ancestor(dir, &e.from, head) {
+            fail(format!(
+                "epoch {}'s from {} is not on upstream/main",
+                e.id, e.from
+            ));
+        }
+        if !is_ancestor(dir, &e.from, base) && !history.iter().any(|c| c.sha == e.from) {
+            fail(format!(
+                "epoch {}'s from {} is not on upstream/main's first-parent line",
+                e.id, e.from
+            ));
+        }
+    }
+    let number = |id: &str| id.rsplit_once('-').and_then(|(_, n)| n.parse::<u32>().ok());
+    for area in [Area::Codeplug, Area::Iddb, Area::Live] {
+        let mut es: Vec<_> = list.epochs.iter().filter(|e| e.area == area).collect();
+        es.sort_by_key(|e| number(&e.id));
+        for w in es.windows(2) {
+            if !is_ancestor(dir, &w[0].from, &w[1].from) {
+                fail(format!(
+                    "epoch {} starts at {}, which is not at or after {}'s from {}",
+                    w[1].id, w[1].from, w[0].id, w[0].from
+                ));
+            }
+        }
     }
 }
 
@@ -252,6 +299,7 @@ fn main() {
     for (sha, changed) in log(dir, &base, &head) {
         history.push(commit(dir, &sha, changed));
     }
+    place_epochs(dir, &list, &base, &head, &history);
 
     // the behaviour check, once per commit
     let checked: RefCell<HashMap<String, bool>> = RefCell::new(HashMap::new());

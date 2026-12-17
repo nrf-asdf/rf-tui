@@ -58,6 +58,9 @@ const LIVE: &[Rule] = &[
     Rule::File("core/debuglink/debuglink_view.c"),
     // GET_VIEW: the dmr and dmr_call sections `test` reads
     Rule::File("core/debuglink/debuglink_view_dmr.c"),
+    // GET_VIEW: the aprs and dmr_data sections onair's timers_clear reads before a transmission
+    Rule::File("core/debuglink/debuglink_aprs.c"),
+    Rule::File("core/debuglink/debuglink_dmr_data.c"),
     // RADIO's operation numbers (DL_OP_*) and the view section numbers (the X table)
     Rule::File("core/debuglink/debuglink.h"),
     // added: the command numbers (DL_CMD_*) of every command live sends
@@ -86,21 +89,21 @@ pub const FUNCTION_FILES: &[&str] = &[
 /// The file-scope marker [`functions_at`] gives for a line outside every function.
 pub const FILE_SCOPE: &str = "(file scope)";
 
-const IDDB_FUNCTIONS: &[&str] = &[
-    "core/debuglink/debuglink.c:cmd_storage",
-    "core/debuglink/debuglink.c:(file scope)",
+/// In `debuglink.c`, each area watches every function (the dispatch `serve`, the status and byte helpers, file scope)
+/// except the other commands' `cmd_*` handlers: a helper or a new function is watched, which errs towards a hold.
+const DEBUGLINK_C: &str = "core/debuglink/debuglink.c";
+const IDDB_CMDS: &[&str] = &["cmd_storage"];
+const LIVE_CMDS: &[&str] = &[
+    "cmd_version",
+    "cmd_key",
+    "cmd_ptt",
+    "cmd_get_view",
+    "cmd_radio",
 ];
 
-const LIVE_FUNCTIONS: &[&str] = &[
-    "core/debuglink/debuglink.c:cmd_version",
-    "core/debuglink/debuglink.c:cmd_key",
-    "core/debuglink/debuglink.c:cmd_ptt",
-    "core/debuglink/debuglink.c:cmd_get_view",
-    "core/debuglink/debuglink.c:cmd_radio",
-    "core/debuglink/debuglink.c:(file scope)",
-    // RADIO's feature operations (DL_OP_P25 and on) are handled here
-    "core/debuglink/debuglink_view_radio.c:debuglink_radio_feature_op",
-];
+/// In `debuglink_view_radio.c`, live watches every function: `debuglink_radio_feature_op` (RADIO's feature
+/// operations, DL_OP_P25 and on) and `debuglink_view_radio` (the `features` view onair's scan_state reads).
+const VIEW_RADIO_C: &str = "core/debuglink/debuglink_view_radio.c";
 
 fn rules(area: Area) -> &'static [Rule] {
     match area {
@@ -146,12 +149,20 @@ fn section_name(heading: &str) -> &str {
     }
 }
 
-/// Whether `area` watches the handler function `path:function`.
+/// Whether `area` watches the handler function `path:function` (see [`FUNCTION_FILES`]).
 pub fn function_watched(area: Area, f: &str) -> bool {
-    match area {
-        Area::Codeplug => false,
-        Area::Iddb => IDDB_FUNCTIONS.contains(&f),
-        Area::Live => LIVE_FUNCTIONS.contains(&f),
+    let Some((path, name)) = f.rsplit_once(':') else {
+        return false;
+    };
+    let own = match area {
+        Area::Codeplug => return false,
+        Area::Iddb => IDDB_CMDS,
+        Area::Live => LIVE_CMDS,
+    };
+    match path {
+        DEBUGLINK_C => !name.starts_with("cmd_") || own.contains(&name),
+        VIEW_RADIO_C => area == Area::Live,
+        _ => false,
     }
 }
 
@@ -344,6 +355,43 @@ mod tests {
         assert!(!path_watched(Area::Codeplug, "boards/dm32/board.c"));
         assert!(path_watched(Area::Live, "core/radio/tx_limit.c"));
         assert!(!path_watched(Area::Live, "core/radio/radio_sm.c"));
+    }
+
+    #[test]
+    fn live_handlers() {
+        // views onair/parrot read before transmitting
+        assert!(path_watched(Area::Live, "core/debuglink/debuglink_aprs.c"));
+        assert!(path_watched(
+            Area::Live,
+            "core/debuglink/debuglink_dmr_data.c"
+        ));
+        assert!(function_watched(
+            Area::Live,
+            "core/debuglink/debuglink_view_radio.c:debuglink_view_radio"
+        ));
+        // debuglink.c: everything but another command's handler
+        let dl = |f: &str| format!("core/debuglink/debuglink.c:{f}");
+        for f in [
+            "cmd_radio",
+            "cmd_get_view",
+            "serve",
+            "inject_status",
+            "status_only",
+            "get_u32",
+            "(file scope)",
+        ] {
+            assert!(function_watched(Area::Live, &dl(f)), "live {f}");
+        }
+        for f in ["cmd_storage", "cmd_screenshot", "cmd_read_mem"] {
+            assert!(!function_watched(Area::Live, &dl(f)), "live {f}");
+        }
+        for f in ["cmd_storage", "serve", "status_only", "(file scope)"] {
+            assert!(function_watched(Area::Iddb, &dl(f)), "iddb {f}");
+        }
+        for f in ["cmd_radio", "cmd_key"] {
+            assert!(!function_watched(Area::Iddb, &dl(f)), "iddb {f}");
+        }
+        assert!(!function_watched(Area::Codeplug, &dl("serve")));
     }
 
     #[test]

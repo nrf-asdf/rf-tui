@@ -76,8 +76,8 @@ pub struct Waiver {
 }
 
 /// The list in `text`, or why it is refused: not TOML of this shape, `format` other than 1, an area this crate does
-/// not know, `updated` not `YYYY-MM-DDTHH:MM:SSZ`, an epoch git that is not 8 lowercase hex, or an epoch id that does
-/// not start with its area's name and a dash (`live` with `codeplug-1` would open the wrong area).
+/// not know, `updated` not `YYYY-MM-DDTHH:MM:SSZ`, an epoch git that is not 8 lowercase hex, an epoch id that is not
+/// its area's name, a dash and a number (`live` with `codeplug-1` would open the wrong area), or an id given twice.
 pub fn parse(text: &str) -> Result<List, String> {
     let list: List =
         toml::from_str(text).map_err(|e| format!("the known-good list is malformed: {e}"))?;
@@ -93,14 +93,17 @@ pub fn parse(text: &str) -> Result<List, String> {
             list.updated
         ));
     }
-    for e in &list.epochs {
-        if !e.id.starts_with(&format!("{}-", e.area.name())) {
+    for (i, e) in list.epochs.iter().enumerate() {
+        if id_number(e.area, &e.id).is_none() {
             return Err(format!(
-                "the known-good list's epoch {:?} is in area {}: its id must start \"{}-\"",
+                "the known-good list's epoch {:?} is in area {}: its id must be \"{}-<number>\"",
                 e.id,
                 e.area.name(),
                 e.area.name()
             ));
+        }
+        if list.epochs[..i].iter().any(|o| o.id == e.id) {
+            return Err(format!("the known-good list has epoch {} twice", e.id));
         }
         if let Some(g) = e.gits.iter().find(|g| !is_git8(g)) {
             return Err(format!(
@@ -110,6 +113,16 @@ pub fn parse(text: &str) -> Result<List, String> {
         }
     }
     Ok(list)
+}
+
+/// The `<n>` of an epoch id `<area>-<n>` (decimal), or `None` when the id is not of that shape. Epochs of an area are
+/// ordered by it: a later port has a higher number.
+fn id_number(area: Area, id: &str) -> Option<u32> {
+    let n = id.strip_prefix(area.name())?.strip_prefix('-')?;
+    if n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    n.parse().ok()
 }
 
 fn is_git8(g: &str) -> bool {
@@ -252,17 +265,19 @@ pub fn update(
 /// `upstream_head`, or before the oldest open `held_at` so a waiver can release a held commit.
 ///
 /// - An epoch covers the commits after its `from` and before the next epoch's `from` (by position in `history`; a
-///   `from` not in it is taken to be at or before the baseline). Epochs of an area are ordered that way, ties in list
-///   order.
+///   `from` not in it is taken to be at or before the baseline). Epochs of an area are ordered by their id's number
+///   (`codeplug-2` after `codeplug-1`), never by their place in the file; the job checks that the `from`s' git
+///   ancestry agrees before it calls this.
 /// - Closed epochs (`closed_by`) are left exactly as they are.
 /// - Walking oldest first, a commit already in `gits` is skipped. A commit with [`hits`] holds the epoch unless a
 ///   waiver for (area, commit) passes `waivers_ok`; one without is admitted. A held epoch admits nothing after its
-///   `held_at`: the walk stops there. At an existing `held_at` with no rule (a) hit the hold was the behaviour check's,
-///   which a waiver does not clear (spec 4.1.2 waives rule (a) hits): it stays held and is not checked again.
+///   `held_at`: the walk stops there. At an existing `held_at` with no rule (a) hit the hold was the behaviour check's:
+///   a waiver for (area, commit) that passes `waivers_ok` releases it the same way (and the commit is then exempt from
+///   this walk's bisect); without one it stays held and is not checked again.
 /// - Codeplug only, and only the newest codeplug epoch (rf-tui's committed goldens are its port, so an older epoch's
 ///   commits would always differ): `behaviour_ok` runs at the last commit the walk admitted; if it fails, a bisect
-///   over the commits admitted in this walk finds the first failing one, which holds the epoch with reason `behaviour`, and it and
-///   everything after it are not admitted.
+///   over the commits admitted in this walk (less one released from a behaviour hold by a waiver) finds the first
+///   failing one, which holds the epoch with reason `behaviour`, and it and everything after it are not admitted.
 /// - `upstream_head` becomes the last commit of `history`, and `updated` becomes `now` (or stays, if it is later).
 pub fn update_at(
     list: &List,
@@ -278,11 +293,11 @@ pub fn update_at(
     }
     let pos = |sha: &str| history.iter().position(|c| c.sha == sha).unwrap_or(0);
     for area in [Area::Codeplug, Area::Iddb, Area::Live] {
-        // this area's epochs, ordered by from
+        // this area's epochs, ordered by id number (parse guarantees one, once each)
         let mut order: Vec<usize> = (0..out.epochs.len())
             .filter(|&i| out.epochs[i].area == area)
             .collect();
-        order.sort_by_key(|&i| pos(&out.epochs[i].from));
+        order.sort_by_key(|&i| id_number(area, &out.epochs[i].id).unwrap_or(u32::MAX));
         for (k, &ei) in order.iter().enumerate() {
             if !out.epochs[ei].closed_by.is_empty() {
                 continue;
@@ -292,7 +307,7 @@ pub fn update_at(
                 .get(k + 1)
                 .map_or(history.len(), |&n| pos(&out.epochs[n].from));
             let e = &out.epochs[ei];
-            let (admitted, hold) = walk(
+            let (admitted, hold, released) = walk(
                 area,
                 e,
                 history,
@@ -304,21 +319,28 @@ pub fn update_at(
             // the committed goldens are the newest codeplug epoch's port: only its commits are checked against them
             let newest = k + 1 == order.len();
             let (admitted, hold) = match (area, admitted.last()) {
-                (Area::Codeplug, Some(&last)) if newest && !behaviour_ok(&history[last].sha) => {
-                    // bisect: admitted[hi] fails; find the first that does
-                    let (mut lo, mut hi) = (0, admitted.len() - 1);
+                (Area::Codeplug, Some(&last))
+                    if newest && Some(last) != released && !behaviour_ok(&history[last].sha) =>
+                {
+                    // bisect over the candidates (not the commit a waiver released): the last fails; find the first
+                    let cands: Vec<usize> = admitted
+                        .iter()
+                        .copied()
+                        .filter(|&i| Some(i) != released)
+                        .collect();
+                    let (mut lo, mut hi) = (0, cands.len() - 1);
                     while lo < hi {
                         let mid = (lo + hi) / 2;
-                        if behaviour_ok(&history[admitted[mid]].sha) {
+                        if behaviour_ok(&history[cands[mid]].sha) {
                             lo = mid + 1;
                         } else {
                             hi = mid;
                         }
                     }
-                    let bad = history[admitted[hi]].sha.clone();
+                    let bad = cands[hi];
                     (
-                        admitted[..hi].to_vec(),
-                        Some((bad, vec!["behaviour".to_string()])),
+                        admitted.iter().copied().take_while(|&i| i != bad).collect(),
+                        Some((history[bad].sha.clone(), vec!["behaviour".to_string()])),
                     )
                 }
                 _ => (admitted, hold),
@@ -348,7 +370,11 @@ pub fn update_at(
     (out, held)
 }
 
-/// One epoch's walk over `history[start..end]`: the indices newly admitted, and the hold (commit, reasons) if any.
+/// What one epoch's walk found: the indices newly admitted, the hold (commit, reasons) if any, and the index of a
+/// commit a waiver released from a behaviour hold.
+type Walked = (Vec<usize>, Option<(String, Vec<String>)>, Option<usize>);
+
+/// One epoch's walk over `history[start..end]`.
 fn walk(
     area: Area,
     e: &Epoch,
@@ -357,8 +383,14 @@ fn walk(
     end: usize,
     waivers: &[Waiver],
     waivers_ok: &dyn Fn(&Waiver) -> bool,
-) -> (Vec<usize>, Option<(String, Vec<String>)>) {
+) -> Walked {
     let mut admitted = Vec::new();
+    let mut released = None;
+    let waived = |sha: &str| {
+        waivers
+            .iter()
+            .any(|w| w.area == area && waiver_names(w, sha) && waivers_ok(w))
+    };
     if !e.held_at.is_empty()
         && !history[start.min(history.len())..end.max(start)]
             .iter()
@@ -368,6 +400,7 @@ fn walk(
         return (
             admitted,
             Some((e.held_at.clone(), vec!["held (not in this history)".into()])),
+            None,
         );
     }
     for i in start..end {
@@ -378,19 +411,24 @@ fn walk(
         let reasons = hits(area, &history[i - 1], c);
         if reasons.is_empty() {
             if c.sha == e.held_at {
-                return (admitted, Some((c.sha.clone(), vec!["behaviour".into()])));
+                // a behaviour hold: a waiver releases it, as it does a rule (a) hit
+                if !waived(&c.sha) {
+                    return (
+                        admitted,
+                        Some((c.sha.clone(), vec!["behaviour".into()])),
+                        released,
+                    );
+                }
+                released = Some(i);
             }
             admitted.push(i);
-        } else if waivers
-            .iter()
-            .any(|w| w.area == area && waiver_names(w, &c.sha) && waivers_ok(w))
-        {
+        } else if waived(&c.sha) {
             admitted.push(i);
         } else {
-            return (admitted, Some((c.sha.clone(), reasons)));
+            return (admitted, Some((c.sha.clone(), reasons)), released);
         }
     }
-    (admitted, None)
+    (admitted, None, released)
 }
 
 /// Whether the waiver's `commit` names `sha`: the full hash, or a prefix of at least 8 hex.
@@ -594,6 +632,16 @@ mod tests {
             &epoch("live", "live-1", "\"dd35ee19\""),
         );
         assert!(parse(&text).is_ok());
+        // the rest is a decimal number, and an id appears once
+        for bad in ["live-", "live-x", "live-1a", "live--1"] {
+            let text = list("2026-12-17T00:00:00Z", &epoch("live", bad, "\"dd35ee19\""));
+            assert!(parse(&text).is_err(), "{bad}");
+        }
+        let twice = list(
+            "2026-12-17T00:00:00Z",
+            &(epoch("live", "live-1", "\"dd35ee19\"") + &epoch("live", "live-1", "\"7cdaf075\"")),
+        );
+        assert!(parse(&twice).unwrap_err().contains("live-1"));
         // the embedded seed complies
         assert!(parse(include_str!("../../rf-tui/known-good.toml")).is_ok());
     }

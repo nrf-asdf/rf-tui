@@ -370,7 +370,7 @@ fn behaviour_failure_bisects_to_first_bad() {
     let (out, _) = update_at(&two, &h, &record, &any_waiver, NOW);
     assert_eq!(*seen.borrow(), [sha(8)], "only codeplug-1's run");
     assert_eq!(get(&out, "codeplug-0").gits, gits(&[0, 1, 2, 3]));
-    // the next run: a behaviour hold stays held, and isn't re-checked
+    // the next run: a behaviour hold with no waiver stays held, and isn't re-checked
     let mut l2 = l.clone();
     l2.epochs[0].gits = gits(&[0, 1, 2, 3, 4]);
     l2.epochs[0].held_at = sha(5);
@@ -450,6 +450,37 @@ fn epoch_range_ends_at_next_from() {
 }
 
 #[test]
+fn epochs_ordered_by_id_not_file_order() {
+    // codeplug-2 above codeplug-1 in the file, both froms older than the history (the usual case after a first run):
+    // codeplug-2 is still the newest, takes the new commits and is the one behaviour-checked
+    let l = list(&[
+        epoch("codeplug", "codeplug-2", 91, &[91], None, None),
+        epoch("codeplug", "codeplug-1", 90, &[90], None, None),
+    ]);
+    let seen = std::cell::RefCell::new(vec![]);
+    let record = |s: &str| {
+        seen.borrow_mut().push(s.to_string());
+        true
+    };
+    let (out, _) = update_at(&l, &clean(2), &record, &any_waiver, NOW);
+    assert_eq!(get(&out, "codeplug-1").gits, gits(&[90]));
+    assert_eq!(get(&out, "codeplug-2").gits, gits(&[91, 1, 2]));
+    assert_eq!(*seen.borrow(), [sha(2)]);
+    // froms inside the history, listed backwards
+    let l = list(&[
+        epoch("codeplug", "codeplug-10", 3, &[3], None, None),
+        epoch("codeplug", "codeplug-9", 0, &[0], None, None),
+    ]);
+    let (out, _) = update_at(&l, &clean(5), &ok, &any_waiver, NOW);
+    assert_eq!(
+        get(&out, "codeplug-9").gits,
+        gits(&[0, 1, 2]),
+        "9 < 10 numerically"
+    );
+    assert_eq!(get(&out, "codeplug-10").gits, gits(&[3, 4, 5]));
+}
+
+#[test]
 fn closed_epoch_untouched() {
     let l = list(&[
         epoch("codeplug", "codeplug-0", 0, &[0], Some(1), Some(1)),
@@ -464,4 +495,49 @@ fn closed_epoch_untouched() {
     assert!(held_for(&held, Area::Codeplug).is_none());
     assert_eq!(get(&out, "iddb-1").gits, gits(&[0, 1, 2, 3]));
     assert_eq!(out.waivers, l.waivers, "the job never writes a waiver");
+}
+
+#[test]
+fn waiver_releases_behaviour_hold() {
+    // held at 5 by the behaviour check on an earlier run; the maintainer's waiver for 5 has landed since
+    let mut parts = three();
+    parts[0] = epoch("codeplug", "codeplug-1", 0, &[0, 1, 2, 3, 4], Some(5), None);
+    parts.push(waiver("codeplug", 5));
+    let l = list(&parts);
+    let h = clean(8);
+    let seen = std::cell::RefCell::new(vec![]);
+    let record = |s: &str| {
+        seen.borrow_mut().push(s.to_string());
+        true
+    };
+    let (out, held) = update_at(&l, &h, &record, &any_waiver, NOW);
+    let e = get(&out, "codeplug-1");
+    assert_eq!(
+        e.gits,
+        gits(&[0, 1, 2, 3, 4, 5, 6, 7, 8]),
+        "released, and the walk continues"
+    );
+    assert_eq!(e.held_at, "");
+    assert!(held.is_empty());
+    assert_eq!(
+        *seen.borrow(),
+        [sha(8)],
+        "the run is checked again at its end"
+    );
+    // the waiver covers its own commit only: a later commit that fails the check holds again (here everything from 5
+    // on differs from the committed goldens, so the first after the waived one)
+    let first_bad = sha(5);
+    let fails_from_5 = |s: &str| s < first_bad.as_str();
+    let (out, held) = update_at(&l, &h, &fails_from_5, &any_waiver, NOW);
+    let e = get(&out, "codeplug-1");
+    assert_eq!(e.gits, gits(&[0, 1, 2, 3, 4, 5]));
+    assert_eq!(e.held_at, sha(6));
+    assert_eq!(
+        held_for(&held, Area::Codeplug).unwrap().reasons,
+        ["behaviour"]
+    );
+    // a waiver that fails waivers_ok releases nothing
+    let none = |_: &known_good::Waiver| false;
+    let (out, _) = update_at(&l, &h, &ok, &none, NOW);
+    assert_eq!(get(&out, "codeplug-1").held_at, sha(5));
 }
