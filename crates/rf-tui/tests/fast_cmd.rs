@@ -40,23 +40,42 @@ fn scratch(name: &str) -> PathBuf {
     d
 }
 
-/// The upstream corpus without the two records only the fork's signs mark (a channel of a kind upstream has no name
-/// for, and the fork-format key), so the image shows one family only and a write of it is not refused as mixed.
+/// The upstream corpus without the records only the fork's signs mark (channel 52, a kind upstream has no name for,
+/// and the fork-format key), so the image shows one family only and a write of it is not refused as mixed. Decoded
+/// and re-encoded as upstream; channel 46 (a genuine upstream NXDN channel) stays. The upstream model has no keyring to
+/// take the fork-format key out of (it is a settings-area entry upstream passes through), so that one entry is dropped
+/// from the settings area itself, before the decode.
 fn upstream_only() -> Vec<u8> {
     use dm32_codeplug::image::Image;
+    use dm32_codeplug::kv::{KV_ADDR, KV_SIZE, encode_area, parse_area};
     use dm32_codeplug::model::decode;
-    let mut cp = decode(&Image::from_bytes(CORPUS_UPSTREAM), Family::Fork);
-    for n in [46, 52] {
-        cp.remove_channel(n).unwrap();
-    }
-    while !cp.keyring().keys().is_empty() {
-        cp.remove_key(0).unwrap();
-    }
+    let mut raw = CORPUS_UPSTREAM.to_vec();
+    let stored: [u8; KV_SIZE] = raw[KV_ADDR..KV_ADDR + KV_SIZE].try_into().unwrap();
+    let mut area = parse_area(&stored);
+    let before = area.entries.len();
+    // traffic key 0x1906 holds a keyring key (system 0xFF), the fork's own
+    area.entries
+        .retain(|(k, v)| !(*k == 0x1906 && v[0] == 0xFF));
+    assert_eq!(
+        area.entries.len(),
+        before - 1,
+        "the fork-format key was there"
+    );
+    raw[KV_ADDR..KV_ADDR + KV_SIZE].copy_from_slice(&encode_area(&area, &stored).unwrap());
+    let mut cp = decode(&Image::from_bytes(&raw), Family::Upstream);
+    cp.remove_channel(52).unwrap();
     let b = cp.encode_in_place().unwrap().bytes().to_vec();
-    assert!(matches!(
-        dm32_codeplug::family::image_family(&Image::from_bytes(&b)),
-        dm32_codeplug::family::ImageFamily::Upstream { .. }
-    ));
+    assert!(
+        matches!(
+            dm32_codeplug::family::image_family(&Image::from_bytes(&b)),
+            dm32_codeplug::family::ImageFamily::Upstream { .. }
+        ),
+        "{:?}",
+        dm32_codeplug::family::image_markers(&Image::from_bytes(&b))
+            .iter()
+            .map(|m| (m.family, m.item.clone()))
+            .collect::<Vec<_>>()
+    );
     b
 }
 
@@ -338,8 +357,14 @@ fn three_block_file_for(d: &Path, upstream: bool) -> PathBuf {
     };
     let mut m = decode(&Image::from_bytes(&corpus_at_for(F432775, upstream)), fam);
     m.general.boot_line1 = "FAST PATH".into();
-    m.add_key(Key::new(KeyAlg::Dmr, 33, 0, &"5ee5".repeat(16)))
-        .unwrap();
+    if upstream {
+        // the settings area: upstream keeps no keyring (a key added is not stored), so a channel's kind, whose tag
+        // lives in that area, is the edit
+        m.set_kind(2, Some(dm32_codeplug::tags::Kind::P25)).unwrap();
+    } else {
+        m.add_key(Key::new(KeyAlg::Dmr, 33, 0, &"5ee5".repeat(16)))
+            .unwrap();
+    }
     let f = d.join("want.bin");
     std::fs::write(&f, m.encode_in_place().unwrap().bytes()).unwrap();
     f
@@ -368,13 +393,8 @@ fn settings_block_and_vfo_rules_on(upstream: bool) {
     let done = write_on(fast.port(quiet), &req(&file, &d, false), &mut env());
     assert_eq!(done.code, 0, "{}", done.text());
     let planned = plan_sectors(&done.out);
-    let want: &[u32] = if upstream {
-        &[0x3000, 0x7000]
-    } else {
-        &[0x3000, 0x7000, 0xE000]
-    };
-    for s in want {
-        assert!(planned.contains(s), "0x{s:05X} planned: {}", done.text());
+    for s in [0x3000, 0x7000, 0xE000] {
+        assert!(planned.contains(&s), "0x{s:05X} planned: {}", done.text());
     }
     assert!(
         done.out
@@ -400,6 +420,16 @@ fn settings_block_and_vfo_rules_on(upstream: bool) {
     // the radio's own rules: the live VFO as it was (the window sent is the one read), the settings area written
     assert_eq!(fast.h.live_vfo(), live);
     assert_eq!(fast.h.kv_kept(), 0);
+    if upstream {
+        // upstream's merge: no forced keys, a write with no base sends the file's whole valid area, so the radio
+        // ends holding the file's settings area
+        use dm32_codeplug::kv::{KV_ADDR, KV_SIZE};
+        let want = std::fs::read(&file).unwrap();
+        assert!(
+            after[BASE + KV_ADDR..BASE + KV_ADDR + KV_SIZE] == want[KV_ADDR..KV_ADDR + KV_SIZE],
+            "the settings area is the file's"
+        );
+    }
     // the X path, same radio, same file
     let x = Shared::new(radio_cfg_for(upstream));
     let done = write_on(x.port(quiet), &req(&file, &d, true), &mut env());
@@ -474,9 +504,18 @@ fn falls_back_without_cps_fast_on(upstream: bool) {
 /// the message says what happened, and a re-run converges.
 #[test]
 fn session_timeout_mid_write() {
+    session_timeout_mid_write_on(false);
+}
+
+#[test]
+fn session_timeout_mid_write_upstream() {
+    session_timeout_mid_write_on(true);
+}
+
+fn session_timeout_mid_write_on(upstream: bool) {
     let d = scratch("timeout");
-    let file = three_block_file(&d);
-    let radio = Shared::new(radio_cfg());
+    let file = three_block_file_for(&d, upstream);
+    let radio = Shared::new(radio_cfg_for(upstream));
     let mut blocks = 0;
     let done = write_on(
         radio.port(move |b, h| {
@@ -499,7 +538,7 @@ fn session_timeout_mid_write() {
     assert!(done.err.contains("write it again"), "{}", done.text());
     let done = write_on(radio.port(quiet), &req(&file, &d, false), &mut env());
     assert_eq!(done.code, 0, "{}", done.text());
-    let x = Shared::new(radio_cfg());
+    let x = Shared::new(radio_cfg_for(upstream));
     assert_eq!(
         write_on(x.port(quiet), &req(&file, &d, true), &mut env()).code,
         0
@@ -1271,4 +1310,32 @@ fn wrong_address_caught_by_verify() {
         blk(&before, 0x4000),
         "the stray write landed"
     );
+}
+
+/// The refusal twins on an upstream radio: an image that is not one family's is refused before anything is sent. The
+/// upstream corpus as it is holds a fork sign (channel 52 and a fork-format key); the fork's own corpus is the other
+/// family's image.
+#[test]
+fn mixed_or_fork_image_to_the_upstream_radio_is_refused_upstream() {
+    let d = scratch("mixed-upstream");
+    for (name, base) in [("mixed", CORPUS_UPSTREAM), ("fork", CORPUS)] {
+        let file = d.join(format!("{name}.bin"));
+        let mut b = base.to_vec();
+        b[0x37A1..0x37A4].copy_from_slice(&F432775);
+        b[0x37A5..0x37A8].copy_from_slice(&F432775);
+        std::fs::write(&file, b).unwrap();
+        let radio = Shared::new(radio_cfg_for(true));
+        let before = radio.h.flash();
+        let done = write_on(radio.port(quiet), &req(&file, &d, false), &mut env());
+        assert_ne!(done.code, 0, "{name}: {}", done.text());
+        assert!(!done.out.contains("written"), "{name}: {}", done.text());
+        assert!(
+            done.err.to_lowercase().contains("nothing was sent"),
+            "{name}: {}",
+            done.text()
+        );
+        assert_eq!(radio.h.x_requests(), 0, "{name}");
+        assert_eq!(radio.h.fast_requests(4), 0, "{name}: no BLOCK");
+        assert!(before == radio.h.flash(), "{name}: the radio is as it was");
+    }
 }
