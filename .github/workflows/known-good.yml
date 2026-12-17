@@ -1,0 +1,111 @@
+# Daily: walks upstream RadioFoundry's new commits and extends (or holds) the known-good list that rf-tui reads to
+# decide which builds it may write to. The list lives on the `known-good` branch as known-good.toml; this job commits
+# only there and never pushes to main. A commit that needs a human look holds its area and opens one issue (see
+# docs/known-good.md for how the maintainer reviews it).
+# known-good-job exits 3 when it cannot be sure (an epoch it cannot place, an unreadable diff, a behaviour check that
+# cannot run): the run then fails and nothing is committed or reported as held.
+name: Known-good
+on:
+  schedule:
+    - cron: "17 5 * * *"   # daily, 05:17 UTC
+  workflow_dispatch:
+permissions:
+  contents: write
+  issues: write
+concurrency:
+  group: known-good
+jobs:
+  known-good:
+    if: github.repository == 'nrf-asdf/rf-tui'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      GH_TOKEN: ${{ github.token }}
+      UPSTREAM_URL: https://github.com/RadioFoundry/RadioFoundry
+    steps:
+      # the job's code, from main
+      - uses: actions/checkout@v4
+      # the list, with its whole history: the job asks git who added each waiver
+      - uses: actions/checkout@v4
+        with:
+          ref: known-good
+          path: list
+          fetch-depth: 0
+      - name: Clone upstream
+        run: git clone --filter=blob:none --origin upstream "$UPSTREAM_URL" "$RUNNER_TEMP/upstream"
+      # conformance.yml's Node version; the behaviour check (regen.sh --check-at) runs upstream's editor under it
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+      - name: Toolchain
+        run: rustup toolchain install
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: known-good-cargo-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+      - name: Build the job
+        run: cargo build --release --locked -p known-good
+      - name: Run the job
+        # a failure here (exit 3 included) fails the run; the list is written only when the job succeeded
+        run: |
+          set -euo pipefail
+          DM32_UPSTREAM_DIR="$RUNNER_TEMP/upstream" target/release/known-good-job \
+            --upstream "$RUNNER_TEMP/upstream" \
+            --list list/known-good.toml \
+            --regen "$GITHUB_WORKSPACE/conformance/upstream/regen.sh" \
+            > "$RUNNER_TEMP/held.jsonl"
+          echo "held:"; cat "$RUNNER_TEMP/held.jsonl"
+      - name: Commit the list
+        run: |
+          cd list
+          # `updated` moves on every run; a commit is only worth making when something else changed
+          if git diff --quiet -I'^updated = ' -- known-good.toml; then
+            echo "no change to the list"
+            git checkout -- known-good.toml
+            exit 0
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add known-good.toml
+          head="$(sed -n 's/^upstream_head = "\(.\{8\}\).*/\1/p' known-good.toml)"
+          git commit -m "known-good: upstream at $head"
+          git push origin HEAD:known-good
+      - name: Open an issue for each held commit
+        run: |
+          set -euo pipefail
+          open_titles="$(gh issue list --state open --limit 200 --json title --jq '.[].title')"
+          while IFS= read -r line; do
+            [ -n "$line" ] || continue
+            area="$(jq -r .area <<<"$line")"
+            sha="$(jq -r .sha <<<"$line")"
+            short="${sha:0:8}"
+            title="known-good: $area held at $short"
+            if grep -Fxq "$title" <<<"$open_titles"; then
+              echo "already open: $title"
+              continue
+            fi
+            {
+              echo "The daily known-good job holds the \`$area\` area at upstream commit [\`$short\`]($UPSTREAM_URL/commit/$sha)."
+              echo "Radios on builds after it stay read-only for \`$area\` until a person reviews it."
+              echo
+              echo "Why it was held:"
+              jq -r '.reasons[] | "- `" + . + "`"' <<<"$line"
+              echo
+              echo "If the change does not alter the format rf-tui writes, add a waiver to \`known-good.toml\` on the \`known-good\` branch"
+              echo "(a waiver counts only when the maintainer's own commit adds it):"
+              echo
+              echo '```toml'
+              echo '[[waiver]]'
+              echo "area = \"$area\""
+              echo "commit = \"$short\""
+              echo 'by = "maintainer"'
+              echo 'note = "reviewed: no format change"'
+              echo '```'
+              echo
+              echo "If it does change the format, port rf-tui to it instead. Both forms are in docs/known-good.md."
+            } > "$RUNNER_TEMP/issue.md"
+            gh issue create --title "$title" --body-file "$RUNNER_TEMP/issue.md"
+          done < "$RUNNER_TEMP/held.jsonl"

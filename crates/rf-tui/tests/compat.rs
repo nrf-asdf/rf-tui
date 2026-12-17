@@ -148,7 +148,7 @@ fn upstream_unknown_build_read_only() {
         Access::ReadOnly(ReadOnlyReason::NotKnownGood {
             area: rf_tui::compat::Area::Codeplug,
             radio_git: "5277f73a".into(),
-            list_updated: "2026-12-17T00:00:00Z".into(),
+            list_updated: rf_tui::compat::embedded_list().updated,
         })
     );
     // the fork's build reported by an upstream radio is not known either: the lists are per family

@@ -10,8 +10,9 @@ use dm32_proto::version::{RadioFamily, family};
 pub use known_good::{Area, List};
 
 const COMPAT_TOML: &str = include_str!("../compat.toml");
-/// The known-good list as this build was released with it (an offline first run decides from it).
-const KNOWN_GOOD_TOML: &str = include_str!("../known-good.toml");
+/// The known-good list as this build was released with it (an offline first run decides from it). build.rs copies
+/// either the committed `known-good.toml` or, in a release build, a newer valid file named by `KNOWN_GOOD_FILE`.
+const KNOWN_GOOD_TOML: &str = include_str!(concat!(env!("OUT_DIR"), "/known-good.toml"));
 
 /// The known-good epochs this build was ported to: an upstream build is known-good for an area only through one of
 /// these.
@@ -300,6 +301,19 @@ pub fn describe_areas(areas: &[(Area, Access)]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// With KNOWN_GOOD_FILE unset (build.rs sets RF_KNOWN_GOOD_OVERRIDE only when it used one) the build embeds the
+    /// committed seed byte for byte.
+    #[test]
+    fn default_build_embeds_the_committed_seed() {
+        if option_env!("RF_KNOWN_GOOD_OVERRIDE").is_some() {
+            return; // a release build with a newer list: not the default path
+        }
+        let committed =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/known-good.toml"))
+                .expect("read the committed seed");
+        assert_eq!(KNOWN_GOOD_TOML, committed);
+    }
 
     #[test]
     fn describe_areas_says_which() {

@@ -46,6 +46,8 @@ windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32
 
 [build-dependencies]
 toml = "0.8"
+# checks a newer list handed in through KNOWN_GOOD_FILE before it is embedded (build.rs)
+known-good = { path = "../known-good" }
 
 [dev-dependencies]
 tempfile = "3"

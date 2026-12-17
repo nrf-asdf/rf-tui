@@ -21,6 +21,19 @@ jobs:
       - uses: actions/checkout@v4
       - name: Toolchain
         run: rustup toolchain install
+      # The release carries the newest known-good list: the daily job's file from the known-good branch, if it can be
+      # fetched. crates/rf-tui/build.rs embeds it only if it parses and its `updated` is newer than the committed
+      # seed's; otherwise (no branch yet, no network, a bad file) the build uses the committed seed. Never fatal.
+      - name: Newest known-good list
+        continue-on-error: true
+        run: |
+          f="${RUNNER_TEMP:-/tmp}/known-good.toml"
+          if curl -fsSL --max-time 30 -o "$f" "https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/known-good/known-good.toml"; then
+            echo "KNOWN_GOOD_FILE=$f" >> "$GITHUB_ENV"
+            grep '^updated' "$f" || true
+          else
+            echo "::notice::no known-good list fetched; the committed seed is used"
+          fi
       - name: zig, pinned and checksum-verified
         run: |
           if command -v zig >/dev/null 2>&1 && [ "$(zig version)" = "$ZIG_VERSION" ]; then
@@ -51,6 +64,19 @@ jobs:
       - uses: actions/checkout@v4
       - name: Toolchain
         run: rustup toolchain install
+      # The release carries the newest known-good list: the daily job's file from the known-good branch, if it can be
+      # fetched. crates/rf-tui/build.rs embeds it only if it parses and its `updated` is newer than the committed
+      # seed's; otherwise (no branch yet, no network, a bad file) the build uses the committed seed. Never fatal.
+      - name: Newest known-good list
+        continue-on-error: true
+        run: |
+          f="${RUNNER_TEMP:-/tmp}/known-good.toml"
+          if curl -fsSL --max-time 30 -o "$f" "https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/known-good/known-good.toml"; then
+            echo "KNOWN_GOOD_FILE=$f" >> "$GITHUB_ENV"
+            grep '^updated' "$f" || true
+          else
+            echo "::notice::no known-good list fetched; the committed seed is used"
+          fi
       - run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
       - run: tools/dist.sh --targets aarch64-apple-darwin,x86_64-apple-darwin
       - run: tools/check-dist.sh

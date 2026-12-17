@@ -116,7 +116,11 @@ fn touch_dry_run_with(
 fn embedded_list_is_the_seed() {
     let l = embedded_list();
     assert_eq!(l.format, 1);
-    assert_eq!(l.updated, "2026-12-17T00:00:00Z");
+    // the committed seed, unless a release build embedded a newer list (KNOWN_GOOD_FILE)
+    let committed =
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/known-good.toml")).unwrap();
+    let committed = known_good::parse(&committed).unwrap();
+    assert!(l.updated >= committed.updated);
     let ids: Vec<&str> = l.epochs.iter().map(|e| e.id.as_str()).collect();
     assert_eq!(ids, rf_tui::compat::SUPPORTED_EPOCHS);
 }
@@ -155,7 +159,7 @@ fn upstream_unlisted_git_not_known_good() {
             Access::ReadOnly(ReadOnlyReason::NotKnownGood {
                 area,
                 radio_git: "0badc0de".into(),
-                list_updated: "2026-12-17T00:00:00Z".into(),
+                list_updated: embedded_list().updated,
             }),
             "{}",
             area.name()
