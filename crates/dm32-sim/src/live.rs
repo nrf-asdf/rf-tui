@@ -17,6 +17,7 @@
 //! 20 sets the scan state only), the backlight's dropped first key, dual watch, TX time-out, the radio's local beeps
 //! (counted as `deny_beeps` only), RSSI (fixed). Transmit tones ARE modelled where they hold or delay RF
 //! ([`TxTones`]: talk permits, DMR end-tone tail holds, FM roger / end tone, the DCS tail).
+//! Talkaround and reverse (upstream's `split`) are not modelled: the core view has no `split` key, as in the fork.
 //!
 //! Known differences (none lets the sim transmit where the radio would not): the radio's band list has a 220-230
 //! MHz bench band (boards/dm32/board.c:46-47) that only manual FM keys (radio_sm.c:1750-1753 `key_tx`), so channel PTT

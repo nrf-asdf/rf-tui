@@ -361,6 +361,17 @@ pub fn split_refusal(core: &view::Section) -> Option<String> {
     }
 }
 
+/// `live tone`'s outcome: both tones, `(already set)` when nothing was sent, then where the tone lives
+/// ([`tone_note`]): a re-run on the VFO still says the tone is saved.
+pub fn tone_line((rx, tx): (Tone, Tone), already: bool, note: &str) -> String {
+    format!(
+        "RX tone {}, TX tone {}{} {note}",
+        tone_text(&rx),
+        tone_text(&tx),
+        if already { " (already set)" } else { "" }
+    )
+}
+
 /// A tone as `live tone` and `live status` print it: `none`, `CTCSS 88.5 Hz`, `DCS 023N` / `DCS 023I`.
 pub(crate) fn tone_text(t: &Tone) -> String {
     match *t {
@@ -1278,12 +1289,7 @@ fn set_tone<T: Transport>(
     let seen = |(rx, tx): (Tone, Tone)| (!which.rx() || rx == t) && (!which.tx() || tx == t);
     if seen(now) {
         // as `channel` and `zone` say "(already there)": nothing to send
-        let _ = writeln!(
-            out,
-            "RX tone {}, TX tone {} (already set)",
-            tone_text(&now.0),
-            tone_text(&now.1)
-        );
+        let _ = writeln!(out, "{}", tone_line(now, true, note));
         return 0;
     }
     if let Err(e) = s.command(|g| g.radio(RadioOp::tone(which, t))) {
@@ -1298,12 +1304,7 @@ fn set_tone<T: Transport>(
             Err(e) => return session_exit(SessionError::View(e), true, err),
         };
         if seen(tones) {
-            let _ = writeln!(
-                out,
-                "RX tone {}, TX tone {} {note}",
-                tone_text(&tones.0),
-                tone_text(&tones.1)
-            );
+            let _ = writeln!(out, "{}", tone_line(tones, false, note));
             return 0;
         }
     }

@@ -1694,3 +1694,24 @@ fn tone_refused_during_talkaround_or_reverse() {
         "a garbled value is not taken as off"
     );
 }
+
+#[test]
+fn tone_line_keeps_the_note_when_already_set() {
+    use rf_tui::live_cmd::{tone_line, tone_note};
+    let t = (Tone::Ctcss(885), Tone::Ctcss(885));
+    let vfo = tone_note(true, "P");
+    let l = tone_line(t, true, &vfo);
+    assert!(
+        l.starts_with("RX tone CTCSS 88.5 Hz, TX tone CTCSS 88.5 Hz (already set)"),
+        "{l}"
+    );
+    assert!(
+        l.contains("saved with the VFO"),
+        "the VFO note on a re-run: {l}"
+    );
+    let l = tone_line(t, false, &tone_note(false, "P"));
+    assert_eq!(
+        l,
+        "RX tone CTCSS 88.5 Hz, TX tone CTCSS 88.5 Hz (temporary on a channel)"
+    );
+}
