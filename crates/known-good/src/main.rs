@@ -16,7 +16,8 @@
 //! are re-checked ([`known_good::validate_hits`]): for each epoch NEW adds to, every commit of its span is scanned in
 //! order, its rule (a) hits read from DIR against its first parent, and the first with hits and no OLD waiver whose
 //! author check passes on OLD's history is where the walk holds: no added git may be at or after it, or outside the
-//! span. The walk's baseline must be on `upstream/main`'s first-parent line. The author check reads OLD's history, so
+//! span. The walk's baseline and OLD's `upstream_head` must be on `upstream/main`'s first-parent line, and the epochs
+//! must place as the walk places them, up to NEW's `upstream_head`. The author check reads OLD's history, so
 //! OLD must be the list file as committed in a whole (not shallow) clone of the list's branch. A hold is released only
 //! by a waiver that passes the same check. Only git reads DIR:
 //! nothing in it is built or run.
@@ -285,19 +286,28 @@ fn commit(dir: &Path, sha: &str, changed: Vec<String>) -> Commit {
     }
 }
 
-/// Fails the job (exit 3) unless every epoch's `from` can be placed: on upstream/main, at or before the baseline or on
-/// the walked first-parent line, and, within an area, in the order of the ids' numbers (the order
-/// [`known_good::update`] walks them in), each `from` at or after the previous one.
-fn place_epochs(dir: &Path, list: &List, base: &str, head: &str, history: &[Commit]) {
+/// Why an epoch's `from` can't be placed, if one can't: each must be on upstream/main (an ancestor of `head`, the walk's
+/// last commit), at or before the baseline or on the walked first-parent line (`walked`, the commits after the
+/// baseline), and, within an area, in the order of the ids' numbers (the order [`known_good::update`] walks them in),
+/// each `from` at or after the previous one. The walk fails on it (exit 3); `--validate-update` refuses, with NEW's
+/// `upstream_head` as `head`, so that a head cut short can't leave a newer epoch's `from` out of reach and stretch its
+/// span back over the older epoch's commits.
+fn place_epochs(
+    dir: &Path,
+    list: &List,
+    base: &str,
+    head: &str,
+    walked: &[&str],
+) -> Result<(), String> {
     for e in &list.epochs {
         if !is_ancestor(dir, &e.from, head) {
-            fail(format!(
-                "epoch {}'s from {} is not on upstream/main",
+            return Err(format!(
+                "epoch {}'s from {} is not on upstream/main at or before {head}",
                 e.id, e.from
             ));
         }
-        if !is_ancestor(dir, &e.from, base) && !history.iter().any(|c| c.sha == e.from) {
-            fail(format!(
+        if !is_ancestor(dir, &e.from, base) && !walked.contains(&e.from.as_str()) {
+            return Err(format!(
                 "epoch {}'s from {} is not on upstream/main's first-parent line",
                 e.id, e.from
             ));
@@ -309,13 +319,14 @@ fn place_epochs(dir: &Path, list: &List, base: &str, head: &str, history: &[Comm
         es.sort_by_key(|e| number(&e.id));
         for w in es.windows(2) {
             if !is_ancestor(dir, &w[0].from, &w[1].from) {
-                fail(format!(
+                return Err(format!(
                     "epoch {} starts at {}, which is not at or after {}'s from {}",
                     w[1].id, w[1].from, w[0].id, w[0].from
                 ));
             }
         }
     }
+    Ok(())
 }
 
 /// Whether waiver `w` counts: the commit on the list's branch that added its `commit = "..."` line to `list_name` (in
@@ -434,6 +445,19 @@ fn validate(v: &Validate) {
             ));
         }
     }
+    // OLD's head is where the last walk stopped: on the line the walk examines, at the baseline or after it
+    if old.upstream_head != base && !range.contains(&old.upstream_head) {
+        fail(format!(
+            "refused: the old upstream_head {} is not on upstream/main's first-parent line from the walk's baseline \
+             {base} to the new head {}",
+            old.upstream_head, new.upstream_head
+        ));
+    }
+    // the epochs placed as the walk places them, against the history up to NEW's head
+    let walked: Vec<&str> = range.iter().map(String::as_str).collect();
+    if let Err(e) = place_epochs(dir, &new, &base, &new.upstream_head, &walked) {
+        fail(format!("refused: {e}"));
+    }
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
@@ -518,7 +542,10 @@ fn main() {
     for (sha, changed) in log(dir, &base, &head) {
         history.push(commit(dir, &sha, changed));
     }
-    place_epochs(dir, &list, &base, &head, &history);
+    let walked: Vec<&str> = history[1..].iter().map(|c| c.sha.as_str()).collect();
+    if let Err(e) = place_epochs(dir, &list, &base, &head, &walked) {
+        fail(e);
+    }
 
     // the behaviour check, once per commit
     let checked: RefCell<HashMap<String, bool>> = RefCell::new(HashMap::new());

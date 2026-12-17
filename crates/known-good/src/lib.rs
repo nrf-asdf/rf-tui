@@ -619,11 +619,21 @@ pub fn validate_hits(
                 return Err(format!("epoch {} is not in the old list", n.id));
             };
             let added: Vec<&String> = n.gits.iter().filter(|g| !o.gits.contains(g)).collect();
+            let start = pos(&n.from) + 1;
+            let end = order.get(k + 1).map_or(len, |m| pos(&m.from));
+            // a hold outside the span stays as it is and admits nothing, waiver or not, as in the walk
+            if !o.held_at.is_empty()
+                && !(start..end).any(|h| range[h - 1] == o.held_at)
+                && (!added.is_empty() || n.held_at != o.held_at)
+            {
+                return Err(format!(
+                    "epoch {} is held at {}, outside its span: the walk keeps that hold and adds nothing",
+                    n.id, o.held_at
+                ));
+            }
             if added.is_empty() {
                 continue;
             }
-            let start = pos(&n.from) + 1;
-            let end = order.get(k + 1).map_or(len, |m| pos(&m.from));
             // the walk's rule (a) scan: where it holds, and why
             let mut stop = end;
             let mut hold = None;

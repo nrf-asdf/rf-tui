@@ -1193,3 +1193,103 @@ fn recheck_refuses_a_baseline_off_the_first_parent_line() {
     let (new, held) = changed(&old, |l| l.upstream_head = merge.clone());
     refused(&validate(&up, &old, &new, &held), &["first-parent"]);
 }
+
+/// The validator places the epochs as the walk does: a tampered `check` that stops `upstream_head` short of a newer
+/// epoch's `from` (a port the maintainer pushed after the last run) must not make that epoch's span reach back over
+/// the older epoch's commits.
+#[test]
+fn validate_places_epochs_as_the_walk_does() {
+    let one = |d: &Path| write(d, "README.md", "1\n");
+    let two = |d: &Path| write(d, "README.md", "2\n");
+    let port = codeplug_edit("/* new format */\n");
+    let four = |d: &Path| write(d, "README.md", "4\n");
+    let (up, shas) = upstream("place-trunc-up", &[&one, &two, &port, &four]);
+    let closed = epoch("codeplug-1", &shas[0], "")
+        .replace("closed_by = \"\"", &format!("closed_by = \"{}\"", shas[3]))
+        .replace(
+            &format!("gits = [\"{}\"]", &shas[0][..8]),
+            &format!("gits = [\"{}\", \"{}\"]", &shas[0][..8], &shas[1][..8]),
+        );
+    let old = list_repo(
+        "place-trunc-list",
+        &shas[1],
+        &(closed + &epoch("codeplug-2", &shas[3], "")),
+    );
+    // c2 is codeplug-1's era: the head cut short at it puts codeplug-2's from out of reach
+    let (new, held) = changed(&old, |l| {
+        add_gits(l, "codeplug-2", &[&shas[2]]);
+        l.upstream_head = shas[2].clone();
+    });
+    refused(&validate(&up, &old, &new, &held), &["codeplug-2", &shas[3]]);
+    // the honest update, to the real head: c4 into codeplug-2
+    let (new, held) = changed(&old, |l| {
+        add_gits(l, "codeplug-2", &[&shas[4]]);
+        l.upstream_head = shas[4].clone();
+    });
+    accepted(&validate(&up, &old, &new, &held));
+}
+
+/// OLD's `upstream_head` must be on the first-parent line the walk examined (the baseline or after it), even when an
+/// older hold pulls the baseline back past it.
+#[test]
+fn validate_refuses_an_old_head_off_the_first_parent_line() {
+    let (up, shas) = upstream("oldhead-fp-up", &[&|d: &Path| write(d, "README.md", "1\n")]);
+    let u = "u@example.com";
+    git(&up, u, &["checkout", "-q", "-b", "side"]);
+    write(&up, "side.md", "s\n");
+    git(&up, u, &["add", "-A"]);
+    git(&up, u, &["commit", "-qm", "s"]);
+    let side = git(&up, u, &["rev-parse", "HEAD"]);
+    git(&up, u, &["checkout", "-q", "main"]);
+    write(&up, "README.md", "2\n");
+    git(&up, u, &["add", "-A"]);
+    git(&up, u, &["commit", "-qm", "c2"]);
+    git(&up, u, &["merge", "-q", "--no-ff", "side", "-m", "m"]);
+    let merge = git(&up, u, &["rev-parse", "HEAD"]);
+    git(
+        &up,
+        u,
+        &["update-ref", "refs/remotes/upstream/main", "HEAD"],
+    );
+    // live-1 held at c1: the baseline is c0, and the old head (on the side branch) is not on the line from it
+    let old = list_repo(
+        "oldhead-fp-list",
+        &side,
+        &epoch("live-1", &shas[0], &shas[1]),
+    );
+    let (new, held) = changed(&old, |l| l.upstream_head = merge.clone());
+    refused(&validate(&up, &old, &new, &held), &["first-parent", &side]);
+}
+
+/// The head never goes back.
+#[test]
+fn validate_refuses_a_head_that_goes_back() {
+    let one = |d: &Path| write(d, "README.md", "1\n");
+    let two = |d: &Path| write(d, "README.md", "2\n");
+    let (up, shas) = upstream("head-back-up", &[&one, &two]);
+    let old = list_repo("head-back-list", &shas[2], &epoch("live-1", &shas[0], ""));
+    let (new, held) = changed(&old, |l| l.upstream_head = shas[1].clone());
+    refused(&validate(&up, &old, &new, &held), &["not at or after"]);
+}
+
+/// A hold outside its epoch's span stays held and admits nothing in the walk, waiver or not: so too here.
+#[test]
+fn recheck_keeps_a_hold_outside_its_span() {
+    let edit = codeplug_edit("/* edited */\n");
+    let two = |d: &Path| write(d, "README.md", "2\n");
+    let three = |d: &Path| write(d, "README.md", "3\n");
+    let (up, shas) = upstream("hold-span-up", &[&edit, &two, &three]);
+    // codeplug-1 starts at c2 but is held at c1, before its from; the maintainer waived c1
+    let old = list_repo(
+        "hold-span-list",
+        &shas[2],
+        &epoch("codeplug-1", &shas[2], &shas[1]),
+    );
+    add_waiver(&old, MAINTAINER, &shas[1]);
+    let (new, held) = changed(&old, |l| {
+        add_gits(l, "codeplug-1", &[&shas[3]]);
+        l.epochs[0].held_at.clear();
+        l.upstream_head = shas[3].clone();
+    });
+    refused(&validate(&up, &old, &new, &held), &["codeplug-1", &shas[1]]);
+}

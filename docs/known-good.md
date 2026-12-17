@@ -26,7 +26,10 @@ output is not trusted. `publish` holds the write token and runs nothing from ups
 crate itself and runs `known-good-job --validate-update`, which refuses anything the walk cannot produce. The epochs'
 ids, areas, `from` and `closed_by` must be unchanged, and a closed epoch (one with `closed_by` set) must be exactly as
 it was. Each open epoch's `gits` may only grow, and only by commits on upstream's main line that the walk examined.
-`upstream_head` may only move forward along upstream main. A new hold must be at an examined commit, and an existing
+`upstream_head` may only move forward along upstream main's first-parent line, from where the last run stopped. The
+epochs are placed as the walk places them, against upstream's history up to the new `upstream_head`: every `from`
+must be on that line (or before where the walk starts), in the order of the ids' numbers, so a head cut short cannot
+leave a newer epoch's start out of reach and stretch its span back over an older epoch's commits. A new hold must be at an examined commit, and an existing
 hold may be cleared or moved on only when the list already has a waiver for that area naming the held commit that you
 added (the same rule the walk uses: the full hash or a prefix of at least 8 hex characters, and the same author
 check, read from the `known-good` branch's history). Until it has one, the held epoch
@@ -37,8 +40,10 @@ that epoch's span (after its `from`, before the next epoch of the area), oldest 
 alone, the paths, flash map values and debug-link sections and functions each changed against its first parent. The
 first commit that hits the area and has no waiver for that area and commit that you added (the same author check the
 walk makes, read from the `known-good` branch's history) is where the walk holds: no commit at or after it, and none
-outside the span, may be added. So a tampered `check` cannot leave a hold out, skip a hit and add a commit after it,
-carry on past a later hit once your waiver has released an earlier one, or move a commit into another epoch. Each held line must name a real hold,
+outside the span, may be added. A hold outside its epoch's span stays as it is and the epoch gains nothing, waiver or not, as in the
+walk. So a tampered `check` cannot leave a hold out, skip a hit and add a commit after it, carry on past a later hit
+once your waiver has released an earlier one, or move a commit into another epoch. Each held line must name a real
+hold,
 with short reasons, and there are at most 20 of them. On any violation the run fails, nothing is committed and no
 issue is opened. What `publish` commits is not `check`'s file itself but the list the validator read, written out
 again by main's code (`known-good-job --canonical`), so a comment or an unknown key in `check`'s file never reaches
@@ -46,9 +51,10 @@ the branch.
 
 The one thing `publish` cannot re-check is the behaviour check: it runs upstream's editor, which is code from
 upstream, and that runs only in `check`. This is the one accepted residual risk: a tampered `check` could hide a
-change that alters behaviour only, one with no path, flash map or debug-link hit, and admit it. Nothing else it could
-do lets a commit onto the list; it could still admit fewer commits than the walk would, or hold where the walk would
-not, which costs only availability.
+change that alters behaviour only, one with no path, flash map or debug-link hit, and admit it. Every other way onto
+the list is re-derived by `publish` from git and the `known-good` branch alone. What `check` can still do is admit fewer
+commits than the walk would (stop early, or cut `upstream_head` short), or hold where the walk would not, which costs
+only availability.
 
 `check` also records the `known-good` commit it read. That record is untrusted like the rest, so `publish` fetches
 `known-good` from origin and goes on only when the branch's tip is exactly that commit; it then validates against the
