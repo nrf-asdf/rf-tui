@@ -43,7 +43,7 @@ use dm32_proto::view::{
     self, Call, Fence, LastCall, Section, ViewError, read_core, read_link, read_section,
 };
 
-use crate::compat::{Access, Area, List, access_for_area, describe};
+use crate::compat::{Access, Area, List, ReadOnlyReason, access_for_area, describe};
 use crate::gates::DM32_BOARDS;
 
 /// Why a session could not start, or a command could not be sent.
@@ -108,9 +108,51 @@ pub fn identify_live(
     timing: &Timing,
     list: &List,
 ) -> Result<Identified, SessionError> {
+    identify_checked(t, timing, list, false)
+}
+
+/// The radio passed identify for the read-only `live` subcommands (`status`, `watch`). Built only by
+/// [`identify_live_view`]; it is not an [`Identified`], so it cannot start a control session.
+#[derive(Debug, Clone)]
+pub struct ViewIdentified {
+    git: String,
+}
+
+impl ViewIdentified {
+    pub fn git(&self) -> &str {
+        &self.git
+    }
+}
+
+/// Identify for the read-only `live` subcommands (spec 4.1, 6.1: `live status` and `live watch` are reads and need
+/// no `live` epoch): as [`identify_live`], except that an upstream build not on the known-good list for `live` is
+/// accepted. Open firmware over the debug link, a family this build can tell, programming not locked and a DM-32
+/// board are still required. Sends only the identify probes.
+pub fn identify_live_view(
+    t: &mut dyn Transport,
+    timing: &Timing,
+    list: &List,
+) -> Result<ViewIdentified, SessionError> {
+    identify_checked(t, timing, list, true).map(|id| ViewIdentified { git: id.git })
+}
+
+fn identify_checked(
+    t: &mut dyn Transport,
+    timing: &Timing,
+    list: &List,
+    reads_only: bool,
+) -> Result<Identified, SessionError> {
     let fw = identify(t, timing).map_err(|e| SessionError::Refused(format!("identify: {e}")))?;
     let access = access_for_area(&fw, Area::Live, list);
-    if access != Access::ReadWrite {
+    let unlisted_read = reads_only
+        && matches!(
+            access,
+            Access::ReadOnly(ReadOnlyReason::NotKnownGood {
+                area: Area::Live,
+                ..
+            })
+        );
+    if access != Access::ReadWrite && !unlisted_read {
         return Err(SessionError::Refused(describe(&access)));
     }
     let Firmware::OpenFw {

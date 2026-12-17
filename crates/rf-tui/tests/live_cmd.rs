@@ -217,6 +217,60 @@ fn live_refused_on_unlisted_build_upstream() {
     assert_eq!(h.channel(), 1);
 }
 
+/// Spec 4.1 and 6.1: `live status` and `live watch` are reads and need no `live` epoch. On an upstream build no list
+/// admits, both work and send nothing but reads, while control (`channel`) is still refused with nothing sent.
+#[test]
+fn status_and_watch_work_on_unlisted_build_upstream() {
+    let (mut r, h) = radio_upstream();
+    let o = run_on_list(
+        Borrowed(&mut r),
+        &["status"],
+        "",
+        (false, false),
+        empty_list(),
+    );
+    assert_eq!(o.code, 0, "{}{}", o.out, o.err);
+    assert!(o.out.contains("firmware: git dd35ee19"), "{}", o.out);
+    let o = run_on_list(
+        WallClock::new(&mut r, &h),
+        &["watch", "--for", "1"],
+        "",
+        (false, false),
+        empty_list(),
+    );
+    assert_eq!(o.code, 0, "{}{}", o.out, o.err);
+    let f = frames(&h);
+    assert!(
+        f.iter().all(|x| !is_control(x) && !is_fence_block(x)),
+        "status and watch only read"
+    );
+    let o = run_on_list(r, &["channel", "2"], "", (false, false), empty_list());
+    assert_eq!(o.code, 3, "{}{}", o.out, o.err);
+    assert!(o.err.contains("read-only for live"), "{}", o.err);
+    let f = frames(&h);
+    assert!(!f.iter().any(is_fence_block) && f.iter().all(|x| !is_control(x)));
+    assert!(!h.fence().block);
+    assert_eq!(h.channel(), 1);
+}
+
+/// The reads still need a DM-32 over the debug link: an unlisted upstream build reporting another board gets no
+/// `live status` either.
+#[test]
+fn status_on_unlisted_build_still_needs_a_dm32_upstream() {
+    let mut c = SimConfig::upstream().with_codeplug(CORPUS_UPSTREAM);
+    c.version_text = c.version_text.replace("board=DM-32UV", "board=DM-36");
+    let r = SimRadio::new(c);
+    let h = r.handle();
+    let o = run_on_list(r, &["status"], "", (false, false), empty_list());
+    assert_eq!(o.code, 3, "{}{}", o.out, o.err);
+    assert!(o.err.contains("not a DM-32"), "{}", o.err);
+    assert!(
+        frames(&h)
+            .iter()
+            .all(|x| !is_control(x) && !is_fence_block(x))
+    );
+}
+
 #[test]
 fn key_refused_off_home_screen_upstream() {
     let (r, h) = radio_upstream();

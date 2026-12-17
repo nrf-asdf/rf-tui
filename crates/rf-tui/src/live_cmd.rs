@@ -19,7 +19,8 @@ use dm32_proto::view::{self, Fence};
 
 use crate::confirm::{self, ConfirmError, Tty};
 use crate::control::{
-    ControlSession, Identified, LiveStatus, SessionError, identify_live, read_status,
+    ControlSession, Identified, LiveStatus, SessionError, identify_live, identify_live_view,
+    read_status,
 };
 use crate::onair;
 
@@ -320,6 +321,13 @@ pub fn run_live_with<T: Transport>(
             return EXIT_REFUSED;
         }
     };
+    // `status` and `watch` only read: they need no `live` epoch (spec 4.1, 6.1), and never get an `Identified`
+    if let LiveCmd::Status(_) | LiveCmd::Watch(_) = cmd {
+        if let Err(e) = identify_live_view(&mut port, &env.timing, &env.known_good) {
+            return session_exit(e, false, err);
+        }
+        return view_cmd(&mut port, cmd, env, out, err);
+    }
     let id = match identify_live(&mut port, &env.timing, &env.known_good) {
         Ok(id) => id,
         Err(e) => return session_exit(e, false, err),
@@ -350,19 +358,9 @@ pub fn run_live_with<T: Transport>(
         }
     }
     match cmd {
-        LiveCmd::Status(a) => match read_status(&mut port, timeout) {
-            Ok(s) => {
-                let build = view::read_build(&mut port, timeout).map_err(|e| e.to_string());
-                let scan = crate::onair::scan_state(&mut port, timeout);
-                print_status(&s, &build, &scan, a.json, out);
-                0
-            }
-            Err(e) => {
-                let _ = writeln!(err, "reading the radio's view: {e}");
-                EXIT_REFUSED
-            }
-        },
-        LiveCmd::Watch(a) => watch(&mut port, a, env, out, err),
+        LiveCmd::Status(_) | LiveCmd::Watch(_) => {
+            unreachable!("the read-only subcommands returned above")
+        }
         LiveCmd::TxFence(FenceCmd::Status(_)) => match view::read_core(&mut port, timeout) {
             Ok(c) => {
                 let _ = writeln!(out, "tx fence: {}", fence_text(c.fence, c.refused));
@@ -402,6 +400,33 @@ pub fn run_live_with<T: Transport>(
             |s, (), err| power(s, a.level, out, err),
         ),
         LiveCmd::Key(a) => key(port, id, a, timeout, out, err),
+    }
+}
+
+/// `live status` and `live watch`: reads only, after [`identify_live_view`].
+fn view_cmd<T: Transport>(
+    port: &mut ReadOnlyGuard<T>,
+    cmd: &LiveCmd,
+    env: &LiveEnv<'_>,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    let timeout = env.timeout;
+    match cmd {
+        LiveCmd::Status(a) => match read_status(port, timeout) {
+            Ok(s) => {
+                let build = view::read_build(port, timeout).map_err(|e| e.to_string());
+                let scan = crate::onair::scan_state(port, timeout);
+                print_status(&s, &build, &scan, a.json, out);
+                0
+            }
+            Err(e) => {
+                let _ = writeln!(err, "reading the radio's view: {e}");
+                EXIT_REFUSED
+            }
+        },
+        LiveCmd::Watch(a) => watch(port, a, env, out, err),
+        _ => unreachable!("only status and watch are view commands"),
     }
 }
 
