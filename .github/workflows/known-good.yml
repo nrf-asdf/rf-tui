@@ -1,7 +1,11 @@
 # Daily: walks upstream RadioFoundry's new commits and extends (or holds) the known-good list that rf-tui reads to
 # decide which builds it may write to. The list lives on the `known-good` branch as known-good.toml; this job commits
-# only there and never pushes to main. A commit that needs a human look holds its area and opens one issue (see
-# docs/known-good.md for how the maintainer reviews it).
+# only there and never pushes to main.
+# Two jobs, so that no write token is anywhere near code from upstream: `check` runs the job (and with it upstream's
+# editor under Node, via regen.sh) with read-only permissions and no credentials; `publish` holds the write token, only
+# handles the files `check` produced, and builds and runs nothing.
+# A commit that needs a human look holds its area and opens one issue (see docs/known-good.md for how the maintainer
+# reviews it).
 # known-good-job exits 3 when it cannot be sure (an epoch it cannot place, an unreadable diff, a behaviour check that
 # cannot run): the run then fails and nothing is committed or reported as held.
 name: Known-good
@@ -10,27 +14,31 @@ on:
     - cron: "17 5 * * *"   # daily, 05:17 UTC
   workflow_dispatch:
 permissions:
-  contents: write
-  issues: write
+  contents: read
 concurrency:
   group: known-good
 jobs:
-  known-good:
+  check:
     if: github.repository == 'nrf-asdf/rf-tui'
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    permissions:
+      contents: read
     env:
-      GH_TOKEN: ${{ github.token }}
       UPSTREAM_URL: https://github.com/RadioFoundry/RadioFoundry
     steps:
       # the job's code, from main
       - uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
       # the list, with its whole history: the job asks git who added each waiver
       - uses: actions/checkout@v4
         with:
           ref: known-good
           path: list
           fetch-depth: 0
+          persist-credentials: false
       - name: Clone upstream
         run: git clone --filter=blob:none --origin upstream "$UPSTREAM_URL" "$RUNNER_TEMP/upstream"
       # conformance.yml's Node version; the behaviour check (regen.sh --check-at) runs upstream's editor under it
@@ -49,29 +57,59 @@ jobs:
       - name: Build the job
         run: cargo build --release --locked -p known-good
       - name: Run the job
-        # a failure here (exit 3 included) fails the run; the list is written only when the job succeeded
+        # a failure here (exit 3 included) fails the run, and `publish` does not start; the list is written only when
+        # the job succeeded
         run: |
           set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/out"
           DM32_UPSTREAM_DIR="$RUNNER_TEMP/upstream" target/release/known-good-job \
             --upstream "$RUNNER_TEMP/upstream" \
             --list list/known-good.toml \
             --regen "$GITHUB_WORKSPACE/conformance/upstream/regen.sh" \
-            > "$RUNNER_TEMP/held.jsonl"
-          echo "held:"; cat "$RUNNER_TEMP/held.jsonl"
+            > "$RUNNER_TEMP/out/held.jsonl"
+          cp list/known-good.toml "$RUNNER_TEMP/out/known-good.toml"
+          echo "held:"; cat "$RUNNER_TEMP/out/held.jsonl"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: known-good-result
+          path: ${{ runner.temp }}/out/
+          retention-days: 7
+          if-no-files-found: error
+
+  publish:
+    needs: check
+    if: github.repository == 'nrf-asdf/rf-tui'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      UPSTREAM_URL: https://github.com/RadioFoundry/RadioFoundry
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: known-good
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          name: known-good-result
+          path: ${{ runner.temp }}/out
       - name: Commit the list
         run: |
-          cd list
           # `updated` moves on every run; a commit is only worth making when something else changed
-          if git diff --quiet -I'^updated = ' -- known-good.toml; then
+          if diff -q -I'^updated = ' known-good.toml "$RUNNER_TEMP/out/known-good.toml" >/dev/null; then
             echo "no change to the list"
-            git checkout -- known-good.toml
             exit 0
           fi
+          cp "$RUNNER_TEMP/out/known-good.toml" known-good.toml
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git add known-good.toml
           head="$(sed -n 's/^upstream_head = "\(.\{8\}\).*/\1/p' known-good.toml)"
           git commit -m "known-good: upstream at $head"
+          git pull --rebase origin known-good
           git push origin HEAD:known-good
       - name: Open an issue for each held commit
         run: |
@@ -89,7 +127,7 @@ jobs:
             fi
             {
               echo "The daily known-good job holds the \`$area\` area at upstream commit [\`$short\`]($UPSTREAM_URL/commit/$sha)."
-              echo "Radios on builds after it stay read-only for \`$area\` until a person reviews it."
+              echo "Radios on this build and later ones stay read-only for \`$area\` until a person reviews it."
               echo
               echo "Why it was held:"
               jq -r '.reasons[] | "- `" + . + "`"' <<<"$line"
@@ -108,4 +146,4 @@ jobs:
               echo "If it does change the format, port rf-tui to it instead. Both forms are in docs/known-good.md."
             } > "$RUNNER_TEMP/issue.md"
             gh issue create --title "$title" --body-file "$RUNNER_TEMP/issue.md"
-          done < "$RUNNER_TEMP/held.jsonl"
+          done < "$RUNNER_TEMP/out/held.jsonl"
