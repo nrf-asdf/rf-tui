@@ -264,6 +264,32 @@ fn unknown_build_scripted_needs_flag() {
     assert!(sent(&h) > 0, "{}", done.text());
 }
 
+/// The flag and the dry run never skip the round trip: a codeplug that does not come back identically is refused
+/// (exit 3, nothing sent) whatever else was given.
+#[test]
+fn unknown_build_flag_does_not_skip_round_trip() {
+    let d = scratch("flag-rt");
+    let cfg = upstream(GIT).with_codeplug(&corrupt(UPSTREAM_CORPUS));
+    // the hash is never reached: the check refuses before the plan exists
+    let hash = "0".repeat(64);
+    let mut scripted = req(&d);
+    scripted.yes = true;
+    scripted.accept_unknown_build = true;
+    scripted.expect_plan = Some(hash);
+    let (done, h) = run(cfg.clone(), &scripted, "");
+    assert_eq!(done.code, EXIT_REFUSED, "{}", done.text());
+    assert!(done.err.contains("back identically"), "{}", done.text());
+    assert_eq!(sent(&h), 0, "{}", done.text());
+
+    let mut dry = req(&d);
+    dry.dry_run = true;
+    dry.accept_unknown_build = true;
+    let (done, h) = run(cfg, &dry, "");
+    assert_eq!(done.code, EXIT_REFUSED, "{}", done.text());
+    assert!(done.err.contains("back identically"), "{}", done.text());
+    assert_eq!(sent(&h), 0, "{}", done.text());
+}
+
 /// Review focus 4: a codeplug holding a kind this build does not know. The check must keep its bytes (it re-encodes
 /// to the same ones) rather than pass because the kind was dropped from both sides.
 #[test]
