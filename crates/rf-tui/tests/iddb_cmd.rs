@@ -1254,7 +1254,7 @@ fn unknown_family_refuses_codeplug_and_iddb_writes() {
 #[test]
 fn iddb_write_allowed_on_upstream() {
     // spec 4.3: upstream's DM-32 storage claim is the fork's (no NAND range on boards/dm32), so a build known-good for
-    // `iddb` (dd35ee19, the maintainer's radio) takes the write with every gate the fork's has: a dry run reaches the plan
+    // `iddb` (dd35ee19, the pinned build) takes the write with every gate the fork's has: a dry run reaches the plan
     let d = scratch("upstream");
     let f = db_file(&d, &users(50, 3_100_001));
     let mut r = req(&f, &d.join("b"));

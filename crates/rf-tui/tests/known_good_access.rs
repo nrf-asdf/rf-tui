@@ -125,7 +125,7 @@ fn embedded_list_is_the_seed() {
     assert_eq!(ids, rf_tui::compat::SUPPORTED_EPOCHS);
 }
 
-/// Review focus 3: the maintainer's radio, on upstream dd35ee19, stays read & write in every area after the catch-up.
+/// Review focus 3: the pinned upstream build dd35ee19 stays read & write in every area after the catch-up.
 #[test]
 fn pinned_build_known_good_all_areas() {
     let fw = firmware(SimConfig::upstream());
@@ -144,7 +144,7 @@ fn pinned_build_known_good_all_areas() {
     // the gates agree: live identifies, a codeplug write reaches its plan
     let id = live(SimConfig::upstream()).expect("live control identifies dd35ee19");
     assert_eq!(id.git(), "dd35ee19");
-    let (code, out, err) = touch_dry_run(SimConfig::upstream(), UPSTREAM_CORPUS, "maintainer");
+    let (code, out, err) = touch_dry_run(SimConfig::upstream(), UPSTREAM_CORPUS, "pinned-build");
     assert_eq!(code, 0, "{out}{err}");
     assert!(out.contains("dry run"), "{out}{err}");
 }
@@ -280,7 +280,7 @@ fn identify_shows_each_area() {
     assert_eq!(v["areas"]["codeplug"], "read-write", "{v}");
     assert_eq!(v["areas"]["iddb"], "read-only", "{v}");
     assert_eq!(v["areas"]["live"], "read-only", "{v}");
-    // the fork, and the maintainer's build: every area
+    // the fork, and the pinned dd35ee19 build: every area
     for cfg in [SimConfig::firmware_dm32(), SimConfig::upstream()] {
         let out = run(cfg, false);
         assert!(out.contains("areas:  read & write\n"), "{out}");

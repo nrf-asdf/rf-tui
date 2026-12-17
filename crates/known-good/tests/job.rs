@@ -162,7 +162,11 @@ fn rename_out_of_watched_path_holds() {
 #[test]
 fn waiver_author_from_the_list_branch() {
     let edit = |d: &Path| write(d, "core/codeplug/codeplug_tag.c", "/* edited */\n");
-    for (email, released) in [(MAINTAINER, true), ("someone@example.com", false), (BOT, false)] {
+    for (email, released) in [
+        (MAINTAINER, true),
+        ("someone@example.com", false),
+        (BOT, false),
+    ] {
         let (up, shas) = upstream("waiver-up", &[&edit]);
         // the job held codeplug-1 at commit 1 (its own commit writes held_at = "<sha>"), then the waiver landed
         let list = list_repo(
