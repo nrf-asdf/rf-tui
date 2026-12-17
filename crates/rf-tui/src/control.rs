@@ -111,7 +111,7 @@ pub fn identify_live(
     identify_checked(t, timing, list, false)
 }
 
-/// The radio passed identify for the read-only `live` subcommands (`status`, `watch`). Built only by
+/// The radio passed identify for the read-only `live` subcommands (`status`, `watch`, `tx-fence status`). Built only by
 /// [`identify_live_view`]; it is not an [`Identified`], so it cannot start a control session.
 #[derive(Debug, Clone)]
 pub struct ViewIdentified {
@@ -124,10 +124,10 @@ impl ViewIdentified {
     }
 }
 
-/// Identify for the read-only `live` subcommands (spec 4.1, 6.1: `live status` and `live watch` are reads and need
-/// no `live` epoch): as [`identify_live`], except that an upstream build not on the known-good list for `live` is
-/// accepted. Open firmware over the debug link, a family this build can tell, programming not locked and a DM-32
-/// board are still required. Sends only the identify probes.
+/// Identify for the read-only `live` subcommands (spec 4.1, 6.1: `live status`, `live watch` and `live tx-fence
+/// status` are reads and need no `live` epoch): as [`identify_live`], except that an upstream build not on the
+/// known-good list for `live` is accepted. Open firmware over the debug link, a family this build can tell,
+/// programming not locked and a DM-32 board are still required. Sends only the identify probes.
 pub fn identify_live_view(
     t: &mut dyn Transport,
     timing: &Timing,

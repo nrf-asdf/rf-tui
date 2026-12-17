@@ -253,6 +253,43 @@ fn status_and_watch_work_on_unlisted_build_upstream() {
     assert_eq!(h.channel(), 1);
 }
 
+/// `live tx-fence status` only reads (the identify probes and the core view), like `live status`: on an upstream build
+/// no list admits it works and sends nothing else, while `tx-fence off`, which changes the fence, still needs the
+/// `live` area.
+#[test]
+fn tx_fence_status_works_on_unlisted_build_upstream() {
+    let (mut r, h) = radio_upstream();
+    let o = run_on_list(
+        Borrowed(&mut r),
+        &["tx-fence", "status"],
+        "",
+        (false, false),
+        empty_list(),
+    );
+    assert_eq!(o.code, 0, "{}{}", o.out, o.err);
+    assert!(o.out.contains("tx fence: off"), "{}", o.out);
+    assert!(
+        frames(&h)
+            .iter()
+            .all(|x| !is_control(x) && !is_fence_block(x)),
+        "tx-fence status only reads"
+    );
+    let o = run_on_list(
+        r,
+        &["tx-fence", "off"],
+        "transmit\n",
+        (true, true),
+        empty_list(),
+    );
+    assert_eq!(o.code, 3, "{}{}", o.out, o.err);
+    assert!(o.err.contains("read-only for live"), "{}", o.err);
+    assert!(
+        frames(&h)
+            .iter()
+            .all(|x| !is_control(x) && !is_fence_block(x))
+    );
+}
+
 /// The reads still need a DM-32 over the debug link: an unlisted upstream build reporting another board gets no
 /// `live status` either.
 #[test]

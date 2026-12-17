@@ -19,7 +19,7 @@ pub enum Area {
     Codeplug,
     /// `iddb write`.
     Iddb,
-    /// Live control and `test` (not `live status` or `watch`, which are reads).
+    /// Live control and `test` (not `live status`, `watch` or `tx-fence status`, which are reads).
     Live,
 }
 

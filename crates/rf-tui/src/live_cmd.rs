@@ -321,8 +321,9 @@ pub fn run_live_with<T: Transport>(
             return EXIT_REFUSED;
         }
     };
-    // `status` and `watch` only read: they need no `live` epoch (spec 4.1, 6.1), and never get an `Identified`
-    if let LiveCmd::Status(_) | LiveCmd::Watch(_) = cmd {
+    // `status`, `watch` and `tx-fence status` only read: they need no `live` epoch (spec 4.1, 6.1), and never get an
+    // `Identified`
+    if let LiveCmd::Status(_) | LiveCmd::Watch(_) | LiveCmd::TxFence(FenceCmd::Status(_)) = cmd {
         if let Err(e) = identify_live_view(&mut port, &env.timing, &env.known_good) {
             return session_exit(e, false, err);
         }
@@ -358,19 +359,9 @@ pub fn run_live_with<T: Transport>(
         }
     }
     match cmd {
-        LiveCmd::Status(_) | LiveCmd::Watch(_) => {
+        LiveCmd::Status(_) | LiveCmd::Watch(_) | LiveCmd::TxFence(FenceCmd::Status(_)) => {
             unreachable!("the read-only subcommands returned above")
         }
-        LiveCmd::TxFence(FenceCmd::Status(_)) => match view::read_core(&mut port, timeout) {
-            Ok(c) => {
-                let _ = writeln!(out, "tx fence: {}", fence_text(c.fence, c.refused));
-                0
-            }
-            Err(e) => {
-                let _ = writeln!(err, "reading the core view: {e}");
-                EXIT_REFUSED
-            }
-        },
         LiveCmd::TxFence(FenceCmd::Off(_)) => fence_off(port, id, env, out, err),
         LiveCmd::ProbeRefusedPtt(_) => crate::test_cmd::probe_refused_ptt(port, id, env, out, err),
         LiveCmd::Channel(a) => channel(port, id, a, timeout, out, err),
@@ -403,7 +394,7 @@ pub fn run_live_with<T: Transport>(
     }
 }
 
-/// `live status` and `live watch`: reads only, after [`identify_live_view`].
+/// `live status`, `live watch` and `live tx-fence status`: reads only, after [`identify_live_view`].
 fn view_cmd<T: Transport>(
     port: &mut ReadOnlyGuard<T>,
     cmd: &LiveCmd,
@@ -426,7 +417,17 @@ fn view_cmd<T: Transport>(
             }
         },
         LiveCmd::Watch(a) => watch(port, a, env, out, err),
-        _ => unreachable!("only status and watch are view commands"),
+        LiveCmd::TxFence(FenceCmd::Status(_)) => match view::read_core(port, timeout) {
+            Ok(c) => {
+                let _ = writeln!(out, "tx fence: {}", fence_text(c.fence, c.refused));
+                0
+            }
+            Err(e) => {
+                let _ = writeln!(err, "reading the core view: {e}");
+                EXIT_REFUSED
+            }
+        },
+        _ => unreachable!("only status, watch and tx-fence status are view commands"),
     }
 }
 

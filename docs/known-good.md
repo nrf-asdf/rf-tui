@@ -1,8 +1,8 @@
 # Reviewing a held upstream commit
 
 rf-tui writes to a radio running upstream RadioFoundry only when the radio's build is on the **known-good list**, per
-area: `codeplug` (codeplug writes), `iddb` (DMR ID database writes) and `live` (live control and `test`; `live status` and `live watch` only read and need no list entry). This note is
-for the maintainer. It covers what the daily job does and the two ways to answer a held commit.
+area: `codeplug` (codeplug writes), `iddb` (DMR ID database writes) and `live` (live control and `test`; `live
+status`, `live watch` and `live tx-fence status` only read and need no list entry). This note is for the maintainer. It covers what the daily job does and the two ways to answer a held commit.
 
 ## What the job does
 

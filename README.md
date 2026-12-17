@@ -267,9 +267,10 @@ affected (it still comes from `compat.toml`).
   asks you to type `unknown` (anything else: exit 5, nothing sent). A scripted write (`--yes --expect-plan`) also
   needs `--accept-unknown-build`, else exit 2. A dry run shows the warning and asks nothing. In the terminal UI the
   word is typed on the input line, before `write N`. `iddb` and `live` have no such fallback: a build not on the list
-  stays read-only there. `live status` and `live watch` only read, so they work on such a build (they still need the
-  debug link, a DM-32, programming not locked and a family rf-tui can tell); every subcommand that sends a control
-  request, and `test`, needs the `live` area. Nothing here changes the fork.
+  stays read-only there. `live status`, `live watch` and `live tx-fence status` only read, so they work on such a
+  build (they still need the debug link, a DM-32, programming not locked and a family rf-tui can tell); every
+  subcommand that sends a control request (`tx-fence off` included), and `test`, needs the `live` area. Nothing here
+  changes the fork.
 - `rf-tui known-good refresh` fetches it now and prints `known-good list <updated>, upstream head <8hex>, N builds`.
   The About tab shows the upstream repo, which list is in use (`embedded` or `downloaded`), its date, upstream head and
   how many builds it holds. For an upstream radio, `identify` and the Radio tab add `upstream <git>, known-good (list
