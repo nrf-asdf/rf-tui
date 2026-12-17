@@ -199,6 +199,8 @@ pub fn image_markers(img: &Image) -> Vec<Marker> {
         let p = &tag.params;
         match tag.kind.id(fork) {
             6..=9 => mark(fork, "kind 6-9 (YSF, M17, NXDN-S, D-STAR)", item),
+            // upstream's YSF (mode_ysf.js since 7cdaf075c); the fork's YSF is 6, and the fork has no kind 103
+            103 => mark(up, "kind 103 (YSF)", item),
             5 if p.is_empty() => mark(fork, "kind 5 with no block (AM)", item),
             5 if p.first() == Some(&0x25) || p.as_slice() == [0, 0] => {
                 mark(up, "kind 5 with an AES block", item)
@@ -495,11 +497,18 @@ fn fork_to_upstream(img: &Image, m: &Codeplug, a4: &Codeplug, base: &Image) -> V
                     &item,
                     "AM channel (kind 5): upstream reads DMR AES with no key, a DMR receive-only channel",
                 ),
-                6..=9 => h.add(
+                // upstream has YSF since 7cdaf075c, as kind 103: the fork's kind 6 is still no kind it knows
+                6 => h.add(
+                    B,
+                    "B15",
+                    &item,
+                    "YSF channel (the fork's kind 6): upstream's YSF is kind 103, so upstream parks it (no receive audio, no transmit)",
+                ),
+                7..=9 => h.add(
                     B,
                     "B4",
                     &item,
-                    "YSF, M17, NXDN-S or D-STAR kind: upstream parks it (no receive audio, no transmit)",
+                    "M17, NXDN-S or D-STAR kind: upstream parks it (no receive audio, no transmit)",
                 ),
                 _ => {}
             }
@@ -656,6 +665,14 @@ fn upstream_to_fork(img: &Image, m: &Codeplug) -> Vec<Hit> {
         let item = channel_item(n, &c.name);
         if let Some(tag) = e.tag().and_then(|t| parse_tag(t, Family::Upstream)) {
             match tag.kind.id(Family::Upstream) {
+                // the fork's YSF is kind 6: it reads 103 as a kind it does not know and runs the base record (the DMR
+                // receive-only stand-in unless the base stands on its own), never YSF
+                103 => h.add(
+                    B,
+                    "U9",
+                    &item,
+                    "YSF channel (upstream's kind 103): the fork's YSF is kind 6, so the fork does not run it as YSF but as its base record",
+                ),
                 5 => h.add(
                     B,
                     "U1",

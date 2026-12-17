@@ -9,7 +9,7 @@ fn openfw(git: &str, locked: bool) -> Firmware {
         version: VersionInfo {
             git: git.to_string(),
             programming_locked: locked,
-            features: vec!["FM".into(), "YSF".into()],
+            features: vec!["FM".into(), "M17".into()],
             ..VersionInfo::default()
         },
         info: None::<RadioInfo>,
@@ -156,7 +156,7 @@ fn upstream_unknown_build_read_only() {
         "{a:?}"
     );
     // and the upstream build reported with fork tokens is unknown to the fork list
-    let a = access_for(&openfw_text("dd35ee19", "features=FM,YSF\n"));
+    let a = access_for(&openfw_text("dd35ee19", "features=FM,M17\n"));
     assert!(
         matches!(&a, Access::ReadOnly(ReadOnlyReason::UnknownFirmware { known, .. }) if known == &["144fc773"]),
         "{a:?}"

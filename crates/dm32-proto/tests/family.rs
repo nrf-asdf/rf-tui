@@ -38,7 +38,7 @@ fn repo_official_is_upstream() {
         assert_eq!(family(&i), RadioFamily::Upstream, "{src}");
     }
     // case is ignored, and a fork-only token does not outvote rule 1
-    let i = v("source=local\nrepo=radiofoundry/radiofoundry\nfeatures=FM,YSF\n");
+    let i = v("source=local\nrepo=radiofoundry/radiofoundry\nfeatures=FM,M17\n");
     assert_eq!(family(&i), RadioFamily::Upstream);
     // `source=fork` naming upstream's repository is neither
     let i = v("source=fork\nrepo=RadioFoundry/RadioFoundry\n");
@@ -88,7 +88,7 @@ fn source_only_upstream() {
 #[test]
 fn empty_source_is_absent() {
     // an empty `source=` decides nothing: the later rules do
-    assert_eq!(family(&v("source=\nfeatures=FM,YSF\n")), RadioFamily::Fork);
+    assert_eq!(family(&v("source=\nfeatures=FM,M17\n")), RadioFamily::Fork);
     assert_eq!(
         family(&v("source=\nfeatures=FM,SUPPORT_INFO\n")),
         RadioFamily::Upstream
@@ -139,7 +139,7 @@ fn lock_or_pin_is_fork() {
     }
 }
 
-const FORK_ONLY: [&str; 17] = [
+const FORK_ONLY: [&str; 16] = [
     "AIR_AES",
     "CW",
     "DIGITAL_RX_TRIM",
@@ -156,7 +156,6 @@ const FORK_ONLY: [&str; 17] = [
     "STARTUP_PIN",
     "TONE_SCAN",
     "UI_KAWAII",
-    "YSF",
 ];
 
 const UPSTREAM_ONLY: [&str; 8] = [
@@ -206,7 +205,7 @@ fn upstream_token_is_upstream() {
 #[test]
 fn both_tokens_unknown() {
     assert_eq!(
-        family(&v("features=FM,YSF\noff=DMR_AES\n")),
+        family(&v("features=FM,M17\noff=DMR_AES\n")),
         RadioFamily::Unknown
     );
     assert_eq!(
@@ -238,9 +237,27 @@ fn satellite_and_sig_tones_not_upstream_only() {
             "{t}"
         );
         assert_eq!(
-            family(&v(&format!("features=FM,DMR,YSF,{t}\n"))),
+            family(&v(&format!("features=FM,DMR,M17,{t}\n"))),
             RadioFamily::Fork,
             "{t} with a fork token"
         );
     }
+}
+
+/// YSF is in both trees since upstream 7cdaf075 (CONFIG_YSF; build_info.c names it in `features=`): it decides no
+/// family on its own, and with a token of one tree that tree decides.
+#[test]
+fn ysf_is_in_both_trees() {
+    for extra in [
+        "features=FM,YSF\n",
+        "features=FM,DMR\noff=YSF\n",
+        "features=YSF\n",
+    ] {
+        assert_eq!(family(&v(extra)), RadioFamily::Unknown, "{extra}");
+    }
+    assert_eq!(family(&v("features=FM,YSF,M17\n")), RadioFamily::Fork);
+    assert_eq!(
+        family(&v("features=FM,YSF,DMR_AES\n")),
+        RadioFamily::Upstream
+    );
 }

@@ -310,7 +310,11 @@ fork radio, unless you edit the channel. `migrate-check --to upstream` lists suc
 On upstream, channel kinds are shown and never edited: T3, P25, P25T, NXDN, DMR AES and, since upstream `7cdaf075`,
 YSF (upstream's kind 103; the fork's YSF is kind 6, so neither family reads the other's YSF channels as YSF). Upstream's
 editor also imports and exports CHIRP CSV files (since `96c6ba2be` keeping air-band AM channels); rf-tui has no CHIRP
-import, so that part of upstream's editor has nothing here to follow.
+import, so that part of upstream's editor has nothing here to follow. YSF channels of the other family's id are a
+sign of that family in a file, and `migrate-check` lists them (`B15` the fork's YSF read by upstream, `U9` upstream's
+read by the fork). The flasher's pin, `UPSTREAM.lock [radiofoundry]`, stays at `e89121e9`: it fixes the RAM stub rf-tui
+uploads to flash firmware, and upstream rebuilt that stub after it (the GCC 15 move), so it moves only with a stub
+change verified on a radio.
 
 - `codeplug read` reads the editor's regions (about 176 KB, roughly 17 s) at physical
   `0x700000` plus offset, one request chain per region, and writes a 0x120000-byte image with
@@ -358,7 +362,7 @@ import, so that part of upstream's editor has nothing here to follow.
 - `codeplug migrate-check --file IMG --to fork|upstream [--family fork|upstream]` lists what reads differently
   when a codeplug made for one family goes to a radio of the other, by safety class: (a) transmits in the clear
   where the other family encrypts, (b) changes RF behaviour (power, squelch, mode, ID, transmit allowed,
-  frequency), (c) cosmetic or parsing. Each hit names its row (`A1` ... `C3` fork to upstream, `U1` ... `U8`
+  frequency), (c) cosmetic or parsing. Each hit names its row (`A1` ... `C3` fork to upstream, `U1` ... `U9`
   upstream to fork) and its record (`channel 12 "Name"`; power and squelch are one line each listing the channels).
   An image with signs of both families is always checked, even read as the family of `--to`. Exit 0 with no class
   (a) hit, 4 with one, 3 when the file cannot be read; without `--family`, a file that shows neither family or

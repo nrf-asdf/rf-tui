@@ -247,7 +247,14 @@ mod tests {
             Some(RadioFamily::Upstream)
         );
         assert_eq!(firmware_family(None, Some("FM,DMR")), None);
-        assert_eq!(firmware_family(None, Some("YSF,DMR_AES")), None);
+        assert_eq!(firmware_family(None, Some("M17,DMR_AES")), None);
+        // YSF is in both trees since upstream 7cdaf075: alone it names neither, beside one tree's token that tree
+        assert_eq!(firmware_family(None, Some("FM,YSF")), None);
+        assert_eq!(firmware_family(None, Some("YSF")), None);
+        assert_eq!(
+            firmware_family(None, Some("YSF,DMR_AES")),
+            Some(RadioFamily::Upstream)
+        );
     }
 
     /// Ruling R23: warned only when both families are known and differ; the advice names `codeplug migrate-check`

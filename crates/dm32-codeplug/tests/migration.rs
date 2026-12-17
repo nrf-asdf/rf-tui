@@ -147,6 +147,24 @@ fn marker_kind6_fork() {
     }
 }
 
+/// Upstream's YSF is kind 103 (the fork's is 6): a marker of upstream, one per channel.
+#[test]
+fn marker_kind103_upstream() {
+    let mut b = plain();
+    b.tag(1, 103, 0x01, &[10, 20, 0x01]);
+    upstream_only(&b, 1);
+    // beside the fork's YSF on another channel: mixed
+    b.chan(2, "Fork YSF", false, 145 * MHZ)
+        .tag(2, 6, 0, &[0x04, 0, 0]);
+    assert_eq!(
+        image_family(&b.image()),
+        ImageFamily::Mixed {
+            fork: 1,
+            upstream: 1
+        }
+    );
+}
+
 #[test]
 fn marker_kind5_am_fork() {
     let mut b = plain();
@@ -467,11 +485,31 @@ fn hit_b3_am() {
 
 #[test]
 fn hit_b4_parked_kinds() {
-    for kind in 6..=9 {
+    for kind in 7..=9 {
         let mut b = plain();
         b.tag(1, kind, 0, &[0; 4]);
         fork_hit(&b, "B4", HitClass::B, SIMPLEX);
     }
+}
+
+/// The fork's YSF (kind 6) read by upstream: upstream's YSF is kind 103, so it parks the channel; class (b) as B4
+/// (RF behaviour changes; YSF has no encryption to lose). B15, not B4.
+#[test]
+fn hit_b15_fork_ysf() {
+    let mut b = plain();
+    b.tag(1, 6, 0x01, &[0x04, 0, 0]);
+    fork_hit(&b, "B15", HitClass::B, SIMPLEX);
+    let hits = migration_check(&decode(&b.image(), Family::Fork), Family::Upstream);
+    assert!(hits.iter().all(|h| h.id != "B4"), "{hits:#?}");
+}
+
+/// Upstream's YSF (kind 103) read by the fork: the fork's YSF is kind 6, so it runs the base record instead; class
+/// (b) as U1 (a kind read as another, no encryption involved).
+#[test]
+fn hit_u9_upstream_ysf() {
+    let mut b = plain();
+    b.tag(1, 103, 0x01, &[10, 20, 0x01]);
+    up_hit(&b, "U9", HitClass::B, SIMPLEX);
 }
 
 #[test]

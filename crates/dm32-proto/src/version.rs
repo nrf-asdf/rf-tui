@@ -128,8 +128,9 @@ pub const FORK_REPO: &str = "donttellmeimcute/DM32-nxdn-p25";
 pub const UPSTREAM_REPO: &str = "RadioFoundry/RadioFoundry";
 
 /// `config/features.mk` `FEATURES` switches only the fork's tree has (fork 144fc773 minus upstream dd35ee19e, every
-/// `FEATURES` line; spec §8.1).
-pub const FORK_ONLY_TOKENS: [&str; 17] = [
+/// `FEATURES` line; spec §8.1), less `YSF`: upstream has had `CONFIG_YSF` since 7cdaf075 and its VERSION `features=`
+/// names YSF where the board runs it (build_info.c `build_modes_now`), so YSF is in both trees and decides nothing.
+pub const FORK_ONLY_TOKENS: [&str; 16] = [
     "AIR_AES",
     "CW",
     "DIGITAL_RX_TRIM",
@@ -146,7 +147,6 @@ pub const FORK_ONLY_TOKENS: [&str; 17] = [
     "STARTUP_PIN",
     "TONE_SCAN",
     "UI_KAWAII",
-    "YSF",
 ];
 
 /// `FEATURES` switches only upstream's tree has (upstream dd35ee19e minus fork 144fc773; spec §8.1).

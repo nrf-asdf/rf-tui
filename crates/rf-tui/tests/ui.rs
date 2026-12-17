@@ -61,7 +61,7 @@ fn fw(git: &str) -> Firmware {
             board: "DM-32UV".into(),
             codec: Some("dm32-048".into()),
             // a fork-only token, as every fork build sends
-            features: vec!["FM".into(), "YSF".into()],
+            features: vec!["FM".into(), "M17".into()],
             ..VersionInfo::default()
         },
         info: Some(RadioInfo {

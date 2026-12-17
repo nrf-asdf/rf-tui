@@ -24,7 +24,7 @@ fn open() -> Firmware {
         version: VersionInfo {
             git: "144fc773".into(),
             release: Some("v1.4".into()),
-            features: vec!["FM".into(), "YSF".into()],
+            features: vec!["FM".into(), "M17".into()],
             ..VersionInfo::default()
         },
         info: None::<RadioInfo>,
