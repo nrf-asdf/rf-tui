@@ -30,7 +30,7 @@ use crate::codeplug_cmd::{
     CodeplugCmd, CodeplugDone, FamilyArg, ReadArgs, WriteArgs, WriteOutcome, classify_file,
     codeplug_readable, codeplug_size_ok, family_title,
 };
-use crate::compat::{Access, codeplug_family, describe, radio_family};
+use crate::compat::{Access, Area, ReadOnlyReason, codeplug_family, describe, radio_family};
 use crate::radio_search::Found;
 use crate::tui::editor::{
     Draft, Editor, EditorSource, WriteImageError, create_private_dir, file_stamp, save_image,
@@ -585,6 +585,12 @@ fn write_refusal(app: &App) -> Option<String> {
             Some("not written: the radio is not identified; pick the port on the Radio tab".into())
         }
         Some(Access::ReadWrite) => None,
+        // an upstream build not on the known-good list: the write's gates run the round-trip fallback and ask for
+        // the word `unknown` on the input line (the other areas keep refusing; this is the codeplug's)
+        Some(Access::ReadOnly(ReadOnlyReason::NotKnownGood {
+            area: Area::Codeplug,
+            ..
+        })) => None,
         Some(a) => Some(format!("not written: {}", describe(a))),
     }
 }
@@ -640,6 +646,7 @@ pub(super) fn run_write(app: &mut App) {
         cps: false,
         family,
         accept_clear_transmit: false,
+        accept_unknown_build: false,
     });
     match app.start_codeplug(cmd, CodeplugJob::Write { image: file, rev }) {
         Ok(()) => say(

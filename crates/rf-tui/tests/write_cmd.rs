@@ -101,6 +101,7 @@ fn req(what: WriteWhat, backup: &Path) -> WriteRequest {
         family: None,
         accept_clear_transmit: false,
         clear_by_typing: false,
+        accept_unknown_build: false,
     }
 }
 

@@ -110,6 +110,11 @@ report is printed. A class (a) hit (a channel that may transmit in the clear on 
 3, unless --accept-clear-transmit is given; the accepted hits then go into the plan hash. The radio's family's
 validation and settings-area merge apply. A file with signs of both families needs --family (exit 2).
 
+An upstream build that is not on rf-tui's known-good list is not refused outright for the codeplug: rf-tui decodes the
+codeplug it just read, encodes it back and compares. Only an identical result goes on, after a warning and the typed
+word `unknown` (a scripted write adds --accept-unknown-build). A codeplug that does not come back identically stays
+read-only (exit 3, naming the offset and length). iddb and live control keep refusing such a build.
+
 --yes skips the typed answer. It is for the simulated radio; on a real port it is refused unless
 RFTUI_ALLOW_SCRIPTED_WRITE=1 is set in the environment and --expect-plan is given: run with --dry-run, show the
 operator the plan and its hash, then run again with --yes --expect-plan HASH.
@@ -117,13 +122,13 @@ operator the plan and its hash, then run again with --yes --expect-plan HASH.
 Exit codes:
   0  written and verified; or nothing sent: a dry run, no confirmation, or the radio already holds this codeplug
   2  usage error (bad flags, --yes on a real port without RFTUI_ALLOW_SCRIPTED_WRITE=1 and --expect-plan, an
-     interactive confirmation with stdout not a terminal, or a file with signs of both families without --family);
-     nothing sent
+     interactive confirmation with stdout not a terminal, a file with signs of both families without --family, or
+     --yes on a build not on the known-good list without --accept-unknown-build); nothing sent
   3  refused or failed before anything was sent: a gate (identify, validation errors, class (a) migration hits not
      accepted, storage, chip UID, settings area and keys, plan), the file, the port, the read, the backup, a plan
      hash other than --expect-plan, or the radio changed while the prompt waited; nothing sent
   4  the codeplug passed validation but a safety check or the encoder refused it (as import-csv); nothing sent
-  5  the typed answer was not `write N`; nothing sent
+  5  the typed answer was not `write N` (or not `unknown`, for a build not on the known-good list); nothing sent
   6  the write or its read-back verify failed after sending: the radio will load what it now holds when its session
      ends; write it again (the backup holds what it held before)
   7  written and verified, but closing the session (C 5) failed: the radio loads the new codeplug when its session
@@ -171,6 +176,10 @@ pub struct WriteArgs {
     /// channels that may transmit in the clear on this radio. The accepted hits are part of the plan's hash.
     #[arg(long, conflicts_with = "touch")]
     pub accept_clear_transmit: bool,
+    /// Write although the radio runs an upstream build that is not on rf-tui's known-good list, once rf-tui read its codeplug
+    /// and encoded it back identically. A scripted write (`--yes`) needs this; an interactive one types `unknown`.
+    #[arg(long)]
+    pub accept_unknown_build: bool,
 }
 
 fn parse_sector(s: &str) -> Result<u32, String> {
@@ -1894,6 +1903,7 @@ fn write_request(
         family: a.family.map(Family::from),
         accept_clear_transmit: a.accept_clear_transmit,
         clear_by_typing,
+        accept_unknown_build: a.accept_unknown_build,
     };
     (a.port, req)
 }
@@ -1991,6 +2001,7 @@ pub fn command_line(cmd: &CodeplugCmd) -> Option<String> {
                 (a.replace_keys, "--replace-keys"),
                 (a.cps, "--cps"),
                 (a.accept_clear_transmit, "--accept-clear-transmit"),
+                (a.accept_unknown_build, "--accept-unknown-build"),
             ] {
                 if on {
                     w.push(flag.into());

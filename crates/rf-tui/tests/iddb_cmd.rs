@@ -1221,6 +1221,7 @@ fn unknown_family_refuses_codeplug_and_iddb_writes() {
         family: Some(dm32_codeplug::Family::Fork),
         accept_clear_transmit: true,
         clear_by_typing: false,
+        accept_unknown_build: false,
     };
     let radio = SimRadio::new(unknown_family());
     let h = radio.handle();

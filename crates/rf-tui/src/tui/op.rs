@@ -625,6 +625,7 @@ mod tests {
             cps: false,
             family: None,
             accept_clear_transmit: false,
+            accept_unknown_build: false,
         });
         let mut word = None;
         let op = Op::start_in(OpCmd::Codeplug(cmd), Some(s.clone()), Some(d.0.clone()));

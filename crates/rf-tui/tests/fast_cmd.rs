@@ -216,6 +216,7 @@ fn req(file: &Path, d: &Path, cps: bool) -> WriteRequest {
         family: None,
         accept_clear_transmit: false,
         clear_by_typing: false,
+        accept_unknown_build: false,
     }
 }
 

@@ -159,6 +159,7 @@ fn write_args(file: &Path, backup: &Path) -> WriteArgs {
         cps: false,
         family: None,
         accept_clear_transmit: false,
+        accept_unknown_build: false,
     }
 }
 
@@ -193,6 +194,7 @@ fn clone_args(a: &WriteArgs) -> WriteArgs {
         cps: a.cps,
         family: a.family,
         accept_clear_transmit: a.accept_clear_transmit,
+        accept_unknown_build: a.accept_unknown_build,
     }
 }
 

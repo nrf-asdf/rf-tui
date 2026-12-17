@@ -405,6 +405,7 @@ fn write_on_sim_with(
         family: None,
         accept_clear_transmit: false,
         clear_by_typing: false,
+        accept_unknown_build: false,
     };
     let mut cfg = dm32_sim::SimConfig::firmware_dm32().with_codeplug(radio);
     cfg.faults = faults;

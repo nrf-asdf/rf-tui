@@ -268,6 +268,9 @@ pub struct WriteRequest {
     /// The class (a) hits may be accepted by typing `clear N` (N the number of them) at a prompt instead: the TUI,
     /// whose answers come from its input line. The CLI takes only `accept_clear_transmit`.
     pub clear_by_typing: bool,
+    /// `--accept-unknown-build`: an upstream build not on the known-good list may be written after the round-trip check
+    /// passed, without the typed `unknown` (a scripted write needs it; see [`gate_unknown_build`]).
+    pub accept_unknown_build: bool,
 }
 
 /// What [`WriteEnv::keep_awake`] returns: held until the command returns, then dropped (which ends the assertion).
@@ -365,6 +368,8 @@ struct Checked {
 }
 /// Gate 2: the radio's features and board.
 struct Identified {
+    /// The radio's firmware git (8 hex digits), for the messages of the round-trip fallback.
+    git: String,
     features: String,
     board: String,
     /// The radio's codeplug family (an Unknown radio never gets here: its writes are blocked by `access_for_area`).
@@ -781,10 +786,6 @@ fn run_write_gates<T: Transport + Simulated>(
         Ok(i) => i,
         Err(c) => return c,
     };
-    // an upstream build not on the known-good list: refused until the round-trip fallback
-    if !identified.known_good {
-        return refuse(err, &describe(&identified.access));
-    }
     // --- gate 1: encode_checked, with the radio's features (the radio's family's validation, whatever the file was
     // made for) ---
     if let Some(n) = file_image
@@ -829,6 +830,19 @@ fn run_write_gates<T: Transport + Simulated>(
         Ok(f) => f,
         Err(c) => return c,
     };
+    // an upstream build not on the known-good list: the round-trip fallback, on the codeplug just read
+    if !identified.known_good
+        && let Err(c) = gate_unknown_build(
+            req,
+            &identified,
+            &fresh.have,
+            &env.known_good.updated,
+            confirm,
+            err,
+        )
+    {
+        return c;
+    }
     // --touch: gate 1 on the model of the fresh read (the radio's own codeplug must pass what a write would)
     let checked = match checked.take() {
         Some(c) => c,
@@ -1508,6 +1522,7 @@ fn gate_identify(
     };
     let _ = writeln!(err, "radio: {}, firmware {}", version.board, version.git);
     Ok(Identified {
+        git: version.git.clone(),
         features: version.features.join(","),
         board: version.board.clone(),
         family: cp_family,
@@ -1724,6 +1739,135 @@ fn gate_plan(
         fast,
     }))
 }
+
+/// Where a codeplug's re-encode first differs from it: the offset of the first differing byte and how many bytes the
+/// differing run holds. Never the bytes (they are the radio's codeplug).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RoundTripDiff {
+    pub first: usize,
+    pub len: usize,
+}
+
+/// Whether `have`, a codeplug as read from a radio, comes back byte for byte when decoded for `family` and encoded as a
+/// write would encode it (the save path's encoder). The record kinds this build does not know (a channel tag of an
+/// unknown kind, a settings entry it has no name for) are kept raw by the codec and so compare like any other bytes:
+/// they pass only by coming back identical, never by being dropped from both sides. Only what a write may change is
+/// compared: the editor regions less the keep-out range and the live VFO window, which a write never sends.
+pub fn round_trip(have: &Image, family: Family) -> Result<(), RoundTripDiff> {
+    use dm32_codeplug::image::KEEP_OUT;
+    let mut model = decode(have, family);
+    let again = match model.encode_in_place() {
+        Ok(img) => img,
+        // the settings area cannot be written back (newer, full, unreadable): the whole sector is what differs
+        Err(_) => {
+            return Err(RoundTripDiff {
+                first: KV_ADDR,
+                len: KV_SIZE,
+            });
+        }
+    };
+    let (a, b) = (have.bytes(), again.bytes());
+    let masked = |i: usize| {
+        KEEP_OUT.iter().any(|&(s, e)| (s..e).contains(&i)) || (VFOS.0..VFOS.1).contains(&i)
+    };
+    let mut first: Option<usize> = None;
+    let mut len = 0usize;
+    for &(from, to) in &EDITOR_REGIONS {
+        for i in from..to.min(a.len()).min(b.len()) {
+            let differs = !masked(i) && a[i] != b[i];
+            match (first, differs) {
+                (None, true) => {
+                    first = Some(i);
+                    len = 1;
+                }
+                (Some(f), true) if f + len == i => len += 1,
+                // a gap ends the run that was counted: the first difference and the run it starts is what is said
+                _ => {}
+            }
+        }
+        if first.is_some() {
+            break;
+        }
+    }
+    match first {
+        Some(first) => Err(RoundTripDiff { first, len }),
+        None => Ok(()),
+    }
+}
+
+/// The warning shown before the typed word (and on a dry run and a scripted write, without the last line's prompt).
+fn unknown_build_warning(git: &str, list_updated: &str) -> String {
+    format!(
+        "warning: this upstream build ({git}) is not on rf-tui's known-good list (list {}). rf-tui read this radio's\n\
+codeplug and wrote it back identically, so it understands what is there now; it cannot know what newer firmware does\n\
+with new fields. Writing is at your own risk.",
+        list_updated.get(..10).unwrap_or(list_updated)
+    )
+}
+
+/// The round-trip fallback, for an upstream build not on the known-good list (only [`Area::Codeplug`] has one): runs
+/// only when `!identified.known_good`. The codeplug read (`have`) must decode and encode back identically
+/// ([`round_trip`]), else the radio stays read-only (exit 3, naming the offset and length, no bytes). Then the
+/// warning, and the typed word `unknown` (anything else, exit 5); `--accept-unknown-build` takes its place for a
+/// scripted write (`--yes` without it: exit 2). A dry run shows the warning and asks nothing. Nothing has been sent.
+fn gate_unknown_build(
+    req: &WriteRequest,
+    identified: &Identified,
+    have: &Image,
+    list_updated: &str,
+    confirm: &mut dyn BufRead,
+    err: &mut dyn Write,
+) -> Result<(), i32> {
+    debug_assert!(!identified.known_good);
+    if let Err(d) = round_trip(have, identified.family) {
+        return Err(refuse(
+            err,
+            &format!(
+                "upstream build {} is not on rf-tui's known-good list (list {}) and rf-tui could not write this \
+                 radio's codeplug back identically (it differs at offset 0x{:X}, {}): it stays read-only for codeplug",
+                identified.git,
+                list_updated.get(..10).unwrap_or(list_updated),
+                d.first,
+                plural(d.len, "byte", "bytes"),
+            ),
+        ));
+    }
+    let warning = unknown_build_warning(&identified.git, list_updated);
+    if req.dry_run {
+        let _ = writeln!(err, "{warning}");
+        return Ok(());
+    }
+    if req.yes {
+        if !req.accept_unknown_build {
+            let _ = writeln!(
+                err,
+                "{warning}\nthis write is scripted (--yes): it needs --accept-unknown-build to go on with a build that is not \
+                 on the list. Nothing was sent"
+            );
+            return Err(EXIT_USAGE);
+        }
+        let _ = writeln!(err, "{warning}\n--accept-unknown-build: going on");
+        return Ok(());
+    }
+    let _ = write!(err, "{warning}\nType {UNKNOWN_WORD} to go on: ");
+    let _ = err.flush();
+    let mut answer = String::new();
+    let got = confirm.read_line(&mut answer);
+    if !matches!(got, Ok(n) if n > 0) {
+        let _ = writeln!(err);
+    }
+    if answer.trim() != UNKNOWN_WORD {
+        let _ = writeln!(
+            err,
+            "the answer was not `{UNKNOWN_WORD}`: not confirmed, nothing was sent"
+        );
+        return Err(EXIT_NOT_CONFIRMED);
+    }
+    Ok(())
+}
+
+/// The word that goes on with a build not on the known-good list.
+const UNKNOWN_WORD: &str = "unknown";
 
 fn gate_backup(
     f: &Fresh,

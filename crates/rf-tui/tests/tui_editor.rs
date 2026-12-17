@@ -2007,6 +2007,97 @@ fn tui_write_asks_clear_n() {
     assert_eq!(radio_channel(&app, 46).as_deref(), Some("NXDN Keyed"));
 }
 
+/// The round-trip fallback in the TUI: the radio runs an upstream build not on the known-good list, so the tab's access
+/// is read-only for codeplug, yet `w` goes on (the gates decide). The same gate asks for the word `unknown` on the input
+/// line before `write N`; anything else stops it with nothing written.
+#[test]
+fn tui_unknown_build_asks_unknown_word() {
+    use dm32_sim::SimConfig;
+    use rf_tui::compat::ReadOnlyReason;
+    let (mut app, dir) = sim_app("write-unknown");
+    // the simulated radio: upstream, on a build that is on no list, holding the upstream corpus
+    app.session = Some(
+        rf_tui::flash_cmd::sim_session_cfg("sim", |c| {
+            let mut u = SimConfig::upstream().with_codeplug(UP_CORPUS);
+            u.version_text = u.version_text.replace("git=dd35ee19", "git=0badc0de");
+            u.faults = c.faults;
+            u.rom = c.rom;
+            u
+        })
+        .unwrap(),
+    );
+    app.access = Some(Access::ReadOnly(ReadOnlyReason::NotKnownGood {
+        area: rf_tui::compat::Area::Codeplug,
+        radio_git: "0badc0de".into(),
+        list_updated: "2026-12-17T00:00:00Z".into(),
+    }));
+    let f = dir.join("up.bin");
+    std::fs::write(&f, UP_CORPUS).unwrap();
+    let (e, _) = Editor::open_path(EditorSource::File(f), Family::Upstream).unwrap();
+    app.editor = Some(e);
+    rename_channel(&mut app, "Unknown OK");
+
+    // a wrong word: not written, and no `write N` question
+    app.tab = Tab::Codeplug;
+    real_ch(&mut app, 'w');
+    assert!(
+        app.codeplug.write.is_some(),
+        "w shows the write's options: {:?}",
+        app.codeplug.message
+    );
+    real(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    wait_until(&mut app, "the unknown question", |a| a.input.open);
+    let log = log_text(&app);
+    assert!(log.contains("Type unknown to go on:"), "{log}");
+    assert_eq!(
+        log_count(&app, "Type `write "),
+        0,
+        "unknown comes first:\n{log}"
+    );
+    answer(&mut app, "yes");
+    wait_idle(&mut app);
+    let r = app.flasher.result.clone().expect("a result");
+    assert!(!r.ok, "{r:?}\n{}", log_text(&app));
+    assert_eq!(log_count(&app, "Type `write "), 0, "{}", log_text(&app));
+    assert_ne!(
+        radio_channel_of(&app, Family::Upstream, 1).as_deref(),
+        Some("Unknown OK")
+    );
+
+    // `unknown`, then `write N`: written
+    app.tab = Tab::Codeplug;
+    real_ch(&mut app, 'w');
+    real(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    wait_until(&mut app, "the unknown question", |a| a.input.open);
+    answer(&mut app, "unknown");
+    wait_until(&mut app, "the write N question", |a| {
+        a.input.open && log_count(a, "Type `write ") == 1
+    });
+    let word = asked_word(&app);
+    answer(&mut app, &word);
+    wait_idle(&mut app);
+    let r = app.flasher.result.clone().expect("a result");
+    assert!(
+        r.ok && r.text.starts_with("written:"),
+        "{r:?}\n{}",
+        log_text(&app)
+    );
+    assert_eq!(
+        radio_channel_of(&app, Family::Upstream, 1).as_deref(),
+        Some("Unknown OK")
+    );
+}
+
+/// The channel `n` name the simulated radio holds, its codeplug read as `family`'s.
+fn radio_channel_of(app: &App, family: Family, n: u16) -> Option<String> {
+    let s = app.session.as_ref().expect("a sim session");
+    dm32_codeplug::model::decode(&Image::from_bytes(&s.handle().image()), family)
+        .channels()
+        .iter()
+        .find(|e| e.channel.number() == n)
+        .map(|e| e.channel.name.clone())
+}
+
 /// A codeplug file with no sign of either family (plain FM/DMR), opened with no radio of a known family: the tab asks
 /// which family to read it with (f / u), and Esc does not open it. A file with one family's signs opens as that
 /// family's; with a fork radio identified, a plain file opens as the fork's.

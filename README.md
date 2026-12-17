@@ -65,7 +65,7 @@ Upstream revisions are pinned in `UPSTREAM.lock`; `rf-tui --version` names the o
     rf-tui codeplug export-csv (--port PATH | --file FILE) --out DIR
     rf-tui codeplug validate (--port PATH | --file FILE) [--json]
     rf-tui codeplug import-csv --file IMG --csv DIR|FILE... --out NEW.bin [--json] [--strict]
-    rf-tui codeplug write --port PATH --file NEW.bin [--keep-identity] [--backup PATH] [--dry-run] [--replace-keys] [--family fork|upstream] [--accept-clear-transmit] [--yes --expect-plan SHA256]
+    rf-tui codeplug write --port PATH --file NEW.bin [--keep-identity] [--backup PATH] [--dry-run] [--replace-keys] [--family fork|upstream] [--accept-clear-transmit] [--accept-unknown-build] [--yes --expect-plan SHA256]
     rf-tui live status|channel|zone|vfo|mode|power|key|watch|tx-fence ... --port PATH   # see `live` below
     rf-tui test parrot --port PATH --channel N|NAME [--seconds S] [--compare]   # TRANSMITS: see `test` below
     rf-tui iddb build --csv user.csv [--countries LIST] --out DB [--port PATH | --openfw-end ADDR]
@@ -255,6 +255,14 @@ affected (it still comes from `compat.toml`).
   fetches it in the background at start and never waits for it before the first screen.
 - A copy is compiled in, so a first run with no network still decides. Whichever of the cache and the compiled-in
   copy has the later `updated` is used (never the file's modification time); a malformed file is ignored whole.
+- **A build that is not on the list** keeps `codeplug` writable, but only after a round trip. rf-tui decodes the
+  codeplug it has just read from the radio, encodes it back and compares the two. If they differ anywhere a write may
+  change, the radio stays read-only for the codeplug (exit 3, the message names the offset and how many bytes, never
+  the bytes). If they match, it prints a warning that it cannot know what newer firmware does with new fields, and
+  asks you to type `unknown` (anything else: exit 5, nothing sent). A scripted write (`--yes --expect-plan`) also
+  needs `--accept-unknown-build`, else exit 2. A dry run shows the warning and asks nothing. In the terminal UI the
+  word is typed on the input line, before `write N`. `iddb` and `live` have no such fallback: a build not on the list
+  stays read-only there. Nothing here changes the fork.
 - `rf-tui known-good refresh` fetches it now and prints `known-good list <updated>, upstream head <8hex>, N builds`.
   The About tab shows the upstream repo and which list is in use (`embedded` or `downloaded`).
 
@@ -538,10 +546,10 @@ is caught by the re-read after the answer.
 | code | meaning |
 |------|---------|
 | 0 | written and verified; or nothing sent: a dry run, no confirmation, or the radio already holds the codeplug |
-| 2 | usage error (bad flags, `--yes` on a real port without `RFTUI_ALLOW_SCRIPTED_WRITE=1` and `--expect-plan`, an interactive confirmation with stdout not a terminal, or a file with signs of both firmware families without `--family`); nothing sent |
+| 2 | usage error (bad flags, `--yes` on a real port without `RFTUI_ALLOW_SCRIPTED_WRITE=1` and `--expect-plan`, an interactive confirmation with stdout not a terminal, a file with signs of both firmware families without `--family`, or `--yes` on a build not on the known-good list without `--accept-unknown-build`); nothing sent |
 | 3 | refused or failed before anything was sent: a gate (identify, validation errors, class (a) migration hits without `--accept-clear-transmit`, storage, chip UID, settings area and keys, plan), the file, the port, the read, the backup, a plan hash other than `--expect-plan`, or the radio changed while the prompt waited |
 | 4 | the codeplug passed validation but a safety check or the encoder refused it (as `import-csv`); nothing sent |
-| 5 | the typed answer was not `write N`; nothing sent |
+| 5 | the typed answer was not `write N` (or not `unknown`, for an upstream build not on the known-good list); nothing sent |
 | 6 | the write or its read-back verify failed after sending: the radio will load what it now holds when its session ends; write it again (the backup holds what it held before) |
 | 7 | written and verified, but ending the session (`C 5`) failed: the radio loads the new codeplug when its session ends or it restarts |
 

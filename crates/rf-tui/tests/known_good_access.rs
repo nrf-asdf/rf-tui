@@ -83,6 +83,7 @@ fn touch_dry_run_with(
         family: None,
         accept_clear_transmit: false,
         clear_by_typing: false,
+        accept_unknown_build: false,
     };
     let sim = SimRadio::new(cfg);
     let mut env = WriteEnv {
@@ -190,11 +191,12 @@ fn upstream_unlisted_git_not_known_good() {
         matches!(&e, SessionError::Refused(m) if m.contains("read-only for live") && m.contains("0badc0de")),
         "{e:?}"
     );
-    // a codeplug write refuses it (until the round-trip fallback), with nothing sent
+    // a codeplug write is not refused outright: it takes the round-trip fallback (tests/unknown_build.rs); a dry run
+    // shows the warning and asks nothing
     let (code, out, err) = touch_dry_run(upstream("0badc0de"), UPSTREAM_CORPUS, "unlisted");
-    assert_eq!(code, rf_tui::gates::EXIT_REFUSED, "{out}{err}");
+    assert_eq!(code, 0, "{out}{err}");
     assert!(
-        err.contains("read-only for codeplug: upstream build 0badc0de"),
+        err.contains("this upstream build (0badc0de) is not on rf-tui's known-good list"),
         "{out}{err}"
     );
 }
@@ -282,7 +284,7 @@ fn identify_shows_each_area() {
     }
 }
 
-/// The write decides by the list the env carries, not by the embedded one: the same build is refused when the
+/// The write decides by the list the env carries, not by the embedded one: the same build takes the fallback when the
 /// downloaded list no longer holds it.
 #[test]
 fn write_env_list_decides_codeplug_access() {
@@ -294,14 +296,11 @@ fn write_env_list_decides_codeplug_access() {
         "env-list-empty",
         without,
     );
-    assert_eq!(code, rf_tui::gates::EXIT_REFUSED, "{out}{err}");
+    assert_eq!(code, 0, "{out}{err}");
     assert!(
-        err.contains("read-only for codeplug: upstream build dd35ee19"),
+        err.contains("this upstream build (dd35ee19) is not on rf-tui's known-good list"),
         "{out}{err}"
     );
     let (_, out, err) = touch_dry_run(upstream("dd35ee19"), UPSTREAM_CORPUS, "env-list-embedded");
-    assert!(
-        !err.contains("not on rf-tui's known-good list"),
-        "{out}{err}"
-    );
+    assert!(!err.contains("known-good list"), "{out}{err}");
 }
