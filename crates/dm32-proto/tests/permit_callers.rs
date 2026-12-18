@@ -1180,3 +1180,103 @@ fn a_planted_path_to_test_key_fails_the_scan() {
     t.push_str("\nfn plant() {\n    crate::key::key(p, i, &a, e, &l, o, r);\n}\n");
     assert!(!transmit_path_violations(&copy).is_empty());
 }
+
+/// Whether `flat` names `item` from the `module::` path, directly (`test_cmd::run(`) or in a `use` group
+/// (`test_cmd::{ask, run}`).
+fn names_item(flat: &str, module: &str, item: &str) -> bool {
+    flat.match_indices(module).any(|(i, _)| {
+        let rest = &flat[i + module.len()..];
+        let group = if rest.starts_with('{') {
+            &rest[..rest.find('}').unwrap_or(rest.len())]
+        } else {
+            rest.split(|c: char| !c.is_alphanumeric() && c != '_')
+                .next()
+                .unwrap_or("")
+        };
+        group
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .any(|w| w == item)
+    })
+}
+
+/// The clap re-parse shortcut to `test key --transmit`: a file that builds the argument list itself and hands it to
+/// the parser, or calls the `test` command's real entry. In src/: `--transmit` in code (a string literal; comments,
+/// so doc-comment help, are skipped) only in cli.rs, test_cmd.rs (clap declares the flag there, `#[arg(long)] pub
+/// transmit`, and its help consts name it) and key.rs (its output); `test_cmd::run` (any path form) only in the real dispatch, cli.rs (and main.rs); the library
+/// entries `run_test_with` / `run_test_logged` called only in test_cmd.rs. As careless-caller-proof as the rest.
+fn reparse_violations(files: &[(String, String)]) -> Vec<(String, String)> {
+    const FLAG_TEXT: [&str; 3] = [
+        "crates/rf-tui/src/cli.rs",
+        "crates/rf-tui/src/test_cmd.rs",
+        KEY,
+    ];
+    const DISPATCH: [&str; 2] = ["crates/rf-tui/src/cli.rs", "crates/rf-tui/src/main.rs"];
+    let mut out = Vec::new();
+    for (f, text) in files
+        .iter()
+        .filter(|(f, _)| in_src(f) && f.starts_with("crates/rf-tui/"))
+    {
+        if code_has(text, "--transmit") && !FLAG_TEXT.contains(&f.as_str()) {
+            out.push((f.clone(), "names `--transmit` in code".into()));
+        }
+        let flat = flat(text);
+        if names_item(&flat, "test_cmd::", "run") && !DISPATCH.contains(&f.as_str()) {
+            out.push((f.clone(), "names `test_cmd::run`".into()));
+        }
+        for entry in ["run_test_with(", "run_test_logged("] {
+            if flat.contains(entry)
+                && f != "crates/rf-tui/src/test_cmd.rs"
+                && !flat.contains(&format!("fn {entry}"))
+            {
+                out.push((f.clone(), format!("calls `{entry}`")));
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn only_the_cli_reparses_or_dispatches_test() {
+    let v = reparse_violations(&sources());
+    assert!(v.is_empty(), "{v:?}");
+    // the rule has something to check: the dispatch and the flag's text are where it says
+    let all = sources();
+    let text = |f: &str| flat(&all.iter().find(|(g, _)| g == f).expect(f).1);
+    assert!(names_item(
+        &text("crates/rf-tui/src/cli.rs"),
+        "test_cmd::",
+        "run"
+    ));
+    let key = &all.iter().find(|(f, _)| f == KEY).expect(KEY).1;
+    assert!(code_has(key, "--transmit"));
+}
+/// The rule fires: an argument list with `--transmit`, a call of the real `test` entry, or of its library entries,
+/// planted in live_cmd.rs or parrot.rs, each fails the scan.
+#[test]
+fn a_planted_reparse_fails_the_scan() {
+    let real = sources();
+    let plants = [
+        r#"let c = TestCli::try_parse_from(["test", "key", "--port", p, "--transmit"]);"#,
+        r#"let v = vec!["--transmit"];"#,
+        "crate::test_cmd::run(c, out, err);",
+        "use crate::test_cmd::run;",
+        "use crate::test_cmd::{ask, run};",
+        "super::test_cmd::run(c, out, err);",
+        "crate::test_cmd::run_test_with(open, &c, env, out, err);",
+        "crate::test_cmd::run_test_logged(open, &c, env, log, out, err);",
+    ];
+    for file in [
+        "crates/rf-tui/src/live_cmd.rs",
+        "crates/rf-tui/src/parrot.rs",
+    ] {
+        for line in plants {
+            let mut copy = real.clone();
+            let (_, t) = copy.iter_mut().find(|(f, _)| f == file).expect(file);
+            t.push_str(&format!("\nfn plant() {{\n    {line}\n}}\n"));
+            assert!(
+                !reparse_violations(&copy).is_empty(),
+                "`{line}` planted in {file} was not caught"
+            );
+        }
+    }
+}

@@ -42,7 +42,9 @@ pub enum Command {
     #[command(subcommand, after_help = crate::live_cmd::LIVE_EXIT_CODES)]
     Live(LiveCmd),
     /// Named on-air tests (they transmit): each shows you the plan and runs only after you type `transmit` at a
-    /// terminal. That guards against accidents, not against a determined caller.
+    /// terminal. That guards against accidents, not against a determined caller. The one exception: `test key
+    /// --transmit` takes the flag as the confirmation, with no terminal and no prompt, for bench scripts into a dummy
+    /// load; it removes the operator-at-a-terminal guard, and the operator stays responsible for what it transmits.
     #[command(subcommand, after_help = crate::test_cmd::TEST_EXIT_CODES)]
     Test(TestCmd),
     /// The DMR ID database: build one from RadioID's user.csv (offline), show, look up, write it to the radio.

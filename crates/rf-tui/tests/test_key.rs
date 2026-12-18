@@ -1142,3 +1142,34 @@ mod transmit_flag {
         assert_eq!(l[0]["confirmed_by"], "flag");
     }
 }
+
+/// `rf-tui --help` lists `test` with its one-line story: it names the `test key --transmit` exception, not only the
+/// typed word.
+#[test]
+fn top_level_help_names_the_transmit_flag_exception() {
+    use clap::CommandFactory;
+    #[derive(Parser)]
+    struct Top {
+        #[command(subcommand)]
+        _c: rf_tui::cli::Command,
+    }
+    let help = Top::command().render_help().to_string();
+    let line: String = help
+        .split("\n  ")
+        .find(|l| l.trim_start().starts_with("test "))
+        .expect("test is listed")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(line.contains("type `transmit` at a terminal"), "{line}");
+    assert!(
+        line.contains(
+            "The one exception: `test key --transmit` takes the flag as the confirmation"
+        ),
+        "{line}"
+    );
+    assert!(
+        line.contains("the operator stays responsible for what it transmits"),
+        "{line}"
+    );
+}
