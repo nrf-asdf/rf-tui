@@ -764,10 +764,8 @@ pub struct TrafficError(pub &'static str);
 /// has keys goes when its owner system is gone, or when the type decodes it and its system no longer holds a key at
 /// that slot. Records of no system's type (the fork's keyring at system 0xFF, unknown types) stay as stored.
 ///
-/// One deliberate deviation from upstream's editor at dd35ee19e (ruling R6): there, renumbering a system deletes its
-/// keys, because the stored records are judged by their old owner number after the keys were rewritten at the same
-/// slots for the new one. Here a slot the model has just written is never deleted, so a renumbered system keeps its
-/// keys (`renumbered_system_keeps_its_traffic_keys_unlike_upstream`).
+/// Renumbering a system keeps its keys, as in upstream's editor since 21918e0e: a slot the model has just written is
+/// never deleted (`renumbered_system_keeps_its_traffic_keys`).
 ///
 /// `sizing` (validate's area count): keys past the family are counted as extra entries instead of refusing. Returns
 /// the octets of the keys that did not fit (sizing only). A key that takes a free slot does not keep it in the model,

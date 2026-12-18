@@ -21,15 +21,13 @@ const ENCODE: &str = include_str!("../../../conformance/codeplug-upstream/encode
 
 /// Cases the Rust model cannot replay: it does not carry the general settings' keys (the settings area's scalar and
 /// signaling records), which upstream's `encodeGeneral` writes; every other part of these cases is covered by the
-/// rest. And ruling R6's two renumber cases, which `renumbered_system_keeps_its_traffic_keys_unlike_upstream` covers.
+/// rest.
 const NOT_REPLAYED: &[&str] = &[
     "area_keys_set",
     "area_keys_cleared",
     "area_key_out_of_range",
     "sig_records_set",
     "sig_record_cleared",
-    "renumber_sys_aes",
-    "renumber_sys_nxdn",
 ];
 
 fn cases() -> Vec<Value> {
@@ -127,13 +125,10 @@ fn upstream_encode_matches() {
     );
 }
 
-/// Ruling R6: upstream's editor at dd35ee19e drops a system's traffic keys when the system is renumbered (its
-/// `modeEntries` rewrites the keys at their slots for the new number, then deletes every slot whose old owner number no
-/// longer names a system). rf-tui keeps them: this test names the deviation. Everything outside the
-/// settings area is upstream's image, and the image read back is upstream's except that the renumbered system still
-/// holds its keys.
+/// A renumbered system keeps its traffic keys, as in upstream's editor since 21918e0e. Everything outside the
+/// settings area is upstream's image, and the image read back is upstream's.
 #[test]
-fn renumbered_system_keeps_its_traffic_keys_unlike_upstream() {
+fn renumbered_system_keeps_its_traffic_keys() {
     for (name, from, to) in [
         ("renumber_sys_aes", 7u8, 11u8),
         ("renumber_sys_nxdn", 6, 12),
@@ -163,7 +158,7 @@ fn renumbered_system_keeps_its_traffic_keys_unlike_upstream() {
             keys(&after, from).is_empty(),
             "{name}: nothing at the old number"
         );
-        // upstream's read-back shows the system with none: the one deviation
+        // upstream's read-back shows the system with its keys
         let back = &c["read_back"]["systems"];
         let theirs = back
             .as_array()
@@ -173,8 +168,8 @@ fn renumbered_system_keeps_its_traffic_keys_unlike_upstream() {
             .unwrap();
         assert_eq!(
             theirs["traffic_keys"].as_array().unwrap().len(),
-            0,
-            "{name}: upstream drops them"
+            had.len(),
+            "{name}: upstream keeps them"
         );
         // outside the settings area, upstream's image
         let want = common::upstream::patched(base_image(&c["base"]), &c["expect_patch"]);
@@ -187,15 +182,10 @@ fn renumbered_system_keeps_its_traffic_keys_unlike_upstream() {
             off.is_empty(),
             "{name}: differs outside the settings area at {off:x?}"
         );
-        // and the read-back is upstream's but for the keys
-        let mut ours = normalize(&after)["systems"].clone();
-        for s in ours.as_array_mut().unwrap() {
-            if s["number"] == to {
-                s["traffic_keys"] = serde_json::json!([]);
-            }
-        }
+        // and the read-back is upstream's
+        let ours = normalize(&after)["systems"].clone();
         if let Some(d) = first_diff(&canon(ours), &canon(back.clone()), "systems") {
-            panic!("{name}: read-back differs beyond the keys at {d}");
+            panic!("{name}: read-back differs at {d}");
         }
     }
 }

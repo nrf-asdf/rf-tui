@@ -10,7 +10,7 @@ repo = "https://github.com/RadioFoundry/RadioFoundry"
 commit = "e89121e97a314f0ddd0475f848713ba10710d7db"
 [radiofoundry_site]
 repo = "https://github.com/RadioFoundry/RadioFoundry"
-commit = "7cdaf075ccb5e105c372ce7523af0386d583a602"
+commit = "21918e0e2b1d9a1a4272d03b13b4fdb2401ef1a9"
 [radiofoundry_firmware]
 repo = "https://github.com/RadioFoundry/RadioFoundry"
 commit = "7cdaf075ccb5e105c372ce7523af0386d583a602"
