@@ -9,6 +9,13 @@
 //! A secret (a T3 K and PSN, or the raw secret record of any other type) lives on its system, as
 //! JS `s.secret` does: it goes wherever the system goes (deleted, renumbered, reordered), a new
 //! system has none, and it never reaches serde or `Debug`.
+//!
+//! So do the records a system's type owns beyond those (a T3 system's short data poll setting at 0x0800 + n and its
+//! supplementary data at 0x0900 + n, read by the firmware at the system's own number: dmr-trunking-codeplug.md 5):
+//! they are read onto the system and written at the number it is written at, so a renumbered system keeps them, two
+//! systems that swap numbers swap them, and a new system at a removed one's number has none. A deviation from
+//! upstream, whose editor leaves them at the number they were read at: a renumbered system loses them (deleted as a
+//! removed system's) and a swap gives each system the other's.
 
 use std::collections::{HashMap, HashSet};
 
@@ -125,6 +132,10 @@ pub struct System {
     /// read them with [`System::traffic_keys`]; never serialised.
     #[serde(skip)]
     traffic_keys: Vec<TrafficKey>,
+    /// The records of its type's own family as read, in [`SystemType::owned_keys`] order (`None`: not stored); written
+    /// at the number the system is written at. Empty for a new system.
+    #[serde(skip)]
+    pub(crate) owned: Vec<Option<Vec<u8>>>,
     /// The family whose registry the system's type is read with (the model's).
     #[serde(skip)]
     pub(crate) family: Family,
@@ -207,6 +218,7 @@ impl System {
             raw_block: Vec::new(),
             secret: SecretSlot::None,
             traffic_keys: Vec::new(),
+            owned: Vec::new(),
             family: f,
         })
     }
@@ -477,6 +489,12 @@ pub(crate) fn decode_modes(
             raw_block: raw[SYS_HDR..].to_vec(),
             secret,
             traffic_keys: Vec::new(),
+            owned: t.map_or(Vec::new(), |t| {
+                t.owned_keys(n)
+                    .into_iter()
+                    .map(|k| get_value(entries, k).map(<[u8]>::to_vec))
+                    .collect()
+            }),
             family: f,
         });
     }
@@ -732,6 +750,16 @@ pub(crate) fn apply_systems(
         };
         if let Some(v) = encode_system(s, prev.as_deref(), names)? {
             out.set(key, v);
+        }
+        // its type's own records, at its number: as read when it was read here, moved with it when it was renumbered,
+        // none for a new system (the deviation in the module doc)
+        if let Some(t) = system_type(s.type_id, f) {
+            for (i, k) in t.owned_keys(n).into_iter().enumerate() {
+                match s.owned.get(i).cloned().flatten() {
+                    Some(v) => out.set(k, v),
+                    None => out.del(k),
+                }
+            }
         }
         match &s.secret {
             SecretSlot::None => out.del(skey),

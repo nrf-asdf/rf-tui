@@ -433,6 +433,64 @@ fn key_hex(op: &Value, alg: KeyAlg) -> String {
     }
 }
 
+/// The edits where a T3 system's own records (0x0800 + n, 0x0900 + n) move with it, or a new system at a removed one's
+/// number has none, where upstream leaves them at the number they were read at (the deviation in `systems.rs`'s
+/// module doc).
+const OWNED_RECORDS_MOVE: [&str; 3] = [
+    "delete T3 system 2 and add a fresh T3 system 2",
+    "renumber T3 system 2 to 4",
+    "renumber T3 system 1 to 6",
+];
+
+/// One of those edits: every byte as JS writes it (`want`, patches on `img`) but the T3 records, and those at each T3
+/// system's number are the ones it was read with (a system matched by name; a new one has none), none where no system
+/// is now, and as stored where another type's system is.
+fn matches_js_but_for_owned_records(
+    img: &Image,
+    cp: &Codeplug,
+    out: &Image,
+    want: &[(usize, String)],
+) {
+    use dm32_codeplug::kv::{KV_ADDR, KV_SIZE, dedupe};
+    let mut js = img.bytes().to_vec();
+    for (at, h) in want {
+        for (i, b) in (0..h.len() / 2)
+            .map(|i| u8::from_str_radix(&h[2 * i..2 * i + 2], 16).unwrap())
+            .enumerate()
+        {
+            js[at + i] = b;
+        }
+    }
+    let js = Image::from_bytes(&js);
+    let (o, j) = (out.bytes(), js.bytes());
+    assert_eq!(&o[..KV_ADDR], &j[..KV_ADDR]);
+    assert_eq!(&o[KV_ADDR + KV_SIZE..], &j[KV_ADDR + KV_SIZE..]);
+    let owned = |k: u16| (0x0800..0x0A00).contains(&k);
+    let area = |i: &Image| dedupe(&decode(i, Family::Fork).kv().entries);
+    let (got, js_area, read) = (area(out), area(&js), area(img));
+    let mut a: Vec<_> = got.iter().filter(|(k, _)| !owned(*k)).collect();
+    let mut b: Vec<_> = js_area.iter().filter(|(k, _)| !owned(*k)).collect();
+    a.sort();
+    b.sort();
+    assert!(a == b, "the settings area but the T3 records is JS's");
+    let before = decode(img, Family::Fork);
+    for i in 0..255u16 {
+        let now = cp.systems().iter().find(|s| u16::from(s.number()) == i + 1);
+        for base in [0x0800, 0x0900] {
+            let want = match now {
+                None => None,
+                Some(s) if s.type_id == 1 => before
+                    .systems()
+                    .iter()
+                    .find(|b| b.name == s.name)
+                    .and_then(|b| get_value(&read, base + u16::from(b.number()) - 1)),
+                Some(_) => get_value(&read, base + i),
+            };
+            assert_eq!(get_value(&got, base + i), want, "record {:#06x}", base + i);
+        }
+    }
+}
+
 #[test]
 fn edits_match_js_patches() {
     let golden: Value = serde_json::from_str(EDITS).unwrap();
@@ -456,6 +514,13 @@ fn edits_match_js_patches() {
                 )
             })
             .collect();
+        if OWNED_RECORDS_MOVE
+            .iter()
+            .any(|n| e["name"].as_str().unwrap().starts_with(n))
+        {
+            matches_js_but_for_owned_records(&img, &cp, &out, &want);
+            continue;
+        }
         // the patches can span the (fake) secret records: report offsets only
         let got = runs(&img, &out);
         if got != want {
@@ -588,4 +653,91 @@ fn a_renumbered_system_takes_its_secret_and_leaves_its_own_records() {
     assert!(area_value(&out, 0x0301).is_none());
     assert!(area_value(&out, 0x0801).is_none() && area_value(&out, 0x0901).is_none());
     assert!(area_value(&out, 0x0101).is_none() && area_value(&out, 0x0103).is_some());
+}
+
+/// A T3 system's own records (0x0800 + n, the short data poll setting, and 0x0900 + n, the supplementary data) are
+/// keyed by its number, as the firmware reads them (dmr-trunking-codeplug.md 5): `corpus` plus T3 systems at 4 and 6,
+/// each with both records, read back.
+fn with_t3_records() -> Codeplug {
+    let mut cp = decode(&corpus(), Family::Fork);
+    for name in ["T3 A", "T3 B"] {
+        cp.add_system(System::new(1, name, Family::Fork).unwrap())
+            .unwrap();
+    }
+    use dm32_codeplug::kv::{KV_ADDR, KV_SIZE, encode_area, parse_area};
+    let img = encode(&cp).unwrap();
+    let mut bytes = img.bytes().to_vec();
+    let stored: [u8; KV_SIZE] = bytes[KV_ADDR..KV_ADDR + KV_SIZE].try_into().unwrap();
+    let mut area = parse_area(&stored);
+    for (name, tag) in [("T3 A", 0xA0), ("T3 B", 0xB0)] {
+        let i = u16::from(number_of(&cp, name)) - 1;
+        area.entries.push((0x0800 + i, vec![tag, 1]));
+        area.entries.push((0x0900 + i, vec![tag | 1]));
+    }
+    bytes[KV_ADDR..KV_ADDR + KV_SIZE].copy_from_slice(&encode_area(&area, &stored).unwrap());
+    decode(&Image::from_bytes(&bytes), Family::Fork)
+}
+
+fn t3_records(cp: &Codeplug, number: u8) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+    let back = decode(&encode(cp).unwrap(), Family::Fork);
+    let i = u16::from(number) - 1;
+    let at = |k| get_value(&back.kv().entries, k).map(<[u8]>::to_vec);
+    (at(0x0800 + i), at(0x0900 + i))
+}
+
+fn number_of(cp: &Codeplug, name: &str) -> u8 {
+    cp.systems()
+        .iter()
+        .find(|s| s.name == name)
+        .unwrap()
+        .number()
+}
+
+#[test]
+fn a_renumbered_t3_system_keeps_its_own_records() {
+    let mut cp = with_t3_records();
+    let a = number_of(&cp, "T3 A");
+    assert_eq!(t3_records(&cp, a), (Some(vec![0xA0, 1]), Some(vec![0xA1])));
+    cp.renumber(Table::Systems, a.into(), 9).unwrap();
+    assert_eq!(t3_records(&cp, 9), (Some(vec![0xA0, 1]), Some(vec![0xA1])));
+    // nothing is left at the number it had
+    assert_eq!(t3_records(&cp, a), (None, None));
+}
+
+#[test]
+fn swapping_two_t3_systems_numbers_swaps_their_own_records() {
+    let mut cp = with_t3_records();
+    let (a, b) = (number_of(&cp, "T3 A"), number_of(&cp, "T3 B"));
+    cp.renumber(Table::Systems, a.into(), 9).unwrap();
+    cp.renumber(Table::Systems, b.into(), a.into()).unwrap();
+    cp.renumber(Table::Systems, 9, b.into()).unwrap();
+    assert_eq!(number_of(&cp, "T3 A"), b);
+    assert_eq!(t3_records(&cp, b), (Some(vec![0xA0, 1]), Some(vec![0xA1])));
+    assert_eq!(t3_records(&cp, a), (Some(vec![0xB0, 1]), Some(vec![0xB1])));
+}
+
+#[test]
+fn a_new_system_at_a_removed_t3_systems_number_has_none_of_its_records() {
+    let mut cp = with_t3_records();
+    let a = number_of(&cp, "T3 A");
+    cp.remove_system(a).unwrap();
+    assert_eq!(
+        cp.add_system(System::new(1, "T3 New", Family::Fork).unwrap())
+            .unwrap(),
+        u16::from(a)
+    );
+    assert_eq!(t3_records(&cp, a), (None, None));
+    // the other system's records stay where they are
+    let b = number_of(&cp, "T3 B");
+    assert_eq!(t3_records(&cp, b), (Some(vec![0xB0, 1]), Some(vec![0xB1])));
+}
+
+#[test]
+fn t3_records_unedited_are_written_back_byte_for_byte() {
+    let cp = with_t3_records();
+    let img = encode(&cp).unwrap();
+    assert_eq!(
+        encode(&decode(&img, Family::Fork)).unwrap().bytes(),
+        img.bytes()
+    );
 }
