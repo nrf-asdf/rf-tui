@@ -1,6 +1,8 @@
 # Release builds of the five targets, checked by tools/check-dist.sh and kept as workflow artifacts for 30 days.
 # Runs on every push to main, by hand, and from release.yml (which publishes). Signing and notarisation come later.
-# Where it runs: the maintainer's own machines when the repository variable SELF_HOSTED is "true" (a Linux machine for Linux and Windows, a Mac for macOS), GitHub's machines otherwise. It never runs for a pull request.
+# Where it runs: the maintainer's own machines when that machine's repository variable is "true" (SELF_HOSTED_LINUX: a
+# Linux machine for Linux and Windows; SELF_HOSTED_MAC: a Mac for macOS), GitHub's machines otherwise. It never runs
+# for a pull request.
 name: Dist
 on:
   push:
@@ -15,7 +17,7 @@ env:
   ZIG_SHA256_X86_64: "24aeeec8af16c381934a6cd7d95c807a8cb2cf7df9fa40d359aa884195c4716c"
 jobs:
   linux-windows:
-    runs-on: ${{ vars.SELF_HOSTED == 'true' && fromJSON('["self-hosted", "rf-tui-linux"]') || 'ubuntu-latest' }}
+    runs-on: ${{ vars.SELF_HOSTED_LINUX == 'true' && fromJSON('["self-hosted", "rf-tui-linux"]') || 'ubuntu-latest' }}
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
@@ -59,7 +61,7 @@ jobs:
   macos:
     # GitHub's Intel Macs: the Apple-chip pool (macos-latest) kept cancelling jobs for capacity in 2026-12. One Intel
     # Mac builds both targets; check-dist runs the x86_64 one and checks the arm64 one's format.
-    runs-on: ${{ vars.SELF_HOSTED == 'true' && fromJSON('["self-hosted", "rf-tui-mac"]') || 'macos-15-intel' }}
+    runs-on: ${{ vars.SELF_HOSTED_MAC == 'true' && fromJSON('["self-hosted", "rf-tui-mac"]') || 'macos-15-intel' }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4

@@ -2,9 +2,9 @@
 # same commands CONTRIBUTING.md asks for. The Rust version comes from rust-toolchain.toml.
 #
 # Where it runs: pull requests always run on GitHub's own machines, because a pull request can carry anyone's code.
-# Pushes (only people with write access can push) run on the maintainer's own machines when the repository
-# variable SELF_HOSTED is "true", and on GitHub's machines otherwise. Setting SELF_HOSTED to anything else is the
-# off switch.
+# Pushes (only people with write access can push) run on the maintainer's own machines when that machine's repository
+# variable is "true" (SELF_HOSTED_LINUX, SELF_HOSTED_MAC), and on GitHub's machines otherwise. Setting it to anything
+# else is that machine's off switch.
 name: CI
 on:
   push:
@@ -23,11 +23,13 @@ jobs:
           - name: linux
             hosted: ubuntu-latest
             own: '["self-hosted", "rf-tui-linux"]'
+            switch: SELF_HOSTED_LINUX
           - name: macos
             hosted: macos-latest
             own: '["self-hosted", "rf-tui-mac"]'
+            switch: SELF_HOSTED_MAC
     name: test (${{ matrix.name }})
-    runs-on: ${{ (github.event_name != 'pull_request' && vars.SELF_HOSTED == 'true') && fromJSON(matrix.own) || matrix.hosted }}
+    runs-on: ${{ (github.event_name != 'pull_request' && vars[matrix.switch] == 'true') && fromJSON(matrix.own) || matrix.hosted }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
