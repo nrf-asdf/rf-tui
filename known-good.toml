@@ -33,3 +33,21 @@ from = "dd35ee19e198cefb82b540bb03505648bdcc2933"
 gits = ["dd35ee19", "f1f67758", "2241d78d", "2eab66fd"]
 held_at = "c392c9f7ebf017377ede884d82f247d58cc20690"
 closed_by = ""
+
+[[waiver]]
+area = "codeplug"
+commit = "96c6ba2be5a0e42be918645c8bab64f09d036a47"
+by = "maintainer"
+note = "reviewed: web editor chirp.js only (CHIRP CSV airband AM); rf-tui has no CHIRP import/export, csv.js and binary layout unchanged"
+
+[[waiver]]
+area = "iddb"
+commit = "59fa5a156ec6c90590c719e1ed4d9cff326d6f4b"
+by = "maintainer"
+note = "reviewed: build-switch fold; iddb format, location, STORAGE handler and DL_CMD/DL_STORAGE numbers unchanged; features.mk keeps every family-detection token"
+
+[[waiver]]
+area = "live"
+commit = "c392c9f7ebf017377ede884d82f247d58cc20690"
+by = "maintainer"
+note = "reviewed: adds tx_deny name no_pa_cal at the end of deny_key (can also occur on DM-32); rf-tui reads tx_deny as an opaque string, no view/op/field change"
