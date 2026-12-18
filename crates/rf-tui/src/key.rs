@@ -20,13 +20,16 @@
 //! **The transmit log**: every run that reaches the plan (it is shown, typed or by the flag) appends one JSON line to
 //! `<data dir>/transmit-log.jsonl` ([`TransmitLog`]) once the run has its exit code: `time_utc`, `port`, `tx_hz`,
 //! `rx_hz`, `mode`, `power`, `seconds`, `confirmed_by` (`typed`, `flag`, `declined`), `exit_code`, `tx_seen_ms`
-//! (null when transmitting was never seen). A log that cannot be written is a warning on stderr, never a change to
-//! the result.
+//! (null when transmitting was never seen). A run that panics after the plan is logged with `exit_code` `"panic"`
+//! before the panic goes on. Under `--transmit`, `confirmed_by` is `flag` even when the run then stops (the
+//! interrupt handler not installed). A log that cannot be written (not a regular file, a FIFO included, is never
+//! opened for a blocking write) is a warning on stderr, never a change to the result.
 //!
 //! **Pass** (exit 0): the `core` view showed `state=tx` during the hold, and `txlim.refused` was the same before PTT
 //! down and after the fence was blocked again. Otherwise exit 9, with what was and was not seen.
 
 use std::io::Write;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
 use dm32_proto::guard::ReadOnlyGuard;
 use dm32_proto::transport::Transport;
@@ -57,7 +60,14 @@ struct Entry {
 pub const TRANSMIT_LOG: &str = "transmit-log.jsonl";
 
 /// Appends `e` as one JSON line; a failure is a warning on `err`, never anything else.
-fn write_log(log: &TransmitLog, port: &str, e: &Entry, code: i32, err: &mut dyn Write) {
+/// `code`: the exit code, or `"panic"` for a run that panicked after the plan.
+fn write_log(
+    log: &TransmitLog,
+    port: &str,
+    e: &Entry,
+    code: serde_json::Value,
+    err: &mut dyn Write,
+) {
     let line = serde_json::json!({
         "time_utc": jiff::Timestamp::now().to_string(),
         "port": port,
@@ -82,13 +92,7 @@ fn write_log(log: &TransmitLog, port: &str, e: &Entry, code: i32, err: &mut dyn 
         TransmitLog::At(d) => d,
     };
     let path = dir.join(TRANSMIT_LOG);
-    let r = std::fs::create_dir_all(dir).and_then(|()| {
-        let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)?;
-        f.write_all(format!("{line}\n").as_bytes())
-    });
+    let r = std::fs::create_dir_all(dir).and_then(|()| append(&path, &format!("{line}\n")));
     if let Err(x) = r {
         let _ = writeln!(
             err,
@@ -96,6 +100,31 @@ fn write_log(log: &TransmitLog, port: &str, e: &Entry, code: i32, err: &mut dyn 
             path.display()
         );
     }
+}
+
+/// Appends `text` to `path`, a regular file or absent (then created). Anything else (a FIFO, a device, a symlink, a
+/// dir) is refused without opening it for writing, and the open never blocks (`O_NONBLOCK` on unix: a FIFO that
+/// appears between the check and the open fails instead of waiting for a reader).
+fn append(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    let not_regular = || std::io::Error::other("not a regular file: not written");
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if !m.file_type().is_file() => return Err(not_regular()),
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let mut o = std::fs::OpenOptions::new();
+    o.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
+    let mut f = o.open(path)?;
+    if !f.metadata()?.file_type().is_file() {
+        return Err(not_regular());
+    }
+    f.write_all(text.as_bytes())
 }
 
 /// `--transmit`: the plan printed in full, then that the flag confirmed it, then `env.on_confirmed` (the interrupt
@@ -156,7 +185,7 @@ pub fn place_refusal(
 }
 
 /// `test key` (module docs).
-pub fn key<T: Transport>(
+pub(crate) fn key<T: Transport>(
     mut port: ReadOnlyGuard<T>,
     id: Identified,
     a: &KeyArgs,
@@ -185,10 +214,22 @@ pub fn key<T: Transport>(
         Err(c) => return c,
     };
     let mut entry = None;
-    let code = run(&mut s, a, feats.test_tone, env, &mut entry, out, err);
+    // a panic after the plan (the frame has released and re-blocked before passing it on) is still logged
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        run(&mut s, a, feats.test_tone, env, &mut entry, out, err)
+    }));
+    let code = match r {
+        Ok(code) => code,
+        Err(p) => {
+            if let Some(e) = &entry {
+                write_log(log, &a.port, e, "panic".into(), err);
+            }
+            resume_unwind(p);
+        }
+    };
     let code = finish(&mut s, code, err);
     if let Some(e) = entry {
-        write_log(log, &a.port, &e, code, err);
+        write_log(log, &a.port, &e, code.into(), err);
     }
     code
 }
@@ -303,10 +344,12 @@ fn run<T: Transport>(
                 mode: p.mode.clone(),
                 power: p.power.clone(),
                 seconds: a.seconds,
+                // under --transmit the flag is the confirmation: a failure after it (the interrupt handler not
+                // installed) is not a decline
                 confirmed_by: match (&r, a.transmit) {
-                    (Ok(_), true) => "flag",
+                    (_, true) => "flag",
                     (Ok(_), false) => "typed",
-                    (Err(_), _) => "declined",
+                    (Err(_), false) => "declined",
                 },
                 tx_seen_ms: None,
             });

@@ -959,7 +959,10 @@ fn unsafe_code_lints_stay_in_place() {
 
 /// `test key --transmit` (operator's choice, 2026-12-18): the confirmation on the command line. The token that stands
 /// for it, `OperatorOk::from_transmit_flag`, is defined once in the on-air frame and called once, from `test key`'s
-/// own file: never from the parrot, the refused-PTT probe, any `live` command, or a test.
+/// own file: never from the parrot, the refused-PTT probe, any `live` command, or a test. The path to it is held too
+/// ([`transmit_path_violations`]): only the `test` command's dispatch calls `key::key`, and only the CLI's parsing
+/// builds a `test key` with `--transmit`. Like the other permit scans, this stops a careless caller (a new command
+/// that reaches for the shortcut), not a determined one: anything in the crate could still do it on purpose.
 const TRANSMIT_FLAG_TOKEN: &str = "from_transmit_flag";
 const KEY: &str = "crates/rf-tui/src/key.rs";
 
@@ -981,14 +984,18 @@ fn transmit_flag_violations(files: &[(String, String)]) -> Vec<(String, String)>
     };
     let onair = text_of(ONAIR);
     if onair.matches("fn from_transmit_flag").count() != 1
-        || !onair.contains("pub fn from_transmit_flag() -> Self")
+        || !onair.contains("pub(crate) fn from_transmit_flag() -> Self")
     {
         out.push((
             ONAIR.into(),
-            "must define `pub fn from_transmit_flag() -> Self` once".into(),
+            "must define `pub(crate) fn from_transmit_flag() -> Self` once".into(),
         ));
     }
     let key = text_of(KEY);
+    // the command itself is the crate's own: nothing outside it can build its way in
+    if !key.contains("pub(crate) fn key<") || key.contains("pub fn key<") {
+        out.push((KEY.into(), "`key::key` must be `pub(crate)`".into()));
+    }
     if key.matches(TRANSMIT_FLAG_TOKEN).count() != 1 {
         out.push((
             KEY.into(),
@@ -1061,4 +1068,115 @@ fn a_planted_transmit_flag_token_fails_the_scan() {
             "a planted call in {file} was not caught"
         );
     }
+}
+
+/// In src/, the path to `test key --transmit`: `key::key` (or the `key` module by any path) named only in test_cmd.rs
+/// (its dispatch) and key.rs; `test_cmd`'s `KeyArgs` named only in test_cmd.rs and key.rs; a `TestCmd::Key(`, a
+/// `transmit: true` or a `.transmit =` only in test_cmd.rs or cli.rs (what clap parsed).
+fn transmit_path_violations(files: &[(String, String)]) -> Vec<(String, String)> {
+    const DISPATCH: &str = "crates/rf-tui/src/test_cmd.rs";
+    const CLI: &str = "crates/rf-tui/src/cli.rs";
+    let mut out = Vec::new();
+    for (f, text) in files
+        .iter()
+        .filter(|(f, _)| in_src(f) && f.starts_with("crates/rf-tui/"))
+    {
+        let flat = flat(text);
+        let module = ["key::key", "crate::key", "super::key", "rf_tui::key"]
+            .iter()
+            .find(|n| flat.contains(*n));
+        if let Some(n) = module
+            && f != DISPATCH
+            && f != KEY
+        {
+            out.push((
+                f.clone(),
+                format!("names `{n}`: only the test dispatch reaches `test key`"),
+            ));
+        }
+        // `test_cmd`'s KeyArgs, by a path or a `use` group (live_cmd.rs has a KeyArgs of its own)
+        let names_test_key_args = flat.match_indices("test_cmd::").any(|(i, _)| {
+            let rest = &flat[i + "test_cmd::".len()..];
+            let item = if rest.starts_with('{') {
+                &rest[..rest.find('}').unwrap_or(rest.len())]
+            } else {
+                rest.split(|c: char| !c.is_alphanumeric() && c != '_')
+                    .next()
+                    .unwrap_or("")
+            };
+            item.split(|c: char| !c.is_alphanumeric() && c != '_')
+                .any(|w| w == "KeyArgs")
+        });
+        if names_test_key_args && f != DISPATCH && f != KEY {
+            out.push((f.clone(), "names test_cmd's KeyArgs".into()));
+        }
+        // as a word: `accept_clear_transmit: true` is another flag
+        let word = |n: &str| {
+            flat.match_indices(n).any(|(i, _)| {
+                n.starts_with('.')
+                    || !flat[..i]
+                        .chars()
+                        .next_back()
+                        .is_some_and(|c| c.is_alphanumeric() || c == '_')
+            })
+        };
+        for n in ["TestCmd::Key(", "transmit: true", ".transmit ="] {
+            if word(n) && f != DISPATCH && f != CLI {
+                out.push((f.clone(), format!("builds `{n}`")));
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn only_the_test_dispatch_reaches_test_key() {
+    let v = transmit_path_violations(&sources());
+    assert!(v.is_empty(), "{v:?}");
+    // the rule has something to check: the dispatch is where it says
+    let dispatch = sources()
+        .into_iter()
+        .find(|(f, _)| f == "crates/rf-tui/src/test_cmd.rs")
+        .expect("test_cmd.rs")
+        .1;
+    assert!(flat(&dispatch).contains("crate::key::key("));
+}
+
+/// The rule fires: a direct call of `key::key`, a `KeyArgs` built with `transmit: true`, a `TestCmd::Key(` built by
+/// hand, or a `.transmit =` set, planted in live_cmd.rs, parrot.rs and other files, each fails the scan.
+#[test]
+fn a_planted_path_to_test_key_fails_the_scan() {
+    let real = sources();
+    let plants = [
+        "crate::key::key(port, id, &a, env, &log, out, err);",
+        "use crate::key;",
+        "let a = crate::test_cmd::KeyArgs { port: p, seconds: 1, tone: false, transmit: true };",
+        "use crate::test_cmd::{ask, KeyArgs};",
+        "let c = TestCmd::Key(a);",
+        "a.transmit = true;",
+    ];
+    for file in [
+        "crates/rf-tui/src/live_cmd.rs",
+        "crates/rf-tui/src/parrot.rs",
+        "crates/rf-tui/src/control.rs",
+        "crates/rf-tui/src/onair.rs",
+    ] {
+        for line in plants {
+            let mut copy = real.clone();
+            let (_, t) = copy.iter_mut().find(|(f, _)| f == file).expect(file);
+            t.push_str(&format!("\nfn plant() {{\n    {line}\n}}\n"));
+            assert!(
+                !transmit_path_violations(&copy).is_empty(),
+                "`{line}` planted in {file} was not caught"
+            );
+        }
+    }
+    // the CLI may hold what clap parsed, never a call of key::key
+    let mut copy = real.clone();
+    let (_, t) = copy
+        .iter_mut()
+        .find(|(f, _)| f == "crates/rf-tui/src/cli.rs")
+        .expect("cli.rs");
+    t.push_str("\nfn plant() {\n    crate::key::key(p, i, &a, e, &l, o, r);\n}\n");
+    assert!(!transmit_path_violations(&copy).is_empty());
 }

@@ -69,7 +69,9 @@ change to the result.";
 const TEST_ABOUT: &str = "\
 Named on-air tests, operator-confirmed: each one sets the lowest power, shows you the plan (frequency, power, mode,
 talk target, PTT time, how long it can be on air) and transmits only after you type `transmit` at a terminal.
-That confirmation guards against accidents, not against a determined caller.";
+That confirmation guards against accidents, not against a determined caller. The one exception: `test key
+--transmit` takes the flag as the confirmation, with no terminal and no prompt, for bench scripts into a dummy load;
+it removes the operator-at-a-terminal guard, and the operator stays responsible for what it transmits.";
 
 const KEY_ABOUT: &str = "\
 Key up where the radio is now (its channel or the VFO, FM or DMR; it is not moved) for a bench test into a dummy

@@ -138,7 +138,7 @@ impl OperatorOk {
     /// `test key --transmit`: the operator put the confirmation on the command line (their choice, for a bench script
     /// keying into a dummy load). It removes the operator-at-a-terminal guard. Called only from `test key`'s
     /// `--transmit` path (`dm32-proto/tests/permit_callers.rs` holds every other file, tests included, to that).
-    pub fn from_transmit_flag() -> Self {
+    pub(crate) fn from_transmit_flag() -> Self {
         Self { _sealed: () }
     }
 }

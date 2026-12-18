@@ -85,6 +85,7 @@ Upstream revisions are pinned in `UPSTREAM.lock`; `rf-tui --version` names the o
     unsorted/backups/        backups whose radio could not be told (no chip UID known when they were taken)
     codeplugs/               the editor's images (-from-radio.bin, -to-radio.bin, saved images): shared
     firmware/  images/  drafts/  sim/  bench.jsonl  flash-journal.json
+    transmit-log.jsonl       one JSON line per `test key` run that reached its plan (typed, --transmit or declined)
 
 A backup goes in its radio's folder only when the command taking it has already read the radio's chip UID: the
 `codeplug write` and `iddb write` backups (the UID their gates read) and flash bundles (the UID the loader hand-off
@@ -782,8 +783,10 @@ The same table is in `rf-tui live --help`.
 
 ### `test` (on-air tests)
 
-**These transmit.** Only the licensed operator runs one, when they direct that test, at that time, in their own
-terminal.
+**These transmit.** Only the licensed operator runs one, when they direct that test, at that time. Every test asks
+for the typed word in the operator's own terminal, except `test key --transmit`, which the operator gives on the
+command line for bench scripts into a dummy load (below): it drops the terminal and the prompt, not the operator's
+responsibility.
 
     rf-tui test parrot --port PATH --channel N|NAME [--seconds S] [--compare]
     rf-tui test key --port PATH [--seconds S] [--tone] [--transmit]
@@ -821,7 +824,9 @@ probe always ask at a terminal.
 **The transmit log.** Every `key` run that reaches the plan (typed, `--transmit`, or declined) appends one JSON line
 to `transmit-log.jsonl` in the data dir: `time_utc`, `port`, `tx_hz`, `rx_hz`, `mode`, `power`, `seconds`,
 `confirmed_by` (`typed`, `flag` or `declined`), `exit_code` and `tx_seen_ms` (null when transmitting was never
-seen). A run refused before the plan is not logged. A log that cannot be written gives a warning on stderr and never
+seen; `exit_code` is `"panic"` for a run that panicked after the plan, logged before the panic goes on). A run
+refused before the plan is not logged. The log is written only to a regular file (or a new one): anything else in
+its place, a FIFO for one, is skipped with a warning, never waited on. A log that cannot be written gives a warning on stderr and never
 changes the run or its exit code.
 
 The firmware's TX fence gates every keying `key` can make: PTT (from the debug link as from the radio's own key) is

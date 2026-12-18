@@ -736,6 +736,19 @@ mod transmit_flag {
         log: TransmitLog,
         stop: &dyn Fn() -> bool,
     ) -> Logged {
+        key_logged_handler(t, args, input, ttys, log, stop, true)
+    }
+
+    /// As [`key_logged`]; `handler_ok` false: installing the interrupt handler fails.
+    fn key_logged_handler<X: Transport>(
+        t: X,
+        args: &[&str],
+        input: &str,
+        ttys: (bool, bool),
+        log: TransmitLog,
+        stop: &dyn Fn() -> bool,
+        handler_ok: bool,
+    ) -> Logged {
         let mut v = vec!["test", "key"];
         v.extend_from_slice(args);
         v.extend_from_slice(&["--port", "sim"]);
@@ -744,7 +757,11 @@ mod transmit_flag {
         let installs = Cell::new(0u32);
         let on_confirmed = || {
             installs.set(installs.get() + 1);
-            Ok(())
+            if handler_ok {
+                Ok(())
+            } else {
+                Err("installing the Ctrl-C handler: test".to_string())
+            }
         };
         let mut e = env(&mut reader, ttys, stop);
         e.on_confirmed = &on_confirmed;
@@ -1037,5 +1054,91 @@ mod transmit_flag {
         assert_eq!(o.run.code, 10, "{}", o.run.text());
         assert_released_then_reblocked(&h);
         assert_eq!(lines(d.path())[0]["exit_code"], 10);
+    }
+
+    /// `--transmit` when the interrupt handler cannot be installed: refused (nothing lifted), logged as confirmed by
+    /// the flag (it was; the handler failed after), with the run's real exit code.
+    #[test]
+    fn a_handler_failure_under_transmit_is_logged_as_flag() {
+        let d = tmp();
+        let (mut r, h) = fm_radio();
+        let o = key_logged_handler(
+            Line::new(&mut r),
+            &["--transmit"],
+            "",
+            (false, false),
+            TransmitLog::At(d.path().to_path_buf()),
+            &|| false,
+            false,
+        );
+        assert_eq!(o.run.code, 3, "{}", o.run.text());
+        assert!(!frames(&h).iter().any(is_tx_class));
+        let l = lines(d.path());
+        assert_eq!(l.len(), 1);
+        assert_eq!(l[0]["confirmed_by"], "flag");
+        assert_eq!(l[0]["exit_code"], 3);
+    }
+
+    /// A FIFO (or anything not a regular file) where the log goes: never opened for a blocking write; a warning, the
+    /// run unchanged.
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_in_place_of_the_log_is_skipped_with_a_warning() {
+        use std::os::unix::ffi::OsStrExt;
+        let d = tmp();
+        let fifo = d.path().join("transmit-log.jsonl");
+        let c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: a valid NUL-terminated path
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let dir = d.path().to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut r, _h) = fm_radio();
+            let o = key_logged(
+                Line::new(&mut r),
+                &["--seconds", "1", "--transmit"],
+                "",
+                (false, false),
+                TransmitLog::At(dir),
+                &|| false,
+            );
+            let _ = tx.send((o.run.code, o.run.err));
+        });
+        let (code, err) = rx
+            .recv_timeout(Duration::from_secs(60))
+            .expect("the run must not block on the FIFO");
+        assert_eq!(code, 0, "{err}");
+        assert!(err.contains("warning: the transmit log"), "{err}");
+        assert!(err.contains("not a regular file"), "{err}");
+    }
+
+    /// A panic after the plan (in the frame's own step: the fence lift): the frame releases and re-blocks, the panic
+    /// goes on, and the run is still logged, its exit code `"panic"`.
+    #[test]
+    fn a_panic_after_the_plan_is_logged() {
+        let d = tmp();
+        let dir = d.path().to_path_buf();
+        let (mut r, h) = fm_radio();
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            key_logged(
+                Line::with(&mut r, |f, _| {
+                    if is_fence_one(f) {
+                        panic!("injected panic at the fence lift");
+                    }
+                }),
+                &["--seconds", "1", "--transmit"],
+                "",
+                (false, false),
+                TransmitLog::At(dir),
+                &|| false,
+            )
+        }));
+        assert!(caught.is_err(), "the panic goes on");
+        assert!(!h.ptt_down());
+        assert!(h.fence().block);
+        let l = lines(d.path());
+        assert_eq!(l.len(), 1, "{l:?}");
+        assert_eq!(l[0]["exit_code"], "panic");
+        assert_eq!(l[0]["confirmed_by"], "flag");
     }
 }
