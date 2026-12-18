@@ -697,20 +697,23 @@ fn every_frame_keeps_the_minimum_gap_including_the_first_after_read_only() {
 #[test]
 fn a_refused_frame_does_not_restart_the_gap() {
     // Only frames that reach the port restamp the gap. Were a refused one to restamp it, the second PSEARCH would
-    // wait MIN_WRITE_GAP after the refusals, at least 500 + 120 ms after the first.
+    // wait MIN_WRITE_GAP after the refusals; else it goes at once (the 500 ms is past the gap). Measured from the
+    // refusals, not the first write: a loaded host oversleeps the 500 ms (macOS CI: by 100 ms), which moves both.
     let t = Shared::new();
     let mut g = guard(&t, &[(0x8000, 0x10)]);
     g.write_all(b"PSEARCH").unwrap();
     std::thread::sleep(Duration::from_millis(500));
     assert!(g.prepare(0x9000).is_err());
     assert!(g.write_all(&[0x43, 0x06, 0x00]).is_err());
+    let refused = Instant::now();
     g.write_all(b"PSEARCH").unwrap();
     let w = t.write_times();
     assert_eq!(w.len(), 2);
-    let gap = w[1].duration_since(w[0]);
+    assert!(w[1].duration_since(w[0]) >= MIN_WRITE_GAP);
+    let after = w[1].duration_since(refused);
     assert!(
-        gap < Duration::from_millis(600),
-        "gap {gap:?}: a refused frame restarted it"
+        after < MIN_WRITE_GAP / 2,
+        "written {after:?} after the refusals: a refused frame restarted the gap"
     );
 }
 
