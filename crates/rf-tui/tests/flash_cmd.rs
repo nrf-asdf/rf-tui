@@ -9,6 +9,7 @@
 mod isolated;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use dm32_flash::image::dev_build_manifest;
 use dm32_sim::{Line, SimConfig, SimHandle, synthetic_app};
@@ -1003,10 +1004,34 @@ fn via_rom_backup_never_satisfies_gate() {
     assert!(r.err.contains("taken during a recovery"), "{r:?}");
 }
 
+/// When this host's timers are too coarse for slow cable mode: the 95th percentile of 40 sleeps of 2 ms, if it is over
+/// 10 ms. The answers go out every 30 ms against the boot ROM's 48 ms window, and the sim follows real time, so a host
+/// that sleeps far longer than asked (macOS at background QoS, where a 2 ms sleep takes about 60 ms, as on a busy CI
+/// runner) misses the window every time, as a real radio would on that host: that tests the host, not rf-tui.
+fn coarse_timers() -> Option<Duration> {
+    let mut d: Vec<Duration> = (0..40)
+        .map(|_| {
+            let t = Instant::now();
+            std::thread::sleep(Duration::from_millis(2));
+            t.elapsed()
+        })
+        .collect();
+    d.sort();
+    Some(d[37]).filter(|p| *p > Duration::from_millis(10))
+}
+
 /// `sim:latency=MS`: a cable that carries the host's bytes that late. 60 ms is beyond the boot ROM's 48 ms window, so
 /// the answer sent on the greeting is late and the advice is slow cable mode; `--slow-cable` meets the window.
+///
+/// The sim's clock follows real time, and slow cable mode's answers go out every 30 ms against a 48 ms window: a host
+/// thread the scheduler holds back more than about 18 ms between two answers lets the window pass with none arriving,
+/// as it would on a real radio. A loaded CI runner does that now and then, so the slow cable run gets up to
+/// [`SLOW_CABLE_TRIES`] tries, and a try may miss only in that one way (the ROM started its firmware with the answers
+/// sent ahead); anything else fails at once. Missing the window without `--slow-cable` needs no retry: lateness only
+/// makes it later. A host whose timers are far too coarse ([`coarse_timers`]) skips the slow cable run.
 #[test]
 fn slow_cable_through_the_binary() {
+    const SLOW_CABLE_TRIES: usize = 3;
     let home = scratch("slow-cable");
     let r = bin(
         &home,
@@ -1014,18 +1039,6 @@ fn slow_cable_through_the_binary() {
     );
     assert_eq!(r.code, EXIT_REFUSED, "{r:?}");
     assert!(r.err.contains("--slow-cable"), "{r:?}");
-    let r = bin(
-        &home,
-        &[
-            "flash",
-            "backup",
-            "--via-rom",
-            "--slow-cable",
-            "--port",
-            "sim:latency=60",
-        ],
-    );
-    assert_eq!(r.code, 0, "{r:?}");
     // a bad latency is a usage error naming the options
     let r = bin(
         &home,
@@ -1033,6 +1046,37 @@ fn slow_cable_through_the_binary() {
     );
     assert_eq!(r.code, EXIT_USAGE, "{r:?}");
     assert!(r.err.contains("latency=MS"), "{r:?}");
+    if let Some(p95) = coarse_timers() {
+        eprintln!("slow cable mode's load not judged: this host's 2 ms sleeps take {p95:?} (p95)");
+        return;
+    }
+    let mut missed = Vec::new();
+    let passed = (0..SLOW_CABLE_TRIES).any(|_| {
+        let r = bin(
+            &home,
+            &[
+                "flash",
+                "backup",
+                "--via-rom",
+                "--slow-cable",
+                "--port",
+                "sim:latency=60",
+            ],
+        );
+        if r.code == 0 {
+            return true;
+        }
+        assert!(
+            r.code == EXIT_REFUSED && r.err.contains("sent ahead"),
+            "slow cable mode failed other than by a scheduler-late answer: {r:?}"
+        );
+        missed.push(r);
+        false
+    });
+    assert!(
+        passed,
+        "slow cable mode missed the window {SLOW_CABLE_TRIES} times: {missed:?}"
+    );
 }
 
 /// The new flags parse on the commands that have them, and are refused where they mean nothing.
