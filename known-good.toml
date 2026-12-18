@@ -135,3 +135,9 @@ area = "live"
 commit = "fa8168955a2700e1dc618fffd7a0d1c6358c73e8"
 by = "maintainer"
 note = "reviewed: GET_VIEW doc wording and a comment; code in radio_sm.c, no view/op change"
+
+[[waiver]]
+area = "live"
+commit = "96232b7283b8d14f3c0a7182805e0d25b8d87929"
+by = "maintainer"
+note = "reviewed twice: view 8 only moves keys between the new ysf sections; mode ysf and deny no_callsign are new values, refused by test key/parrot and never sent by live mode; the fence is still checked first in YSF; no parsed key moved"
