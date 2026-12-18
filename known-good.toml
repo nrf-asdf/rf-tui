@@ -51,3 +51,87 @@ area = "live"
 commit = "c392c9f7ebf017377ede884d82f247d58cc20690"
 by = "maintainer"
 note = "reviewed: adds tx_deny name no_pa_cal at the end of deny_key (can also occur on DM-32); rf-tui reads tx_deny as an opaque string, no view/op/field change"
+
+[[waiver]]
+area = "codeplug"
+commit = "e23496fd81b7266ea22fd30dcf6488dd0ade5893"
+by = "maintainer"
+note = "reviewed: firmware clamps decoded hang time (codeplug_dmr_settings); stored byte, offset and editor encoding unchanged, rf-tui writes the raw byte"
+
+[[waiver]]
+area = "codeplug"
+commit = "21918e0e2b1d9a1a4272d03b13b4fdb2401ef1a9"
+by = "maintainer"
+note = "reviewed: editor-only fix (written-slot set in modeEntries), traffic-key record format unchanged; rf-tui already did this (R6), goldens refreshed at 21918e0e"
+
+[[waiver]]
+area = "codeplug"
+commit = "0a3e13537553f856169f91c2b4484d56bccecc63"
+by = "maintainer"
+note = "reviewed: features.mk derived SYNTH_LOCK only; FEATURES list and DM-32 flash map unchanged"
+
+[[waiver]]
+area = "codeplug"
+commit = "59fa5a156ec6c90590c719e1ed4d9cff326d6f4b"
+by = "maintainer"
+note = "reviewed: build-switch fold; cps_openfw.c VFO_DMR/VFO_FM now CONFIG_VFO && mode, same values; no format change"
+
+[[waiver]]
+area = "codeplug"
+commit = "ea41712e1f365847a6d3717c5aa48f818eecd830"
+by = "maintainer"
+note = "reviewed: adds AIR_RX_ADAPT switch (soft modem); no codeplug format change"
+
+[[waiver]]
+area = "codeplug"
+commit = "96232b7283b8d14f3c0a7182805e0d25b8d87929"
+by = "maintainer"
+note = "reviewed: introduces YSF channel kind 103, which rf-tui already handles for every upstream build; editor output matches committed goldens"
+
+[[waiver]]
+area = "codeplug"
+commit = "3059a85dfa04be5073f9df4f42ba7c57dec395d9"
+by = "maintainer"
+note = "reviewed: n < 0 guard before memmove for a GCC 15 warning; no behaviour change"
+
+[[waiver]]
+area = "iddb"
+commit = "ea41712e1f365847a6d3717c5aa48f818eecd830"
+by = "maintainer"
+note = "reviewed: adds AIR_RX_ADAPT switch (soft modem); iddb format, location, STORAGE and family tokens unchanged"
+
+[[waiver]]
+area = "iddb"
+commit = "96232b7283b8d14f3c0a7182805e0d25b8d87929"
+by = "maintainer"
+note = "reviewed: adds YSF feature token (counted in both trees) and an APRS field enum entry at the end; iddb format, location and STORAGE unchanged"
+
+[[waiver]]
+area = "live"
+commit = "b765ee032520b2b34a2e40ecb275b8e81d77c44c"
+by = "maintainer"
+note = "reviewed: adds RADIO op 44 DMR_FOCUS and a receive-filter change; existing ops, views and fields unchanged, rf-tui never sends op 44"
+
+[[waiver]]
+area = "live"
+commit = "0a3e13537553f856169f91c2b4484d56bccecc63"
+by = "maintainer"
+note = "reviewed: appends deny name unlocked and optional rx_unlocked key; rf-tui keeps unknown keys, treats tx_deny as opaque"
+
+[[waiver]]
+area = "live"
+commit = "59fa5a156ec6c90590c719e1ed4d9cff326d6f4b"
+by = "maintainer"
+note = "reviewed: aprs.dmr_built computed, RADIO op 24 settings gated on CONFIG_SFR; rf-tui never sends op 24, no view/field change it reads"
+
+[[waiver]]
+area = "live"
+commit = "ea41712e1f365847a6d3717c5aa48f818eecd830"
+by = "maintainer"
+note = "reviewed: features.mk and doc for new air-section keys; rf-tui does not read air"
+
+[[waiver]]
+area = "live"
+commit = "fa8168955a2700e1dc618fffd7a0d1c6358c73e8"
+by = "maintainer"
+note = "reviewed: GET_VIEW doc wording and a comment; code in radio_sm.c, no view/op change"
