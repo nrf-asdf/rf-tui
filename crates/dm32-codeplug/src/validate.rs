@@ -643,7 +643,7 @@ pub fn validate_with(cp: &Codeplug, opts: &ValidateOpts, x: &Extras) -> Vec<Prob
             ch(&mut s, Level::Error, "name", "too_long", json!({"max": 16}));
         }
         for (fld, hz) in [("rxHz", c.rx_hz), ("txHz", c.tx_hz)] {
-            if !(hz > 0 && hz < 1_000_000_000) {
+            if !(hz > 0 && hz <= crate::fields::freq_max(f)) {
                 ch(&mut s, Level::Error, fld, "bad_freq", json!({}));
             } else if let Some(bands) = &opts.bands
                 && listen_band(hz, f) != Some("low_fm")

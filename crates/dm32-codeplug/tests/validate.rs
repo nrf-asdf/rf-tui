@@ -501,13 +501,26 @@ fn run_case(c: &Value) -> Result<(), String> {
     Ok(())
 }
 
+/// Cases where rf-tui follows the fork firmware over the web app (c33a716): a channel at 1000-1199.99999 MHz is the
+/// fork's GHz marker (its firmware's `codeplug.c` `freq`), which the web app refuses. Here they raise nothing; the
+/// fork's top (1199.99999 MHz) and upstream's (below 1 GHz) are pinned in `tests/ghz.rs`.
+const FORK_GHZ: &[&str] = &["ch_bad_freq_tx"];
+
 #[test]
 fn every_case_matches_the_web_app_in_order() {
     let all = cases();
     assert!(all.len() >= 60, "about 60 cases or more, got {}", all.len());
     let failures: Vec<String> = all
         .iter()
-        .filter_map(|c| run_case(c).err().map(|e| format!("{}: {e}", c["name"])))
+        .filter_map(|c| {
+            if FORK_GHZ.contains(&c["name"].as_str().unwrap()) {
+                let (cp, x) = build(c);
+                let got = validate_with(&cp, &opts(c), &x);
+                return (!got.is_empty())
+                    .then(|| format!("{}: the fork's GHz channel raised {got:?}", c["name"]));
+            }
+            run_case(c).err().map(|e| format!("{}: {e}", c["name"]))
+        })
         .collect();
     assert!(
         failures.is_empty(),

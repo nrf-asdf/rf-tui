@@ -8,7 +8,9 @@
 //!
 //! No test compares an image with `assert_eq!` (it would print the bytes): offsets only.
 use dm32_codeplug::Family;
-use dm32_codeplug::csv::{CsvTable, detect, export_all, import_all, import_table, parse};
+use dm32_codeplug::csv::{
+    CsvTable, detect, export_all, import_all, import_table, parse, parse_freq_in,
+};
 use dm32_codeplug::image::Image;
 use dm32_codeplug::model::{Codeplug, decode};
 use dm32_codeplug::raw::{self, Number};
@@ -232,12 +234,65 @@ fn check(c: &Value) -> Vec<String> {
     out
 }
 
+/// Cases where rf-tui follows the fork firmware over the web app (c33a716): a channel frequency of 1000-1199.99999 MHz
+/// is the fork's GHz marker (its firmware's `codeplug.c` `freq`, its site's `fields.js` `parseFreq`), which the web app
+/// refuses. Checked by rule ([`check_fork_ghz`]).
+const FORK_GHZ: &[&str] = &["channels_bad_values"];
+
+/// A [`FORK_GHZ`] case: the import's problems are the web app's, in order, less each `bad_freq` on a cell of
+/// 1000-1199.99999 MHz, and at least one such cell is in the case.
+fn check_fork_ghz(c: &Value) -> Vec<String> {
+    let name = c["name"].as_str().unwrap();
+    let mut cp = decode(&base_image(&c["base"]), Family::Fork);
+    let got = match run_import(&mut cp, c) {
+        Ok(v) => v,
+        Err(e) => return vec![format!("{name}: error {e}")],
+    };
+    common::assert_integrity_silent(&cp, name);
+    let text = files(c)[0].1.clone();
+    let lines: Vec<Vec<&str>> = text.lines().map(|l| l.split(',').collect()).collect();
+    let ghz_cell = |p: &Value| {
+        let row = p["row"].as_u64().unwrap() as usize;
+        let col = lines[0]
+            .iter()
+            .position(|h| *h == p["column"].as_str().unwrap())
+            .expect("the problem's column");
+        parse_freq_in(lines[row - 1][col], Family::Fork).is_some_and(|hz| hz >= 1_000_000_000)
+    };
+    let theirs = c["result"]["problems"].as_array().unwrap();
+    let want: Vec<Value> = theirs
+        .iter()
+        .filter(|p| !(p["code"] == "bad_freq" && ghz_cell(p)))
+        .map(|p| canon(p.clone()))
+        .collect();
+    let ours: Vec<Value> = got["problems"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| canon(p.clone()))
+        .collect();
+    let mut out = vec![];
+    if want.len() == theirs.len() {
+        out.push(format!("{name}: no GHz cell: drop it from FORK_GHZ"));
+    }
+    if ours != want {
+        out.push(format!(
+            "{name}: problems\n  ours {ours:?}\n  want {want:?}"
+        ));
+    }
+    out
+}
+
 #[test]
 fn every_case_matches_the_web_app() {
     let mut bad = vec![];
     let all = cases();
     for c in &all {
-        bad.extend(check(c));
+        if FORK_GHZ.contains(&c["name"].as_str().unwrap()) {
+            bad.extend(check_fork_ghz(c));
+        } else {
+            bad.extend(check(c));
+        }
     }
     assert!(
         bad.is_empty(),

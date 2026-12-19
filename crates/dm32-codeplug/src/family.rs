@@ -106,6 +106,9 @@ fn record(img: &Image, n: u16) -> Option<[u8; CH_SIZE]> {
     (b[bm] & (1 << bit) != 0).then(|| b[off..off + CH_SIZE].try_into().expect("a record"))
 }
 
+/// 1 GHz: from here a fork channel's frequency word carries the GHz marker.
+const GHZ: u32 = 1_000_000_000;
+
 /// The fork's GHz marker: a frequency word whose top nibble is 0xA or 0xB (1000-1199.99999 MHz).
 fn ghz(r: &[u8]) -> bool {
     [0x10, 0x14]
@@ -337,7 +340,7 @@ pub fn migration_source(cp: &Codeplug, to: Family) -> Option<Family> {
 /// or the image it was decoded from when it does not encode (a write of it is refused anyway). Two rows read more:
 /// A4 reads the model itself (the fork's encoder clears a P25T tag's transmit bit when the tag has an rx key, so the
 /// encoded image never shows it; the model's own transmit flag is the stored one until the channel is edited), and B10
-/// reads the image (the model cannot hold the fork's GHz channels).
+/// reads the model's GHz channels, and the image's for a model opened as upstream (which skips them).
 pub fn migration_check(cp: &Codeplug, to: Family) -> Vec<Hit> {
     let Some(source) = migration_source(cp, to) else {
         return Vec::new();
@@ -347,7 +350,9 @@ pub fn migration_check(cp: &Codeplug, to: Family) -> Vec<Hit> {
     let mut hits = match source {
         Family::Fork => {
             let a4 = if cp.family() == Family::Fork { cp } else { &m };
-            fork_to_upstream(&img, &m, a4, cp.base())
+            // a model opened as upstream skipped the image's GHz channels: only there is the image read for them
+            let skipped = (cp.family() == Family::Upstream).then(|| cp.base());
+            fork_to_upstream(&img, &m, a4, skipped)
         }
         Family::Upstream => upstream_to_fork(&img, &m),
     };
@@ -413,7 +418,7 @@ fn channels_item(ns: &[u16]) -> String {
 }
 
 /// `a4` is the fork model A4 reads (see [`migration_check`]).
-fn fork_to_upstream(img: &Image, m: &Codeplug, a4: &Codeplug, base: &Image) -> Vec<Hit> {
+fn fork_to_upstream(img: &Image, m: &Codeplug, a4: &Codeplug, skipped: Option<&Image>) -> Vec<Hit> {
     use HitClass::{A, B, C};
     let mut h = Hits(Vec::new());
     let entries = area(img);
@@ -554,19 +559,19 @@ fn fork_to_upstream(img: &Image, m: &Codeplug, a4: &Codeplug, base: &Image) -> V
             "per-channel squelch (22 is open on the fork): upstream ignores it",
         );
     }
-    // the model cannot hold a GHz channel: the image it was decoded from can
+    // the fork's GHz channels (its marker, crate::fields::freq_decode_fork): upstream reads the word as malformed. The
+    // model holds them (a fork model's own channels are the ones written), but one opened as upstream does not: those
+    // are only in the image it was decoded from
+    let b10 = "GHz frequency (1000-1199.99999 MHz): upstream skips the channel";
     for n in 1..=MAX_CHANNELS {
-        if m.channels().iter().any(|e| e.channel.number() == n) {
-            continue;
-        }
-        if let Some(r) = record(base, n).filter(|r| ghz(r)) {
+        if let Some(e) = m.channels().iter().find(|e| e.channel.number() == n) {
+            let c = &e.channel;
+            if c.rx_hz >= GHZ || c.tx_hz >= GHZ {
+                h.add(B, "B10", &channel_item(n, &c.name), b10);
+            }
+        } else if let Some(r) = skipped.and_then(|b| record(b, n)).filter(|r| ghz(r)) {
             let name = crate::fields::name_decode(&r[..16], Family::Fork);
-            h.add(
-                B,
-                "B10",
-                &channel_item(n, &name),
-                "GHz frequency (1000-1199.99999 MHz): upstream skips the channel",
-            );
+            h.add(B, "B10", &channel_item(n, &name), b10);
         }
     }
     for (key, _) in entries.iter().filter(|(k, _)| ZONE_PRIORITY.contains(k)) {

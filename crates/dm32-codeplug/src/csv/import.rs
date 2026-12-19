@@ -816,6 +816,16 @@ fn js_round(x: f64) -> f64 {
 
 /// fields.js `parseFreq`: MHz below 1e4 or Hz, on the 10 Hz grid; `None` unless 0 < hz < 1 GHz.
 pub fn parse_freq(text: &str) -> Option<u32> {
+    parse_freq_upto(text, 999_999_990)
+}
+
+/// [`parse_freq`] up to family `f`'s highest channel frequency (the fork's site `fields.js` `parseFreq`: up to
+/// 1199.99999 MHz, its GHz marker).
+pub fn parse_freq_in(text: &str, f: Family) -> Option<u32> {
+    parse_freq_upto(text, crate::fields::freq_max(f))
+}
+
+fn parse_freq_upto(text: &str, max: u32) -> Option<u32> {
     let s = trim(text);
     let (int, frac) = match s.split_once('.') {
         Some((i, f)) => (i, Some(f)),
@@ -831,7 +841,7 @@ pub fn parse_freq(text: &str) -> Option<u32> {
     } else {
         js_round(n / 10.0) * 10.0
     };
-    (hz > 0.0 && hz < 1e9).then_some(hz as u32)
+    (hz > 0.0 && hz <= max as f64).then_some(hz as u32)
 }
 
 /// csv.js `asFreq(blank)`.
@@ -842,6 +852,11 @@ fn as_freq(s: &str, blank: Option<u32>) -> Result<u32, Bad> {
         return Ok(b);
     }
     parse_freq(&comma(trim(s))).ok_or_else(|| bad("bad_freq"))
+}
+
+/// A channel's frequency: [`as_freq`] up to family `f`'s highest ([`parse_freq_in`]).
+fn as_channel_freq(s: &str, f: Family) -> Result<u32, Bad> {
+    parse_freq_in(&comma(trim(s)), f).ok_or_else(|| bad("bad_freq"))
 }
 
 /// fields.js `parseTone`: `None` when the text cannot be a tone.
@@ -1450,8 +1465,8 @@ pub(super) fn set_channel(e: &mut ChannelEntry, spec: &Spec, s: &str, cx: &Cx) -
             return set_upstream(e, col, s, cx);
         }
         Col::Mode => return set_mode(e, s, cx.systems, cx.family),
-        Col::RxHz => c.rx_hz = as_freq(s, None)?,
-        Col::TxHz => c.tx_hz = as_freq(s, None)?,
+        Col::RxHz => c.rx_hz = as_channel_freq(s, cx.family)?,
+        Col::TxHz => c.tx_hz = as_channel_freq(s, cx.family)?,
         Col::Power => c.power = as_power(s)?,
         Col::Tot => {
             let t = as_int(s, 0, 3825, Some(0))? as u16;

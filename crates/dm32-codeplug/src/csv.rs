@@ -20,7 +20,7 @@ pub use cells::{
 };
 pub use import::{
     CsvTable, ImportAll, ImportError, ImportProblem, ImportResult, NamedResult, ORDER, detect,
-    import_all, import_table, parse, parse_freq, parse_tone, problem_text,
+    import_all, import_table, parse, parse_freq, parse_freq_in, parse_tone, problem_text,
 };
 
 /// One exported file.

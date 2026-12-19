@@ -29,7 +29,24 @@ fn to_bcd(mut v: u64, digits: u32) -> u32 {
     w
 }
 
-/// Frequency in Hz: 8 BCD digits of 10 Hz as a LE word. `None` if malformed or 0.
+/// The fork's GHz marker: a frequency word's top nibble 0xA or 0xB adds 1000 or 1100 MHz to its low seven BCD digits
+/// (fork firmware `codeplug.c` `freq` / `put_freq`, its site's `fields.js` `getFreq` / `putFreq`).
+const FREQ_GHZ_MARK: u32 = 0xA;
+const FREQ_GHZ_BASE: u32 = 1_000_000_000;
+/// The fork's highest channel frequency, 1199.99999 MHz.
+pub const FREQ_MAX: u32 = 1_199_999_990;
+
+/// The highest channel frequency family `f`'s firmware reads: the fork's GHz marker reaches [`FREQ_MAX`]; upstream
+/// stops below 1 GHz.
+pub fn freq_max(f: Family) -> u32 {
+    match f {
+        Family::Fork => FREQ_MAX,
+        Family::Upstream => FREQ_GHZ_BASE - 10,
+    }
+}
+
+/// Frequency in Hz: 8 BCD digits of 10 Hz as a LE word. `None` if malformed or 0. Upstream's reading: the fork's GHz
+/// marker is malformed BCD here, and the record is skipped, as upstream's firmware skips it.
 pub fn freq_decode(b: [u8; 4]) -> Option<u32> {
     match bcd(u32::from_le_bytes(b), 8) {
         Some(v) if v != 0 => Some(v * 10),
@@ -37,9 +54,42 @@ pub fn freq_decode(b: [u8; 4]) -> Option<u32> {
     }
 }
 
+/// [`freq_decode`] as the fork reads it: a word with the GHz marker is 1000-1199.99999 MHz.
+pub fn freq_decode_fork(b: [u8; 4]) -> Option<u32> {
+    let w = u32::from_le_bytes(b);
+    let top = w >> 28;
+    if top < FREQ_GHZ_MARK {
+        return freq_decode(b);
+    }
+    if top > FREQ_GHZ_MARK + 1 {
+        return None;
+    }
+    let v = bcd(w & 0x0FFF_FFFF, 7)?;
+    Some(FREQ_GHZ_BASE + ((top - FREQ_GHZ_MARK) * 10_000_000 + v) * 10)
+}
+
+/// Family `f`'s reading of a channel's frequency word.
+pub fn freq_decode_in(b: [u8; 4], f: Family) -> Option<u32> {
+    match f {
+        Family::Fork => freq_decode_fork(b),
+        Family::Upstream => freq_decode(b),
+    }
+}
+
+/// A frequency word: 8 BCD digits of 10 Hz, or at 1 GHz and above the fork's GHz marker (which upstream reads as
+/// malformed, skipping the record rather than wrapping it onto another frequency). Validation keeps an upstream
+/// channel below 1 GHz.
 pub fn freq_encode(hz: u32) -> [u8; 4] {
     // Math.round(hz / 10): halves round up
-    to_bcd((hz as u64 + 5) / 10, 8).to_le_bytes()
+    let v = (hz as u64 + 5) / 10;
+    let ghz = (FREQ_GHZ_BASE / 10) as u64;
+    if v < ghz {
+        return to_bcd(v, 8).to_le_bytes();
+    }
+    // 0..19999999: its top digit rides in the marker nibble
+    let rem = v - ghz;
+    (to_bcd(rem % 10_000_000, 7) | ((FREQ_GHZ_MARK + (rem / 10_000_000) as u32) << 28))
+        .to_le_bytes()
 }
 
 /// DMR ID or talkgroup: 8 BCD digits in reading order. fields.js returns 0 for a malformed

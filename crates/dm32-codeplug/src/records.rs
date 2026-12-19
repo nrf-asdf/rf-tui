@@ -7,8 +7,8 @@ use serde::Serialize;
 
 use crate::family::Family;
 use crate::fields::{
-    Tone, bcd_id_decode, bcd_id_encode, coord_decode, coord_encode, freq_decode, freq_encode,
-    name_decode, name_encode, tone_decode, tone_encode,
+    Tone, bcd_id_decode, bcd_id_encode, coord_decode, coord_encode, freq_decode, freq_decode_in,
+    freq_encode, name_decode, name_encode, tone_decode, tone_encode,
 };
 use crate::image::FLASH_IMAGE_BASE;
 
@@ -307,6 +307,11 @@ fn freq_at(r: &[u8], off: usize) -> Option<u32> {
     freq_decode([r[off], r[off + 1], r[off + 2], r[off + 3]])
 }
 
+/// A channel record's frequency as family `f` reads it (the fork's GHz marker included).
+fn chan_freq_at(r: &[u8], off: usize, f: Family) -> Option<u32> {
+    freq_decode_in([r[off], r[off + 1], r[off + 2], r[off + 3]], f)
+}
+
 /// The marker's privacy kind, `None` for default / unknown markers.
 /// The record's FM squelch maximum: the fork reads 0-22 (22 open), upstream's editor 0-21 (its firmware does not read
 /// the byte); a stored value above reads as 10.
@@ -340,8 +345,8 @@ pub fn decode_vfo(r: &[u8; CH_SIZE], f: Family) -> Option<Channel> {
 fn decode_record(number: u16, r: &[u8; CH_SIZE], memory: bool, f: Family) -> Option<Channel> {
     // upstream reads no DMR privacy marker (record 0x34 is the fork's), squelch 0-21 and SFR B without bits 6-4
     let fork = f == Family::Fork;
-    let rx_hz = freq_at(r, 0x10)?;
-    let tx_hz = freq_at(r, 0x14)?;
+    let rx_hz = chan_freq_at(r, 0x10, f)?;
+    let tx_hz = chan_freq_at(r, 0x14, f)?;
     let (l1, f1, f4) = (r[0x26], r[0x30], r[0x33]);
     let dmr = r[0x18] == 1;
     let kind = if fork { privacy_kind(r) } else { None };
@@ -418,7 +423,7 @@ fn encode_record(c: &Channel, stored: &[u8; CH_SIZE], memory: bool, fam: Family)
     // upstream has no DMR memory extension: privacy is never written (the bytes stay as stored)
     let memory = memory && fam == Family::Fork;
     let mut r = *stored;
-    if freq_at(&r, 0x10).is_none() {
+    if chan_freq_at(&r, 0x10, fam).is_none() {
         r = blank_channel();
     }
     let f = &c.flags;
