@@ -778,7 +778,8 @@ fn radio_esc_keeps_the_port_while_busy() {
     let img = test_image(&dir, "deadbee1", 13);
     install(&mut app, &img);
     // during the install's `flash check` (or its write): Esc on the Radio tab changes nothing
-    // Flasher | Codeplug | Radio
+    // Flasher | Codeplug | DMR IDs | Radio
+    act(&mut app, Action::NextTab);
     act(&mut app, Action::NextTab);
     act(&mut app, Action::NextTab);
     assert_eq!(app.tab, Tab::Radio);

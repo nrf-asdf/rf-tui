@@ -292,12 +292,15 @@ fn tabs_switch_with_tab_key() {
     assert_eq!(app.tab, Tab::Flasher);
     update(&mut app, back, &mut c);
     assert_eq!(app.tab, Tab::About);
-    // Flasher | Codeplug | Radio | Settings | About
+    // Flasher | Codeplug | DMR IDs | Radio | Settings | About
     update(&mut app, tab, &mut c);
     update(&mut app, tab, &mut c);
     assert_eq!(app.tab, Tab::Codeplug);
     update(&mut app, tab, &mut c);
+    assert_eq!(app.tab, Tab::DmrIds);
+    update(&mut app, tab, &mut c);
     assert_eq!(app.tab, Tab::Radio);
+    update(&mut app, back, &mut c);
     update(&mut app, back, &mut c);
     update(&mut app, back, &mut c);
     assert_eq!(app.tab, Tab::Flasher);
@@ -307,6 +310,7 @@ fn tabs_switch_with_tab_key() {
     for s in [
         "Flasher",
         "Codeplug",
+        "DMR IDs",
         "Radio",
         "About",
         "144fc773",

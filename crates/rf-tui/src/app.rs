@@ -41,15 +41,17 @@ pub enum Screen {
 pub enum Tab {
     Flasher,
     Codeplug,
+    DmrIds,
     Radio,
     Settings,
     About,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 5] = [
+    pub const ALL: [Tab; 6] = [
         Tab::Flasher,
         Tab::Codeplug,
+        Tab::DmrIds,
         Tab::Radio,
         Tab::Settings,
         Tab::About,
@@ -59,6 +61,7 @@ impl Tab {
         match self {
             Tab::Flasher => "Flasher",
             Tab::Codeplug => "Codeplug",
+            Tab::DmrIds => "DMR IDs",
             Tab::Radio => "Radio",
             Tab::Settings => "Settings",
             Tab::About => "About",
@@ -113,6 +116,8 @@ pub enum PickTarget {
     EditorOpen,
     /// A Flasher step's path field.
     Flasher(Step, Field),
+    /// The DMR IDs tab's list (`f`).
+    DmrIdsList,
 }
 
 /// A modal drawn over whatever tab is up, which gets every key while it is open ([`on_key`]).
@@ -196,6 +201,8 @@ pub struct App {
     pub settings: crate::settings::Settings,
     /// The Settings tab's place: the row chosen, a value being typed or a port being chosen.
     pub settings_view: crate::tui::settings_ui::SettingsView,
+    /// The DMR IDs tab: its radios, list, database and batch.
+    pub dmrids: crate::tui::dmrids_ui::DmrIdsView,
     pub screen: Screen,
     pub ports: Vec<PortInfo>,
     pub selected: usize,
@@ -285,6 +292,8 @@ pub fn on_key(app: &mut App, key: KeyEvent, identifying: bool) -> Option<String>
         editor_ui::key(app, key);
     } else if app.tab == Tab::Settings && !identifying && crate::tui::settings_ui::key(app, key) {
         // the Settings tab's own keys (its rows, a field being typed); the rest go on below
+    } else if app.tab == Tab::DmrIds && !identifying && crate::tui::dmrids_ui::key(app, key) {
+        // the DMR IDs tab's own keys (g c f w r, a field or the prompt being typed, the stop question)
     } else if let Some(action) = action_for_app(app, key) {
         if identifying {
             if action == Action::Quit {
@@ -348,6 +357,7 @@ fn modal_key(app: &mut App, key: KeyEvent) {
                         PickTarget::Flasher(step, field) => {
                             flasher::picked(app, step, field, &path);
                         }
+                        PickTarget::DmrIdsList => crate::tui::dmrids_ui::picked(app, &path),
                     }
                 }
             }
@@ -367,7 +377,7 @@ fn modal_key(app: &mut App, key: KeyEvent) {
                             app.take_radio(c.port, c.firmware);
                             editor_ui::radio_picked(app);
                         }
-                        PickTarget::Flasher(..) => {}
+                        PickTarget::Flasher(..) | PickTarget::DmrIdsList => {}
                     }
                 }
             }
@@ -468,6 +478,7 @@ impl App {
             message: None,
             settings: crate::settings::Settings::default(),
             settings_view: crate::tui::settings_ui::SettingsView::default(),
+            dmrids: crate::tui::dmrids_ui::DmrIdsView::default(),
             screen: Screen::PortPicker,
             ports: Vec::new(),
             selected: 0,
@@ -484,10 +495,13 @@ impl App {
         app
     }
 
-    /// An operation runs, the radio is being identified after one, or a download runs: nothing else may use the
-    /// port, and no operation starts.
+    /// An operation runs, the radio is being identified after one, a download runs, or the DMR IDs tab is looking at
+    /// or writing its radios: nothing else may use the port, and no operation starts.
     pub fn busy(&self) -> bool {
-        self.op.is_some() || self.identifying.is_some() || self.fetching.is_some()
+        self.op.is_some()
+            || self.identifying.is_some()
+            || self.fetching.is_some()
+            || self.dmrids.busy()
     }
 
     /// Start `cmd` on a worker. In sim mode on the app's one session. Refused (`Err`, and the status message) while
@@ -519,6 +533,8 @@ impl App {
             IDENTIFYING
         } else if self.fetching.is_some() {
             DOWNLOADING
+        } else if self.dmrids.busy() {
+            crate::tui::dmrids_ui::RADIOS_IN_USE
         } else {
             return Ok(());
         };
@@ -842,6 +858,7 @@ impl App {
     /// ([`editor_ui::tick`]).
     pub fn drain_events(&mut self) {
         editor_ui::tick(self);
+        crate::tui::dmrids_ui::tick(self);
         self.poll_identity();
         picker::poll(self);
         self.poll_known_good();
@@ -947,6 +964,9 @@ impl App {
         if self.tab == Tab::Settings && crate::tui::settings_ui::paste(self, text) {
             return;
         }
+        if self.tab == Tab::DmrIds && crate::tui::dmrids_ui::paste(self, text) {
+            return;
+        }
         if !self.input.open {
             return;
         }
@@ -968,6 +988,8 @@ fn busy_message(app: &App) -> &'static str {
         OP_RUNNING
     } else if app.fetching.is_some() {
         DOWNLOADING
+    } else if app.dmrids.busy() {
+        crate::tui::dmrids_ui::RADIOS_IN_USE
     } else {
         IDENTIFYING
     }
@@ -986,6 +1008,8 @@ pub fn update(
                 app.message = Some(OP_RUNNING.into());
             } else if app.fetching.is_some() {
                 app.message = Some(DOWNLOADING.into());
+            } else if crate::tui::dmrids_ui::ask_quit(app) {
+                // radios are being written: `y` stops them, and the app quits when every one has stopped
             } else if !editor_ui::ask_quit(app) {
                 app.quit = true;
             }

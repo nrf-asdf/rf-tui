@@ -26,7 +26,8 @@ fn open_from_radio(tui: &mut Tui) {
     tui.expect(SIM_PORT);
     tui.keys(&[Key::Enter]);
     tui.expect("read & write");
-    tui.keys(&[Key::BackTab]);
+    // past the DMR IDs tab
+    tui.keys(&[Key::BackTab, Key::BackTab]);
     tui.expect("o open");
     reopen_from_radio(tui);
 }
@@ -377,7 +378,8 @@ fn e2e_o_opens_the_radio_without_the_radio_tab() {
     let home = scratch_home("o-finds");
     let mut tui = Tui::start(&home);
     tui.expect(SIM_PORT);
-    tui.keys(&[Key::BackTab]);
+    // past the DMR IDs tab
+    tui.keys(&[Key::BackTab, Key::BackTab]);
     tui.expect("f open a file");
     tui.keys(&[Key::Char('o')]);
     let s = tui

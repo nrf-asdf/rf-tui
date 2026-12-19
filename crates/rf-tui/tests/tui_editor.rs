@@ -226,6 +226,7 @@ fn tab_order() {
         [
             Tab::Flasher,
             Tab::Codeplug,
+            Tab::DmrIds,
             Tab::Radio,
             Tab::Settings,
             Tab::About
@@ -235,12 +236,13 @@ fn tab_order() {
     let bar = &screen(&app, 80, 24)[0];
     let at = |s: &str| bar.find(s).unwrap_or_else(|| panic!("{s} not in {bar}"));
     assert!(at("Flasher") < at("Codeplug"));
-    assert!(at("Codeplug") < at("Radio"));
+    assert!(at("Codeplug") < at("DMR IDs"));
+    assert!(at("DMR IDs") < at("Radio"));
     assert!(at("Radio") < at("Settings"));
     assert!(at("Settings") < at("About"));
     // Tab and Shift-Tab work from the Codeplug tab
     key(&mut app, KeyCode::Tab);
-    assert_eq!(app.tab, Tab::Radio);
+    assert_eq!(app.tab, Tab::DmrIds);
     app.tab = Tab::Codeplug;
     key(&mut app, KeyCode::BackTab);
     assert_eq!(app.tab, Tab::Flasher);

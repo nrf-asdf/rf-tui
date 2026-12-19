@@ -47,6 +47,7 @@ pub fn render(app: &App, frame: &mut Frame) {
     match app.tab {
         Tab::Flasher => crate::tui::flasher_ui::render(app, frame, body),
         Tab::Codeplug => crate::tui::editor_ui::draw(frame, body, app),
+        Tab::DmrIds => crate::tui::dmrids_ui::draw(frame, body, app),
         Tab::Radio => radio(app, frame, body),
         Tab::Settings => crate::tui::settings_ui::draw(frame, body, app),
         Tab::About => about(app, frame, body),
