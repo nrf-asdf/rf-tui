@@ -416,3 +416,23 @@ fn quit_during_a_scan_waits_for_it() {
     assert_eq!(app.dmrids.rows.len(), 2, "both looks had arrived");
     assert!(!app.dmrids.busy());
 }
+
+/// A fit worker that fails (here made to panic) leaves its rooms' fits unknown: the rows stop saying `checking fit`
+/// and `w` no longer waits for them.
+#[test]
+fn a_failed_fit_worker_leaves_its_rows_unknown() {
+    let mut app = app_with("fitpanic", &fixture());
+    app.dmrids.fit_with = |_, _| panic!("a fit that fails (test)");
+    press(&mut app, KeyCode::BackTab);
+    wait(&mut app, SCAN, "both rows, their fit unknown", |_, s| {
+        both_rows(s, "no database") && s.contains("fits 0 of 2") && !s.contains("checking fit")
+    });
+    press(&mut app, KeyCode::Char('w'));
+    assert!(
+        app.message
+            .as_deref()
+            .is_some_and(|m| m.contains("no radio to write")),
+        "{:?}",
+        app.message
+    );
+}

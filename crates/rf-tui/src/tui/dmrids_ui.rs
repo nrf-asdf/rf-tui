@@ -102,6 +102,9 @@ pub struct Row {
     reasons: Vec<String>,
 }
 
+/// How fits are worked out for a database and some rooms ([`fits_at`]).
+pub type FitWith = fn(&[u8], &[u32]) -> Vec<(u32, Fit)>;
+
 /// What the build worker sends: the database and its fit for every room known when it started.
 type Built = Result<(Db, Vec<(u32, Fit)>), String>;
 
@@ -154,6 +157,9 @@ pub struct DmrIdsView {
     fits_pending: HashSet<u32>,
     fit_tx: mpsc::Sender<(u64, Vec<(u32, Fit)>)>,
     fit_rx: Receiver<(u64, Vec<(u32, Fit)>)>,
+    /// How a worker works out fits: [`fits_at`]. Tests only put a failing one here.
+    #[doc(hidden)]
+    pub fit_with: FitWith,
     download_rx: Option<Receiver<Result<(), String>>>,
     /// A list arrived while a batch ran: the database is built again when it ends.
     stale: bool,
@@ -196,6 +202,7 @@ impl Default for DmrIdsView {
             fits_pending: HashSet::new(),
             fit_tx,
             fit_rx,
+            fit_with: fits_at,
             download_rx: None,
             stale: false,
             running: None,
@@ -445,13 +452,13 @@ fn rebuild(app: &mut App) {
     v.build_rx = Some(rx);
     let (n, countries) = (v.build_gen, v.countries.clone());
     // the rooms known now get their fit from the build worker, with the database; any found later, from a fit worker
-    let ends = rooms(v);
+    let (ends, with) = (rooms(v), v.fit_with);
     v.fits_pending.extend(ends.iter().copied());
     let _ = std::thread::Builder::new()
         .name("iddb build".into())
         .spawn(move || {
             let built = build(&list.path, &countries, &data).map(|db| {
-                let fits = fits_at(&db.bytes, &ends);
+                let fits = guarded(with, &db.bytes, &ends);
                 (db, fits)
             });
             let _ = tx.send((n, built));
@@ -510,19 +517,33 @@ fn request_fits(v: &mut DmrIdsView) {
         return;
     }
     v.fits_pending.extend(ends.iter().copied());
-    let (bytes, tx, n) = (Arc::clone(&db.bytes), v.fit_tx.clone(), v.build_gen);
+    let (bytes, tx, n, with) = (
+        Arc::clone(&db.bytes),
+        v.fit_tx.clone(),
+        v.build_gen,
+        v.fit_with,
+    );
+    let asked = ends.clone();
     let spawned = std::thread::Builder::new()
         .name("iddb fit".into())
         .spawn(move || {
-            let _ = tx.send((n, fits_at(&bytes, &ends)));
+            let _ = tx.send((n, guarded(with, &bytes, &ends)));
         });
     if spawned.is_err() {
-        // no worker: the fits stay unknown rather than pending for ever
-        let _ = v.fit_tx.send((
-            v.build_gen,
-            rooms(v).into_iter().map(|e| (e, Fit::Unknown)).collect(),
-        ));
+        // no worker: the rooms it was to work out stay unknown rather than pending for ever
+        let _ = v.fit_tx.send((n, unknown(&asked)));
     }
+}
+
+/// `Fit::Unknown` for each of `ends`.
+fn unknown(ends: &[u32]) -> Vec<(u32, Fit)> {
+    ends.iter().map(|&e| (e, Fit::Unknown)).collect()
+}
+
+/// `with(db, ends)`, or [`unknown`] for exactly `ends` when it panics: a failed computation never leaves a room
+/// pending.
+fn guarded(with: FitWith, db: &[u8], ends: &[u32]) -> Vec<(u32, Fit)> {
+    std::panic::catch_unwind(|| with(db, ends)).unwrap_or_else(|_| unknown(ends))
 }
 
 fn poll_fits(app: &mut App) {
