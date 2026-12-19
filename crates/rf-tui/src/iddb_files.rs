@@ -116,6 +116,16 @@ pub fn download_with(
             "{USER_CSV_URL} did not return a user list (it does not start with the RADIO_ID header); nothing kept"
         ));
     }
+    // A list cut off in transit, or with no users, must not replace a good one.
+    let has_row = body
+        .iter()
+        .position(|&b| b == b'\n')
+        .is_some_and(|i| body.len() > i + 1);
+    if !body.ends_with(b"\n") || !has_row {
+        return Err(format!(
+            "{USER_CSV_URL} returned a list that is cut off or has no users; nothing kept"
+        ));
+    }
     let path = dir(data_dir).join(format!("user-{today}.csv"));
     write_private(&path, &body).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
     let all = lists(data_dir);
@@ -125,10 +135,17 @@ pub fn download_with(
     Ok(path)
 }
 
-/// Eight hex digits naming a set of countries: the lowercased names, sorted, joined with commas, hashed. No
-/// countries (every user) hashes the empty text.
+/// What names a set of countries in a file name: eight hex digits of the lowercased names, sorted, joined with
+/// commas, hashed; or `all` when there are none (blank entries do not count), which no hash can equal.
 fn countries_hash(countries: &[String]) -> String {
-    let mut c: Vec<String> = countries.iter().map(|s| s.trim().to_lowercase()).collect();
+    let mut c: Vec<String> = countries
+        .iter()
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if c.is_empty() {
+        return "all".into();
+    }
     c.sort();
     let d = Sha256::digest(c.join(",").as_bytes());
     d[..4].iter().map(|b| format!("{b:02x}")).collect()

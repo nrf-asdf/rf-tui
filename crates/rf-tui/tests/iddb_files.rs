@@ -163,3 +163,34 @@ fn utc_today_is_eight_digits() {
     let t = rf_tui::iddb_files::utc_today();
     assert!(t.len() == 8 && t.bytes().all(|b| b.is_ascii_digit()), "{t}");
 }
+
+#[test]
+fn no_countries_is_all() {
+    let d = scratch("all");
+    let a = save_db(&d, &pages(1), &[], "20261219").unwrap();
+    assert_eq!(
+        a.file_name().unwrap().to_string_lossy(),
+        "db-20261219-all.bin"
+    );
+    let blank = vec![" ".to_string(), String::new()];
+    assert_eq!(save_db(&d, &pages(1), &blank, "20261219").unwrap(), a);
+    let some = save_db(&d, &pages(1), &["australia".to_string()], "20261219").unwrap();
+    assert_ne!(some, a);
+}
+
+#[test]
+fn a_truncated_list_is_refused() {
+    let d = scratch("trunc");
+    std::fs::create_dir_all(dir(&d)).unwrap();
+    std::fs::write(dir(&d).join("user-20261201.csv"), LIST).unwrap();
+    let header = LIST.lines().next().unwrap();
+    let cut = &LIST[..LIST.len() - 6];
+    for body in [format!("{header}\n"), header.to_string(), cut.to_string()] {
+        assert!(
+            download_with(&d, &Fake::ok(&body), "20261219", false).is_err(),
+            "{body:?}"
+        );
+        assert_eq!(newest_list(&d).unwrap().1, "20261201");
+        assert_eq!(names(&d, ""), vec!["user-20261201.csv".to_string()]);
+    }
+}
