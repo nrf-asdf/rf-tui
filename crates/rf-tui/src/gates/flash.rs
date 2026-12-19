@@ -66,6 +66,9 @@
 //!    no loader sent. The simulator goes on once the line is quiet. Then the greeting is waited for up to
 //!    `Timing::rom_wait` (120 s), the time left every 10 s when `FlashEnv::rom_countdown`; slow cable mode when
 //!    `Timing::rom_repeat` is set (`--slow-cable`), its answers only after the second prompt.
+//!    The hand-off runs out of macOS's background state (`crate::timers::Foreground`); in slow cable mode the host's
+//!    timers are measured first (`FlashEnv::timer_probe`) and a 2 ms wait over `crate::timers::COARSE` refuses, exit 3,
+//!    before the prompts and before any loader byte: the answers could not meet the ROM's 48 ms window.
 //!    From here every refusal restarts the radio (the loader parked its codec).
 //! 4. **Which radio**: a journal's or a named bundle's chip UID against the connection's, when both have one; a typed
 //!    override's bootloader (its recorded SHA-256, else that of its program memory's first 0xC000 bytes) against the
@@ -188,6 +191,9 @@ pub struct FlashEnv {
     /// The family the radio runs, as gate 0's identify (a real port) or the simulator's VERSION told it; `None`: not
     /// known (nothing answered, stock firmware). A write of a firmware for the other family warns (ruling R23).
     pub radio_family: Option<RadioFamily>,
+    /// Measures how late this host's short waits run ([`crate::timers::sleep_p95`]), before slow cable mode's answers
+    /// are relied on; tests give their own.
+    pub timer_probe: fn() -> std::time::Duration,
 }
 
 impl FlashEnv {
@@ -200,6 +206,7 @@ impl FlashEnv {
             rom_countdown: std::io::IsTerminal::is_terminal(&std::io::stderr()),
             git: None,
             radio_family: None,
+            timer_probe: crate::timers::sleep_p95,
         }
     }
 
@@ -563,6 +570,24 @@ fn connect<'t>(
     } else {
         entry
     };
+    // out of macOS's background state for the hand-off (crate::timers); then slow cable mode's answers, which go out on
+    // a timer, are relied on only if this host's waits are on time
+    let _foreground = (how == Entry::BootRom).then(crate::timers::Foreground::take);
+    if how == Entry::BootRom && env.timing.rom_repeat.is_some() {
+        let p95 = (env.timer_probe)();
+        if p95 > crate::timers::COARSE {
+            return Err(Box::new(refused(
+                err,
+                &format!(
+                    "this computer runs rf-tui's timers too late for slow cable mode (a 2 ms wait takes {:.1} ms), so \
+                     its answers cannot reach the boot ROM in time. Run rf-tui in a terminal in front on a computer \
+                     that is not busy (on macOS not as a background job or under taskpolicy), and try again; the \
+                     radio was not asked to switch on",
+                    p95.as_secs_f64() * 1000.0
+                ),
+            )));
+        }
+    }
     if how == Entry::BootRom {
         let _ = writeln!(
             err,

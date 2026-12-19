@@ -632,6 +632,7 @@ pub fn sim_env(data_dir: PathBuf) -> FlashEnv {
         rom_countdown: false,
         git: None,
         radio_family: None,
+        timer_probe: crate::timers::sleep_p95,
     }
 }
 

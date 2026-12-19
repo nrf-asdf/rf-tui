@@ -408,6 +408,7 @@ fn sim_full_flow_at_default_timings() {
         rom_countdown: false,
         git: None,
         radio_family: None,
+        timer_probe: rf_tui::timers::sleep_p95,
     };
     let img = d.join("fw.bin");
     std::fs::write(&img, synthetic_app(NEW_GIT, 0x8000, 4)).unwrap();

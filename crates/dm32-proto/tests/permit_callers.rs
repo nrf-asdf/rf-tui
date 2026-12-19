@@ -942,6 +942,8 @@ fn unsafe_code_lints_stay_in_place() {
         ONAIR,
         // the typed confirmation's discard of input typed ahead: tcflush / FlushConsoleInputBuffer
         "crates/rf-tui/src/term.rs",
+        // the boot ROM path out of macOS's background state: getpriority / setpriority (PRIO_DARWIN_PROCESS)
+        "crates/rf-tui/src/timers.rs",
         // the flash permit's proof trait: declared in permit.rs, implemented only in the flash gate file
         FLASH_PERMIT,
         FLASH_GATES,

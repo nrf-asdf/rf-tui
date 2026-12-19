@@ -116,6 +116,7 @@ fn env(dir: &Path) -> FlashEnv {
         rom_countdown: false,
         git: None,
         radio_family: None,
+        timer_probe: rf_tui::timers::sleep_p95,
     }
 }
 

@@ -29,6 +29,7 @@ pub mod safe_write;
 pub mod sim;
 pub mod term;
 pub mod test_cmd;
+pub mod timers;
 pub mod tui;
 pub mod ui;
 pub mod write;
