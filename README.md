@@ -84,6 +84,8 @@ Upstream revisions are pinned in `UPSTREAM.lock`; `rf-tui --version` names the o
     radios/<UID>/backups/    each radio's backups, the UID as `info` prints it (XXXXXXXX-XXXXXXXX-XXXXXXXX)
     unsorted/backups/        backups whose radio could not be told (no chip UID known when they were taken)
     codeplugs/               the editor's images (-from-radio.bin, -to-radio.bin, saved images): shared
+    iddb/                    RadioID's lists (`user-<YYYYMMDD>.csv`) and the databases built from them
+                             (`db-<YYYYMMDD>-<hash|all>.bin`); the newest two of each are kept
     firmware/  images/  drafts/  sim/  bench.jsonl  flash-journal.json
     transmit-log.jsonl       one JSON line per `test key` run that reached its plan (typed, --transmit or declined)
     settings.txt             your settings (see Settings below); picker-last-folder.txt beside it
@@ -144,11 +146,14 @@ command that transmits, and only after you type `transmit` at a terminal: see [`
     rf-tui --sim    # a simulated radio: its backups, firmware cache, codeplugs and draft live under <data_dir>/sim
     rf-tui --sim --upstream   # a simulated upstream RadioFoundry radio: the same, under <data_dir>/sim-upstream
 
-Five tabs, switched with Tab / Shift-Tab: **Flasher**, **Codeplug**, **Radio**, **Settings** and **About**. A status bar always shows the port,
+Six tabs, switched with Tab / Shift-Tab: **Flasher**, **Codeplug**, **DMR IDs**, **Radio**, **Settings** and **About**. A status bar always shows the port,
 the link, the radio's firmware (git, preset), its access (read & write / read-only) and `sim`. Keys: `j`/`k` or the
 arrows move, Enter picks or runs, Esc goes back, `r` refreshes, PgUp/PgDn scroll the log. Needs a terminal of at least
 80x24.
 
+- **DMR IDs**: writes the DMR ID database to every radio plugged in, one list for all of them (see
+  [`iddb`](#iddb-the-dmr-id-database)). Keys: `g` get the latest list, `c` countries, `f` pick a user.csv, `w` write,
+  `r` rescan.
 - **Radio**: pick the port; the radio is identified read-only. Every Flasher step runs on this port, so pick it first.
 - **Settings**: the settings file's five settings (see [Settings](#settings)); Enter changes the one chosen, and it is
   saved at once.
@@ -617,6 +622,11 @@ column, any case, comma-separated). It reports the users, pages and bytes; with 
 reads it from the radio) it also checks the fit, and a database that doesn't fit is refused with the number of users
 (the lowest IDs) that would. The worldwide list (318,916 users on 2026-12-01) is 1,153 pages, 4.7 MB, of the
 DM-32UV's 1,896.
+
+**In the TUI**, the DMR IDs tab opens every radio plugged in and looks at each one read-only: its firmware, what it
+holds and its room. `g` downloads RadioID's list to `<data_dir>/iddb/`, `f` picks a user.csv instead, and `c` sets the
+countries (prefilled from the Settings tab). `w` checks each radio and asks one confirmation, `write <total>`. Each
+radio then keeps its own gates and its own backup, exactly as `iddb write` does. `q` stops every radio between pages.
 
 **The database file** is the database space as the radio's reader addresses it and nothing else: database offset 0
 (page 0, the header) on, in whole 4096-byte pages, no header of its own. Offset `o` goes to image `0x50000 + o` below
