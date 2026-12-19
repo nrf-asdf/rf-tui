@@ -125,6 +125,7 @@ fn env(stop_after: Option<usize>) -> IddbEnv<'static> {
             n += 1;
             stop_after.is_some_and(|k| n > k)
         }),
+        events: Box::new(|_| {}),
     }
 }
 

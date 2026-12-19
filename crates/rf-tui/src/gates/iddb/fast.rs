@@ -58,9 +58,9 @@ use dm32_proto::lz4::crc32;
 use dm32_proto::transport::Transport;
 
 use super::{
-    Check, Clock, EXIT_CLOSE_FAILED, EXIT_REFUSED, EXIT_WRITE_FAILED, IddbEnv, NO_DATABASE_NOW,
-    NONE_OR_NEW, OLD_OR_NONE, OLD_OR_NONE_FAST, READ_LINE_PAGES, bk, close, lookup_after, mmss,
-    page_of, read_back, refuse, send,
+    Check, Clock, EXIT_CLOSE_FAILED, EXIT_REFUSED, EXIT_WRITE_FAILED, IddbEnv, IddbEvent,
+    NO_DATABASE_NOW, NONE_OR_NEW, OLD_DATABASE, OLD_OR_NONE, OLD_OR_NONE_FAST, Phase,
+    READ_LINE_PAGES, bk, close, lookup_after, mmss, page_of, read_back, refuse, send,
 };
 use crate::fast_path::SESSION_ENDED;
 use crate::iddb_cmd::page_addr;
@@ -234,6 +234,7 @@ pub(super) fn read_space(
     t: &mut dyn Transport,
     n: usize,
     sends: &Sends<'_>,
+    events: &mut dyn FnMut(IddbEvent),
     err: &mut dyn Write,
 ) -> Result<Vec<u8>, i32> {
     let addrs: Vec<u32> = (0..n).map(page_addr).collect();
@@ -244,6 +245,11 @@ pub(super) fn read_space(
         &addrs,
         &|a, crc| sends.known(page_of(a), crc),
         &mut |done, total| {
+            // `total` counts the pages READ (neither blank nor the file's by CRC-32): the others are read already
+            events(IddbEvent::Read {
+                done: n - total + done,
+                total: n,
+            });
             if done % READ_LINE_PAGES == 0 && done < total {
                 let el = started.elapsed().as_secs_f64();
                 let _ = writeln!(
@@ -261,6 +267,7 @@ pub(super) fn read_space(
         "read (fast): {} pages ({} blank, {} the file's by CRC-32, {} read), {:.1} s",
         st.blocks, st.blank, st.known, st.read, st.secs
     );
+    events(IddbEvent::Read { done: n, total: n });
     Ok(addrs.iter().flat_map(|a| blocks[a]).collect())
 }
 
@@ -361,6 +368,15 @@ impl<T: Transport> Link<T> {
     }
 }
 
+/// Where a step was stopped (Ctrl-C), which decides what the radio holds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StopAt {
+    /// Before a page was sent: nothing of it reached the radio.
+    Write,
+    /// During a read-back, after the step's pages were sent.
+    ReadBack,
+}
+
 /// How a step failed.
 enum StepErr {
     /// Nothing of this step reached the flash (the fast guard's preflight or BEGIN refused, an X write refused at
@@ -374,16 +390,20 @@ enum StepErr {
 }
 
 /// One step of 4.3: its pages over the fast protocol (one session, verified by SUMS, committed) while the link is
-/// fast, then those for the X path (5b's writer and read-back, `C 5` when `close`).
+/// fast, then those for the X path (5b's writer and read-back, `C 5` when `close`). `verifies`: the step tells
+/// [`Phase::ReadBack`] before each verification, and [`Phase::Pages`] again before X path pages sent after one. A
+/// stop (Ctrl-C) sets `stopped` to where it came.
 #[allow(clippy::too_many_arguments)]
 fn step<T: Transport>(
     link: &mut Link<T>,
     runs: &[(usize, &Run)],
     x: &BTreeSet<usize>,
     close_x: bool,
+    verifies: bool,
     clock: &mut Clock,
     bytes: &mut usize,
     env: &mut IddbEnv<'_>,
+    stopped: &mut Option<StopAt>,
     err: &mut dyn Write,
 ) -> Result<(), StepErr> {
     let fast: Vec<&Run> = match link {
@@ -399,6 +419,20 @@ fn step<T: Transport>(
         .filter(|(_, r)| !fast.iter().any(|f| std::ptr::eq(*f, *r)))
         .map(|(_, r)| (*r).clone())
         .collect();
+    let IddbEnv {
+        write,
+        stop,
+        events,
+        ..
+    } = env;
+    let events: &mut dyn FnMut(IddbEvent) = &mut **events;
+    let mut ask = |at: StopAt| {
+        let s = stop();
+        if s {
+            *stopped = Some(at);
+        }
+        s
+    };
     if let (false, Link::Fast(g)) = (fast.is_empty(), &mut *link) {
         let pages: Vec<(u32, [u8; PAGE])> = fast
             .iter()
@@ -410,7 +444,7 @@ fn step<T: Transport>(
         g.begin()
             .map_err(|e| StepErr::NothingWritten(format!("BEGIN: {e}")))?;
         for (a, _) in pages.iter() {
-            if (env.stop)() {
+            if ask(StopAt::Write) {
                 let _ = g.abort();
                 return Err(StepErr::Stopped);
             }
@@ -425,16 +459,19 @@ fn step<T: Transport>(
                 return Err(StepErr::Failed(m));
             }
             *bytes += g.stream_len(*a).unwrap_or(0);
-            clock.line(*a, err);
+            clock.line(*a, err, events);
         }
         let expected: Vec<_> = pages.iter().map(|(a, b)| (*a, b)).collect();
+        if verifies {
+            events(IddbEvent::Phase(Phase::ReadBack));
+        }
         let ok = verify_sums(g, &expected).map_err(StepErr::Verify)?;
         commit_fast(g, ok).map_err(|e| StepErr::Close(format!("COMMIT: {e}")))?;
     }
     if slow.is_empty() {
         return Ok(());
     }
-    let reply = env.write.reply_timeout;
+    let reply = write.reply_timeout;
     let Some(xg) = link.x(reply) else {
         return Err(StepErr::Failed(
             "the fast session did not end: the X path's pages were not sent".into(),
@@ -445,9 +482,18 @@ fn step<T: Transport>(
         "iddb write: {} over the X path",
         super::plural(slow.len(), "page", "pages")
     );
-    let IddbEnv { write, stop, .. } = env;
-    let stop: &mut dyn FnMut() -> bool = &mut **stop;
-    if let Err(e) = send(xg, &slow, clock, &mut write.pacing, stop, err) {
+    if verifies && !fast.is_empty() {
+        events(IddbEvent::Phase(Phase::Pages));
+    }
+    if let Err(e) = send(
+        xg,
+        &slow,
+        clock,
+        &mut write.pacing,
+        &mut || ask(StopAt::Write),
+        events,
+        err,
+    ) {
         return Err(if e.nothing_committed {
             StepErr::NothingWritten(e.to_string())
         } else {
@@ -455,14 +501,25 @@ fn step<T: Transport>(
         });
     }
     let expected: Vec<(u32, Vec<u8>)> = slow.iter().map(|r| (r.addr, r.bytes.clone())).collect();
-    let ok =
-        read_back(xg, "the X path's pages", &expected, write.read, stop, err).map_err(|e| {
-            if e.failure == VerifyFailure::Stopped {
-                StepErr::Stopped
-            } else {
-                StepErr::Verify(e)
-            }
-        })?;
+    if verifies {
+        events(IddbEvent::Phase(Phase::ReadBack));
+    }
+    let ok = read_back(
+        xg,
+        "the X path's pages",
+        &expected,
+        write.read,
+        &mut || ask(StopAt::ReadBack),
+        events,
+        err,
+    )
+    .map_err(|e| {
+        if e.failure == VerifyFailure::Stopped {
+            StepErr::Stopped
+        } else {
+            StepErr::Verify(e)
+        }
+    })?;
     if close_x {
         close(xg, ok).map_err(|e| StepErr::Close(format!("C 5: {e}")))?;
     }
@@ -505,17 +562,32 @@ pub(super) fn write_database<T: Transport>(
     let say = |what: &str, err: &mut dyn Write| {
         let _ = writeln!(err, "{what}");
     };
+    // a stop (Ctrl-C) tells what the radio holds, by the step and where in it
+    let mut stopped = None;
+    let tell = |env: &mut IddbEnv<'_>, holds: &'static str| {
+        (env.events)(IddbEvent::Stopped { holds });
+    };
     // 1. page 0 erased, verified, its session ended: the radio reads the erased header (no database from here)
-    match step(
+    (env.events)(IddbEvent::Phase(Phase::Erase));
+    let first = step(
         &mut link,
         &indexed[..1],
         x,
         true,
+        false,
         &mut clock,
         &mut bytes,
         env,
+        &mut stopped,
         err,
-    ) {
+    );
+    match stopped {
+        // before page 0's erase was sent (the fast session ABORTed before its block, or its X 1 never sent)
+        Some(StopAt::Write) => tell(env, OLD_DATABASE),
+        Some(StopAt::ReadBack) => tell(env, OLD_OR_NONE),
+        None => {}
+    }
+    match first {
         Ok(()) => {}
         Err(StepErr::NothingWritten(m)) => {
             say(&m, err);
@@ -554,32 +626,47 @@ pub(super) fn write_database<T: Transport>(
         }
     }
     // 2. every other changed page: page 0 stays erased unless every one of them is right
+    (env.events)(IddbEvent::Phase(Phase::Pages));
     if let Err(e) = step(
         &mut link,
         &indexed[1..n - 1],
         x,
         false,
+        true,
         &mut clock,
         &mut bytes,
         env,
+        &mut stopped,
         err,
     ) {
+        if stopped.is_some() {
+            tell(env, NO_DATABASE_NOW);
+        }
         say(&describe(&e, "the changed pages"), err);
         say(NO_DATABASE_NOW, err);
         bk(backup, err);
         return EXIT_WRITE_FAILED;
     }
     // 3. page 0, verified, the session ended: the radio reads the new header
-    match step(
+    (env.events)(IddbEvent::Phase(Phase::Close));
+    let last = step(
         &mut link,
         &indexed[n - 1..],
         x,
         true,
+        false,
         &mut clock,
         &mut bytes,
         env,
+        &mut stopped,
         err,
-    ) {
+    );
+    match stopped {
+        Some(StopAt::Write) => tell(env, NO_DATABASE_NOW),
+        Some(StopAt::ReadBack) => tell(env, NONE_OR_NEW),
+        None => {}
+    }
+    match last {
         Ok(()) => {}
         Err(StepErr::NothingWritten(m)) => {
             say(&m, err);
@@ -619,6 +706,7 @@ pub(super) fn write_database<T: Transport>(
     // the lookup, through the X guard (the fast guard sends CODEPLUG frames only): no write is sent
     let timeout = env.write.link_timeout;
     let reply = env.write.reply_timeout;
+    (env.events)(IddbEvent::Phase(Phase::Lookup));
     match link.x(reply) {
         Some(xg) => lookup_after(xg, check, timeout, out, err),
         None => {

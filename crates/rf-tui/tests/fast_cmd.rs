@@ -717,6 +717,7 @@ fn ienv() -> IddbEnv<'static> {
         read_chunk: 32768,
         arm_stop: Box::new(|| Ok(())),
         stop: Box::new(|| false),
+        events: Box::new(|_| {}),
     }
 }
 

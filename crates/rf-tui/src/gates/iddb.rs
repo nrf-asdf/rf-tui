@@ -55,6 +55,16 @@
 //! commit and that `C 5` (page 0's read-back) leaves the old header cached, but no other page has changed by then,
 //! and the session's end (10 s of quiet, or the restart a power cut is) clears it. One cut during
 //! page 0's final write may also have committed it ([`NONE_OR_NEW`]): no database, or the new one whole.
+//!
+//! # Check, confirmation, write
+//!
+//! The command is three calls, so that the TUI can run the gates on several radios, ask one confirmation for all of
+//! them, and then write each: [`iddb_check`] (gates 2 to 7 and the plan's lines, the backup made), a confirmation the
+//! caller asks ([`confirm_typed`], whose `write N` is the sum over every radio's plan, or [`confirm_scripted`], the
+//! plan's hash), then [`iddb_write`] (gate 8's second half, the chip UID and every planned page read again, and the
+//! write). Only those two functions make a [`Confirmation`], each bound to one plan's hash, and only [`iddb_write`]
+//! turns one into gate 8's token, after its re-read. [`run_iddb_write_with`] is the CLI over them. Both calls send
+//! [`IddbEvent`]s to [`IddbEnv::events`] beside the progress lines.
 
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -71,8 +81,8 @@ use dm32_proto::transport::Transport;
 
 use super::{
     BackedUp, CHANGED_AT_PROMPT, Confirmed, EXIT_CLOSE_FAILED, EXIT_NOT_CONFIRMED, EXIT_REFUSED,
-    EXIT_WRITE_FAILED, Simulated, WriteEnv, backup_path, backup_target, check_scripted,
-    gate_identify, gate_storage, hash_runs, plural, refuse, save_backup, uid_of,
+    EXIT_WRITE_FAILED, Identified, Simulated, StorageOk, WriteEnv, backup_path, backup_target,
+    check_scripted, gate_identify, gate_storage, hash_runs, plural, refuse, save_backup, uid_of,
 };
 mod fast;
 
@@ -80,9 +90,13 @@ use crate::compat::Area;
 use crate::fast_path::{read_secs, stream_len, write_secs};
 use crate::iddb_cmd::{check_openfw_end, describe, describe_file, file_reader, fit_of, page_addr};
 use crate::write::{
-    Pacing, VerifyError, VerifyFailure, WriteError, X_READ_PAGE_SECS, close, verify_pages_until,
-    write_runs_noted, x_iddb_secs, x_write_secs,
+    FailClass, Pacing, VerifyError, VerifyFailure, WriteError, X_READ_PAGE_SECS, close,
+    verify_pages_until, write_runs_noted, x_iddb_secs, x_write_secs,
 };
+
+/// Where the backup goes: `--backup`'s path, or the radio's own folder under the data dir. The CLI resolves it before
+/// the port is opened ([`run_iddb_write_with`]).
+pub use super::BackupAt as BackupTarget;
 
 /// Written, verified and closed, but the radio's own lookup does not show the database as written.
 pub const EXIT_LOOKUP_MISMATCH: i32 = 8;
@@ -99,6 +113,8 @@ pub const NO_DATABASE_NOW: &str = "the radio's database header (page 0) is erase
 pub const NONE_OR_NEW: &str = "the radio has no database, or the new one whole if page 0's final write reached the \
      flash. Run `rf-tui iddb show` to see which; `rf-tui iddb write` again finishes it (it finds nothing to write \
      if the new database is there)";
+/// What a write that stopped before page 0's erase leaves: nothing was sent.
+pub const OLD_DATABASE: &str = "the radio still has its old database: nothing was written";
 /// The line before the typed confirmation.
 pub const DONT_TOUCH_IDDB: &str = "Keep the radio connected and on, and this computer awake, until the write \
      finishes. The write erases page 0 first and then ends the session (C 5), so the radio reads its erased header \
@@ -136,6 +152,9 @@ pub struct IddbEnv<'a> {
     pub arm_stop: Box<dyn FnMut() -> Result<(), String> + 'a>,
     /// Asked before each page write: true stops the write there.
     pub stop: Box<dyn FnMut() -> bool + 'a>,
+    /// Told what the check and the write are doing, beside the progress lines ([`IddbEvent`]). The default does
+    /// nothing; the CLI never sets it.
+    pub events: Box<dyn FnMut(IddbEvent) + Send + 'a>,
 }
 
 impl Default for IddbEnv<'_> {
@@ -145,8 +164,56 @@ impl Default for IddbEnv<'_> {
             read_chunk: READ_CHUNK,
             arm_stop: Box::new(crate::onair::install_interrupt_handler),
             stop: Box::new(crate::onair::interrupted),
+            events: Box::new(|_| {}),
         }
     }
+}
+
+/// A stage of the check or the write, told as it starts ([`IddbEvent::Phase`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    /// Gates 2, 3 and 3b: the firmware and board, the storage, the room.
+    Identify,
+    /// Gate 4: the radio's database read.
+    Read,
+    /// Gate 7: the backup.
+    Backup,
+    /// After the confirmation: the chip UID and every planned page read again.
+    Recheck,
+    /// Page 0 erased, verified, and its session ended: from here the radio has no database.
+    Erase,
+    /// The other changed pages written.
+    Pages,
+    /// The written pages read back (on the fast protocol, their CRC-32s by SUMS).
+    ReadBack,
+    /// Page 0 written last and verified, and the session ended.
+    Close,
+    /// The radio's own lookup of the new database.
+    Lookup,
+}
+
+/// What [`iddb_check`] and [`iddb_write`] tell [`IddbEnv::events`]: at each phase's start, and where the progress
+/// lines are written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IddbEvent {
+    Phase(Phase),
+    /// Pages read so far of the current read (gate 4's read, a read-back).
+    Read {
+        done: usize,
+        total: usize,
+    },
+    /// Page writes done of the plan's, and about how many seconds the write takes still (its read-back included).
+    Pages {
+        done: usize,
+        total: usize,
+        secs_left: u64,
+    },
+    /// The write stopped (Ctrl-C), and what the radio holds now: [`OLD_DATABASE`] (stopped before page 0's erase was
+    /// sent), [`OLD_OR_NONE`] (during the erase's read-back), [`NO_DATABASE_NOW`] (after it, before page 0's final
+    /// write) or [`NONE_OR_NEW`] (after page 0's final write, before its read-back).
+    Stopped {
+        holds: &'static str,
+    },
 }
 
 // --- the tokens (taken by `super::permit_iddb`) ---
@@ -238,7 +305,7 @@ fn gate_room(
 fn read_space(
     t: &mut dyn Transport,
     n: usize,
-    env: &IddbEnv<'_>,
+    env: &mut IddbEnv<'_>,
     err: &mut dyn Write,
 ) -> Result<Vec<u8>, i32> {
     let a1 = n.min(AREA1_SIZE as usize / PAGE);
@@ -248,11 +315,17 @@ fn read_space(
     let started = Instant::now();
     let mut next_line = READ_LINE_PAGES * PAGE;
     let mut reader = CpsReader::new(t, env.write.read);
+    let chunk = env.read_chunk;
+    let events: &mut dyn FnMut(IddbEvent) = &mut *env.events;
     for (img, k) in spans.into_iter().filter(|&(_, k)| k > 0) {
         let phys = DM32_FLASH_BASE + img;
         let before = out.len();
         let mut line = |got: u32, _: u32| {
             let done = before + got as usize;
+            events(IddbEvent::Read {
+                done: done / PAGE,
+                total: n,
+            });
             if done >= next_line && done < total {
                 next_line = done + READ_LINE_PAGES * PAGE;
                 let el = started.elapsed().as_secs_f64();
@@ -265,7 +338,7 @@ fn read_space(
             }
         };
         let b = reader
-            .read_range(1, phys, (k * PAGE) as u32, env.read_chunk, &mut line)
+            .read_range(1, phys, (k * PAGE) as u32, chunk, &mut line)
             .map_err(|e| refuse(err, &format!("the read failed at 0x{phys:06X}: {e}")))?;
         if b.len() != k * PAGE {
             return Err(refuse(err, &format!("the read at 0x{phys:06X} came short")));
@@ -285,12 +358,12 @@ fn gate_fresh(
     t: &mut dyn Transport,
     n: usize,
     sends: Option<&fast::Sends<'_>>,
-    env: &IddbEnv<'_>,
+    env: &mut IddbEnv<'_>,
     err: &mut dyn Write,
 ) -> Result<Fresh, i32> {
     let read_space =
-        |t: &mut dyn Transport, n: usize, env: &IddbEnv<'_>, err: &mut dyn Write| match sends {
-            Some(s) => fast::read_space(t, n, s, err),
+        |t: &mut dyn Transport, n: usize, env: &mut IddbEnv<'_>, err: &mut dyn Write| match sends {
+            Some(s) => fast::read_space(t, n, s, &mut *env.events, err),
             None => read_space(t, n, env, err),
         };
     let timeout = env.write.link_timeout;
@@ -472,47 +545,129 @@ fn recheck(
     Ok(())
 }
 
-// --- the command ---
+// --- check, confirmation, write ---
 
-/// `iddb write`: the gates in order over the port `open` gives, then the write. Returns the exit code (see
-/// `iddb write --help`).
-pub fn run_iddb_write_with<T: Transport + Simulated>(
+/// One radio's gates passed up to the confirmation ([`iddb_check`]): its port, the tokens, the plan, and the backup
+/// already made. [`iddb_write`] takes it with a [`Confirmation`] for its hash.
+pub struct Checked<T: Transport> {
+    ro: ReadOnlyGuard<T>,
+    identified: Identified,
+    storage: StorageOk,
+    room: Room,
+    fresh: Fresh,
+    planned: Planned,
+    backed_up: BackedUp,
+    backup: PathBuf,
+    /// The file's bytes, its format and record count: what the lookup after the write expects.
+    file: Vec<u8>,
+    format: Option<char>,
+    count: u32,
+    hash: String,
+    secs: f64,
+}
+
+impl<T: Transport> Checked<T> {
+    /// The radio's chip UID, as gate 4 read it.
+    pub fn uid(&self) -> [u32; 3] {
+        self.fresh.uid
+    }
+
+    /// The plan's page writes: the N of `write N`.
+    pub fn writes(&self) -> usize {
+        self.planned.runs.len()
+    }
+
+    /// The plan's hash (64 hex digits), as `plan hash:` prints it.
+    pub fn hash(&self) -> &str {
+        &self.hash
+    }
+
+    /// The backup of the radio's database, made before any confirmation.
+    pub fn backup(&self) -> &Path {
+        &self.backup
+    }
+
+    /// About how long the write and its read-back take on the radio's real link, in seconds (the plan's estimate).
+    pub fn secs(&self) -> f64 {
+        self.secs
+    }
+}
+
+/// What [`iddb_check`] came to.
+// one per radio, moved once into the caller's hands: its size does not matter, and the caller matches on it unboxed
+#[allow(clippy::large_enum_variant)]
+pub enum CheckOutcome<T: Transport> {
+    /// Every gate before the confirmation passed and the backup is made.
+    Ready(Checked<T>),
+    /// The radio already holds the file's database: nothing was sent, no backup made.
+    Holds,
+    /// Refused (the reason written): the exit code.
+    Refused(i32),
+}
+
+/// Gate 8's first half, for one [`Checked`]: made only by [`confirm_typed`] and [`confirm_scripted`], and bound to the
+/// plan's hash, so [`iddb_write`] writes only the plan it was given for.
+pub struct Confirmation {
+    hash: String,
+}
+
+/// The typed confirmation for any number of radios at once: `Some`, one per plan in order, only when the answer is
+/// `write N` with N the sum of every plan's page writes.
+pub fn confirm_typed<T: Transport>(
+    plans: &[&Checked<T>],
+    answer: &str,
+) -> Option<Vec<Confirmation>> {
+    let n: usize = plans.iter().map(|p| p.writes()).sum();
+    (answer.trim() == format!("write {n}")).then(|| {
+        plans
+            .iter()
+            .map(|p| Confirmation {
+                hash: p.hash.clone(),
+            })
+            .collect()
+    })
+}
+
+/// The scripted confirmation (`--yes` with `--expect-plan`): `Some` only when `expect_plan` is the plan's hash (case
+/// aside).
+pub fn confirm_scripted<T: Transport>(
+    plan: &Checked<T>,
+    expect_plan: &str,
+) -> Option<Confirmation> {
+    expect_plan
+        .eq_ignore_ascii_case(&plan.hash)
+        .then(|| Confirmation {
+            hash: plan.hash.clone(),
+        })
+}
+
+/// The gates over the port `open` gives, up to the confirmation: identify, storage, the room, the fresh read, the
+/// plan, the backup, and the plan's lines on `out` up to `plan hash:`. `pages` is the file's (`file_name` names it in
+/// the lines); `backup_at` is resolved before the port is opened ([`run_iddb_write_with`]).
+#[allow(clippy::too_many_arguments)]
+pub fn iddb_check<T: Transport + Simulated>(
     open: impl FnOnce(&str) -> Result<ReadOnlyGuard<T>, OpenError>,
     port: &str,
-    req: &IddbWriteRequest,
+    pages: &[[u8; PAGE]],
+    file_name: &Path,
+    backup_at: &BackupTarget,
+    cps: bool,
     env: &mut IddbEnv<'_>,
-    confirm: &mut dyn BufRead,
     out: &mut dyn Write,
     err: &mut dyn Write,
-) -> i32 {
-    // --- before the port is opened ---
-    if let Err(c) = check_scripted::<T>(
-        req.expect_plan.as_deref(),
-        req.yes,
-        req.dry_run,
-        req.allow_scripted,
-        err,
-    ) {
-        return c;
-    }
-    let backup_at = match backup_target(req.backup.as_deref(), env.write.data_dir.as_deref(), err) {
-        Ok(at) => at,
-        Err(c) => return c,
-    };
-    let pages = match crate::iddb_cmd::load_db(&req.file) {
-        Ok(p) => p,
-        Err(e) => return refuse(err, &e),
-    };
+) -> CheckOutcome<T> {
+    use CheckOutcome::Refused;
     let file_bytes = pages.concat();
 
     let mut ro = match open(port) {
         Ok(t) => t,
         Err(e) => {
             let _ = writeln!(err, "{e}");
-            return EXIT_REFUSED;
+            return Refused(EXIT_REFUSED);
         }
     };
     let t: &mut dyn Transport = &mut ro;
+    (env.events)(IddbEvent::Phase(Phase::Identify));
     let identified = match gate_identify(
         t,
         &env.write.identify,
@@ -521,32 +676,33 @@ pub fn run_iddb_write_with<T: Transport + Simulated>(
         err,
     ) {
         Ok(i) => i,
-        Err(c) => return c,
+        Err(c) => return Refused(c),
     };
     // the round-trip fallback is the codeplug's alone: a build not known-good for `iddb` stays refused
     if !identified.known_good {
-        return refuse(err, &crate::compat::describe(&identified.access));
+        return Refused(refuse(err, &crate::compat::describe(&identified.access)));
     }
     let storage = match gate_storage(t, env.write.link_timeout, err) {
         Ok(s) => s,
-        Err(c) => return c,
+        Err(c) => return Refused(c),
     };
-    let room_ok = match gate_room(t, env.write.link_timeout, &pages, out, err) {
+    let room_ok = match gate_room(t, env.write.link_timeout, pages, out, err) {
         Ok(r) => r,
-        Err(c) => return c,
+        Err(c) => return Refused(c),
     };
-    let route = crate::fast_path::choose(t, &identified.features, req.cps, true, err);
+    let route = crate::fast_path::choose(t, &identified.features, cps, true, err);
     if let crate::fast_path::Route::Fast(info) = &route
         && let Err(e) = crate::fast_path::same_end(info, room_ok.openfw_end_phys)
     {
-        return refuse(err, &e);
+        return Refused(refuse(err, &e));
     }
-    let sends = route.is_fast().then(|| fast::Sends::new(&pages));
+    let sends = route.is_fast().then(|| fast::Sends::new(pages));
     // area 1 whole, and area 2 up to the file's end
     let n_read = pages.len().max(AREA1_SIZE as usize / PAGE);
+    (env.events)(IddbEvent::Phase(Phase::Read));
     let fresh = match gate_fresh(t, n_read, sends.as_ref(), env, err) {
         Ok(f) => f,
-        Err(c) => return c,
+        Err(c) => return Refused(c),
     };
     let (new_format, new_count, new_what) = describe_file(&file_bytes, room_ok.openfw_end_phys);
     let now_what = fresh
@@ -559,7 +715,7 @@ pub fn run_iddb_write_with<T: Transport + Simulated>(
     let _ = writeln!(
         out,
         "the file {}: {new_what}, {}",
-        req.file.display(),
+        file_name.display(),
         plural(pages.len(), "page", "pages")
     );
     if new_format != Some('C') {
@@ -568,25 +724,26 @@ pub fn run_iddb_write_with<T: Transport + Simulated>(
             "note: the file is not a format C database the radio would read; after the write the radio shows {new_what}"
         );
     }
-    let planned = match gate_plan(&fresh, &pages, sends.as_ref(), err) {
+    let planned = match gate_plan(&fresh, pages, sends.as_ref(), err) {
         Ok(Some(p)) => p,
         Ok(None) => {
             let _ = writeln!(
                 out,
                 "the radio already holds this database: nothing was sent"
             );
-            return 0;
+            return CheckOutcome::Holds;
         }
-        Err(c) => return c,
+        Err(c) => return Refused(c),
     };
+    (env.events)(IddbEvent::Phase(Phase::Backup));
     // the backup, by default in the radio's own folder: the UID just read
-    let backup = match backup_path(&backup_at, "iddb-before-write", &fresh.uid, err) {
+    let backup = match backup_path(backup_at, "iddb-before-write", &fresh.uid, err) {
         Ok(p) => p,
-        Err(c) => return c,
+        Err(c) => return Refused(c),
     };
     let backed_up = match gate_backup(&fresh, &backup, env, out, err) {
         Ok(b) => b,
-        Err(c) => return c,
+        Err(c) => return Refused(c),
     };
     // --- gate 8 ---
     let n_writes = planned.runs.len();
@@ -661,63 +818,58 @@ pub fn run_iddb_write_with<T: Transport + Simulated>(
         plural((secs / 60.0).ceil() as usize, "minute", "minutes")
     );
     let _ = writeln!(out, "plan hash: {hash}");
-    if !req.yes && !req.dry_run {
-        let _ = writeln!(
-            err,
-            "plan hash {hash}: {n_writes} page writes on {} (UID ...{:04X})",
-            identified.board,
-            fresh.uid[2] & 0xFFFF
-        );
+    CheckOutcome::Ready(Checked {
+        ro,
+        identified,
+        storage,
+        room: room_ok,
+        fresh,
+        planned,
+        backed_up,
+        backup,
+        file: file_bytes,
+        format: new_format,
+        count: new_count,
+        hash,
+        secs,
+    })
+}
+
+/// After the confirmation: the chip UID and every planned page read again, then the write. `ok` must be `plan`'s own
+/// [`Confirmation`]; one for another plan is a caller's bug, refused with nothing sent (and a panic in a debug build).
+/// Returns the exit code (see `iddb write --help`).
+pub fn iddb_write<T: Transport>(
+    plan: Checked<T>,
+    ok: Confirmation,
+    env: &mut IddbEnv<'_>,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    debug_assert!(
+        ok.hash == plan.hash,
+        "iddb_write was given the confirmation of another plan"
+    );
+    if ok.hash != plan.hash {
+        return refuse(err, "the confirmation given is not this plan's");
     }
-    if let Some(want) = &req.expect_plan
-        && !want.eq_ignore_ascii_case(&hash)
-    {
-        return refuse(
-            err,
-            &format!(
-                "the plan's hash is {hash}, not the expected {want}: the radio or the file changed since the dry run"
-            ),
-        );
-    }
-    if req.dry_run {
-        let _ = writeln!(out, "dry run: nothing was sent");
-        return 0;
-    }
-    if !req.yes {
-        let _ = writeln!(err, "{DONT_TOUCH_IDDB}");
-        let _ = write!(
-            err,
-            "Type `write {n_writes}` ({n_writes} = the number of page writes) to write them, anything else to stop: "
-        );
-        let _ = err.flush();
-        let mut answer = String::new();
-        let got = confirm.read_line(&mut answer);
-        let answer = answer.trim();
-        match got {
-            Ok(0) | Err(_) => {
-                let _ = writeln!(err);
-                let _ = writeln!(
-                    out,
-                    "no confirmation (not a terminal, or no answer): a dry run, nothing was sent"
-                );
-                return 0;
-            }
-            Ok(_) if answer.is_empty() => {
-                let _ = writeln!(out, "no confirmation: a dry run, nothing was sent");
-                return 0;
-            }
-            Ok(_) if answer != format!("write {n_writes}") => {
-                let _ = writeln!(
-                    err,
-                    "the answer was not `write {n_writes}`: not confirmed, nothing was sent"
-                );
-                return EXIT_NOT_CONFIRMED;
-            }
-            Ok(_) => {}
-        }
-    }
+    let Checked {
+        mut ro,
+        identified,
+        storage,
+        room: room_ok,
+        fresh,
+        planned,
+        backed_up,
+        backup,
+        file: file_bytes,
+        format: new_format,
+        count: new_count,
+        ..
+    } = plan;
     // from here to the end the computer must not sleep: held until this returns
     let _awake = (env.write.keep_awake)(err);
+    (env.events)(IddbEvent::Phase(Phase::Recheck));
+    let t: &mut dyn Transport = &mut ro;
     match uid_of(t, env.write.link_timeout) {
         Ok(u) if u == fresh.uid => {}
         Ok(_) => {
@@ -735,6 +887,8 @@ pub fn run_iddb_write_with<T: Transport + Simulated>(
     if let Err(c) = rechecked {
         return c;
     }
+    // the confirmation is this plan's, and the radio is as it was when it was given
+    let Confirmation { hash: _ } = ok;
     let confirmed = Confirmed;
 
     // --- every gate passed ---
@@ -773,6 +927,118 @@ pub fn run_iddb_write_with<T: Transport + Simulated>(
     write_database(&mut guard, &runs, env, &check, &backup, out, err)
 }
 
+// --- the command ---
+
+/// `iddb write`: the checks before the port is opened, [`iddb_check`], the confirmation (typed, or `--yes`), then
+/// [`iddb_write`]. Returns the exit code (see `iddb write --help`).
+pub fn run_iddb_write_with<T: Transport + Simulated>(
+    open: impl FnOnce(&str) -> Result<ReadOnlyGuard<T>, OpenError>,
+    port: &str,
+    req: &IddbWriteRequest,
+    env: &mut IddbEnv<'_>,
+    confirm: &mut dyn BufRead,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    // --- before the port is opened ---
+    if let Err(c) = check_scripted::<T>(
+        req.expect_plan.as_deref(),
+        req.yes,
+        req.dry_run,
+        req.allow_scripted,
+        err,
+    ) {
+        return c;
+    }
+    let backup_at = match backup_target(req.backup.as_deref(), env.write.data_dir.as_deref(), err) {
+        Ok(at) => at,
+        Err(c) => return c,
+    };
+    let pages = match crate::iddb_cmd::load_db(&req.file) {
+        Ok(p) => p,
+        Err(e) => return refuse(err, &e),
+    };
+
+    let plan = match iddb_check(
+        open, port, &pages, &req.file, &backup_at, req.cps, env, out, err,
+    ) {
+        CheckOutcome::Ready(p) => p,
+        CheckOutcome::Holds => return 0,
+        CheckOutcome::Refused(c) => return c,
+    };
+    let hash = plan.hash.clone();
+    let n_writes = plan.writes();
+    if !req.yes && !req.dry_run {
+        let _ = writeln!(
+            err,
+            "plan hash {hash}: {n_writes} page writes on {} (UID ...{:04X})",
+            plan.identified.board,
+            plan.fresh.uid[2] & 0xFFFF
+        );
+    }
+    let mismatch = |want: &str, err: &mut dyn Write| {
+        refuse(
+            err,
+            &format!(
+                "the plan's hash is {hash}, not the expected {want}: the radio or the file changed since the dry run"
+            ),
+        )
+    };
+    if let Some(want) = &req.expect_plan
+        && !want.eq_ignore_ascii_case(&hash)
+    {
+        return mismatch(want, err);
+    }
+    if req.dry_run {
+        let _ = writeln!(out, "dry run: nothing was sent");
+        return 0;
+    }
+    let ok = if req.yes {
+        // on a real port `check_scripted` required --expect-plan, compared above; on the sim it may be left out, and
+        // the plan is then taken as it is
+        let want = req.expect_plan.as_deref().unwrap_or(&hash);
+        match confirm_scripted(&plan, want) {
+            Some(ok) => ok,
+            None => return mismatch(want, err),
+        }
+    } else {
+        let _ = writeln!(err, "{DONT_TOUCH_IDDB}");
+        let _ = write!(
+            err,
+            "Type `write {n_writes}` ({n_writes} = the number of page writes) to write them, anything else to stop: "
+        );
+        let _ = err.flush();
+        let mut answer = String::new();
+        let got = confirm.read_line(&mut answer);
+        let answer = answer.trim();
+        match got {
+            Ok(0) | Err(_) => {
+                let _ = writeln!(err);
+                let _ = writeln!(
+                    out,
+                    "no confirmation (not a terminal, or no answer): a dry run, nothing was sent"
+                );
+                return 0;
+            }
+            Ok(_) if answer.is_empty() => {
+                let _ = writeln!(out, "no confirmation: a dry run, nothing was sent");
+                return 0;
+            }
+            Ok(_) => match confirm_typed(&[&plan], answer).and_then(|mut v| v.pop()) {
+                Some(ok) => ok,
+                None => {
+                    let _ = writeln!(
+                        err,
+                        "the answer was not `write {n_writes}`: not confirmed, nothing was sent"
+                    );
+                    return EXIT_NOT_CONFIRMED;
+                }
+            },
+        }
+    };
+    iddb_write(plan, ok, env, out, err)
+}
+
 /// What the lookup after the write expects.
 struct Check<'a> {
     file: &'a [u8],
@@ -798,7 +1064,7 @@ struct Clock {
 }
 
 impl Clock {
-    fn line(&mut self, sector: u32, err: &mut dyn Write) {
+    fn line(&mut self, sector: u32, err: &mut dyn Write, events: &mut dyn FnMut(IddbEvent)) {
         self.done += 1;
         let el = self.started.elapsed().as_secs_f64();
         let writes_left = el * (self.total - self.done) as f64 / self.done as f64;
@@ -817,6 +1083,11 @@ impl Clock {
                 format!(" (with the read-back of {} pages)", self.read_pages)
             }
         );
+        events(IddbEvent::Pages {
+            done: self.done,
+            total: self.total,
+            secs_left: left as u64,
+        });
     }
 }
 
@@ -826,13 +1097,14 @@ fn send<T: Transport>(
     clock: &mut Clock,
     pacing: &mut Pacing<'_>,
     stop: &mut dyn FnMut() -> bool,
+    events: &mut dyn FnMut(IddbEvent),
     err: &mut dyn Write,
 ) -> Result<(), WriteError> {
     let err = std::cell::RefCell::new(err);
     write_runs_noted(
         guard,
         runs,
-        |p| clock.line(p.sector, &mut **err.borrow_mut()),
+        |p| clock.line(p.sector, &mut **err.borrow_mut(), events),
         pacing,
         stop,
         &mut |m| {
@@ -849,6 +1121,7 @@ fn read_back<T: Transport>(
     pages: &[(u32, Vec<u8>)],
     timing: CpsTiming,
     stop: &mut dyn FnMut() -> bool,
+    events: &mut dyn FnMut(IddbEvent),
     err: &mut dyn Write,
 ) -> Result<crate::write::Verified, VerifyError> {
     let n = pages.len();
@@ -860,7 +1133,8 @@ fn read_back<T: Transport>(
         );
     }
     let started = Instant::now();
-    verify_pages_until(guard, pages, timing, &mut |done, total| {
+    let read = verify_pages_until(guard, pages, timing, &mut |done, total| {
+        events(IddbEvent::Read { done, total });
         if done > 0 && done % READ_LINE_PAGES == 0 {
             let el = started.elapsed().as_secs_f64();
             let left = el * (total - done) as f64 / done as f64;
@@ -872,7 +1146,11 @@ fn read_back<T: Transport>(
             );
         }
         stop()
-    })
+    });
+    if read.is_ok() {
+        events(IddbEvent::Read { done: n, total: n });
+    }
+    read
 }
 
 fn bk(backup: &Path, err: &mut dyn Write) {
@@ -921,8 +1199,18 @@ fn write_database<T: Transport>(
         total: runs.len(),
         read_pages: runs.len() - 1,
     };
-    let IddbEnv { write, stop, .. } = env;
+    let IddbEnv {
+        write,
+        stop,
+        events,
+        ..
+    } = env;
     let stop: &mut dyn FnMut() -> bool = &mut **stop;
+    let events: &mut dyn FnMut(IddbEvent) = &mut **events;
+    let stopped = |holds: &'static str, events: &mut dyn FnMut(IddbEvent)| {
+        events(IddbEvent::Stopped { holds });
+    };
+    events(IddbEvent::Phase(Phase::Erase));
     // 1. page 0 erased, and read back: an X 2 cut short is still acknowledged and its sector committed with what
     // came, which could keep the old header over the new pages written next
     if let Err(e) = send(
@@ -931,6 +1219,7 @@ fn write_database<T: Transport>(
         &mut clock,
         &mut write.pacing,
         stop,
+        events,
         err,
     ) {
         let _ = writeln!(err, "{e}");
@@ -942,15 +1231,22 @@ fn write_database<T: Transport>(
         } else {
             let _ = writeln!(err, "{OLD_OR_NONE}");
         }
+        if e.class == FailClass::Stopped {
+            // asked before the erase's X 1: nothing of it was sent
+            stopped(OLD_DATABASE, events);
+        }
         bk(backup, err);
         return EXIT_WRITE_FAILED;
     }
     let erased = [(erase.addr, vec![0xFF; PAGE])];
-    let erase_ok = match read_back(guard, "page 0", &erased, write.read, stop, err) {
+    let erase_ok = match read_back(guard, "page 0", &erased, write.read, stop, events, err) {
         Ok(v) => v,
         Err(e) => {
             let _ = writeln!(err, "page 0's erase: {e}");
             let _ = writeln!(err, "{OLD_OR_NONE}");
+            if e.failure == VerifyFailure::Stopped {
+                stopped(OLD_OR_NONE, events);
+            }
             bk(backup, err);
             return EXIT_WRITE_FAILED;
         }
@@ -977,12 +1273,34 @@ fn write_database<T: Transport>(
         EXIT_WRITE_FAILED
     };
     // 2. every other changed page, then their read-back: page 0 stays erased unless every one of them is right
-    if let Err(e) = send(guard, middle, &mut clock, &mut write.pacing, stop, err) {
+    events(IddbEvent::Phase(Phase::Pages));
+    if let Err(e) = send(
+        guard,
+        middle,
+        &mut clock,
+        &mut write.pacing,
+        stop,
+        events,
+        err,
+    ) {
+        if e.class == FailClass::Stopped {
+            stopped(NO_DATABASE_NOW, events);
+        }
         return failed(&e, err);
     }
     let expected: Vec<(u32, Vec<u8>)> = middle.iter().map(|r| (r.addr, r.bytes.clone())).collect();
-    if let Err(e) = read_back(guard, "the written pages", &expected, write.read, stop, err) {
+    events(IddbEvent::Phase(Phase::ReadBack));
+    if let Err(e) = read_back(
+        guard,
+        "the written pages",
+        &expected,
+        write.read,
+        stop,
+        events,
+        err,
+    ) {
         if e.failure == VerifyFailure::Stopped {
+            stopped(NO_DATABASE_NOW, events);
             let _ = writeln!(
                 err,
                 "every changed page was written; the read-back stopped before page {} (Ctrl-C), so the pages from \
@@ -995,15 +1313,20 @@ fn write_database<T: Transport>(
     // 3. page 0, read back. A failed send that may have reached the radio may still have committed it (a lost X 3
     // reply, a power cut after the flash was programmed): no database, or the new one whole. Stopped before its X 1
     // (Ctrl-C) or refused at every X 1, page 0 is still erased
+    events(IddbEvent::Phase(Phase::Close));
     if let Err(e) = send(
         guard,
         std::slice::from_ref(last),
         &mut clock,
         &mut write.pacing,
         stop,
+        events,
         err,
     ) {
         if e.nothing_committed {
+            if e.class == FailClass::Stopped {
+                stopped(NO_DATABASE_NOW, events);
+            }
             return failed(&e, err);
         }
         let _ = writeln!(err, "{e}");
@@ -1017,10 +1340,14 @@ fn write_database<T: Transport>(
         &[(last.addr, last.bytes.clone())],
         write.read,
         stop,
+        events,
         err,
     ) {
         Ok(v) => v,
         Err(e) if e.failure == VerifyFailure::Stopped => {
+            // every other page verified, page 0 written but unchecked: the new database whole, or (page 0 wrong)
+            // none that a re-run would not fix
+            stopped(NONE_OR_NEW, events);
             let _ = writeln!(
                 err,
                 "stopped (Ctrl-C) after page 0 was written, before it was read back: every other page is written and \
@@ -1057,6 +1384,7 @@ fn write_database<T: Transport>(
         );
         return EXIT_CLOSE_FAILED;
     }
+    events(IddbEvent::Phase(Phase::Lookup));
     lookup_after(guard, check, write.link_timeout, out, err)
 }
 

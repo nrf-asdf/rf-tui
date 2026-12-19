@@ -608,8 +608,9 @@ fn check_scripted<T: Simulated>(
 }
 
 /// Where a write's backup goes: `--backup`'s path, or a stamped name in the radio's own folder under the data dir,
-/// which needs the chip UID the gates read later (spec §8.1).
-pub(crate) enum BackupAt {
+/// which needs the chip UID the gates read later (spec §8.1). Public as [`iddb::BackupTarget`], which
+/// [`iddb::iddb_check`] takes already resolved.
+pub enum BackupAt {
     Given(PathBuf),
     /// The data dir: the backup goes in `radios/<UID>/backups/`.
     Radio(PathBuf),
