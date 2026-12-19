@@ -42,17 +42,25 @@ pub enum Tab {
     Flasher,
     Codeplug,
     Radio,
+    Settings,
     About,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 4] = [Tab::Flasher, Tab::Codeplug, Tab::Radio, Tab::About];
+    pub const ALL: [Tab; 5] = [
+        Tab::Flasher,
+        Tab::Codeplug,
+        Tab::Radio,
+        Tab::Settings,
+        Tab::About,
+    ];
 
     pub fn title(self) -> &'static str {
         match self {
             Tab::Flasher => "Flasher",
             Tab::Codeplug => "Codeplug",
             Tab::Radio => "Radio",
+            Tab::Settings => "Settings",
             Tab::About => "About",
         }
     }
@@ -186,6 +194,8 @@ pub struct App {
     pub message: Option<String>,
     /// The settings file (`crate::settings`): defaults until [`App::load_settings`].
     pub settings: crate::settings::Settings,
+    /// The Settings tab's place: the row chosen, a value being typed or a port being chosen.
+    pub settings_view: crate::tui::settings_ui::SettingsView,
     pub screen: Screen,
     pub ports: Vec<PortInfo>,
     pub selected: usize,
@@ -273,6 +283,8 @@ pub fn on_key(app: &mut App, key: KeyEvent, identifying: bool) -> Option<String>
         modal_key(app, key);
     } else if app.tab == Tab::Codeplug && !identifying {
         editor_ui::key(app, key);
+    } else if app.tab == Tab::Settings && !identifying && crate::tui::settings_ui::key(app, key) {
+        // the Settings tab's own keys (its rows, a field being typed); the rest go on below
     } else if let Some(action) = action_for_app(app, key) {
         if identifying {
             if action == Action::Quit {
@@ -455,6 +467,7 @@ impl App {
             data_dir: None,
             message: None,
             settings: crate::settings::Settings::default(),
+            settings_view: crate::tui::settings_ui::SettingsView::default(),
             screen: Screen::PortPicker,
             ports: Vec::new(),
             selected: 0,
@@ -586,6 +599,11 @@ impl App {
         crate::tui::local_time::set_utc(self.settings.times == crate::settings::Times::Utc);
         self.flasher.forms.backup.slow_cable = self.settings.slow_cable;
         self.flasher.forms.recover.slow_cable = self.settings.slow_cable;
+        self.apply_settings_port();
+    }
+
+    /// The Radio tab's list starts on the preferred port, when it is listed.
+    pub fn apply_settings_port(&mut self) {
         if let Some(i) = self.preferred_port_index() {
             self.selected = i;
         }
@@ -924,6 +942,9 @@ impl App {
             if let Modal::File { picker, .. } = modal {
                 picker.paste(text);
             }
+            return;
+        }
+        if self.tab == Tab::Settings && crate::tui::settings_ui::paste(self, text) {
             return;
         }
         if !self.input.open {

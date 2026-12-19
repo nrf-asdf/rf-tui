@@ -223,14 +223,21 @@ fn corpus_duplicate_key() -> Image {
 fn tab_order() {
     assert_eq!(
         Tab::ALL,
-        [Tab::Flasher, Tab::Codeplug, Tab::Radio, Tab::About]
+        [
+            Tab::Flasher,
+            Tab::Codeplug,
+            Tab::Radio,
+            Tab::Settings,
+            Tab::About
+        ]
     );
     let (mut app, _) = app("tab-order");
     let bar = &screen(&app, 80, 24)[0];
     let at = |s: &str| bar.find(s).unwrap_or_else(|| panic!("{s} not in {bar}"));
     assert!(at("Flasher") < at("Codeplug"));
     assert!(at("Codeplug") < at("Radio"));
-    assert!(at("Radio") < at("About"));
+    assert!(at("Radio") < at("Settings"));
+    assert!(at("Settings") < at("About"));
     // Tab and Shift-Tab work from the Codeplug tab
     key(&mut app, KeyCode::Tab);
     assert_eq!(app.tab, Tab::Radio);

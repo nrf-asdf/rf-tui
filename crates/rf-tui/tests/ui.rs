@@ -285,12 +285,14 @@ fn tabs_switch_with_tab_key() {
     assert_eq!(back, Action::PrevTab);
     let mut c = |_: &str| -> Result<Firmware, String> { unreachable!() };
     update(&mut app, tab, &mut c);
+    assert_eq!(app.tab, Tab::Settings);
+    update(&mut app, tab, &mut c);
     assert_eq!(app.tab, Tab::About);
     update(&mut app, tab, &mut c);
     assert_eq!(app.tab, Tab::Flasher);
     update(&mut app, back, &mut c);
     assert_eq!(app.tab, Tab::About);
-    // Flasher | Codeplug | Radio | About
+    // Flasher | Codeplug | Radio | Settings | About
     update(&mut app, tab, &mut c);
     update(&mut app, tab, &mut c);
     assert_eq!(app.tab, Tab::Codeplug);

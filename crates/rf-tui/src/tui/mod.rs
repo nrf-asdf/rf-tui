@@ -13,3 +13,4 @@ pub mod op;
 pub mod paths;
 pub mod picker;
 pub mod radio_choice;
+pub mod settings_ui;
