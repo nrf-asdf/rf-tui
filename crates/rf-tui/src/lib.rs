@@ -26,6 +26,7 @@ pub mod parrot;
 pub mod radio_search;
 pub mod releases;
 pub mod safe_write;
+pub mod settings;
 pub mod sim;
 pub mod term;
 pub mod test_cmd;
