@@ -367,17 +367,17 @@ struct Checked {
     model: Option<Codeplug>,
 }
 /// Gate 2: the radio's features and board.
-struct Identified {
+pub(crate) struct Identified {
     /// The radio's firmware git (8 hex digits), for the messages of the round-trip fallback.
-    git: String,
+    pub(crate) git: String,
     features: String,
     board: String,
     /// The radio's codeplug family (an Unknown radio never gets here: its writes are blocked by `access_for_area`).
-    family: Family,
+    pub(crate) family: Family,
     /// The radio's build is known-good for the area asked (always, on the fork). When not (an upstream build not on
     /// the list), `access` says why: the caller decides, refusing until the round-trip fallback.
-    known_good: bool,
-    access: Access,
+    pub(crate) known_good: bool,
+    pub(crate) access: Access,
 }
 /// Gate 3.
 struct StorageOk;
@@ -1463,7 +1463,7 @@ pub(crate) fn accept_class_a(
 
 /// Gate 2 for a write to `area`, its access decided against `list`. An upstream build not known-good for `area` is not
 /// refused here: it comes back with `known_good: false` for the caller to gate.
-fn gate_identify(
+pub(crate) fn gate_identify(
     t: &mut dyn Transport,
     timing: &Timing,
     area: Area,

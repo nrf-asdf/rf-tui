@@ -219,8 +219,8 @@ pub enum IddbEvent {
 // --- the tokens (taken by `super::permit_iddb`) ---
 
 /// Gate 3b: the radio's `openfw_end` (physical), checked.
-pub(super) struct Room {
-    openfw_end_phys: u32,
+pub(crate) struct Room {
+    pub(crate) openfw_end_phys: u32,
 }
 /// Gate 4: the chip UID; the database space as read (offset 0 on, area 1 whole and area 2 up to the file's end); the
 /// radio's database as its reader saw it.
@@ -238,7 +238,7 @@ pub(super) struct Planned {
 
 // --- the gates ---
 
-fn gate_room(
+pub(crate) fn gate_room(
     t: &mut dyn Transport,
     timeout: Duration,
     pages: &[[u8; PAGE]],
