@@ -193,6 +193,21 @@ pub fn read_blocks(
     known: &dyn Fn(u32, u32) -> Option<[u8; BLOCK]>,
     progress: &mut dyn FnMut(usize, usize),
 ) -> Result<(Blocks, ReadStats), (u32, FastError)> {
+    read_blocks_until(link, addrs, known, &mut |done, total| {
+        progress(done, total);
+        false
+    })
+    .map(|r| r.expect("never stopped"))
+}
+
+/// [`read_blocks`], with `progress` answering after each READ whether to stop there: `Ok(None)` when it did (the same
+/// requests sent up to that point).
+pub fn read_blocks_until(
+    link: &mut FastLink<'_>,
+    addrs: &[u32],
+    known: &dyn Fn(u32, u32) -> Option<[u8; BLOCK]>,
+    progress: &mut dyn FnMut(usize, usize) -> bool,
+) -> Result<Option<(Blocks, ReadStats)>, (u32, FastError)> {
     let started = Instant::now();
     let s = sums(link, addrs)?;
     let mut st = ReadStats {
@@ -214,11 +229,13 @@ pub fn read_blocks(
         } else {
             out.insert(a, fast_read_block(link, a).map_err(|e| (a, e))?);
             st.read += 1;
-            progress(st.read, to_read);
+            if progress(st.read, to_read) {
+                return Ok(None);
+            }
         }
     }
     st.secs = started.elapsed().as_secs_f64();
-    Ok((out, st))
+    Ok(Some((out, st)))
 }
 
 /// The editor regions over the fast protocol: the image as the X path's `read_regions` gives it (the regions' bytes,

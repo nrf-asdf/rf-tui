@@ -81,7 +81,7 @@ fn fit_reports_users_that_fit() {
     use dm32_codeplug::iddb::{Record, encode_c};
     let recs: Vec<Record> = (0..150_000u32)
         .map(|i| Record {
-            id: 3_100_000 + i * 7,
+            id: 10_000_000 + i * 7,
             text: format!("ZZ{}T{i} Alice Springfield", i % 10),
         })
         .collect();

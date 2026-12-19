@@ -201,6 +201,23 @@ impl<'t> CpsReader<'t> {
         chunk: u16,
         progress: &mut dyn FnMut(u32, u32),
     ) -> Result<Vec<u8>, CpsError> {
+        self.read_range_until(area, addr, len, chunk, &mut |got, len| {
+            progress(got, len);
+            false
+        })
+    }
+
+    /// [`read_range`](Self::read_range), with `progress` answering after each
+    /// request whether to stop there: a stopped read returns what it has
+    /// (shorter than `len`), the same requests sent up to that point.
+    pub fn read_range_until(
+        &mut self,
+        area: u8,
+        addr: u32,
+        len: u32,
+        chunk: u16,
+        progress: &mut dyn FnMut(u32, u32) -> bool,
+    ) -> Result<Vec<u8>, CpsError> {
         let chunk = u32::from(chunk.clamp(1, CPS_REPLY_MAX));
         if u64::from(addr) + u64::from(len) > 1 << 32 {
             return Err(CpsError::OutOfRange { area, addr, len });
@@ -219,7 +236,9 @@ impl<'t> CpsReader<'t> {
                 });
             }
             out.extend_from_slice(&got);
-            progress(out.len() as u32, len);
+            if progress(out.len() as u32, len) {
+                break;
+            }
         }
         Ok(out)
     }

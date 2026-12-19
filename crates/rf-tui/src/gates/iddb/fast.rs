@@ -239,8 +239,11 @@ pub(super) fn read_space(
 ) -> Result<Vec<u8>, i32> {
     let addrs: Vec<u32> = (0..n).map(page_addr).collect();
     let started = Instant::now();
+    if super::cancelled() {
+        return Err(super::stopped_unsent(super::IN_CHECK, events, err));
+    }
     let mut link = FastLink::new(t, REPLY_TIMEOUT);
-    let (blocks, st) = crate::fast_path::read_blocks(
+    let read = crate::fast_path::read_blocks_until(
         &mut link,
         &addrs,
         &|a, crc| sends.known(page_of(a), crc),
@@ -259,9 +262,14 @@ pub(super) fn read_space(
                     mmss((el * (total - done) as f64 / done as f64) as u64)
                 );
             }
+            // the batch's stop, between READs (never true outside `cancellable`)
+            super::cancelled()
         },
     )
     .map_err(|(a, e)| refuse(err, &format!("the read failed at page {}: {e}", page_of(a))))?;
+    let Some((blocks, st)) = read else {
+        return Err(super::stopped_unsent(super::IN_CHECK, events, err));
+    };
     let _ = writeln!(
         err,
         "read (fast): {} pages ({} blank, {} the file's by CRC-32, {} read), {:.1} s",
@@ -567,6 +575,10 @@ pub(super) fn write_database<T: Transport>(
     let tell = |env: &mut IddbEnv<'_>, holds: &'static str| {
         (env.events)(IddbEvent::Stopped { holds });
     };
+    // a failure that is not a stop: what the radio holds, as its lines end
+    let gave_up = |env: &mut IddbEnv<'_>, holds: &'static str| {
+        (env.events)(IddbEvent::Failed { holds });
+    };
     // 1. page 0 erased, verified, its session ended: the radio reads the erased header (no database from here)
     (env.events)(IddbEvent::Phase(Phase::Erase));
     let first = step(
@@ -595,6 +607,9 @@ pub(super) fn write_database<T: Transport>(
                 "nothing was written: the radio's database is as it was",
                 err,
             );
+            if stopped.is_none() {
+                gave_up(env, OLD_DATABASE);
+            }
             bk(backup, err);
             return EXIT_WRITE_FAILED;
         }
@@ -606,6 +621,9 @@ pub(super) fn write_database<T: Transport>(
                 err,
             );
             say(NO_DATABASE_NOW, err);
+            if stopped.is_none() {
+                gave_up(env, NO_DATABASE_NOW);
+            }
             bk(backup, err);
             return EXIT_WRITE_FAILED;
         }
@@ -613,14 +631,15 @@ pub(super) fn write_database<T: Transport>(
             say(&describe(&e, "page 0's erase"), err);
             // page 0 over the X path (no encoding frames it for the fast protocol) can be partly erased: the X path's
             // words; over the fast protocol it is whole, old or erased
-            say(
-                if x.contains(&0) {
-                    OLD_OR_NONE
-                } else {
-                    OLD_OR_NONE_FAST
-                },
-                err,
-            );
+            let holds = if x.contains(&0) {
+                OLD_OR_NONE
+            } else {
+                OLD_OR_NONE_FAST
+            };
+            say(holds, err);
+            if stopped.is_none() {
+                gave_up(env, holds);
+            }
             bk(backup, err);
             return EXIT_WRITE_FAILED;
         }
@@ -641,6 +660,8 @@ pub(super) fn write_database<T: Transport>(
     ) {
         if stopped.is_some() {
             tell(env, NO_DATABASE_NOW);
+        } else {
+            gave_up(env, NO_DATABASE_NOW);
         }
         say(&describe(&e, "the changed pages"), err);
         say(NO_DATABASE_NOW, err);
@@ -671,6 +692,9 @@ pub(super) fn write_database<T: Transport>(
         Err(StepErr::NothingWritten(m)) => {
             say(&m, err);
             say(NO_DATABASE_NOW, err);
+            if stopped.is_none() {
+                gave_up(env, NO_DATABASE_NOW);
+            }
             bk(backup, err);
             return EXIT_WRITE_FAILED;
         }
@@ -687,6 +711,9 @@ pub(super) fn write_database<T: Transport>(
         Err(e) => {
             say(&describe(&e, "page 0's final write"), err);
             say(NONE_OR_NEW, err);
+            if stopped.is_none() {
+                gave_up(env, NONE_OR_NEW);
+            }
             bk(backup, err);
             return EXIT_WRITE_FAILED;
         }

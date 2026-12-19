@@ -36,7 +36,7 @@ impl Fetch for Fake {
     }
 }
 
-const LIST: &str = "RADIO_ID,CALLSIGN,FIRST_NAME,LAST_NAME,CITY,STATE,COUNTRY\n5300001,ZL1AAA,A,B,C,D,New Zealand\n";
+const LIST: &str = "RADIO_ID,CALLSIGN,FIRST_NAME,LAST_NAME,CITY,STATE,COUNTRY\n10000001,ZZ1AAA,A,B,C,D,New Zealand\n";
 
 fn scratch(name: &str) -> PathBuf {
     let p = std::env::temp_dir().join(format!("rf-tui-iddb-files-{}-{name}", std::process::id()));

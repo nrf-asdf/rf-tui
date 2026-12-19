@@ -1,6 +1,7 @@
 //! The DMR ID database written to several radios side by side ([`Batch`]): each radio's own gates, one typed
 //! confirmation for the sum of every plan's page writes, each radio's own outcome. On simulated radios told apart by
-//! their chip UIDs (`sim:uid=N`), a scratch data dir and short timings; synthetic users only.
+//! their chip UIDs (`sim:uid=N`), a scratch data dir and short timings; synthetic users only, their IDs 8 digits (above
+//! every 7-digit user ID RadioID allocates).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -11,8 +12,11 @@ use std::time::Duration;
 use dm32_proto::cps::CpsTiming;
 use dm32_proto::identify::Timing;
 use rf_tui::compat::{self, List};
-use rf_tui::gates::EXIT_NOT_CONFIRMED;
-use rf_tui::gates::iddb::{IddbEvent, NO_DATABASE_NOW, NONE_OR_NEW, OLD_DATABASE, OLD_OR_NONE};
+use rf_tui::gates::iddb::{
+    IddbEvent, NO_DATABASE_NOW, NONE_OR_NEW, NOTHING_SENT, OLD_DATABASE, OLD_OR_NONE,
+    OLD_OR_NONE_FAST,
+};
+use rf_tui::gates::{EXIT_NOT_CONFIRMED, EXIT_REFUSED};
 use rf_tui::iddb_batch::{Batch, BatchEnv, BatchMsg, BatchTimings, Opener, RowCheck, SimRadios};
 
 /// How long a test waits for the next message before it fails, rather than hanging.
@@ -34,7 +38,7 @@ fn db_in(data: &Path, n: u32) -> PathBuf {
     for i in 0..n {
         csv.push_str(&format!(
             "{},ZZ{}T{i},Alice,Lastname,Springfield,State,Nowhere\n",
-            3_100_001 + i * 7,
+            10_000_001 + i * 7,
             i % 10
         ));
     }
@@ -147,6 +151,19 @@ impl Seen {
             .get(port)
             .map(|l| l.join("\n"))
             .unwrap_or_default()
+    }
+
+    /// What each write that failed (not stopped) said its radio holds.
+    fn failed(&self, port: &str) -> Vec<&'static str> {
+        self.events
+            .get(port)
+            .into_iter()
+            .flatten()
+            .filter_map(|e| match *e {
+                IddbEvent::Failed { holds } => Some(holds),
+                _ => None,
+            })
+            .collect()
     }
 
     fn stopped(&self, port: &str) -> Vec<&'static str> {
@@ -328,6 +345,72 @@ fn one_radio_cut_the_other_finishes() {
             .iter()
             .any(|h| text.contains(h));
     assert!(named, "radio 2 says what it holds: {text}");
+    // and tells it as an event, one of the engine's own words, beside its lines
+    let failed = s.failed(&p[1]);
+    assert_eq!(failed.len(), 1, "{:?}", s.events[&p[1]]);
+    let all = [
+        NO_DATABASE_NOW,
+        NONE_OR_NEW,
+        OLD_OR_NONE,
+        OLD_OR_NONE_FAST,
+        OLD_DATABASE,
+    ];
+    assert!(all.contains(&failed[0]), "{}", failed[0]);
+    assert!(
+        text.contains(failed[0]),
+        "the event's words are the line's: {text}"
+    );
+    assert!(s.failed(&p[0]).is_empty());
+}
+
+/// Every backup under `dir`.
+fn backups(dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(d) = todo.pop() {
+        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                todo.push(p);
+            } else if p.to_string_lossy().contains("iddb-before-write") {
+                found.push(p);
+            }
+        }
+    }
+    found
+}
+
+/// A stop while the radios are checked ends each check at its next read chunk, not after the radio's whole read:
+/// each radio says nothing was sent, no backup is made, and the batch can't be confirmed.
+#[test]
+fn stop_during_the_check_sends_nothing() {
+    let d = scratch("stopcheck");
+    let data = d.join("data");
+    let db = db_in(&data, 100_000);
+    let p = ports(&["sim:uid=1", "sim:uid=2"]);
+    let (tx, rx) = mpsc::channel();
+    let mut b = Batch::start(
+        p.clone(),
+        db,
+        Opener::Sim(SimRadios::default()),
+        env(&data),
+        tx,
+    );
+    b.stop();
+    let mut s = Seen::default();
+    s.until_done(&rx, 2);
+    for port in &p {
+        assert_eq!(s.done[port], EXIT_REFUSED, "{port}: {}", s.text(port));
+        assert_eq!(
+            s.stopped(port),
+            [NOTHING_SENT],
+            "{port}: {:?}",
+            s.events[port]
+        );
+        assert!(s.text(port).contains(NOTHING_SENT), "{}", s.text(port));
+    }
+    assert!(b.confirm("write 0").is_err());
+    assert_eq!(backups(&data), Vec::<PathBuf>::new());
 }
 
 #[test]

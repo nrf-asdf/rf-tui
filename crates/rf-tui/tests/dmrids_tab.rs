@@ -1,6 +1,7 @@
 //! The DMR IDs tab: every simulated radio plugged in (`sim:uid=1`, `sim:uid=2`) looked at read-only, the database
 //! built from the newest list in a scratch data dir, written to both with one typed confirmation. Synthetic users
-//! only: made-up IDs, `Test User N`, `ZZ` callsigns.
+//! only: `Test User N`, `ZZ` callsigns, and IDs from [`FIRST_ID`], above every 7-digit user ID RadioID allocates (the
+//! database takes IDs up to 16,777,215).
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -12,7 +13,7 @@ use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use rf_tui::app::{App, Tab, on_key};
-use rf_tui::iddb_batch::BatchTimings;
+use rf_tui::iddb_batch::{BatchTimings, Opener};
 use rf_tui::releases::{Release, ReleaseSource};
 use rf_tui::ui;
 
@@ -36,6 +37,10 @@ const SCAN: Duration = Duration::from_secs(10);
 const WRITE: Duration = Duration::from_secs(60);
 
 const HEADER: &str = "RADIO_ID,CALLSIGN,FIRST_NAME,LAST_NAME,CITY,STATE,COUNTRY\n";
+/// The first synthetic DMR ID: 8 digits, so no fixture ID is a person's (user IDs are 7 digits).
+const FIRST_ID: u32 = 10_000_001;
+/// What the simulated radios' chip UIDs are made of (`11111111-22222222-3333000N`): none of it may be shown whole.
+const UID_PARTS: [&str; 4] = ["11111111", "22222222", "33330001", "33330002"];
 
 /// Eight synthetic users: four in New Zealand, four in Australia.
 fn fixture() -> String {
@@ -49,7 +54,7 @@ fn fixture() -> String {
         let letter = char::from(b'A' + i as u8);
         csv.push_str(&format!(
             "{},ZZ1AA{letter},Test,User {i},Testtown,Teststate,{country}\n",
-            5_390_001 + i * 3
+            FIRST_ID + i * 3
         ));
     }
     csv
@@ -61,7 +66,7 @@ fn big_fixture(n: u32) -> String {
     for i in 0..n {
         csv.push_str(&format!(
             "{},ZZ{}T{i},Test,User {i},Testtown,Teststate,Nowhere\n",
-            3_100_001 + i * 7,
+            FIRST_ID + i * 7,
             i % 10
         ));
     }
@@ -75,17 +80,32 @@ fn scratch(name: &str) -> PathBuf {
     d
 }
 
-fn two_sim_radios() -> Vec<PortInfo> {
-    ["sim:uid=1", "sim:uid=2"]
-        .into_iter()
+fn sim_ports(ports: &[&str]) -> Vec<PortInfo> {
+    ports
+        .iter()
         .map(|p| PortInfo {
-            path: p.into(),
+            path: p.to_string(),
             vid: None,
             pid: None,
             product: None,
             likely_cable: false,
         })
         .collect()
+}
+
+fn two_sim_radios() -> Vec<PortInfo> {
+    sim_ports(&["sim:uid=1", "sim:uid=2"])
+}
+
+/// A fork radio; an upstream one (refused for `iddb` by a known-good list without upstream); and two cables whose
+/// radios can't be opened (refused before their chip UID is read), told apart only by their ports.
+fn refused_radios() -> Vec<PortInfo> {
+    sim_ports(&[
+        "sim:uid=1",
+        "sim:uid=2,upstream",
+        "sim:uid=3,nope",
+        "sim:uid=4,nope",
+    ])
 }
 
 fn timings() -> BatchTimings {
@@ -168,6 +188,38 @@ fn row<'a>(s: &'a str, uid: &str) -> &'a str {
         .unwrap_or_else(|| panic!("no row for {uid}\n{s}"))
 }
 
+/// The screen's row for the radio labelled `uid` and the line under it (where a long status goes on), read as one line:
+/// the borders dropped and the spaces between words made one.
+fn row_and_next(s: &str, uid: &str) -> String {
+    let lines: Vec<&str> = s.lines().collect();
+    let i = lines
+        .iter()
+        .position(|l| l.contains(uid) && (l.contains(" p ") || l.contains('-')))
+        .unwrap_or_else(|| panic!("no row for {uid}\n{s}"));
+    let both = format!("{} {}", lines[i], lines.get(i + 1).unwrap_or(&""));
+    both.replace('│', " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Every backup the runs made under `dir`.
+fn backups(dir: &std::path::Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(d) = todo.pop() {
+        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                todo.push(p);
+            } else if p.to_string_lossy().contains("iddb-before-write") {
+                found.push(p);
+            }
+        }
+    }
+    found
+}
+
 fn both_rows(s: &str, want: &str) -> bool {
     ["...0001", "...0002"].iter().all(|u| {
         s.lines()
@@ -209,7 +261,10 @@ fn the_tab_finds_every_radio() {
     assert!(at("Settings") < at("About"));
     // the tab never picks a radio for the other tabs, and never shows a whole chip UID
     assert_eq!(app.port, None);
-    assert!(!s.contains("00000001-"), "{s}");
+    assert!(s.contains("...0001") && s.contains("...0002"), "{s}");
+    for part in UID_PARTS {
+        assert!(!s.contains(part), "{part}\n{s}");
+    }
 }
 
 #[test]
@@ -255,6 +310,9 @@ fn write_two_radios() {
     let total = app.dmrids.prompt.as_ref().unwrap().total;
     let s = screen(&app);
     assert!(s.contains("Write the DMR ID database to 2 radios:"), "{s}");
+    for part in UID_PARTS {
+        assert!(!s.contains(part), "{part}\n{s}");
+    }
     assert!(
         s.contains(&format!("Type  write {total}  to go on:")),
         "{s}"
@@ -287,7 +345,9 @@ fn write_two_radios() {
             .any(|l| l.contains("backup") && l.contains("...0001")),
         "{log:?}"
     );
-    assert!(!log.iter().any(|l| l.contains("00000001-")), "{log:?}");
+    for part in UID_PARTS {
+        assert!(!log.iter().any(|l| l.contains(part)), "{part}: {log:?}");
+    }
     assert_eq!(app.port, None);
 }
 
@@ -435,4 +495,100 @@ fn a_failed_fit_worker_leaves_its_rows_unknown() {
         "{:?}",
         app.message
     );
+}
+
+/// A radio unplugged mid-write (its power cut during a sector rewrite) ends its own row with the "write again" outcome
+/// and what it holds, readable at 80x24 on two lines; the other radio is written and checked.
+#[test]
+fn a_cut_radio_says_write_again_and_what_it_holds() {
+    let mut app = app_with("cut", &big_fixture(2000));
+    app.dmrids.opener = Some(Opener::SimCutAfter {
+        radios: app.dmrids.sim_radios.clone(),
+        port: "sim:uid=2".into(),
+        writes: 3,
+    });
+    open(&mut app);
+    press(&mut app, KeyCode::Char('w'));
+    wait(&mut app, WRITE, "the prompt", |a, _| {
+        a.dmrids.prompt.is_some()
+    });
+    let total = app.dmrids.prompt.as_ref().unwrap().total;
+    typed(&mut app, &format!("write {total}"));
+    press(&mut app, KeyCode::Enter);
+    wait(&mut app, WRITE, "both radios done", |a, _| !a.busy());
+    let s = screen(&app);
+    assert!(row(&s, "...0001").contains("written and checked"), "{s}");
+    let cut = row_and_next(&s, "...0002");
+    assert!(cut.contains("failed, write again:"), "{cut}\n{s}");
+    let holds = [
+        "no database now",
+        "no database, or the new one",
+        "old database or none",
+        "old database kept",
+    ];
+    assert!(
+        holds.iter().any(|h| cut.ends_with(h)),
+        "what it holds: {cut}\n{s}"
+    );
+}
+
+/// A refused radio's row says why, readable at 80x24 (on a second line when it must), without the CLI's
+/// `refusing to write:` prefix; a radio refused before its chip UID was read shows enough of its port to tell two
+/// cables apart.
+#[test]
+fn a_refused_row_says_why_at_80x24() {
+    let mut app = app_with("refused", &fixture());
+    app.port_source = refused_radios;
+    let mut list = rf_tui::compat::embedded_list();
+    list.epochs.clear();
+    list.waivers.clear();
+    app.known_good = list;
+    press(&mut app, KeyCode::BackTab);
+    wait(&mut app, SCAN, "four rows", |a, s| {
+        a.dmrids.rows.len() == 4 && !a.dmrids.busy() && s.contains("users ·")
+    });
+    let s = screen(&app);
+    let up = row_and_next(&s, "...0002");
+    assert!(up.contains("refused:"), "{up}\n{s}");
+    assert!(up.contains("not on rf-tui's known-good list"), "{up}\n{s}");
+    assert!(!s.contains("refusing to write"), "{s}");
+    for port in ["sim:uid=3,nope", "sim:uid=4,nope"] {
+        assert!(
+            s.lines().any(|l| l.starts_with(&format!("│  {port}"))),
+            "{port} named in its row\n{s}"
+        );
+    }
+}
+
+/// `q` then `y` while the radios are checked stops every radio's check at once (no full read waited for), with
+/// nothing sent and no backup made; a look afterwards finds no database on either.
+#[test]
+fn quit_during_the_check_stops_every_radio_at_once() {
+    let mut app = app_with("quitcheck", &big_fixture(100_000));
+    open(&mut app);
+    press(&mut app, KeyCode::Char('w'));
+    assert!(app.dmrids.writing(), "the check runs");
+    press(&mut app, KeyCode::Char('q'));
+    press(&mut app, KeyCode::Char('y'));
+    let asked = Instant::now();
+    wait(
+        &mut app,
+        WRITE,
+        "both stopped, nothing sent, and the app quitting",
+        |a, s| {
+            a.quit
+                && ["...0001", "...0002"]
+                    .iter()
+                    .all(|u| row_and_next(s, u).contains("stopped: nothing was sent"))
+        },
+    );
+    let took = asked.elapsed();
+    assert!(took < Duration::from_secs(3), "the stop took {took:?}");
+    let data = app.data_dir.clone().unwrap();
+    assert_eq!(backups(&data), Vec::<PathBuf>::new(), "no backup made");
+    app.quit = false;
+    press(&mut app, KeyCode::Char('r'));
+    wait(&mut app, SCAN, "both still without a database", |_, s| {
+        both_rows(s, "no database")
+    });
 }

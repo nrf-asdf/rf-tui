@@ -20,7 +20,10 @@ use ratatui::text::Line;
 use ratatui::widgets::{Block, Paragraph};
 
 use crate::app::{App, LogLine, Modal, PickTarget};
-use crate::gates::iddb::{EXIT_LOOKUP_MISMATCH, IddbEvent, Phase};
+use crate::gates::iddb::{
+    EXIT_LOOKUP_MISMATCH, IddbEvent, NO_DATABASE_NOW, NONE_OR_NEW, NOTHING_SENT, OLD_DATABASE,
+    OLD_OR_NONE, OLD_OR_NONE_FAST, Phase,
+};
 use crate::gates::{EXIT_CLOSE_FAILED, EXIT_NOT_CONFIRMED, EXIT_REFUSED};
 use crate::iddb_batch::{Batch, BatchEnv, BatchMsg, BatchTimings, Opener, RowCheck, SimRadios};
 use crate::iddb_scan::{Fit, RadioLook, fits_at};
@@ -82,11 +85,14 @@ pub enum RunState {
     Lookup,
     Written,
     Failed(String),
+    /// Exit 6 (the link lost or a page wrong mid-write, an unplugged radio's end): what the radio holds, in the engine's
+    /// words ([`IddbEvent::Failed`]); written again, it converges.
+    WriteAgain(&'static str),
     /// Exit 7: written and verified, the closing `C 5` not answered.
     Restart,
     /// Exit 8: the radio's lookup does not show the database as written.
     LookupDiffers,
-    /// Stopped by `q`: what the radio holds.
+    /// Stopped by `q`: what the radio holds, in the engine's words.
     Stopped(&'static str),
 }
 
@@ -179,6 +185,10 @@ pub struct DmrIdsView {
     pub offline: bool,
     /// Where `g` downloads from.
     pub fetch: Arc<dyn Fetch + Send + Sync>,
+    /// How the scans and the batch open the radios instead of the app's own way (sim or serial). Tests only: a radio
+    /// unplugged mid-write ([`Opener::SimCutAfter`]).
+    #[doc(hidden)]
+    pub opener: Option<Opener>,
 }
 
 impl Default for DmrIdsView {
@@ -214,6 +224,7 @@ impl Default for DmrIdsView {
             timings: BatchTimings::default(),
             offline: crate::known_good_fetch::offline(),
             fetch: Arc::new(Https),
+            opener: None,
         }
     }
 }
@@ -295,7 +306,9 @@ fn cables(app: &App) -> Vec<String> {
 }
 
 fn opener(app: &App) -> Opener {
-    if app.sim {
+    if let Some(o) = &app.dmrids.opener {
+        o.clone()
+    } else if app.sim {
         Opener::Sim(app.dmrids.sim_radios.clone())
     } else {
         Opener::Serial
@@ -776,6 +789,7 @@ fn finished(s: &RunState) -> bool {
             | RunState::Refused(_)
             | RunState::Written
             | RunState::Failed(_)
+            | RunState::WriteAgain(_)
             | RunState::Restart
             | RunState::LookupDiffers
             | RunState::Stopped(_)
@@ -814,10 +828,12 @@ fn batch_msg(app: &mut App, m: BatchMsg) {
         }
         BatchMsg::Checked { port, result } => {
             if let Some(r) = app.dmrids.rows.iter_mut().find(|r| r.look.port == port) {
-                r.run = Some(match result {
-                    RowCheck::Ready { writes, .. } => RunState::Ready(writes),
-                    RowCheck::Holds => RunState::Holds,
-                    RowCheck::Refused { .. } => RunState::Refused(reason(&r.reasons)),
+                r.run = Some(match (result, r.run.take()) {
+                    // stopped during its check: it says so, not that it was refused
+                    (_, Some(s @ RunState::Stopped(_))) => s,
+                    (RowCheck::Ready { writes, .. }, _) => RunState::Ready(writes),
+                    (RowCheck::Holds, _) => RunState::Holds,
+                    (RowCheck::Refused { .. }, _) => RunState::Refused(reason(&r.reasons)),
                 });
                 // the reasons a write gives are its own
                 r.reasons.clear();
@@ -841,14 +857,39 @@ fn batch_msg(app: &mut App, m: BatchMsg) {
     }
 }
 
-/// The refusal's words: its `refusing to write:` line, else its last.
+/// The CLI's words around a refusal's reason, which a row leaves out (the log keeps the whole line).
+const REFUSING: &str = "refusing to write: ";
+const NOTHING_WAS_SENT: &str = "; nothing was sent to the radio";
+
+/// The refusal's words: its `refusing to write:` line, else its last; the reason alone ([`essential`]).
 fn reason(lines: &[String]) -> String {
     lines
         .iter()
-        .find(|l| l.starts_with("refusing to write:"))
+        .find(|l| l.starts_with(REFUSING))
         .or(lines.last())
-        .cloned()
+        .map(|l| essential(l))
         .unwrap_or_else(|| "see the log".into())
+}
+
+/// A line's reason without the CLI's `refusing to write:` before it or `; nothing was sent to the radio` after it.
+fn essential(line: &str) -> String {
+    let l = line.strip_prefix(REFUSING).unwrap_or(line);
+    l.strip_suffix(NOTHING_WAS_SENT).unwrap_or(l).to_string()
+}
+
+/// What a radio holds, in short words for its row: the engine's words matched whole (never searched).
+fn short_holds(holds: &str) -> &'static str {
+    [
+        (NOTHING_SENT, "nothing was sent"),
+        (OLD_DATABASE, "old database kept"),
+        (OLD_OR_NONE, "old database or none"),
+        (OLD_OR_NONE_FAST, "restart it, then old database or none"),
+        (NO_DATABASE_NOW, "no database now"),
+        (NONE_OR_NEW, "no database, or the new one"),
+    ]
+    .into_iter()
+    .find(|(h, _)| *h == holds)
+    .map_or("see the log", |(_, s)| s)
 }
 
 fn event_state(was: Option<RunState>, e: IddbEvent) -> RunState {
@@ -886,6 +927,7 @@ fn event_state(was: Option<RunState>, e: IddbEvent) -> RunState {
             secs_left,
         },
         IddbEvent::Stopped { holds } => RunState::Stopped(holds),
+        IddbEvent::Failed { holds } => RunState::WriteAgain(holds),
     }
 }
 
@@ -894,11 +936,19 @@ fn done_state(was: Option<RunState>, code: i32, reasons: &[String]) -> Option<Ru
     let first = || {
         reasons
             .first()
-            .cloned()
+            .map(|l| essential(l))
             .unwrap_or_else(|| format!("exit {code}, see the log"))
     };
     Some(match (was, code) {
-        (Some(s @ (RunState::Stopped(_) | RunState::Holds | RunState::Refused(_))), _) => s,
+        (
+            Some(
+                s @ (RunState::Stopped(_)
+                | RunState::Holds
+                | RunState::Refused(_)
+                | RunState::WriteAgain(_)),
+            ),
+            _,
+        ) => s,
         (_, 0) => RunState::Written,
         (_, EXIT_NOT_CONFIRMED) => return None,
         (_, EXIT_CLOSE_FAILED) => RunState::Restart,
@@ -928,7 +978,9 @@ fn all_checked(app: &mut App) {
         }
     }
     if ready.is_empty() {
-        app.message = Some("nothing to write: every radio holds it or was refused".into());
+        if !v.quit_when_done {
+            app.message = Some("nothing to write: every radio holds it or was refused".into());
+        }
         return;
     }
     let total = v.running.as_ref().expect("a batch runs").batch.total();
@@ -1157,6 +1209,41 @@ fn cut(s: &str, n: usize) -> String {
     }
 }
 
+/// `s` cut to its last `n` characters: a port's end (`…usbserial-1420`) is what tells two cables apart.
+fn cut_left(s: &str, n: usize) -> String {
+    let len = s.chars().count();
+    if len <= n {
+        s.to_string()
+    } else {
+        let tail: String = s.chars().skip(len - n.saturating_sub(1)).collect();
+        format!("…{tail}")
+    }
+}
+
+/// `s` as a first line of at most `n` characters, broken at a space when one is there, and the rest (`None` when it
+/// all fits).
+fn split_at_words(s: &str, n: usize) -> (String, Option<String>) {
+    if s.chars().count() <= n {
+        return (s.to_string(), None);
+    }
+    let cut_at = s.char_indices().nth(n).map_or(s.len(), |(i, _)| i);
+    let at_space = if s[cut_at..].starts_with(' ') {
+        Some(cut_at)
+    } else {
+        s[..cut_at].rfind(' ')
+    };
+    match at_space {
+        Some(i) if i > 0 => (
+            s[..i].trim_end().to_string(),
+            Some(s[i + 1..].trim_start().to_string()),
+        ),
+        _ => (
+            s[..cut_at].to_string(),
+            Some(s[cut_at..].trim_start().to_string()),
+        ),
+    }
+}
+
 fn list_line(v: &DmrIdsView) -> String {
     let list = match &v.list {
         None => "none: g gets the latest, f picks one".to_string(),
@@ -1231,6 +1318,9 @@ fn status(r: &Row, pending: bool) -> String {
         Some(RunState::Ready(n)) => format!("ready: {} page writes", thousands(*n)),
         Some(RunState::Holds) => "already holds it".into(),
         Some(RunState::Refused(why)) => format!("refused: {why}"),
+        Some(RunState::WriteAgain(holds)) => {
+            format!("failed, write again: {}", short_holds(holds))
+        }
         Some(RunState::Rechecking) => "rechecking".into(),
         Some(RunState::Writing {
             done,
@@ -1243,9 +1333,9 @@ fn status(r: &Row, pending: bool) -> String {
         Some(RunState::Failed(why)) => format!("failed: {why}"),
         Some(RunState::Restart) => "restart the radio".into(),
         Some(RunState::LookupDiffers) => "lookup differs".into(),
-        Some(RunState::Stopped(holds)) => format!("stopped: {holds}"),
+        Some(RunState::Stopped(holds)) => format!("stopped: {}", short_holds(holds)),
         None => match (&r.look.refused, r.fit) {
-            (Some(why), _) => format!("refused: {why}"),
+            (Some(why), _) => format!("refused: {}", essential(why)),
             (None, Some(Fit::TooSmall { users_that_fit })) => {
                 format!("too small: {} users fit", thousands(users_that_fit))
             }
@@ -1265,8 +1355,13 @@ fn holds(l: &RadioLook) -> String {
     }
 }
 
-/// One radio's row, `width` wide at most.
-fn row_line(r: &Row, db: bool, width: usize) -> String {
+/// Where a status's second line may start: under the firmware column, so the radio's label stays the only thing in
+/// its column.
+const MORE_AT: usize = 11;
+
+/// One radio's row, `width` wide at most: its status goes on to a second line, right-aligned under the row, when it
+/// does not fit (never a third: the rest is cut, and the log has it whole).
+fn row_lines(r: &Row, db: bool, width: usize) -> Vec<String> {
     let l = &r.look;
     let fw = if l.family.is_empty() {
         "-".to_string()
@@ -1276,15 +1371,22 @@ fn row_line(r: &Row, db: bool, width: usize) -> String {
     let room = l
         .room_pages
         .map_or_else(|| "-".to_string(), |p| format!("{} p", thousands(p)));
-    let head = format!(
-        "  {:<9}{:<18}{:<17}{:<8}",
-        cut(&label(l), 8),
-        cut(&fw, 17),
-        cut(&holds(l), 16),
-        cut(&room, 7)
-    );
+    let who = match l.uid {
+        Some(uid) => format!("{:<9}{:<18}", masked(uid), cut(&fw, 17)),
+        // refused before the UID was read: the port's end tells the cables apart, over the firmware column when no
+        // firmware was read either
+        None if l.family.is_empty() => format!("{:<27}", cut_left(&l.port, 26)),
+        None => format!("{:<9}{:<18}", cut_left(&l.port, 8), cut(&fw, 17)),
+    };
+    let head = format!("  {who}{:<17}{:<8}", cut(&holds(l), 16), cut(&room, 7));
     let left = width.saturating_sub(head.chars().count());
-    format!("{head}{}", cut(&status(r, db && r.fit.is_none()), left))
+    let (first, more) = split_at_words(&status(r, db && r.fit.is_none()), left);
+    let mut lines = vec![format!("{head}{first}")];
+    if let Some(more) = more {
+        let more = cut(&more, width.saturating_sub(MORE_AT));
+        lines.push(format!("{more:>width$}"));
+    }
+    lines
 }
 
 fn prompt_lines(p: &Prompt, width: usize) -> Vec<String> {
@@ -1359,7 +1461,9 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App) {
         ),
     ];
     for r in &v.rows {
-        lines.push(Line::from(row_line(r, matches!(v.db, Some(Ok(_))), width)));
+        for l in row_lines(r, matches!(v.db, Some(Ok(_))), width) {
+            lines.push(Line::from(l));
+        }
     }
     if v.scan_left > 0 {
         lines.push(Line::from(format!(
@@ -1429,14 +1533,15 @@ mod tests {
         );
         let r = &app.dmrids.rows[0];
         for code in [EXIT_REFUSED, 6] {
-            let shown = row_line(
+            let shown = row_lines(
                 &Row {
                     run: done_state(Some(RunState::Rechecking), code, &r.reasons),
                     ..r.clone()
                 },
                 true,
                 200,
-            );
+            )
+            .join("\n");
             assert!(shown.contains("/radios/...ABCD/"), "{shown}");
             assert!(!shown.contains("0011aabb"), "{shown}");
         }
@@ -1453,6 +1558,36 @@ mod tests {
             "no uid here: 1234-5678"
         );
         assert_eq!(mask_uids("é 0011aabb-22334455-6677abcd"), "é ...ABCD");
+    }
+
+    #[test]
+    fn long_statuses_break_at_words_and_ports_keep_their_end() {
+        assert_eq!(split_at_words("fits", 24), ("fits".to_string(), None));
+        assert_eq!(
+            split_at_words("failed, write again: no database now", 24),
+            (
+                "failed, write again: no".to_string(),
+                Some("database now".to_string())
+            )
+        );
+        // a break exactly at the width
+        assert_eq!(
+            split_at_words("abcd efgh", 4),
+            ("abcd".to_string(), Some("efgh".to_string()))
+        );
+        // no space: cut where it must be, never inside a character
+        assert_eq!(
+            split_at_words("ééééé", 3),
+            ("ééé".to_string(), Some("éé".to_string()))
+        );
+        assert_eq!(cut_left("/dev/cu.usbserial-1420", 8), "…al-1420");
+        assert_eq!(cut_left("COM3", 8), "COM3");
+        assert_eq!(
+            essential("refusing to write: the radio is locked; nothing was sent to the radio"),
+            "the radio is locked"
+        );
+        assert_eq!(short_holds(NO_DATABASE_NOW), "no database now");
+        assert_eq!(short_holds("the radio has no database now"), "see the log");
     }
 
     #[test]

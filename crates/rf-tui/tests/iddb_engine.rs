@@ -175,7 +175,7 @@ fn files_under(d: &Path) -> usize {
 fn check_then_write() {
     let d = scratch("ctw");
     let data = d.join("data");
-    let recs = users(200, 3_100_001);
+    let recs = users(200, 10_000_001);
     let (f, pages) = db_file(&d, &recs);
     let r = Shared::new(SimConfig::firmware_dm32());
     let l = log();
@@ -204,7 +204,7 @@ fn check_then_write() {
 #[test]
 fn batch_needs_the_exact_total() {
     let d = scratch("batch");
-    let (f, pages) = db_file(&d, &users(200, 3_100_001));
+    let (f, pages) = db_file(&d, &users(200, 10_000_001));
     let l = log();
     let mut e = env(None, &l);
     let mut cfg2 = SimConfig::firmware_dm32();
@@ -248,7 +248,7 @@ fn batch_needs_the_exact_total() {
 #[test]
 fn scripted_needs_the_hash() {
     let d = scratch("scripted");
-    let (f, pages) = db_file(&d, &users(200, 3_100_001));
+    let (f, pages) = db_file(&d, &users(200, 10_000_001));
     let l = log();
     let mut e = env(None, &l);
     let p = ready(check(
@@ -273,7 +273,7 @@ fn scripted_needs_the_hash() {
 fn a_radio_holding_it_is_holds() {
     let d = scratch("holds");
     let data = d.join("data");
-    let (f, pages) = db_file(&d, &users(200, 3_100_001));
+    let (f, pages) = db_file(&d, &users(200, 10_000_001));
     let r = Shared::new(SimConfig::firmware_dm32());
     let l = log();
     let mut e = env(None, &l);
@@ -290,7 +290,7 @@ fn a_radio_holding_it_is_holds() {
 fn events_in_order() {
     for cps in [true, false] {
         let d = scratch("events");
-        let (f, pages) = db_file(&d, &users(200, 3_100_001));
+        let (f, pages) = db_file(&d, &users(200, 10_000_001));
         let r = Shared::new(SimConfig::firmware_dm32());
         let l = log();
         let mut e = env(None, &l);
@@ -371,7 +371,7 @@ fn a_stop_says_what_the_radio_holds() {
     for cps in [true, false] {
         let stopped = |stop_after: usize| {
             let d = scratch("stop");
-            let (f, pages) = db_file(&d, &users(200, 3_100_001));
+            let (f, pages) = db_file(&d, &users(200, 10_000_001));
             let r = Shared::new(SimConfig::firmware_dm32());
             let l = log();
             let mut e = env(Some(stop_after), &l);

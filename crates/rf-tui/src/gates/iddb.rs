@@ -65,9 +65,16 @@
 //! write). Only those two functions make a [`Confirmation`], each bound to one plan's hash, and only [`iddb_write`]
 //! turns one into gate 8's token, after its re-read. [`run_iddb_write_with`] is the CLI over them. Both calls send
 //! [`IddbEvent`]s to [`IddbEnv::events`] beside the progress lines.
+//!
+//! The TUI's batch also stops a radio before anything is written: run inside [`cancellable`], gate 4's read, the
+//! backup and gate 8's re-read end at the flag's next look (each read chunk, each re-read page) with nothing sent
+//! ([`NOTHING_SENT`]). The CLI never calls it, so its reads run whole and its stop is Ctrl-C between pages alone.
 
+use std::cell::RefCell;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use dm32_codeplug::iddb::{AREA1, AREA1_SIZE, AREA2, DM32_OPENFW_END, PAGE, decode_in, room};
@@ -113,6 +120,9 @@ pub const NO_DATABASE_NOW: &str = "the radio's database header (page 0) is erase
 pub const NONE_OR_NEW: &str = "the radio has no database, or the new one whole if page 0's final write reached the \
      flash. Run `rf-tui iddb show` to see which; `rf-tui iddb write` again finishes it (it finds nothing to write \
      if the new database is there)";
+/// What a check, or the re-read after the confirmation, stopped by the TUI's batch ([`cancellable`]) leaves: no page
+/// was written.
+pub const NOTHING_SENT: &str = "nothing was sent to the radio: its database is as it was";
 /// What a write that stopped before page 0's erase leaves: nothing was sent.
 pub const OLD_DATABASE: &str = "the radio still has its old database: nothing was written";
 /// The line before the typed confirmation.
@@ -214,7 +224,65 @@ pub enum IddbEvent {
     Stopped {
         holds: &'static str,
     },
+    /// The write failed (exit 6: the link lost, a page that did not read back), and what the radio holds now, in the
+    /// words the failure's lines end with: [`OLD_DATABASE`] (nothing of page 0's erase reached the radio),
+    /// [`OLD_OR_NONE`] or [`OLD_OR_NONE_FAST`] (during the erase), [`NO_DATABASE_NOW`] (after it, before page 0's
+    /// final write) or [`NONE_OR_NEW`] (during or after page 0's final write).
+    Failed {
+        holds: &'static str,
+    },
 }
+
+// --- the stop before the write ---
+
+thread_local! {
+    /// The flag that stops this thread's reads before the write ([`cancellable`]); `None` outside it (the CLI).
+    static CANCEL: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+}
+
+/// Runs `f` (an [`iddb_check`] or an [`iddb_write`] on this thread) with `flag` stopping it before anything is written:
+/// once the flag is set, gate 4's read (at its next chunk), the backup and gate 8's re-read (at its next page) end with
+/// [`NOTHING_SENT`] said, told as [`IddbEvent::Stopped`], and the run refused. The writes themselves stop only through
+/// [`IddbEnv::stop`], between pages, as before.
+///
+/// Not a field of [`IddbEnv`]: the CLI's `stop` is Ctrl-C, armed only after the confirmation, and callers' `stop`
+/// hooks may count their calls (stop after N pages), so a read that asked it would change what they stop at. Only
+/// the TUI's batch calls this; everything else runs as it always has.
+pub fn cancellable<R>(flag: Arc<AtomicBool>, f: impl FnOnce() -> R) -> R {
+    /// Puts back what was there before, however `f` ends (a panic included).
+    struct Restore(Option<Arc<AtomicBool>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let was = self.0.take();
+            CANCEL.with(|c| *c.borrow_mut() = was);
+        }
+    }
+    let _restore = Restore(CANCEL.with(|c| c.borrow_mut().replace(flag)));
+    f()
+}
+
+/// This thread's run is inside [`cancellable`] and its flag is set.
+fn cancelled() -> bool {
+    CANCEL.with(|c| {
+        c.borrow()
+            .as_ref()
+            .is_some_and(|f| f.load(Ordering::SeqCst))
+    })
+}
+
+/// A run stopped through [`cancellable`] before anything was written (`when`: where): said, told, refused.
+fn stopped_unsent(when: &str, events: &mut dyn FnMut(IddbEvent), err: &mut dyn Write) -> i32 {
+    let _ = writeln!(err, "stopped {when}: {NOTHING_SENT}");
+    events(IddbEvent::Stopped {
+        holds: NOTHING_SENT,
+    });
+    EXIT_REFUSED
+}
+
+/// Where a check is stopped ([`stopped_unsent`]).
+const IN_CHECK: &str = "during the check, before any backup";
+/// Where a re-read after the confirmation is stopped.
+const IN_RECHECK: &str = "before the write";
 
 // --- the tokens (taken by `super::permit_iddb`) ---
 
@@ -317,6 +385,9 @@ fn read_space(
     let mut reader = CpsReader::new(t, env.write.read);
     let chunk = env.read_chunk;
     let events: &mut dyn FnMut(IddbEvent) = &mut *env.events;
+    if cancelled() {
+        return Err(stopped_unsent(IN_CHECK, events, err));
+    }
     for (img, k) in spans.into_iter().filter(|&(_, k)| k > 0) {
         let phys = DM32_FLASH_BASE + img;
         let before = out.len();
@@ -336,10 +407,15 @@ fn read_space(
                     mmss((el * (total - done) as f64 / done as f64) as u64)
                 );
             }
+            // the batch's stop, between chunks (never true outside `cancellable`)
+            cancelled()
         };
         let b = reader
-            .read_range(1, phys, (k * PAGE) as u32, chunk, &mut line)
+            .read_range_until(1, phys, (k * PAGE) as u32, chunk, &mut line)
             .map_err(|e| refuse(err, &format!("the read failed at 0x{phys:06X}: {e}")))?;
+        if b.len() != k * PAGE && cancelled() {
+            return Err(stopped_unsent(IN_CHECK, events, err));
+        }
         if b.len() != k * PAGE {
             return Err(refuse(err, &format!("the read at 0x{phys:06X} came short")));
         }
@@ -503,7 +579,7 @@ fn recheck(
     t: &mut dyn Transport,
     f: &Fresh,
     p: &Planned,
-    env: &IddbEnv<'_>,
+    env: &mut IddbEnv<'_>,
     err: &mut dyn Write,
 ) -> Result<(), i32> {
     let mut pages: Vec<u32> = p.runs.iter().map(|r| r.addr).collect();
@@ -518,6 +594,9 @@ fn recheck(
     let started = Instant::now();
     let mut reader = CpsReader::new(t, env.write.read);
     for (i, a) in pages.into_iter().enumerate() {
+        if cancelled() {
+            return Err(stopped_unsent(IN_RECHECK, &mut *env.events, err));
+        }
         if i > 0 && i % READ_LINE_PAGES == 0 {
             let el = started.elapsed().as_secs_f64();
             let _ = writeln!(
@@ -735,6 +814,9 @@ pub fn iddb_check<T: Transport + Simulated>(
         }
         Err(c) => return Refused(c),
     };
+    if cancelled() {
+        return Refused(stopped_unsent(IN_CHECK, &mut *env.events, err));
+    }
     (env.events)(IddbEvent::Phase(Phase::Backup));
     // the backup, by default in the radio's own folder: the UID just read
     let backup = match backup_path(backup_at, "iddb-before-write", &fresh.uid, err) {
@@ -881,11 +963,16 @@ pub fn iddb_write<T: Transport>(
         Err(e) => return refuse(err, &format!("cannot read the chip UID again: {e}")),
     }
     let rechecked = match &planned.fast {
+        // one SUMS exchange: the stop is looked at before it, and after it (before anything is written)
+        Some(_) if cancelled() => Err(stopped_unsent(IN_RECHECK, &mut *env.events, err)),
         Some(_) => fast::recheck(t, &fresh.have, &planned.runs, err),
         None => recheck(t, &fresh, &planned, env, err),
     };
     if let Err(c) = rechecked {
         return c;
+    }
+    if cancelled() {
+        return stopped_unsent(IN_RECHECK, &mut *env.events, err);
     }
     // the confirmation is this plan's, and the radio is as it was when it was given
     let Confirmation { hash: _ } = ok;
@@ -1210,6 +1297,10 @@ fn write_database<T: Transport>(
     let stopped = |holds: &'static str, events: &mut dyn FnMut(IddbEvent)| {
         events(IddbEvent::Stopped { holds });
     };
+    // a failure that is not a stop: what the radio holds, as its lines end
+    let gave_up = |holds: &'static str, events: &mut dyn FnMut(IddbEvent)| {
+        events(IddbEvent::Failed { holds });
+    };
     events(IddbEvent::Phase(Phase::Erase));
     // 1. page 0 erased, and read back: an X 2 cut short is still acknowledged and its sector committed with what
     // came, which could keep the old header over the new pages written next
@@ -1234,6 +1325,10 @@ fn write_database<T: Transport>(
         if e.class == FailClass::Stopped {
             // asked before the erase's X 1: nothing of it was sent
             stopped(OLD_DATABASE, events);
+        } else if e.nothing_committed {
+            gave_up(OLD_DATABASE, events);
+        } else {
+            gave_up(OLD_OR_NONE, events);
         }
         bk(backup, err);
         return EXIT_WRITE_FAILED;
@@ -1246,6 +1341,8 @@ fn write_database<T: Transport>(
             let _ = writeln!(err, "{OLD_OR_NONE}");
             if e.failure == VerifyFailure::Stopped {
                 stopped(OLD_OR_NONE, events);
+            } else {
+                gave_up(OLD_OR_NONE, events);
             }
             bk(backup, err);
             return EXIT_WRITE_FAILED;
@@ -1263,6 +1360,7 @@ fn write_database<T: Transport>(
             "page 0 is erased, but ending the session after it (C 5) failed ({e}): stopped before any other page"
         );
         let _ = writeln!(err, "{NO_DATABASE_NOW}");
+        gave_up(NO_DATABASE_NOW, events);
         bk(backup, err);
         return EXIT_WRITE_FAILED;
     }
@@ -1285,6 +1383,8 @@ fn write_database<T: Transport>(
     ) {
         if e.class == FailClass::Stopped {
             stopped(NO_DATABASE_NOW, events);
+        } else {
+            gave_up(NO_DATABASE_NOW, events);
         }
         return failed(&e, err);
     }
@@ -1307,6 +1407,8 @@ fn write_database<T: Transport>(
                  there on are unchecked",
                 page_of(e.addr)
             );
+        } else {
+            gave_up(NO_DATABASE_NOW, events);
         }
         return failed(&e, err);
     }
@@ -1326,11 +1428,14 @@ fn write_database<T: Transport>(
         if e.nothing_committed {
             if e.class == FailClass::Stopped {
                 stopped(NO_DATABASE_NOW, events);
+            } else {
+                gave_up(NO_DATABASE_NOW, events);
             }
             return failed(&e, err);
         }
         let _ = writeln!(err, "{e}");
         let _ = writeln!(err, "{NONE_OR_NEW}");
+        gave_up(NONE_OR_NEW, events);
         bk(backup, err);
         return EXIT_WRITE_FAILED;
     }
@@ -1365,6 +1470,7 @@ fn write_database<T: Transport>(
                 "every other page was written and verified; page 0 did not read back as written"
             );
             let _ = writeln!(err, "{NONE_OR_NEW}");
+            gave_up(NONE_OR_NEW, events);
             bk(backup, err);
             return EXIT_WRITE_FAILED;
         }

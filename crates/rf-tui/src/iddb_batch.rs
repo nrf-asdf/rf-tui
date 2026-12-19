@@ -32,7 +32,8 @@ use dm32_sim::{JournalStep, PowerCut, SimRadio};
 use crate::compat::List as KnownGood;
 use crate::flash_cmd::{SimSession, sim_session};
 use crate::gates::iddb::{
-    BackupTarget, CheckOutcome, Checked, IddbEnv, IddbEvent, confirm_typed, iddb_check, iddb_write,
+    BackupTarget, CheckOutcome, Checked, IddbEnv, IddbEvent, cancellable, confirm_typed,
+    iddb_check, iddb_write,
 };
 use crate::gates::{EXIT_NOT_CONFIRMED, EXIT_REFUSED, Simulated, WriteEnv};
 use crate::iddb_scan::{RadioLook, look};
@@ -250,7 +251,9 @@ impl Batch {
     }
 
     /// Stop every radio's write at its next page (as Ctrl-C stops `iddb write`); each then says what its radio holds.
-    /// Before the confirmation, it makes [`confirm`](Self::confirm) write nothing.
+    /// A radio still being checked, or re-read after the confirmation, stops at its next read chunk or page with
+    /// nothing sent ([`crate::gates::iddb::cancellable`]). Before the confirmation, it makes
+    /// [`confirm`](Self::confirm) write nothing.
     pub fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
     }
@@ -485,18 +488,21 @@ impl<T: Transport + Simulated + Send + 'static> Writes<T> {
                     let got = catch_unwind(AssertUnwindSafe(|| {
                         let mut env = ctx2.iddb_env(&p);
                         let (mut out, mut err) = (ctx2.lines(&p, false), ctx2.lines(&p, true));
-                        // the default backup target only (never a given path): its freedom is checked by the gate
-                        iddb_check(
-                            |port| open(port),
-                            &p,
-                            &pages,
-                            &db,
-                            &backup,
-                            false,
-                            &mut env,
-                            &mut out,
-                            &mut err,
-                        )
+                        // the default backup target only (never a given path): its freedom is checked by the gate;
+                        // the batch's stop ends the check's read at its next chunk, before any backup
+                        cancellable(Arc::clone(&ctx2.stop), || {
+                            iddb_check(
+                                |port| open(port),
+                                &p,
+                                &pages,
+                                &db,
+                                &backup,
+                                false,
+                                &mut env,
+                                &mut out,
+                                &mut err,
+                            )
+                        })
                     }));
                     report(
                         &ctx2,
@@ -668,7 +674,10 @@ impl<T: Transport + Simulated + Send + 'static> Run for Writes<T> {
                     let code = catch_unwind(AssertUnwindSafe(|| {
                         let mut env = ctx.iddb_env(&p);
                         let (mut out, mut err) = (ctx.lines(&p, false), ctx.lines(&p, true));
-                        iddb_write(plan, ok, &mut env, &mut out, &mut err)
+                        // the stop ends the re-read before the write at its next page; the write, between pages
+                        cancellable(Arc::clone(&ctx.stop), || {
+                            iddb_write(plan, ok, &mut env, &mut out, &mut err)
+                        })
                     }))
                     .unwrap_or_else(|e| {
                         ctx.line(&p, format!("the write panicked: {}", panic_text(&e)));
