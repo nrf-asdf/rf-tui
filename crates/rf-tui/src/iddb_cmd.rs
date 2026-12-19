@@ -602,6 +602,23 @@ pub struct WriteArgs {
     pub cps: bool,
 }
 
+/// `iddb build` without `--countries`: the settings file's countries (`crate::settings`), said on stderr, with the
+/// file's warnings; `None` when it names none.
+fn countries_from_settings(err: &mut dyn Write) -> Option<Vec<String>> {
+    let s = crate::settings::load(&crate::gates::flash::default_data_dir()?);
+    for w in &s.warnings {
+        let _ = writeln!(err, "settings: {w}");
+    }
+    (!s.countries.is_empty()).then(|| {
+        let _ = writeln!(
+            err,
+            "{}",
+            crate::settings::note("countries", &s.countries.join(", "))
+        );
+        s.countries
+    })
+}
+
 /// `rf-tui iddb ...` on real serial ports.
 pub fn run(cmd: IddbCmd, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let open = dm32_proto::serial::open_readonly;
@@ -612,7 +629,7 @@ pub fn run(cmd: IddbCmd, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
             a.port.as_deref(),
             &BuildOpts {
                 csv: a.csv,
-                countries: a.countries,
+                countries: a.countries.or_else(|| countries_from_settings(err)),
                 out: a.out,
                 openfw_end: a.openfw_end,
             },

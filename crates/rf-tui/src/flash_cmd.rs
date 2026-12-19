@@ -440,6 +440,17 @@ impl FlashCmd {
         }
     }
 
+    /// The command's `--slow-cable`, when it has one.
+    fn slow_cable_mut(&mut self) -> Option<&mut bool> {
+        match self {
+            FlashCmd::Backup(a) => Some(&mut a.slow_cable),
+            FlashCmd::Write(a) => Some(&mut a.slow_cable),
+            FlashCmd::Restore(a) => Some(&mut a.slow_cable),
+            FlashCmd::Recover(a) => Some(&mut a.slow_cable),
+            FlashCmd::Check(_) | FlashCmd::Verify(_) | FlashCmd::Bench => None,
+        }
+    }
+
     /// Does the command reach the loader through the boot ROM (the sim's radio is switched on as it waits)?
     fn boot_rom(&self) -> bool {
         match self {
@@ -747,8 +758,36 @@ fn prepare(cmd: &FlashCmd, err: &mut dyn Write, dir: Option<PathBuf>) -> Result<
     Ok(Prepared { sim, dir })
 }
 
+/// The command line's use of the settings file (`crate::settings`): its warnings, and slow cable mode when the command
+/// has `--slow-cable` and it was not given. The TUI runs commands through [`run_with_in`] and takes the setting through
+/// its forms instead, so a box the operator unticked stays unticked.
+fn apply_settings(mut cmd: FlashCmd, err: &mut dyn Write) -> FlashCmd {
+    if matches!(
+        cmd,
+        FlashCmd::Check(_) | FlashCmd::Verify(_) | FlashCmd::Bench
+    ) {
+        return cmd;
+    }
+    let Some(dir) = default_data_dir() else {
+        return cmd;
+    };
+    let s = crate::settings::load(&dir);
+    for w in &s.warnings {
+        let _ = writeln!(err, "settings: {w}");
+    }
+    if s.slow_cable
+        && let Some(flag) = cmd.slow_cable_mut()
+        && !*flag
+    {
+        *flag = true;
+        let _ = writeln!(err, "{}", crate::settings::note("slow cable mode", "on"));
+    }
+    cmd
+}
+
 /// The command on a real run: files, the port, the terminal. Returns the exit code.
 pub fn run(cmd: FlashCmd, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let cmd = apply_settings(cmd, err);
     if matches!(cmd, FlashCmd::Check(_) | FlashCmd::Bench) {
         let mut none = std::io::empty();
         return run_with(
