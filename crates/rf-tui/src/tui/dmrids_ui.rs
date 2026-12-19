@@ -6,6 +6,7 @@
 //! found is shown. Its threads report on channels drained by [`tick`], as the other tabs' workers are. A chip UID is
 //! only ever shown masked (`...XXXX`), in the rows, the prompt and the log.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -22,7 +23,7 @@ use crate::app::{App, LogLine, Modal, PickTarget};
 use crate::gates::iddb::{EXIT_LOOKUP_MISMATCH, IddbEvent, Phase};
 use crate::gates::{EXIT_CLOSE_FAILED, EXIT_NOT_CONFIRMED, EXIT_REFUSED};
 use crate::iddb_batch::{Batch, BatchEnv, BatchMsg, BatchTimings, Opener, RowCheck, SimRadios};
-use crate::iddb_scan::{Fit, RadioLook, fit};
+use crate::iddb_scan::{Fit, RadioLook, fits_at};
 use crate::known_good_fetch::{Fetch, Https};
 use crate::tui::file_picker::{FilePicker, PickerConfig, Shortcut};
 
@@ -33,6 +34,8 @@ pub const KEYS: &str =
 pub const ASK_STOP: &str = "Stop every radio's write? (y/n)";
 /// How long the tab is up before its first scan starts: passing through it does not hold the radios.
 const OPEN_AFTER: Duration = Duration::from_millis(300);
+/// Said when `q` came while the radios are looked at.
+pub const WAITING_FOR_LOOKS: &str = "waiting for the radios to answer…";
 /// Said when something would use a radio while the tab is using them.
 pub const RADIOS_IN_USE: &str = "the DMR IDs tab is using the radios: wait for it to finish";
 
@@ -99,6 +102,9 @@ pub struct Row {
     reasons: Vec<String>,
 }
 
+/// What the build worker sends: the database and its fit for every room known when it started.
+type Built = Result<(Db, Vec<(u32, Fit)>), String>;
+
 /// The typed confirmation, shown once every radio of the batch has been checked.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Prompt {
@@ -139,8 +145,15 @@ pub struct DmrIdsView {
     /// The countries being typed (`c`).
     pub editing: Option<String>,
     pub db: Option<Result<Db, String>>,
-    build_rx: Option<Receiver<(u64, Result<Db, String>)>>,
+    build_rx: Option<Receiver<(u64, Built)>>,
+    /// Counts the databases built: a fit or a build of an older one is dropped.
     build_gen: u64,
+    /// The database's fit for each `openfw_end` worked out so far: radios of the same room share one.
+    fits: HashMap<u32, Fit>,
+    /// The `openfw_end`s whose fit a worker is working out.
+    fits_pending: HashSet<u32>,
+    fit_tx: mpsc::Sender<(u64, Vec<(u32, Fit)>)>,
+    fit_rx: Receiver<(u64, Vec<(u32, Fit)>)>,
     download_rx: Option<Receiver<Result<(), String>>>,
     /// A list arrived while a batch ran: the database is built again when it ends.
     stale: bool,
@@ -150,6 +163,8 @@ pub struct DmrIdsView {
     pub ask_stop: bool,
     /// `y` was answered: the app quits when every radio is done.
     pub quit_when_done: bool,
+    /// `q` came during a scan: the app quits when every look has ended.
+    pub quit_after_scan: bool,
     /// The simulated radios of the app's life (sim mode): a look after a write sees what was written.
     pub sim_radios: SimRadios,
     /// Each radio's timings; tests give short ones.
@@ -162,6 +177,7 @@ pub struct DmrIdsView {
 
 impl Default for DmrIdsView {
     fn default() -> Self {
+        let (fit_tx, fit_rx) = mpsc::channel();
         Self {
             opened: false,
             shown_since: None,
@@ -176,12 +192,17 @@ impl Default for DmrIdsView {
             db: None,
             build_rx: None,
             build_gen: 0,
+            fits: HashMap::new(),
+            fits_pending: HashSet::new(),
+            fit_tx,
+            fit_rx,
             download_rx: None,
             stale: false,
             running: None,
             prompt: None,
             ask_stop: false,
             quit_when_done: false,
+            quit_after_scan: false,
             sim_radios: SimRadios::default(),
             timings: BatchTimings::default(),
             offline: crate::known_good_fetch::offline(),
@@ -313,6 +334,7 @@ pub fn tick(app: &mut App) {
     }
     poll_scan(app);
     poll_build(app);
+    poll_fits(app);
     poll_download(app);
     poll_batch(app);
 }
@@ -360,12 +382,9 @@ fn poll_scan(app: &mut App) {
     let Some(rx) = &v.scan_rx else { return };
     loop {
         match rx.try_recv() {
-            Ok(look) => {
+            Ok(mut look) => {
                 v.scan_left = v.scan_left.saturating_sub(1);
-                let fit = match &v.db {
-                    Some(Ok(db)) => Some(fit(&look, &db.bytes)),
-                    _ => None,
-                };
+                look.refused = look.refused.map(|r| mask_uids(&r));
                 let at = |p: &str| v.scan_ports.iter().position(|q| q == p);
                 let i = v
                     .rows
@@ -376,7 +395,7 @@ fn poll_scan(app: &mut App) {
                     i,
                     Row {
                         look,
-                        fit,
+                        fit: None,
                         run: None,
                         reasons: Vec::new(),
                     },
@@ -390,6 +409,18 @@ fn poll_scan(app: &mut App) {
             }
         }
     }
+    apply_fits(v);
+    request_fits(v);
+    if v.scan_left == 0 && std::mem::take(&mut v.quit_after_scan) {
+        quit_now(app);
+    }
+}
+
+/// Quit, unless the Codeplug tab asks about unsaved changes first.
+fn quit_now(app: &mut App) {
+    if !crate::tui::editor_ui::ask_quit(app) {
+        app.quit = true;
+    }
 }
 
 /// Build the database from the list and the countries on a worker, and save it in the data dir.
@@ -399,23 +430,40 @@ fn rebuild(app: &mut App) {
     v.build_gen += 1;
     v.build_rx = None;
     v.db = None;
+    v.fits.clear();
+    v.fits_pending.clear();
     let Some(list) = v.list.clone() else {
-        refit(v);
+        apply_fits(v);
         return;
     };
     let Some(data) = data else {
         v.db = Some(Err("no data dir (no home directory)".into()));
         return;
     };
-    refit(v);
+    apply_fits(v);
     let (tx, rx) = mpsc::channel();
     v.build_rx = Some(rx);
     let (n, countries) = (v.build_gen, v.countries.clone());
+    // the rooms known now get their fit from the build worker, with the database; any found later, from a fit worker
+    let ends = rooms(v);
+    v.fits_pending.extend(ends.iter().copied());
     let _ = std::thread::Builder::new()
         .name("iddb build".into())
         .spawn(move || {
-            let _ = tx.send((n, build(&list.path, &countries, &data)));
+            let built = build(&list.path, &countries, &data).map(|db| {
+                let fits = fits_at(&db.bytes, &ends);
+                (db, fits)
+            });
+            let _ = tx.send((n, built));
         });
+}
+
+/// Every row's `openfw_end`, once each.
+fn rooms(v: &DmrIdsView) -> Vec<u32> {
+    let mut ends: Vec<u32> = v.rows.iter().filter_map(|r| r.look.openfw_end).collect();
+    ends.sort_unstable();
+    ends.dedup();
+    ends
 }
 
 /// The database of `csv`'s users in `countries` (all when empty), saved as `iddb_files::save_db` saves one.
@@ -438,14 +486,66 @@ fn build(csv: &Path, countries: &[String], data: &Path) -> Result<Db, String> {
     })
 }
 
-/// Every row's fit against the database as it is now.
-fn refit(v: &mut DmrIdsView) {
+/// Every row's fit as far as it is known: `None` while there is no database or its fit is still worked out.
+fn apply_fits(v: &mut DmrIdsView) {
+    let have_db = matches!(v.db, Some(Ok(_)));
     for r in &mut v.rows {
-        r.fit = match &v.db {
-            Some(Ok(db)) => Some(fit(&r.look, &db.bytes)),
-            _ => None,
+        r.fit = match r.look.openfw_end {
+            _ if !have_db => None,
+            None => Some(Fit::Unknown),
+            Some(end) => v.fits.get(&end).copied(),
         };
     }
+}
+
+/// A worker for the fit of every room that has none and is not being worked out (the database read and encoded once
+/// for all of them).
+fn request_fits(v: &mut DmrIdsView) {
+    let Some(Ok(db)) = &v.db else { return };
+    let ends: Vec<u32> = rooms(v)
+        .into_iter()
+        .filter(|e| !v.fits.contains_key(e) && !v.fits_pending.contains(e))
+        .collect();
+    if ends.is_empty() {
+        return;
+    }
+    v.fits_pending.extend(ends.iter().copied());
+    let (bytes, tx, n) = (Arc::clone(&db.bytes), v.fit_tx.clone(), v.build_gen);
+    let spawned = std::thread::Builder::new()
+        .name("iddb fit".into())
+        .spawn(move || {
+            let _ = tx.send((n, fits_at(&bytes, &ends)));
+        });
+    if spawned.is_err() {
+        // no worker: the fits stay unknown rather than pending for ever
+        let _ = v.fit_tx.send((
+            v.build_gen,
+            rooms(v).into_iter().map(|e| (e, Fit::Unknown)).collect(),
+        ));
+    }
+}
+
+fn poll_fits(app: &mut App) {
+    let v = &mut app.dmrids;
+    let mut got = false;
+    while let Ok((n, fits)) = v.fit_rx.try_recv() {
+        if n != v.build_gen {
+            continue;
+        }
+        for (end, f) in fits {
+            v.fits_pending.remove(&end);
+            v.fits.insert(end, f);
+        }
+        got = true;
+    }
+    if got {
+        apply_fits(v);
+    }
+}
+
+/// Some row's fit is still being worked out.
+fn fits_pending(v: &DmrIdsView) -> bool {
+    matches!(v.db, Some(Ok(_))) && v.rows.iter().any(|r| r.fit.is_none())
 }
 
 fn poll_build(app: &mut App) {
@@ -455,8 +555,13 @@ fn poll_build(app: &mut App) {
         Ok((n, got)) => {
             v.build_rx = None;
             if n == v.build_gen {
-                v.db = Some(got);
-                refit(v);
+                v.fits_pending.clear();
+                v.db = Some(got.map(|(db, fits)| {
+                    v.fits.extend(fits);
+                    db
+                }));
+                apply_fits(v);
+                request_fits(v);
             }
         }
         Err(TryRecvError::Empty) => {}
@@ -553,6 +658,10 @@ fn write(app: &mut App) {
             return;
         }
     };
+    if fits_pending(&app.dmrids) {
+        app.message = Some("each radio's fit is being worked out: a moment".into());
+        return;
+    }
     let ports: Vec<String> = app
         .dmrids
         .rows
@@ -655,6 +764,8 @@ fn finished(s: &RunState) -> bool {
 fn batch_msg(app: &mut App, m: BatchMsg) {
     match m {
         BatchMsg::Line { port, err, text } => {
+            // masked once, here: the log, and every reason a row shows, get it masked
+            let text = mask_uids(&text);
             let who = app
                 .dmrids
                 .rows
@@ -667,7 +778,6 @@ fn batch_msg(app: &mut App, m: BatchMsg) {
             {
                 r.reasons.push(text.clone());
             }
-            let text = mask_uids(&text);
             app.push_log(LogLine {
                 text: match who {
                     Some(w) => format!("{w}: {text}"),
@@ -820,15 +930,19 @@ fn end_batch(app: &mut App) {
     let v = &mut app.dmrids;
     if v.quit_when_done {
         v.quit_when_done = false;
-        if !crate::tui::editor_ui::ask_quit(app) {
-            app.quit = true;
-        }
+        quit_now(app);
     }
 }
 
 /// `q` (or Ctrl-C) while a batch runs: ask first. The app's quit calls it; `false` when no batch runs.
 pub fn ask_quit(app: &mut App) -> bool {
     if !app.dmrids.writing() {
+        if app.dmrids.scan_left > 0 {
+            // a look holds its radio in a debug session for a moment: it ends before the app does
+            app.dmrids.quit_after_scan = true;
+            app.message = Some(WAITING_FOR_LOOKS.into());
+            return true;
+        }
         return false;
     }
     app.tab = crate::app::Tab::DmrIds;
@@ -1060,7 +1174,9 @@ fn db_line(v: &DmrIdsView) -> String {
                 thousands(db.pages)
             );
             let fits = v.rows.iter().filter(|r| r.fit == Some(Fit::Fits)).count();
-            if !v.rows.is_empty() {
+            if fits_pending(v) {
+                s.push_str(" · checking fit");
+            } else if !v.rows.is_empty() {
                 if fits == v.rows.len() {
                     s.push_str(" · fits every radio");
                 } else {
@@ -1086,7 +1202,8 @@ fn bar(done: usize, total: usize, secs_left: u64) -> String {
     )
 }
 
-fn status(r: &Row) -> String {
+/// A row's status; `pending`: its fit is still being worked out.
+fn status(r: &Row, pending: bool) -> String {
     match &r.run {
         Some(RunState::Checking(None)) => "checking".into(),
         Some(RunState::Checking(Some(p))) => format!("checking {p}%"),
@@ -1112,6 +1229,7 @@ fn status(r: &Row) -> String {
                 format!("too small: {} users fit", thousands(users_that_fit))
             }
             (None, Some(Fit::Fits)) => "fits".into(),
+            (None, None) if pending => "checking fit".into(),
             (None, _) => String::new(),
         },
     }
@@ -1127,7 +1245,7 @@ fn holds(l: &RadioLook) -> String {
 }
 
 /// One radio's row, `width` wide at most.
-fn row_line(r: &Row, width: usize) -> String {
+fn row_line(r: &Row, db: bool, width: usize) -> String {
     let l = &r.look;
     let fw = if l.family.is_empty() {
         "-".to_string()
@@ -1145,7 +1263,7 @@ fn row_line(r: &Row, width: usize) -> String {
         cut(&room, 7)
     );
     let left = width.saturating_sub(head.chars().count());
-    format!("{head}{}", cut(&status(r), left))
+    format!("{head}{}", cut(&status(r, db && r.fit.is_none()), left))
 }
 
 fn prompt_lines(p: &Prompt, width: usize) -> Vec<String> {
@@ -1220,7 +1338,7 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App) {
         ),
     ];
     for r in &v.rows {
-        lines.push(Line::from(row_line(r, width)));
+        lines.push(Line::from(row_line(r, matches!(v.db, Some(Ok(_))), width)));
     }
     if v.scan_left > 0 {
         lines.push(Line::from(format!(
@@ -1243,6 +1361,65 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct NoNet;
+
+    impl crate::releases::ReleaseSource for NoNet {
+        fn family(&self) -> dm32_proto::version::RadioFamily {
+            dm32_proto::version::RadioFamily::Fork
+        }
+        fn list(&self) -> Result<Vec<crate::releases::Release>, String> {
+            Err("no network in tests".into())
+        }
+        fn fetch(&self, url: &str) -> Result<Vec<u8>, String> {
+            Err(format!("no network in tests: {url}"))
+        }
+    }
+
+    /// A refusal or failure line naming a backup folder shows its chip UID masked in the status, however wide.
+    #[test]
+    fn reasons_in_the_status_are_masked() {
+        let mut app = App::new(true, Box::new(NoNet));
+        let port = "sim:uid=1".to_string();
+        app.dmrids.rows.push(Row {
+            look: RadioLook {
+                port: port.clone(),
+                uid: Some([0x0011_aabb, 0x2233_4455, 0x6677_abcd]),
+                family: "fork".into(),
+                git: "144fc773".into(),
+                holds: Some((None, 0)),
+                room_pages: Some(10),
+                openfw_end: Some(0x00F0_0000),
+                refused: None,
+            },
+            fit: Some(Fit::Fits),
+            run: Some(RunState::Checking(None)),
+            reasons: Vec::new(),
+        });
+        batch_msg(
+            &mut app,
+            BatchMsg::Line {
+                port,
+                err: true,
+                text: "refusing to write: cannot create /d/sim/radios/0011aabb-22334455-6677abcd/backups for the \
+                       backup; nothing was sent to the radio"
+                    .into(),
+            },
+        );
+        let r = &app.dmrids.rows[0];
+        for code in [EXIT_REFUSED, 6] {
+            let shown = row_line(
+                &Row {
+                    run: done_state(Some(RunState::Rechecking), code, &r.reasons),
+                    ..r.clone()
+                },
+                true,
+                200,
+            );
+            assert!(shown.contains("/radios/...ABCD/"), "{shown}");
+            assert!(!shown.contains("0011aabb"), "{shown}");
+        }
+    }
 
     #[test]
     fn uids_in_text_are_masked() {

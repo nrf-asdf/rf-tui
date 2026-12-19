@@ -175,13 +175,13 @@ fn both_rows(s: &str, want: &str) -> bool {
     })
 }
 
-/// Open the tab (Shift-Tab from the Radio tab) and wait for both radios' rows and the database.
+/// Open the tab (Shift-Tab from the Radio tab) and wait for both radios' rows, the database and its fits.
 fn open(app: &mut App) {
     assert_eq!(app.tab, Tab::Radio);
     press(app, KeyCode::BackTab);
     assert_eq!(app.tab, Tab::DmrIds);
-    wait(app, SCAN, "both rows and the database", |_, s| {
-        both_rows(s, "no database") && s.contains("users ·")
+    wait(app, SCAN, "both rows, the database and its fits", |_, s| {
+        both_rows(s, "no database") && s.contains("users ·") && !s.contains("checking fit")
     });
 }
 
@@ -348,4 +348,71 @@ fn g_offline_says_so() {
     });
     // nothing changed: the same list
     assert!(screen(&app).contains("user-20261219.csv"));
+}
+
+/// The fits of a large database are worked out off the UI thread: every tick returns at once while they are, the rows
+/// say so, and the fits arrive.
+#[test]
+fn fits_come_from_a_worker() {
+    let mut app = app_with("fitworker", &big_fixture(100_000));
+    press(&mut app, KeyCode::BackTab);
+    let until = Instant::now() + WRITE;
+    let mut pending_seen = false;
+    loop {
+        let t = Instant::now();
+        app.drain_events();
+        let s = screen(&app);
+        let took = t.elapsed();
+        assert!(
+            took < Duration::from_millis(250),
+            "a tick took {took:?}\n{s}"
+        );
+        if s.contains("users ·") && both_rows(&s, "checking fit") {
+            pending_seen = true;
+            // a key is handled meanwhile
+            press(&mut app, KeyCode::Char('w'));
+            assert!(
+                app.message
+                    .as_deref()
+                    .is_some_and(|m| m.contains("a moment")),
+                "{:?}",
+                app.message
+            );
+        }
+        if both_rows(&s, "fits") && !s.contains("checking fit") {
+            break;
+        }
+        assert!(Instant::now() < until, "no fits\n{s}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(pending_seen, "the rows never showed their fit pending");
+    assert!(screen(&app).contains("fits every radio"));
+}
+
+/// `q` while the radios are being looked at waits for every look to end (no radio left in a debug session), then
+/// quits.
+#[test]
+fn quit_during_a_scan_waits_for_it() {
+    let mut app = app_with("quitscan", &fixture());
+    open(&mut app);
+    // `r` starts a scan of both radios, and `q` comes before any of them has answered
+    press(&mut app, KeyCode::Char('r'));
+    assert!(app.dmrids.busy(), "a scan runs");
+    press(&mut app, KeyCode::Char('q'));
+    assert!(!app.quit, "q waits for the scan");
+    assert!(
+        app.message
+            .as_deref()
+            .is_some_and(|m| m.contains("waiting for the radios to answer")),
+        "{:?}",
+        app.message
+    );
+    let until = Instant::now() + SCAN;
+    while !app.quit {
+        app.drain_events();
+        assert!(Instant::now() < until, "never quit\n{}", screen(&app));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(app.dmrids.rows.len(), 2, "both looks had arrived");
+    assert!(!app.dmrids.busy());
 }

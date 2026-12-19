@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use dm32_codeplug::iddb::{DM32_OPENFW_END, PAGE, decode_in, room};
+use dm32_codeplug::iddb::{DM32_OPENFW_END, IddbError, PAGE, decode_in, encode_c, place, room};
 use dm32_proto::guard::ReadOnlyGuard;
 use dm32_proto::iddb::iddb_lookup;
 use dm32_proto::identify::Timing;
@@ -15,7 +15,7 @@ use dm32_proto::transport::Transport;
 use crate::compat::{Area, List as KnownGood, describe};
 use crate::gates::gate_identify;
 use crate::gates::iddb::gate_room;
-use crate::iddb_cmd::{file_reader, fit_of};
+use crate::iddb_cmd::file_reader;
 
 /// What one look at a radio found. A field the look could not read is `None` (or empty).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -121,23 +121,46 @@ pub fn look<T: Transport>(
     l
 }
 
-/// Whether the database in `db` (its pages, as a file holds them) fits the radio looked at, counted exactly with
-/// [`fit_of`]: `TooSmall` says how many users (the lowest IDs) would fit. `Unknown` when the radio's `openfw_end` was
-/// not read or the file's records can't be read back. The file's own record count is read from its header, a second,
-/// cheap decode beside the one `fit_of` makes.
+/// Whether the database in `db` (its pages, as a file holds them) fits the radio looked at: [`fits_at`] for its
+/// `openfw_end`. `Unknown` when that was not read.
 pub fn fit(look: &RadioLook, db: &[u8]) -> Fit {
-    let Some(end) = look.openfw_end else {
-        return Fit::Unknown;
-    };
-    let Some(n) = fit_of(db, end) else {
-        return Fit::Unknown;
-    };
-    let Ok(d) = decode_in(file_reader(db), DM32_OPENFW_END) else {
-        return Fit::Unknown;
-    };
-    if n >= d.count() as usize {
-        Fit::Fits
-    } else {
-        Fit::TooSmall { users_that_fit: n }
+    match look.openfw_end {
+        Some(end) => fits_at(db, &[end])[0].1,
+        None => Fit::Unknown,
     }
+}
+
+/// Whether the database in `db` fits a radio of each `openfw_end` (physical) in `ends`, counted exactly as
+/// [`crate::iddb_cmd::fit_of`] counts (the records read back and encoded again, iddb-compact.md 4.1 rule 5):
+/// `TooSmall` says how many users (the lowest IDs) would fit. The records are read and encoded once for every end
+/// (the slow part for a worldwide database); only the placing is per end. `Unknown` for every end when the file's
+/// records can't be read back (not format C).
+pub fn fits_at(db: &[u8], ends: &[u32]) -> Vec<(u32, Fit)> {
+    let all = |f: Fit| ends.iter().map(|&e| (e, f)).collect();
+    let Ok(d) = decode_in(file_reader(db), DM32_OPENFW_END) else {
+        return all(Fit::Unknown);
+    };
+    let count = d.count() as usize;
+    let Some((read, encoded)) = d
+        .records()
+        .ok()
+        .and_then(|r| encode_c(&r).ok().map(|e| (r.len(), e)))
+    else {
+        return all(Fit::Unknown);
+    };
+    ends.iter()
+        .map(|&end| {
+            let n = match place(&encoded, end) {
+                Ok(_) => read,
+                Err(IddbError::TooBig { fit, .. }) => fit,
+                Err(_) => return (end, Fit::Unknown),
+            };
+            let f = if n >= count {
+                Fit::Fits
+            } else {
+                Fit::TooSmall { users_that_fit: n }
+            };
+            (end, f)
+        })
+        .collect()
 }
