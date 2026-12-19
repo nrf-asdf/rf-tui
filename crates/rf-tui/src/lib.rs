@@ -17,6 +17,7 @@ pub mod dump;
 pub mod fast_path;
 pub mod flash_cmd;
 pub mod gates;
+pub mod iddb_batch;
 pub mod iddb_cmd;
 pub mod iddb_files;
 pub mod iddb_scan;

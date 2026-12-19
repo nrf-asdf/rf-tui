@@ -1371,6 +1371,15 @@ impl SimHandle {
         lock(&self.sim)
     }
 
+    /// Another port onto the same radio: a cable plugged in again. The radio (its flash, its line) is the one this
+    /// handle sees, so a radio kept for a program's life can be opened by one command after another, each owning its
+    /// port. Only one should talk to the radio at a time, as only one program can hold a real cable.
+    pub fn radio(&self) -> SimRadio {
+        SimRadio {
+            sim: Arc::clone(&self.sim),
+        }
+    }
+
     /// The whole 16 MiB data flash.
     pub fn flash(&self) -> Vec<u8> {
         self.sim().flash.data.clone()
