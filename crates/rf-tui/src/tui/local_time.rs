@@ -1,6 +1,7 @@
-//! Times for the screen, in the machine's local zone (jiff reads the system zone database). Display only: file
+//! Times for the screen, in the machine's local zone (or UTC, by the `times` setting) (jiff reads the system zone database). Display only: file
 //! names and what is written to disk keep their UTC stamps ([`super::editor::file_stamp`], [`super::editor::utc_stamp`]).
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
 use jiff::Timestamp;
@@ -20,9 +21,9 @@ pub fn in_zone(t: SystemTime, tz: &TimeZone, seconds: bool) -> String {
     }
 }
 
-/// `YYYY-MM-DD HH:MM`, local.
+/// `YYYY-MM-DD HH:MM`, in the screen's zone (local, or UTC by the `times` setting).
 pub fn minutes(t: SystemTime) -> String {
-    in_zone(t, &TimeZone::system(), false)
+    in_zone(t, &zone(), false)
 }
 
 /// A stored `YYYY-MM-DD HH:MM:SS UTC` ([`super::editor::utc_stamp`]) shown as local `YYYY-MM-DD HH:MM:SS`, in
@@ -42,7 +43,36 @@ pub fn from_utc_stamp_in(stamp: &str, tz: &TimeZone) -> String {
     }
 }
 
-/// [`from_utc_stamp_in`], in the local zone.
+/// [`from_utc_stamp_in`], in the screen's zone (local, or UTC by the `times` setting).
 pub fn from_utc_stamp(stamp: &str) -> String {
-    from_utc_stamp_in(stamp, &TimeZone::system())
+    from_utc_stamp_in(stamp, &zone())
+}
+
+/// The `times` setting (`crate::settings`): the screen's times in UTC instead of the local zone. Process-wide, set
+/// once the settings are read and when the Settings tab changes it.
+static UTC: AtomicBool = AtomicBool::new(false);
+
+pub fn set_utc(on: bool) {
+    UTC.store(on, Ordering::Relaxed);
+}
+
+/// The zone the screen shows times in: the local one, or UTC by the `times` setting.
+fn zone() -> TimeZone {
+    if UTC.load(Ordering::Relaxed) {
+        TimeZone::UTC
+    } else {
+        TimeZone::system()
+    }
+}
+
+/// A release's RFC 3339 `published` time as the date it was in the screen's zone (`YYYY-MM-DD`); text of any other
+/// shape cut to its first 10 characters.
+pub fn date_of(rfc3339: &str) -> String {
+    match rfc3339.parse::<Timestamp>() {
+        Ok(ts) => ts
+            .to_zoned_datetime(zone())
+            .strftime("%Y-%m-%d")
+            .to_string(),
+        Err(_) => rfc3339.chars().take(10).collect(),
+    }
 }

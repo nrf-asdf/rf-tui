@@ -234,7 +234,7 @@ fn picker_lines(app: &App) -> Vec<Line<'static>> {
     let known = crate::compat::known_gits(app.release_source().family());
     let family = picker::family_label(app);
     for (i, r) in p.releases.iter().enumerate() {
-        let date: String = r.published.chars().take(10).collect();
+        let date = crate::tui::local_time::date_of(&r.published);
         let text = match &r.unusable {
             Some(u) => format!("{}  unusable: {u}", r.tag),
             None => {

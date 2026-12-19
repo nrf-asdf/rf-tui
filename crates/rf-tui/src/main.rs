@@ -83,6 +83,9 @@ fn run_tui(sim: bool, sim_upstream: bool) -> io::Result<()> {
     if sim_upstream {
         app = app.with_sim_upstream();
     }
+    // settings.txt (the times, slow cable mode, the preferred port, where the file picker opens); a line it can't use is
+    // said on the status line
+    app.load_settings();
     // the known-good list: the cache now, the download when it arrives; never in the way of the first frame
     // (none with RF_TUI_OFFLINE set)
     if let Some(dir) = rf_tui::data_dir::data_dir().filter(|_| !rf_tui::known_good_fetch::offline())

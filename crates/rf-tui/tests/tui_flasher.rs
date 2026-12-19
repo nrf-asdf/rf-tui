@@ -1213,7 +1213,9 @@ fn release_list_shows_labels() {
     open_releases(&mut app);
     let all = screen(&app);
     let known = row_with(&all, KNOWN_TAG);
-    assert!(known.contains("2026-11-29"), "{known}");
+    // the date it was published on in the screen's zone (local by default: 21:00 UTC is the next day east of UTC+3)
+    let day = rf_tui::tui::local_time::date_of("2026-11-29T21:00:00Z");
+    assert!(known.contains(&day), "{known}");
     assert!(known.contains("144fc773"), "{known}");
     assert!(known.contains("on the radio"), "{known}");
     assert!(known.contains("known to this rf-tui"), "{known}");

@@ -212,9 +212,13 @@ pub fn codeplug_picker(app: &App, note: Option<String>) -> PickerConfig {
             path: h.clone(),
         });
     }
+    let (start, start_note) = super::picker_start(
+        app,
+        codeplugs_dir(app).unwrap_or_else(|| PathBuf::from(".")),
+    );
     PickerConfig {
         title: "Open a codeplug".into(),
-        start: codeplugs_dir(app).unwrap_or_else(|| PathBuf::from(".")),
+        start,
         what: "codeplugs".into(),
         fallback: base.into_iter().chain(home.clone()).collect(),
         shortcuts,
@@ -223,7 +227,7 @@ pub fn codeplug_picker(app: &App, note: Option<String>) -> PickerConfig {
         label_dir: Box::new(uid_dir_label),
         home,
         typed: String::new(),
-        note,
+        note: super::join_notes(note, start_note),
     }
 }
 
@@ -269,6 +273,17 @@ pub fn radio_found(app: &mut App, found: Found, errors: Vec<String>) {
             app,
             format!("the port {port} was picked meanwhile: o reads its radio"),
         );
+    }
+    // the settings' preferred port, when it is among several: taken without the question
+    let preferred = app.settings.port.as_deref();
+    if radios.len() > 1
+        && let Some(i) = radios
+            .iter()
+            .position(|c| Some(c.port.as_str()) == preferred)
+    {
+        let c = radios.swap_remove(i);
+        app.take_radio(c.port, c.firmware);
+        return open_radio(app);
     }
     if radios.len() == 1 {
         let c = radios.remove(0);

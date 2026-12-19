@@ -733,11 +733,14 @@ pub fn flasher_picker(app: &App, step: Step, field: Field) -> PickerConfig {
         .text(step, field)
         .map(str::to_string)
         .unwrap_or_default();
+    let (start, start_note) = crate::tui::editor_ui::picker_start(
+        app,
+        base.as_ref()
+            .map_or_else(|| PathBuf::from("."), |b| b.join(start)),
+    );
     PickerConfig {
         title: title.into(),
-        start: base
-            .as_ref()
-            .map_or_else(|| PathBuf::from("."), |b| b.join(start)),
+        start,
         what: what.into(),
         fallback: base.into_iter().chain(home.clone()).collect(),
         shortcuts,
@@ -752,7 +755,7 @@ pub fn flasher_picker(app: &App, step: Step, field: Field) -> PickerConfig {
         label_dir: Box::new(uid_dir_label),
         home,
         typed,
-        note: None,
+        note: start_note,
     }
 }
 

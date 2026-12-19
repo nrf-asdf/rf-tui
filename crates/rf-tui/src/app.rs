@@ -184,6 +184,8 @@ pub struct App {
     pub data_dir: Option<PathBuf>,
     /// A one-line notice shown in the status bar in place of the fields until the next action.
     pub message: Option<String>,
+    /// The settings file (`crate::settings`): defaults until [`App::load_settings`].
+    pub settings: crate::settings::Settings,
     pub screen: Screen,
     pub ports: Vec<PortInfo>,
     pub selected: usize,
@@ -325,6 +327,10 @@ fn modal_key(app: &mut App, key: KeyEvent) {
                 }
                 FilePick::Chosen(path) => {
                     app.modal = None;
+                    // remembered for `picker_start = last`; a folder that can't be kept is not worth a word
+                    if let (Some(dir), Some(folder)) = (app.settings_dir(), path.parent()) {
+                        let _ = crate::settings::set_picker_last(&dir, folder);
+                    }
                     match target {
                         PickTarget::EditorOpen => editor_ui::file_picked(app, &path),
                         PickTarget::Flasher(step, field) => {
@@ -448,6 +454,7 @@ impl App {
             }),
             data_dir: None,
             message: None,
+            settings: crate::settings::Settings::default(),
             screen: Screen::PortPicker,
             ports: Vec::new(),
             selected: 0,
@@ -548,6 +555,48 @@ impl App {
 
     /// The search ended with `found` (the worker's result; tests call it with their own): the Codeplug tab reads
     /// the one radio, asks which of several, or opens the file picker saying why there is none.
+    /// Read the settings file from the data dir (`settings.txt` at its top, for sim and real alike) and apply it.
+    pub fn load_settings(&mut self) {
+        let Some(dir) = self.settings_dir() else {
+            return;
+        };
+        self.settings = crate::settings::load(&dir);
+        self.apply_settings();
+        if let Some(w) = self.settings.warnings.first() {
+            let more = self.settings.warnings.len() - 1;
+            let more = if more > 0 {
+                format!(" (and {more} more: see Settings)")
+            } else {
+                String::new()
+            };
+            self.message = Some(format!("settings: {w}{more}"));
+        }
+    }
+
+    /// Where `settings.txt` is: the top of the data dir (not a sim session's folder: one file for sim and real).
+    pub fn settings_dir(&self) -> Option<PathBuf> {
+        self.data_dir
+            .clone()
+            .or_else(crate::gates::flash::default_data_dir)
+    }
+
+    /// The settings' effects on the screen as it is: times, the flasher forms' slow cable mode, the Radio tab's
+    /// preselected port.
+    pub fn apply_settings(&mut self) {
+        crate::tui::local_time::set_utc(self.settings.times == crate::settings::Times::Utc);
+        self.flasher.forms.backup.slow_cable = self.settings.slow_cable;
+        self.flasher.forms.recover.slow_cable = self.settings.slow_cable;
+        if let Some(i) = self.preferred_port_index() {
+            self.selected = i;
+        }
+    }
+
+    /// The preferred port's place in the Radio tab's list, when it is listed.
+    fn preferred_port_index(&self) -> Option<usize> {
+        let want = self.settings.port.as_deref()?;
+        self.ports.iter().position(|p| p.path == want)
+    }
+
     pub fn finish_find_radio(&mut self, found: Found) {
         editor_ui::radio_found(self, found, Vec::new());
     }
