@@ -6,7 +6,7 @@ use dm32_proto::guard::ReadOnlyGuard;
 use dm32_proto::transport::Transport;
 use dm32_sim::{SimConfig, SimRadio};
 use rf_tui::compat::{self, List};
-use rf_tui::iddb_cmd::max_pages;
+use rf_tui::iddb_cmd::{fit_of, max_pages};
 use rf_tui::iddb_scan::{Fit, RadioLook, fit, look};
 
 const T: Duration = Duration::from_millis(500);
@@ -78,15 +78,26 @@ fn look_sends_no_write() {
 
 #[test]
 fn fit_reports_users_that_fit() {
+    use dm32_codeplug::iddb::{Record, encode_c};
+    let recs: Vec<Record> = (0..150_000u32)
+        .map(|i| Record {
+            id: 3_100_000 + i * 7,
+            text: format!("ZZ{}T{i} Alice Springfield", i % 10),
+        })
+        .collect();
+    let db = encode_c(&recs).unwrap().pages.concat();
     let mut l = look_at(SimConfig::firmware_dm32(), &compat::embedded_list());
-    l.room_pages = Some(10);
-    assert_eq!(fit(&l, 10, 1000), Fit::Fits);
-    assert_eq!(
-        fit(&l, 20, 1000),
-        Fit::TooSmall {
-            users_that_fit: 500
-        }
-    );
-    l.room_pages = None;
-    assert_eq!(fit(&l, 20, 1000), Fit::Unknown);
+    // the radio's own room: it fits
+    assert!(l.openfw_end.is_some());
+    assert_eq!(fit(&l, &db), Fit::Fits);
+    // a room of area 1 and one page: too small, with the count `fit_of` gives
+    let end = 0x7D_9000;
+    l.openfw_end = Some(end);
+    let n = fit_of(&db, end).expect("readable");
+    assert!(n > 0 && n < recs.len(), "{n}");
+    assert_eq!(fit(&l, &db), Fit::TooSmall { users_that_fit: n });
+    // unknown: no openfw_end, or a file that is not a database
+    assert_eq!(fit(&l, &[0u8; 16]), Fit::Unknown);
+    l.openfw_end = None;
+    assert_eq!(fit(&l, &db), Fit::Unknown);
 }

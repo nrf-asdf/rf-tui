@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use dm32_codeplug::iddb::{PAGE, room};
+use dm32_codeplug::iddb::{DM32_OPENFW_END, PAGE, decode_in, room};
 use dm32_proto::guard::ReadOnlyGuard;
 use dm32_proto::iddb::iddb_lookup;
 use dm32_proto::identify::Timing;
@@ -15,6 +15,7 @@ use dm32_proto::transport::Transport;
 use crate::compat::{Area, List as KnownGood, describe};
 use crate::gates::gate_identify;
 use crate::gates::iddb::gate_room;
+use crate::iddb_cmd::{file_reader, fit_of};
 
 /// What one look at a radio found. A field the look could not read is `None` (or empty).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,6 +30,8 @@ pub struct RadioLook {
     pub holds: Option<(Option<char>, u32)>,
     /// How many database pages the radio has room for.
     pub room_pages: Option<usize>,
+    /// The radio's `openfw_end` (physical), as the room gate read it: where the database's area 2 ends.
+    pub openfw_end: Option<u32>,
     /// Why `iddb write` would not take this radio, in the CLI's words.
     pub refused: Option<String>,
 }
@@ -62,6 +65,7 @@ pub fn look<T: Transport>(
         git: String::new(),
         holds: None,
         room_pages: None,
+        openfw_end: None,
         refused: None,
     };
     let mut t = match open(port) {
@@ -103,7 +107,10 @@ pub fn look<T: Transport>(
         });
     let (mut out, mut err) = (Vec::new(), Vec::new());
     match gate_room(t, timeout, &[], &mut out, &mut err) {
-        Ok(r) => l.room_pages = Some(room(r.openfw_end_phys) / PAGE),
+        Ok(r) => {
+            l.openfw_end = Some(r.openfw_end_phys);
+            l.room_pages = Some(room(r.openfw_end_phys) / PAGE);
+        }
         Err(_) => {
             // a room the write would refuse: said once, and the first reason wins
             if l.refused.is_none() {
@@ -114,15 +121,23 @@ pub fn look<T: Transport>(
     l
 }
 
-/// Whether a database of `pages` pages holding `users` users fits the radio looked at. When it does not, the users
-/// that fit are the same share of `users` as the room is of `pages` (rounded down): an estimate, since records differ
-/// in size; `iddb_cmd::fit_of` counts exactly from the file itself.
-pub fn fit(look: &RadioLook, pages: usize, users: usize) -> Fit {
-    match look.room_pages {
-        None => Fit::Unknown,
-        Some(room) if pages <= room => Fit::Fits,
-        Some(room) => Fit::TooSmall {
-            users_that_fit: users * room / pages.max(1),
-        },
+/// Whether the database in `db` (its pages, as a file holds them) fits the radio looked at, counted exactly with
+/// [`fit_of`]: `TooSmall` says how many users (the lowest IDs) would fit. `Unknown` when the radio's `openfw_end` was
+/// not read or the file's records can't be read back. The file's own record count is read from its header, a second,
+/// cheap decode beside the one `fit_of` makes.
+pub fn fit(look: &RadioLook, db: &[u8]) -> Fit {
+    let Some(end) = look.openfw_end else {
+        return Fit::Unknown;
+    };
+    let Some(n) = fit_of(db, end) else {
+        return Fit::Unknown;
+    };
+    let Ok(d) = decode_in(file_reader(db), DM32_OPENFW_END) else {
+        return Fit::Unknown;
+    };
+    if n >= d.count() as usize {
+        Fit::Fits
+    } else {
+        Fit::TooSmall { users_that_fit: n }
     }
 }
