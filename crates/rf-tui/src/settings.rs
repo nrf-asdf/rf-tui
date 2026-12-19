@@ -312,6 +312,21 @@ pub fn set_picker_last(dir: &Path, folder: &Path) -> std::io::Result<()> {
     write_replacing(&dir.join(PICKER_LAST), &format!("{}\n", folder.display()))
 }
 
+/// `p` with a leading `~` (alone, or `~/...`) as `home`; any other path as it is.
+pub fn expand_home(p: &Path, home: Option<&Path>) -> PathBuf {
+    match (p.strip_prefix("~"), home) {
+        (Ok(rest), Some(h)) => h.join(rest),
+        _ => p.to_path_buf(),
+    }
+}
+
+impl Settings {
+    /// The file could not be read at all (a warning on line 0): saving would replace what it holds.
+    pub fn unreadable(&self) -> bool {
+        self.warnings.iter().any(|w| w.line == 0)
+    }
+}
+
 /// `what: value (from settings)`: the line a command prints when a setting changed what it does.
 pub fn note(what: &str, value: &str) -> String {
     format!("{what}: {value} (from settings)")
@@ -430,6 +445,31 @@ mod tests {
         assert!(s.warnings.is_empty());
         assert_eq!(s.value_text(Key::PickerStart), "last");
         assert_eq!(s.value_text(Key::Port), "");
+    }
+
+    #[test]
+    fn a_leading_tilde_is_the_home_dir() {
+        let home = Path::new("/home/op");
+        assert_eq!(
+            expand_home(Path::new("~/radio"), Some(home)),
+            PathBuf::from("/home/op/radio")
+        );
+        assert_eq!(
+            expand_home(Path::new("~"), Some(home)),
+            PathBuf::from("/home/op")
+        );
+        assert_eq!(
+            expand_home(Path::new("/abs/~x"), Some(home)),
+            PathBuf::from("/abs/~x")
+        );
+        assert_eq!(
+            expand_home(Path::new("~other/x"), Some(home)),
+            PathBuf::from("~other/x")
+        );
+        assert_eq!(
+            expand_home(Path::new("~/radio"), None),
+            PathBuf::from("~/radio")
+        );
     }
 
     #[test]

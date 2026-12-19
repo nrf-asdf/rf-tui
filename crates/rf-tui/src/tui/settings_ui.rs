@@ -180,13 +180,32 @@ fn commit(app: &mut App, row: Key, value: &str) {
         app.message = Some(format!("{}: {why}", label(row)));
         return;
     }
-    match app.settings_dir() {
-        Some(dir) => match app.settings.save(&dir) {
-            Ok(()) => app.message = None,
-            Err(e) => app.message = Some(format!("settings not saved: {e}")),
-        },
-        None => app.message = Some("settings not saved: no home directory".into()),
+    let Some(dir) = app.settings_dir() else {
+        app.message = Some("settings not saved: no home directory".into());
+        return apply(app, row);
+    };
+    // the file as it is now (it may have been edited by hand since the start), changed in that one line
+    let mut fresh = crate::settings::load(&dir);
+    if fresh.unreadable() {
+        app.message = Some(format!(
+            "{} can't be read, so it was not overwritten: the change holds until rf-tui quits",
+            crate::settings::FILE
+        ));
+        return apply(app, row);
     }
+    fresh
+        .set(row, value)
+        .expect("the same value was just accepted");
+    match fresh.save(&dir) {
+        Ok(()) => app.message = None,
+        Err(e) => app.message = Some(format!("settings not saved: {e}")),
+    }
+    app.settings = fresh;
+    apply(app, row);
+}
+
+/// What a change to `row` does on the screen now.
+fn apply(app: &mut App, row: Key) {
     match row {
         Key::Times => crate::tui::local_time::set_utc(app.settings.times == Times::Utc),
         Key::SlowCable => {

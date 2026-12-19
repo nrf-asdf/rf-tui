@@ -324,20 +324,27 @@ fn members_column(t: CsvTable, f: Family) -> Option<usize> {
     csv::columns(t, f).iter().position(|h| *h == header)
 }
 
-/// The data dir the editor's files go under: `<data_dir>`, or `<data_dir>/sim` on a simulated session.
 /// Where a file picker opens, by the `picker_start` setting (`crate::settings`): its folder; with `last`, the folder
 /// chosen from last when it is still there; else `usual`. A set folder that is gone opens `usual`, with the note why.
 pub(crate) fn picker_start(app: &App, usual: PathBuf) -> (PathBuf, Option<String>) {
     use crate::settings::PickerStart;
     match &app.settings.picker_start {
-        PickerStart::Folder(p) if p.is_dir() => (p.clone(), None),
-        PickerStart::Folder(p) => (
-            usual,
-            Some(format!(
-                "the settings' start folder {} is not there",
-                p.display()
-            )),
-        ),
+        PickerStart::Folder(p) => {
+            let folder = crate::settings::expand_home(p, std::env::home_dir().as_deref());
+            if folder.is_dir() {
+                (folder, None)
+            } else {
+                let why = if folder.exists() {
+                    "is not a folder"
+                } else {
+                    "is not there"
+                };
+                (
+                    usual,
+                    Some(format!("the settings' start folder {} {why}", p.display())),
+                )
+            }
+        }
         PickerStart::Last => {
             let last = app
                 .settings_dir()
@@ -356,6 +363,7 @@ pub(crate) fn join_notes(a: Option<String>, b: Option<String>) -> Option<String>
     }
 }
 
+/// The data dir the editor's files go under: `<data_dir>`, or `<data_dir>/sim` on a simulated session.
 pub(crate) fn data_base(app: &App) -> Option<PathBuf> {
     let base = app.data_dir.clone().or_else(default_data_dir)?;
     Some(if let Some(s) = &app.session {

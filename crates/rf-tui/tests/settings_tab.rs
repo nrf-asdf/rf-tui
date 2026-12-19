@@ -268,3 +268,31 @@ fn tab_cycles_through_settings() {
     press(&mut app, KeyCode::Tab);
     assert_eq!(app.tab, Tab::About);
 }
+
+/// A file that can't be read is never overwritten: the change holds for this run only, and the status line says why.
+#[test]
+fn an_unreadable_file_is_not_overwritten() {
+    let _f = utc_flag();
+    let (mut app, dir) = app_with("unreadable", None);
+    let bytes = b"# Jos\xe9's radio\ntimes = utc\n";
+    std::fs::write(dir.join(settings::FILE), bytes).unwrap();
+    app.load_settings();
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(std::fs::read(dir.join(settings::FILE)).unwrap(), bytes);
+    assert!(app.settings.slow_cable, "in use for this run");
+    let m = app.message.clone().unwrap_or_default();
+    assert!(m.contains("not overwritten"), "{m}");
+}
+
+/// A line added by hand while the TUI runs survives a change made in the tab.
+#[test]
+fn a_hand_edit_meanwhile_is_kept() {
+    let _f = utc_flag();
+    let (mut app, dir) = app_with("meanwhile", Some("# mine\n"));
+    std::fs::write(dir.join(settings::FILE), "# mine\ncountries = NZ\n").unwrap();
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(file(&dir), "# mine\ncountries = NZ\nslow_cable = on\n");
+    assert_eq!(app.settings.countries, ["NZ"]);
+}

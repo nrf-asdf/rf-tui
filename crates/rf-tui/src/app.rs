@@ -566,8 +566,6 @@ impl App {
         Ok(())
     }
 
-    /// The search ended with `found` (the worker's result; tests call it with their own): the Codeplug tab reads
-    /// the one radio, asks which of several, or opens the file picker saying why there is none.
     /// Read the settings file from the data dir (`settings.txt` at its top, for sim and real alike) and apply it.
     pub fn load_settings(&mut self) {
         let Some(dir) = self.settings_dir() else {
@@ -615,6 +613,8 @@ impl App {
         self.ports.iter().position(|p| p.path == want)
     }
 
+    /// The search ended with `found` (the worker's result; tests call it with their own): the Codeplug tab reads
+    /// the one radio, asks which of several, or opens the file picker saying why there is none.
     pub fn finish_find_radio(&mut self, found: Found) {
         editor_ui::radio_found(self, found, Vec::new());
     }
