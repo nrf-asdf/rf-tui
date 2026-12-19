@@ -86,6 +86,7 @@ Upstream revisions are pinned in `UPSTREAM.lock`; `rf-tui --version` names the o
     codeplugs/               the editor's images (-from-radio.bin, -to-radio.bin, saved images): shared
     firmware/  images/  drafts/  sim/  bench.jsonl  flash-journal.json
     transmit-log.jsonl       one JSON line per `test key` run that reached its plan (typed, --transmit or declined)
+    settings.txt             your settings (see Settings below); picker-last-folder.txt beside it
 
 A backup goes in its radio's folder only when the command taking it has already read the radio's chip UID: the
 `codeplug write` and `iddb write` backups (the UID their gates read) and flash bundles (the UID the loader hand-off
@@ -101,6 +102,29 @@ chosen old dir holds a flash journal it is not moved and stays the data dir: fin
 and it moves on a later start. Any other old dir is left alone, and a notice names it. A
 `backups/` left in the data dir (a sort that was interrupted) is sorted on every start, except while a flash journal
 is recorded.
+
+#### Settings
+
+`<data_dir>/settings.txt` keeps a few choices so you don't have to make them every time. It is plain text, one `name = value`
+per line and `#` lines as comments, that you can edit by hand, or change from the TUI's **Settings** tab, which saves each change at once. There is no file until you change
+a setting, and the same file is used with `--sim`.
+
+    # local or utc: the times the TUI shows
+    times = local
+    # off or on: slow cable mode on the boot ROM path (the TUI's forms start with it, and the flash commands use it)
+    slow_cable = off
+    # the radio search tries this port first and asks no "which radio?" when it finds one there; empty: search
+    port = /dev/cu.usbserial-10
+    # last (the folder a file was picked from last) or a folder: where the file picker opens
+    picker_start = last
+    # iddb build without --countries; empty means every country
+    countries = New Zealand, Australia
+
+A command-line flag always wins. When a setting changes what a command does, the command says so on stderr, for
+example `slow cable mode: on (from settings)`. A line rf-tui can't use is skipped and named once (on stderr, or on the
+TUI's status line and the Settings tab), and it is kept in the file as you wrote it. No setting skips a confirmation
+or a gate: `--yes`, `--any-cable` and the `--accept-...` flags are never settings. The CLI's `--port` is still
+required.
 
 `--sim` only applies to the TUI; combining it with a subcommand is a usage error. `--upstream` picks the simulated
 upstream RadioFoundry radio (an upstream dd35ee19 build) instead of the fork's, and is valid only with `--sim`. In the
@@ -120,12 +144,14 @@ command that transmits, and only after you type `transmit` at a terminal: see [`
     rf-tui --sim    # a simulated radio: its backups, firmware cache, codeplugs and draft live under <data_dir>/sim
     rf-tui --sim --upstream   # a simulated upstream RadioFoundry radio: the same, under <data_dir>/sim-upstream
 
-Four tabs, switched with Tab / Shift-Tab: **Flasher**, **Codeplug**, **Radio** and **About**. A status bar always shows the port,
+Five tabs, switched with Tab / Shift-Tab: **Flasher**, **Codeplug**, **Radio**, **Settings** and **About**. A status bar always shows the port,
 the link, the radio's firmware (git, preset), its access (read & write / read-only) and `sim`. Keys: `j`/`k` or the
 arrows move, Enter picks or runs, Esc goes back, `r` refreshes, PgUp/PgDn scroll the log. Needs a terminal of at least
 80x24.
 
 - **Radio**: pick the port; the radio is identified read-only. Every Flasher step runs on this port, so pick it first.
+- **Settings**: the settings file's five settings (see [Settings](#settings)); Enter changes the one chosen, and it is
+  saved at once.
 - **Flasher**: the steps Backup, Install, Restore, Recover, Verify, and the Backups list: every radio's backups, each
   row labelled with its radio (the last four hex digits of its chip UID, as `...XXXX`) or `unsorted` (Enter on a
   backup takes it to Restore). Each step's form shows the exact `rf-tui flash …` command it runs; the command runs the same code as the

@@ -69,3 +69,19 @@ fn picker_last_round_trips() {
     set_picker_last(&d.0, &folder).unwrap();
     assert_eq!(picker_last(&d.0), Some(folder));
 }
+
+/// The README's example file is one rf-tui reads without a warning.
+#[test]
+fn the_readme_example_reads_clean() {
+    let readme = include_str!("../../../README.md");
+    let after = &readme[readme.find("#### Settings").expect("a Settings section")..];
+    let example: String = after
+        .lines()
+        .skip_while(|l| !l.starts_with("    "))
+        .take_while(|l| l.starts_with("    "))
+        .map(|l| format!("{}\n", &l[4..]))
+        .collect();
+    let s = rf_tui::settings::parse(&example);
+    assert!(s.warnings.is_empty(), "{:?}\n{example}", s.warnings);
+    assert_eq!(s.countries, ["New Zealand", "Australia"]);
+}
