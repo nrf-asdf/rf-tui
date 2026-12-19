@@ -199,6 +199,41 @@ pub struct BuildOpts {
     pub openfw_end: Option<u32>,
 }
 
+/// A database built from RadioID's list: its pages (format C) and how many users they hold.
+pub struct Built {
+    pub pages: Vec<[u8; PAGE]>,
+    pub users: usize,
+}
+
+/// Where [`build_database`] stopped.
+enum BuildError {
+    /// The list could not be read (a bad header, a bad row).
+    Csv(iddb::CsvError),
+    /// The users could not be encoded.
+    Encode(iddb::IddbError),
+}
+
+fn build_database(
+    csv: impl std::io::Read,
+    countries: Option<&[String]>,
+) -> Result<Database, BuildError> {
+    let recs = records_from_radioid_csv_in(csv, countries).map_err(BuildError::Csv)?;
+    iddb::encode_c(&recs).map_err(BuildError::Encode)
+}
+
+/// The database `iddb build` makes from `csv` (RadioID's `user.csv` text), for the users of `countries` when given
+/// (without case), encoded as format C. `Err` is why not, in words.
+pub fn build_pages(csv: &[u8], countries: Option<&[String]>) -> Result<Built, String> {
+    match build_database(csv, countries) {
+        Ok(db) => Ok(Built {
+            users: db.count(),
+            pages: db.pages,
+        }),
+        Err(BuildError::Csv(e)) => Err(e.to_string()),
+        Err(BuildError::Encode(e)) => Err(e.to_string()),
+    }
+}
+
 /// `iddb build`: the CSV read, encoded (format C, fresh), checked against the radio's room when `--openfw-end` or a
 /// port gives it (a database that doesn't fit is refused, nothing written, with the number of users that would), and
 /// saved (never overwrites; 0600). Exit 0, or 3.
@@ -223,16 +258,13 @@ pub fn run_build_with<T: Transport>(
             return EXIT_FAILED;
         }
     };
-    let recs = match records_from_radioid_csv_in(file, o.countries.as_deref()) {
-        Ok(r) => r,
-        Err(e) => {
+    let db = match build_database(file, o.countries.as_deref()) {
+        Ok(db) => db,
+        Err(BuildError::Csv(e)) => {
             let _ = writeln!(err, "{}: {e}", o.csv.display());
             return EXIT_FAILED;
         }
-    };
-    let db = match iddb::encode_c(&recs) {
-        Ok(db) => db,
-        Err(e) => {
+        Err(BuildError::Encode(e)) => {
             let _ = writeln!(err, "{e}");
             return EXIT_FAILED;
         }
