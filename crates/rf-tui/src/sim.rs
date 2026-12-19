@@ -12,12 +12,8 @@ pub const SIM_PORT_UPSTREAM: &str = "sim:upstream";
 
 /// Drop-in for the real connect: identifies the simulated radio the port names (the fork's, or `upstream`'s).
 pub fn connect(port: &str) -> Result<Firmware, String> {
-    let upstream = crate::flash_cmd::parse_sim(port).is_ok_and(|o| o.upstream);
-    let cfg = if upstream {
-        SimConfig::upstream()
-    } else {
-        SimConfig::firmware_dm32()
-    };
+    let opts = crate::flash_cmd::parse_sim(port).unwrap_or_default();
+    let cfg = crate::flash_cmd::sim_base_config(opts);
     let mut t = ReadOnlyGuard::new(SimRadio::new(cfg));
     identify(&mut t, &Timing::default()).map_err(|e| e.to_string())
 }

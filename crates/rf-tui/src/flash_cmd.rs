@@ -664,6 +664,8 @@ pub(crate) struct SimOpts {
     cut: Option<usize>,
     /// `latency=MS`: the cable carries what is written to the boot ROM that late.
     latency_ms: u32,
+    /// `uid=N`: the radio's chip UID ends in N (1..=65535), so several simulated radios tell apart.
+    pub(crate) uid: Option<u16>,
 }
 
 /// `sim` or `sim:OPTION,...`: the radio's options. `Err`: what is wrong (empty: not a simulator port). Options that
@@ -691,9 +693,18 @@ pub(crate) fn parse_sim(port: &str) -> Result<SimOpts, String> {
             o.cut = Some(n);
         } else if let Some(Ok(ms)) = opt.strip_prefix("latency=").map(str::parse::<u32>) {
             o.latency_ms = ms;
+        } else if let Some(v) = opt.strip_prefix("uid=") {
+            match v.parse::<u16>() {
+                Ok(n) if n >= 1 => o.uid = Some(n),
+                _ => {
+                    return Err(format!(
+                        "bad simulator option {opt:?} in --port {port}: uid=N takes a decimal number from 1 to 65535"
+                    ));
+                }
+            }
         } else {
             return Err(format!(
-                "unknown simulator option {opt:?} in --port {port} (known: dm32-144fc773, upstream, dm32-dd35ee19, cut=N, latency=MS)"
+                "unknown simulator option {opt:?} in --port {port} (known: dm32-144fc773, upstream, dm32-dd35ee19, cut=N, latency=MS, uid=N)"
             ));
         }
     }
@@ -858,14 +869,24 @@ pub(crate) fn run_with_in(cmd: FlashCmd, io: FlashIo<'_>, dir: Option<PathBuf>) 
     }
 }
 
-/// The simulated radio `--port sim[:options]` gives a command: the DM-32's firmware profile, its link silent after the
-/// loader's reset, short boot ROM timings, and the options' cable latency and power cut.
-fn sim_radio_config(opts: SimOpts) -> SimConfig {
+/// The simulated radio's own base configuration for `opts`: the fork's or upstream's firmware profile, with the chip
+/// UID `uid=N` asks for (its last word's low 16 bits are N).
+pub(crate) fn sim_base_config(opts: SimOpts) -> SimConfig {
     let mut cfg = if opts.upstream {
         SimConfig::upstream()
     } else {
         SimConfig::firmware_dm32()
     };
+    if let Some(n) = opts.uid {
+        cfg.uid = [0x1111_1111, 0x2222_2222, 0x3333_0000 | u32::from(n)];
+    }
+    cfg
+}
+
+/// The simulated radio `--port sim[:options]` gives a command: the DM-32's firmware profile, its link silent after the
+/// loader's reset, short boot ROM timings, and the options' cable latency and power cut.
+fn sim_radio_config(opts: SimOpts) -> SimConfig {
+    let mut cfg = sim_base_config(opts);
     // the DM-32UV's link is silent after the loader's reset every time (c7000ui.js:1309): the sim the CLI drives is too
     cfg.faults.silent_after_reset = true;
     cfg.rom = RomTiming {
