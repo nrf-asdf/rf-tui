@@ -1,6 +1,6 @@
 format = 1
-updated = "2026-12-24T05:57:40Z"
-upstream_head = "d77be8ccd391966f6118fd987fe227fb552bfab1"
+updated = "2026-12-25T05:59:16Z"
+upstream_head = "538a83b39782040f3cdf672a88e0d4874570700a"
 
 [[epoch]]
 area = "codeplug"
