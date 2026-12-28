@@ -13,9 +13,10 @@
 //! So do the records a system's type owns beyond those (a T3 system's short data poll setting at 0x0800 + n and its
 //! supplementary data at 0x0900 + n, read by the firmware at the system's own number: dmr-trunking-codeplug.md 5):
 //! they are read onto the system and written at the number it is written at, so a renumbered system keeps them, two
-//! systems that swap numbers swap them, and a new system at a removed one's number has none. A deviation from
-//! upstream, whose editor leaves them at the number they were read at: a renumbered system loses them (deleted as a
-//! removed system's) and a swap gives each system the other's.
+//! systems that swap numbers swap them, and a new system at a removed one's number has none. Upstream RadioFoundry's
+//! editor does the same since aa447f57 (PR #1998), but its oracle has no T3 renumber case, so no golden pins that.
+//! The fork web app ([web_app] in UPSTREAM.lock, whose goldens conformance/regen.sh makes) still leaves them at the
+//! number they were read at: a deviation from it (`OWNED_RECORDS_MOVE` in tests/systems.rs).
 
 use std::collections::{HashMap, HashSet};
 
@@ -752,7 +753,7 @@ pub(crate) fn apply_systems(
             out.set(key, v);
         }
         // its type's own records, at its number: as read when it was read here, moved with it when it was renumbered,
-        // none for a new system (the deviation in the module doc)
+        // none for a new system (as upstream since aa447f57; the fork web app deviation in the module doc)
         if let Some(t) = system_type(s.type_id, f) {
             for (i, k) in t.owned_keys(n).into_iter().enumerate() {
                 match s.owned.get(i).cloned().flatten() {

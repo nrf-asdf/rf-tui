@@ -434,8 +434,9 @@ fn key_hex(op: &Value, alg: KeyAlg) -> String {
 }
 
 /// The edits where a T3 system's own records (0x0800 + n, 0x0900 + n) move with it, or a new system at a removed one's
-/// number has none, where upstream leaves them at the number they were read at (the deviation in `systems.rs`'s
-/// module doc).
+/// number has none. These goldens come from the fork web app ([web_app] in UPSTREAM.lock, via conformance/regen.sh),
+/// which leaves them at the number they were read at. rf-tui moves them, as upstream RadioFoundry's editor does since
+/// aa447f57 (PR #1998); upstream's oracle has no T3 renumber case, so that half is not pinned by a golden.
 const OWNED_RECORDS_MOVE: [&str; 3] = [
     "delete T3 system 2 and add a fresh T3 system 2",
     "renumber T3 system 2 to 4",
