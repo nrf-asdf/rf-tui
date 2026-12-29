@@ -565,21 +565,26 @@ pub fn read_pending(t: &mut dyn Transport, timeout: Duration) -> Result<Pending,
 
 /// What the build can do for the live tests. `test_tone`: RADIO op 33 (the DMR test signal) is in every DMR build,
 /// and VERSION's `features=` list names `DMR` in one. `voice_capture`: the `voice_cap` section (33) says
-/// "Built without `CONFIG_VOICE_CAPTURE`: `vcap.built=0`".
+/// "Built without `CONFIG_VOICE_CAPTURE`: `vcap.built=0`". `tone_burst`: RADIO op 23 (the 1750 Hz burst) is in this
+/// build, which VERSION says by carrying `tone_burst_max_ms`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Features {
     pub test_tone: bool,
     pub voice_capture: bool,
+    pub tone_burst: bool,
 }
 
-/// `version_features`: VERSION's `features=` tokens (`VersionInfo::features`); `voice_cap`: the section 33 read.
+/// `version_features`: VERSION's `features=` tokens (`VersionInfo::features`); `tone_burst`: VERSION carries
+/// `tone_burst_max_ms`; `voice_cap`: the section 33 read.
 pub fn parse_features(
     version_features: &[String],
+    tone_burst: bool,
     voice_cap: &Section,
 ) -> Result<Features, ViewError> {
     Ok(Features {
         test_tone: version_features.iter().any(|f| f == "DMR"),
         voice_capture: voice_cap.flag("vcap.built")?,
+        tone_burst,
     })
 }
 
@@ -603,6 +608,7 @@ pub fn read_build(t: &mut dyn Transport, timeout: Duration) -> Result<Build, Vie
     let info = crate::version::parse(&text).map_err(ViewError::Version)?;
     let features = parse_features(
         &info.features,
+        info.raw.contains_key("tone_burst_max_ms"),
         &read_section(t, timeout, SECTION_VOICE_CAP, "voice_cap")?,
     )?;
     Ok(Build {

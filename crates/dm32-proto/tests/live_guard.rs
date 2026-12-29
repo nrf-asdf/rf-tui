@@ -41,6 +41,22 @@ fn fence_frames() {
     assert_eq!(one.payload(), [35, 0, 1, 0x58, 0x9F, 0xCB, 0x19]);
     assert_eq!(TxOp::TestTone(true).payload(), [33, 1]);
     assert_eq!(TxOp::TestTone(false).payload(), [33, 0]);
+    assert_eq!(
+        TxOp::ToneBurst {
+            on: true,
+            max_ms: 5000
+        }
+        .payload(),
+        [23, 1, 0x88, 0x13]
+    );
+    assert_eq!(
+        TxOp::ToneBurst {
+            on: false,
+            max_ms: 0
+        }
+        .payload(),
+        [23, 0]
+    );
 }
 
 #[test]
@@ -349,6 +365,14 @@ fn every_encoder() -> Vec<(u8, Vec<u8>)> {
         },
         TxOp::TestTone(true),
         TxOp::TestTone(false),
+        TxOp::ToneBurst {
+            on: true,
+            max_ms: 5000,
+        },
+        TxOp::ToneBurst {
+            on: false,
+            max_ms: 0,
+        },
         TxOp::FenceOne(432_775_000),
         TxOp::FenceOne(145_500_000),
     ] {

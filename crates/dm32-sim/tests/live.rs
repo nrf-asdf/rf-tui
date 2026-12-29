@@ -512,7 +512,8 @@ fn features_follow_the_build() {
         view::read_features(&mut r, T).unwrap(),
         view::Features {
             test_tone: true,
-            voice_capture: false
+            voice_capture: false,
+            tone_burst: true
         }
     );
     assert_eq!(op(&mut r, &h, &[41, 4]), 4, "no voice capture: UNAVAILABLE");
@@ -522,7 +523,8 @@ fn features_follow_the_build() {
         view::read_features(&mut r, T).unwrap(),
         view::Features {
             test_tone: false,
-            voice_capture: true
+            voice_capture: true,
+            tone_burst: true
         }
     );
     assert_eq!(op(&mut r, &h, &[33, 1]), 4);

@@ -273,10 +273,13 @@ fn stats_and_features() {
     assert_eq!((s.rx_calls, s.rx_calls_played), (7, 5));
 
     let feats: Vec<String> = ["FM", "DMR", "USB"].map(String::from).to_vec();
-    let f = parse_features(&feats, &sec("section=voice_cap\nvcap.built=0\n")).unwrap();
-    assert!(f.test_tone && !f.voice_capture);
+    let f = parse_features(&feats, true, &sec("section=voice_cap\nvcap.built=0\n")).unwrap();
+    assert!(f.test_tone && !f.voice_capture && f.tone_burst);
+    let f = parse_features(&feats, false, &sec("section=voice_cap\nvcap.built=0\n")).unwrap();
+    assert!(!f.tone_burst);
     let f = parse_features(
         &feats[..1],
+        false,
         &sec("section=voice_cap\nvcap.built=1\nvcap.want=0\nvcap.count=0\nvcap.frames=\n"),
     )
     .unwrap();

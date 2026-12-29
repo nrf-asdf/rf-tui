@@ -49,6 +49,7 @@ const PTT_MAX_MS: u16 = 10_000;
 
 const OP_SCAN: u8 = 20;
 const OP_VOLUME: u8 = 30;
+const OP_TONE_BURST: u8 = 23;
 const OP_TEST_TONE: u8 = 33;
 const OP_FENCE: u8 = 35;
 const OP_VOICE_CAPTURE: u8 = 41;
@@ -229,6 +230,9 @@ pub enum TxOp {
     FenceOne(u32),
     /// RADIO op 33: the DMR voice test signal in place of the mic (on) or the mic again.
     TestTone(bool),
+    /// RADIO op 23: the steady 1750 Hz tone in place of the mic on an FM channel, keying the radio up while on. The
+    /// radio ends it by itself `max_ms` after it started (`[23, 1, lo, hi]`); off is `[23, 0]` and carries no time-out.
+    ToneBurst { on: bool, max_ms: u16 },
     /// RADIO op 35 `[0, 0]`: no block and no list, the fence lifted: the radio may transmit anywhere again
     /// (`live tx-fence off`).
     FenceOff,
@@ -248,7 +252,9 @@ impl TxOp {
     pub fn cmd(&self) -> u8 {
         match self {
             TxOp::Ptt { .. } => CMD_PTT,
-            TxOp::FenceOne(_) | TxOp::TestTone(_) | TxOp::FenceOff => CMD_RADIO,
+            TxOp::FenceOne(_) | TxOp::TestTone(_) | TxOp::ToneBurst { .. } | TxOp::FenceOff => {
+                CMD_RADIO
+            }
         }
     }
 
@@ -260,6 +266,12 @@ impl TxOp {
                 p
             }
             TxOp::TestTone(on) => vec![OP_TEST_TONE, u8::from(on)],
+            TxOp::ToneBurst { on: true, max_ms } => {
+                let mut p = vec![OP_TONE_BURST, 1];
+                p.extend_from_slice(&max_ms.to_le_bytes());
+                p
+            }
+            TxOp::ToneBurst { on: false, .. } => vec![OP_TONE_BURST, 0],
             TxOp::FenceOff => vec![OP_FENCE, 0, 0],
             TxOp::Ptt { down, max_ms } => {
                 let mut p = vec![u8::from(down)];
@@ -338,6 +350,11 @@ fn tx_payload_ok(cmd: u8, p: &[u8]) -> bool {
             bool_byte(*down) && (1..=PTT_MAX_MS).contains(&u16::from_le_bytes([*lo, *hi]))
         }
         (CMD_RADIO, [OP_TEST_TONE, on]) => bool_byte(*on),
+        // on with a time-out of 1-10 000 ms (as PTT: no "no limit"), or off with nothing after it
+        (CMD_RADIO, [OP_TONE_BURST, 1, lo, hi]) => {
+            (1..=PTT_MAX_MS).contains(&u16::from_le_bytes([*lo, *hi]))
+        }
+        (CMD_RADIO, [OP_TONE_BURST, 0]) => true,
         // no block flag, exactly one frequency
         (CMD_RADIO, [OP_FENCE, 0, 1, _, _, _, _]) => true,
         // no block flag, no frequency: the fence lifted
@@ -356,7 +373,7 @@ pub fn control_allowed(frame: &[u8]) -> bool {
     frame_ok(frame, control_payload_ok)
 }
 
-/// The transmit allowlist, on a whole frame: PTT (time-out 1-10 000 ms), RADIO op 33, RADIO op 35 with exactly one
+/// The transmit allowlist, on a whole frame: PTT (time-out 1-10 000 ms), RADIO op 33, RADIO op 23 (burst on with a time-out of 1-10 000 ms, or off), RADIO op 35 with exactly one
 /// frequency or lifting the fence (`[35, 0, 0]`), a valid frame, no stream hazard. Nothing else (the control ops go through the [`ControlGuard`]).
 pub fn tx_allowed(frame: &[u8]) -> bool {
     frame_ok(frame, tx_payload_ok)
@@ -766,6 +783,11 @@ impl<T: Transport> TxGuard<T> {
     /// RADIO op 33: the DMR test tone in place of the mic (on), or the mic again.
     pub fn test_tone(&mut self, on: bool) -> Result<(), LiveError> {
         self.tx(TxOp::TestTone(on)).map(drop)
+    }
+
+    /// RADIO op 23: the 1750 Hz burst (keys the radio up on an FM channel) for at most `max_ms` (1-10 000), or off.
+    pub fn tone_burst(&mut self, on: bool, max_ms: u16) -> Result<(), LiveError> {
+        self.tx(TxOp::ToneBurst { on, max_ms }).map(drop)
     }
 
     /// PTT down, with the firmware's time-out `max_ms` (1-10 000), or up. Returns the time-out the radio applied.
