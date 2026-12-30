@@ -31,7 +31,7 @@ Exit codes:
      does not exist or is not DMR (parrot) or is receive-only, traffic of the radio's own pending or a beacon or
      registration due during the test, the power not settable to the lowest level, --compare without voice capture
      and the test tone, a mode other than FM or DMR or talkaround / reverse on (key), --tone in FM or without the
-     test tone in the build (key), the radio moved after the plan was shown and before the fence was lifted
+     test tone in the build (key), --burst in DMR or without the tone burst in the build (key), the radio moved after the plan was shown and before the fence was lifted
      (key; moved after the lift: no PTT, exit 10),
      or Ctrl-C after the word but before the fence was lifted
   5  the typed answer was not `transmit`: nothing was transmitted
@@ -39,10 +39,12 @@ Exit codes:
      once more before it exits and says whether it is now confirmed blocking. Check it with
      `rf-tui live tx-fence status`, or power-cycle the radio
   9  fail: the test transmitted, and the radio's evidence does not show a pass (the output says what was and was
-     not heard; for key: the radio not seen transmitting during the hold, or a keying the TX fence refused)
+     not heard; for key: the radio not seen transmitting during the hold, or a keying the TX fence refused, or with
+     --burst the tone never seen on)
  10  an error during the test, after the TX fence was lifted (a transport error, Ctrl-C, a fault): PTT was released
      and the fence re-blocked and confirmed (the output says each step); also when the test tone could not be
-     turned off (the radio is left on it)
+     turned off (the radio is left on it; not --burst's 1750 Hz tone, which PTT up ends: a failed burst off
+     is reported, not exit 10)
 
 Ctrl-C, SIGTERM and SIGHUP during a test release PTT and re-block the fence before the program stops. A kill it
 cannot catch (SIGKILL, power loss, on Windows closing the console window) or a pulled cable leaves the radio's own
@@ -63,8 +65,8 @@ every other test keep the typed word.
 
 Every `test key` run that reaches the plan, typed or --transmit, appends one JSON line to
 <data dir>/transmit-log.jsonl: UTC time, port, TX and RX Hz, mode, power, seconds, how it was confirmed (typed,
-flag, declined), the exit code and how long transmitting was seen. A log that cannot be written is a warning, never a
-change to the result.";
+flag, declined), the exit code, how long transmitting was seen and the audio (mic, test tone, burst 1750 Hz). A log
+that cannot be written is a warning, never a change to the result.";
 
 const TEST_ABOUT: &str = "\
 Named on-air tests, operator-confirmed: each one sets the lowest power, shows you the plan (frequency, power, mode,
@@ -77,7 +79,12 @@ const KEY_ABOUT: &str = "\
 Key up where the radio is now (its channel or the VFO, FM or DMR; it is not moved) for a bench test into a dummy
 load: the TX fence opened to the one TX frequency the radio keys on (the plan shows it and the RX frequency), the
 lowest power, PTT held --seconds, then released and the fence blocked again. Passes when the radio's own view
-showed it transmitting during the hold and the TX fence refused nothing. On the VFO the lowest power is the VFO's
+showed it transmitting during the hold and the TX fence refused nothing.
+
+--burst keys FM with a steady 1750 Hz tone (RADIO op 23) in place of the microphone, for a clean carrier to measure:
+the tone is turned on only after the radio's view shows it transmitting, for at most the hold, and turned off after
+PTT up and the fence re-blocked. The pass then also needs the radio's features view to show the tone on during the
+hold. FM only, and only on a build that has it; not with --tone. On the VFO the lowest power is the VFO's
 own setting and stays after the test.
 
 --transmit takes the flag as your confirmation, for a bench script keying into a dummy load: no terminal, no prompt.
@@ -109,6 +116,11 @@ pub struct KeyArgs {
     /// otherwise, nothing sent).
     #[arg(long)]
     pub tone: bool,
+    /// Key FM with a steady 1750 Hz tone (RADIO op 23) in place of the microphone, for measuring the transmit
+    /// frequency. Sent only once the radio's view shows it transmitting, for at most the hold; off after PTT up and the
+    /// fence re-blocked. FM only, and only when the build has it (refused otherwise, nothing sent); not with --tone.
+    #[arg(long, conflicts_with = "tone")]
+    pub burst: bool,
     /// The confirmation on the command line, for a bench script keying into a dummy load: no terminal needed and no
     /// prompt (the plan is still printed in full). THIS REMOVES THE OPERATOR-AT-A-TERMINAL GUARD: whatever runs the
     /// command keys the radio. Use it only on a bench, into a dummy load; the licensed operator stays responsible for

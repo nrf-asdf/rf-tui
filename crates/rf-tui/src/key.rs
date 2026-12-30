@@ -8,7 +8,14 @@
 //!
 //! Refused with nothing sent (only reads), before the session sets the fence: a mode other than FM or DMR (a trunked
 //! channel's fence check is on the system's frequency, not the view's), no TX frequency, talkaround or reverse on,
-//! `--tone` in FM, `--tone` on a build without the DMR test tone.
+//! `--tone` in FM, `--tone` on a build without the DMR test tone, `--burst` in DMR, `--burst` on a build without the
+//! tone burst (no `tone_burst_max_ms` in its VERSION). `--burst` with `--tone` is a usage error.
+//!
+//! **`--burst`**: FM keyed with the firmware's steady 1750 Hz tone (RADIO op 23, TONE_BURST) in place of the
+//! microphone, a clean carrier for measuring the transmit frequency. The frame ([`key_up`]) sends op 23 on, with
+//! `max_ms` = the hold, only after PTT down and a `core` poll showing `state=tx` (op 23 keys the radio itself when it is
+//! not transmitting), and turns it off after PTT up and the re-block; a refused on stops the test (exit 10). A failed
+//! off is printed, never exit 10: PTT up already ends the burst in the firmware.
 //!
 //! **`--transmit`** (the operator's choice, for a bench script keying into a dummy load): the confirmation is the flag
 //! on the command line, not the typed word. No terminal is needed and nothing is asked; the plan is still printed in
@@ -20,13 +27,14 @@
 //! **The transmit log**: every run that reaches the plan (it is shown, typed or by the flag) appends one JSON line to
 //! `<data dir>/transmit-log.jsonl` ([`TransmitLog`]) once the run has its exit code: `time_utc`, `port`, `tx_hz`,
 //! `rx_hz`, `mode`, `power`, `seconds`, `confirmed_by` (`typed`, `flag`, `declined`), `exit_code`, `tx_seen_ms`
-//! (null when transmitting was never seen). A run that panics after the plan is logged with `exit_code` `"panic"`
+//! (null when transmitting was never seen), `audio` (`mic`, `test tone`, `burst 1750 Hz`). A run that panics after the plan is logged with `exit_code` `"panic"`
 //! before the panic goes on. Under `--transmit`, `confirmed_by` is `flag` even when the run then stops (the
 //! interrupt handler not installed). A log that cannot be written (not a regular file, a FIFO included, is never
 //! opened for a blocking write) is a warning on stderr, never a change to the result.
 //!
 //! **Pass** (exit 0): the `core` view showed `state=tx` during the hold, and `txlim.refused` was the same before PTT
-//! down and after the fence was blocked again. Otherwise exit 9, with what was and was not seen.
+//! down and after the fence was blocked again; with `--burst`, also the `features` view showed `tone_burst=1` during
+//! the hold. Otherwise exit 9, with what was and was not seen.
 
 use std::io::Write;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
@@ -54,6 +62,8 @@ struct Entry {
     seconds: u32,
     confirmed_by: &'static str,
     tx_seen_ms: Option<u64>,
+    /// `mic`, `test tone` or `burst 1750 Hz`.
+    audio: &'static str,
 }
 
 /// The file in the data dir.
@@ -79,6 +89,7 @@ fn write_log(
         "confirmed_by": e.confirmed_by,
         "exit_code": code,
         "tx_seen_ms": e.tx_seen_ms,
+        "audio": e.audio,
     });
     let dir = match log {
         TransmitLog::Off => return,
@@ -150,11 +161,14 @@ fn refuse(err: &mut dyn Write, why: impl std::fmt::Display) -> i32 {
 }
 
 /// What the radio is set to, read before anything is sent: why `test key` does not key there, `None` when it does.
+/// `tone` / `burst`: the flags given; `test_tone` / `tone_burst_built`: what the build has.
 pub fn place_refusal(
     st: &LiveStatus,
     core: &view::Section,
     tone: bool,
     test_tone: bool,
+    burst: bool,
+    tone_burst_built: bool,
 ) -> Option<String> {
     if st.mode != "fm" && st.mode != "dmr" {
         return Some(format!(
@@ -179,6 +193,16 @@ pub fn place_refusal(
     if tone && !test_tone {
         return Some(
             "--tone: this build has no DMR test tone (RADIO op 33): run without --tone".into(),
+        );
+    }
+    if burst && st.mode != "fm" {
+        return Some(
+            "--burst (the 1750 Hz tone, RADIO op 23) is FM only, and the radio is in DMR: run without --burst".into(),
+        );
+    }
+    if burst && !tone_burst_built {
+        return Some(
+            "--burst: this build has no tone burst (no tone_burst_max_ms in its version): run without --burst".into(),
         );
     }
     None
@@ -206,7 +230,14 @@ pub(crate) fn key<T: Transport>(
         Ok(c) => c,
         Err(e) => return refuse(err, format!("reading the core view: {e}")),
     };
-    if let Some(why) = place_refusal(&st, &core, a.tone, feats.test_tone) {
+    if let Some(why) = place_refusal(
+        &st,
+        &core,
+        a.tone,
+        feats.test_tone,
+        a.burst,
+        feats.tone_burst,
+    ) {
         return refuse(err, why);
     }
     let mut s = match open_session(port, id, env, err) {
@@ -216,7 +247,7 @@ pub(crate) fn key<T: Transport>(
     let mut entry = None;
     // a panic after the plan (the frame has released and re-blocked before passing it on) is still logged
     let r = catch_unwind(AssertUnwindSafe(|| {
-        run(&mut s, a, feats.test_tone, env, &mut entry, out, err)
+        run(&mut s, a, feats, env, &mut entry, out, err)
     }));
     let code = match r {
         Ok(code) => code,
@@ -237,7 +268,7 @@ pub(crate) fn key<T: Transport>(
 fn run<T: Transport>(
     s: &mut ControlSession<T>,
     a: &KeyArgs,
-    test_tone: bool,
+    feats: view::Features,
     env: &mut LiveEnv<'_>,
     entry: &mut Option<Entry>,
     out: &mut dyn Write,
@@ -272,7 +303,14 @@ fn run<T: Transport>(
             return EXIT_REFUSED;
         }
     };
-    if let Some(why) = place_refusal(&st, &core, a.tone, test_tone) {
+    if let Some(why) = place_refusal(
+        &st,
+        &core,
+        a.tone,
+        feats.test_tone,
+        a.burst,
+        feats.tone_burst,
+    ) {
         let _ = writeln!(err, "refused: {why}; nothing was transmitted");
         return EXIT_REFUSED;
     }
@@ -307,6 +345,8 @@ fn run<T: Transport>(
         keyups: 1,
         audio: if a.tone {
             Audio::TestTone
+        } else if a.burst {
+            Audio::Burst
         } else {
             Audio::MicChosen
         },
@@ -352,6 +392,11 @@ fn run<T: Transport>(
                     (Err(_), false) => "declined",
                 },
                 tx_seen_ms: None,
+                audio: match p.audio {
+                    Audio::TestTone => "test tone",
+                    Audio::Burst => "burst 1750 Hz",
+                    _ => "mic",
+                },
             });
             r
         },
@@ -381,7 +426,7 @@ fn run<T: Transport>(
         }
     };
     let (core, power) = after;
-    let pass = verdict(&ev, core.refused);
+    let pass = verdict(&ev, core.refused, plan.audio == Audio::Burst);
     print_evidence(
         out,
         &plan,
@@ -395,6 +440,15 @@ fn run<T: Transport>(
         let _ = writeln!(err, "{TONE_LEFT_ON}");
         return EXIT_ABORTED;
     }
+    // not exit 10: PTT up ends the burst in the firmware (radio_sm.c `ptt_release`), and so does its own max_ms
+    if let Some(Err(e)) = &ev.cleanup.burst_off {
+        let _ = writeln!(
+            err,
+            "warning: the 1750 Hz tone burst off failed ({e}); PTT up had already ended the burst, and the radio \
+             ends it by itself at its max_ms ({} ms)",
+            plan.hold_ms
+        );
+    }
     if pass.is_empty() {
         EXIT_PASS
     } else {
@@ -403,8 +457,9 @@ fn run<T: Transport>(
 }
 
 /// Why the test is not a pass (empty: a pass): the radio seen transmitting during the hold, and the fence's
-/// refusal count unchanged from before PTT down to after the test.
-pub fn verdict(ev: &Evidence, refused_after: u32) -> Vec<String> {
+/// refusal count unchanged from before PTT down to after the test; `burst` (the audio was the 1750 Hz burst): the
+/// `features` view seen showing it on during the hold.
+pub fn verdict(ev: &Evidence, refused_after: u32, burst: bool) -> Vec<String> {
     let mut no = Vec::new();
     if !ev.saw_tx() {
         no.push(format!(
@@ -423,6 +478,16 @@ pub fn verdict(ev: &Evidence, refused_after: u32) -> Vec<String> {
             refused_after.saturating_sub(b)
         )),
         Some(_) => {}
+    }
+    if burst && !ev.burst_seen {
+        no.push(format!(
+            "the radio's features view never showed the tone burst on during the hold ({})",
+            if ev.burst_sent {
+                "RADIO op 23 on was sent"
+            } else {
+                "RADIO op 23 was never sent: the radio was not seen transmitting"
+            }
+        ));
     }
     no
 }
@@ -450,6 +515,7 @@ fn print_evidence(
         ev.ptt_applied_ms.unwrap_or(plan.max_ms),
         match plan.audio {
             Audio::TestTone => "the DMR test tone",
+            Audio::Burst => "a steady 1750 Hz tone (RADIO op 23)",
             _ => "the microphone",
         }
     );
@@ -468,6 +534,19 @@ fn print_evidence(
         (false, _) => {
             let _ = writeln!(out, "  transmitting seen: no");
         }
+    }
+    if plan.audio == Audio::Burst {
+        let _ = writeln!(
+            out,
+            "  tone burst seen: {}",
+            match (ev.burst_sent, ev.burst_seen) {
+                (_, true) => "yes (the features view showed tone_burst=1 during the hold)",
+                (true, false) =>
+                    "no (RADIO op 23 on was sent; the features view never showed tone_burst=1)",
+                (false, false) =>
+                    "no (RADIO op 23 was never sent: the radio was not seen transmitting)",
+            }
+        );
     }
     let _ = writeln!(
         out,

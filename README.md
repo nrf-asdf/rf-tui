@@ -69,7 +69,7 @@ Upstream revisions are pinned in `UPSTREAM.lock`; `rf-tui --version` names the o
     rf-tui codeplug write --port PATH --file NEW.bin [--keep-identity] [--backup PATH] [--dry-run] [--replace-keys] [--family fork|upstream] [--accept-clear-transmit] [--accept-unknown-build] [--yes --expect-plan SHA256]
     rf-tui live status|channel|zone|vfo|mode|power|key|watch|tx-fence ... --port PATH   # see `live` below
     rf-tui test parrot --port PATH --channel N|NAME [--seconds S] [--compare]   # TRANSMITS: see `test` below
-    rf-tui test key --port PATH [--seconds S] [--tone] [--transmit]            # TRANSMITS: see `test` below
+    rf-tui test key --port PATH [--seconds S] [--tone | --burst] [--transmit]            # TRANSMITS: see `test` below
     rf-tui iddb build --csv user.csv [--countries LIST] --out DB [--port PATH | --openfw-end ADDR]
     rf-tui iddb show (--port PATH | --file DB [--samples N])
     rf-tui iddb lookup --port PATH ID...
@@ -825,7 +825,7 @@ command line for bench scripts into a dummy load (below): it drops the terminal 
 responsibility.
 
     rf-tui test parrot --port PATH --channel N|NAME [--seconds S] [--compare]
-    rf-tui test key --port PATH [--seconds S] [--tone] [--transmit]
+    rf-tui test key --port PATH [--seconds S] [--tone | --burst] [--transmit]
 
 `parrot` keys up on a DMR channel of the current zone (by position or name) whose talk target is a parrot (an echo
 service such as 9990), for `--seconds` (2-8, default 3), and passes only on the radio's own evidence that it
@@ -844,7 +844,19 @@ reverse on, no TX frequency. Between the plan and PTT down the radio must stay w
 VFO, the same RX and TX frequency, mode and power): moved before the fence is lifted, the test is refused (exit 3,
 nothing transmitted); moved after it (seen in the last read right before PTT down), PTT is not sent, the fence is
 blocked again and confirmed, and the test stops with exit 10. `--tone` is checked again on the read the plan is built
-from. **On the VFO** the power level is the VFO's own setting: the test sets it to the lowest before it asks you, and
+from.
+
+**`key --burst`** keys FM with the firmware's steady 1750 Hz tone (RADIO op 23, TONE_BURST) in place of the
+microphone: a clean carrier for measuring the transmit frequency on a bench. The plan says `audio: a steady 1750 Hz
+tone (RADIO op 23), not the microphone`. The tone is sent only after PTT down and a `core` read showing the radio
+transmitting (`state=tx`; op 23 would key the radio by itself otherwise), with the hold as its `max_ms`, and it is
+turned off after PTT up and the fence re-blocked. The pass then also needs the radio's `features` view to show
+`tone_burst=1` during the hold (otherwise exit 9, saying so). A tone the radio refuses to start stops the test
+(PTT up, fence re-blocked, tone off tried; exit 10). A tone that cannot be turned off is reported, not exit 10:
+PTT up already ends it in the firmware. Refused with nothing sent (exit 3): `--burst` in DMR, or on a build without
+the tone burst (its VERSION has no `tone_burst_max_ms`); `--burst` with `--tone` is a usage error.
+
+**On the VFO** the power level is the VFO's own setting: the test sets it to the lowest before it asks you, and
 the VFO keeps that after the test, even if you answer anything but `transmit` (set it again with `live power`). On a channel the lowest power is temporary, as after `parrot`.
 
 **`key --transmit` removes the operator-at-a-terminal guard.** It puts the confirmation on the command line, so a
@@ -859,8 +871,8 @@ probe always ask at a terminal.
 
 **The transmit log.** Every `key` run that reaches the plan (typed, `--transmit`, or declined) appends one JSON line
 to `transmit-log.jsonl` in the data dir: `time_utc`, `port`, `tx_hz`, `rx_hz`, `mode`, `power`, `seconds`,
-`confirmed_by` (`typed`, `flag` or `declined`), `exit_code` and `tx_seen_ms` (null when transmitting was never
-seen; `exit_code` is `"panic"` for a run that panicked after the plan, logged before the panic goes on). A run
+`confirmed_by` (`typed`, `flag` or `declined`), `exit_code`, `audio` (`mic`, `test tone` or `burst 1750 Hz`) and
+`tx_seen_ms` (null when transmitting was never seen; `exit_code` is `"panic"` for a run that panicked after the plan, logged before the panic goes on). A run
 refused before the plan is not logged. The log is written only to a regular file (or a new one): anything else in
 its place, a FIFO for one, is skipped with a warning, never waited on. A log that cannot be written gives a warning on stderr and never
 changes the run or its exit code.
@@ -892,7 +904,7 @@ Every test runs the same frame:
    held, with the `core` and `link` views read throughout.
 6. **On every way out the program controls** (done, an error, a transport failure, Ctrl-C, SIGTERM or SIGHUP such
    as a closed terminal or a dropped SSH session, a panic in the test): PTT released first, then the fence
-   re-blocked, then the test tone off, then the fence confirmed blocking in the radio's view. Each step is reported
+   re-blocked, then the test tone off (or, for `key --burst`, the 1750 Hz tone off), then the fence confirmed blocking in the radio's view. Each step is reported
    (after a panic, on stderr before the panic goes on). Re-blocking does not cut a DMR keying the radio already
    armed: releasing PTT does. A failed tone-off never exits 0 (10: the radio is left on the test tone).
    **What it cannot cover:** if the process is killed outright (SIGKILL, the computer losing power, on Windows
@@ -918,7 +930,7 @@ pattern, and the pass does not depend on it.
 | code | meaning |
 |------|---------|
 | 0 | pass |
-| 3 | refused before anything was transmitted (the port, identify, not a terminal (`key --transmit` needs none), the channel, pending traffic or a timer due, the power, `--compare` unsupported; `key`: not FM or DMR, talkaround / reverse on, `--tone` in FM or without the test tone, the radio moved after the plan) |
+| 3 | refused before anything was transmitted (the port, identify, not a terminal (`key --transmit` needs none), the channel, pending traffic or a timer due, the power, `--compare` unsupported; `key`: not FM or DMR, talkaround / reverse on, `--tone` in FM or without the test tone, `--burst` in DMR or without the tone burst, the radio moved after the plan) |
 | 5 | the typed answer was not `transmit` |
 | 8 | the TX fence could not be confirmed blocking at the end (it may be open): check with `live tx-fence status` or power-cycle |
 | 9 | fail: it transmitted, and the radio's evidence does not show a pass |

@@ -16,8 +16,9 @@
 //!    (a channel the test chose, never the VFO; or, for a test that keys where the radio already is, the same
 //!    channel or VFO, the same RX frequency, and talkaround / reverse off), at the plan's frequency and mode, not
 //!    RX-only; the talk target the plan's and not the radio's own ID; nothing the radio
-//!    would send by itself pending (`data.*`, `em.state`, `aprs.*`, `roam.*`); the DMR test tone only in DMR; the PTT and fence frames sendable
-//!    (a value whose bytes form a stream hazard is refused, never sent).
+//!    would send by itself pending (`data.*`, `em.state`, `aprs.*`, `roam.*`); the DMR test tone only in DMR; the
+//!    1750 Hz tone burst only in FM and on a build whose VERSION carries `tone_burst_max_ms`; the PTT, fence and
+//!    burst frames sendable (a value whose bytes form a stream hazard is refused, never sent).
 //! 2. **Low power**: RADIO op 7 stepped down, each step read back, until the view shows the lowest level.
 //! 3. **The plan** goes to the operator ([`TxPlan`]'s `Display`: frequency, power, mode, CC / TS, talk target, PTT
 //!    time, the on-air bound, key-ups, and that the operator is responsible) and the **typed confirmation** is asked.
@@ -31,14 +32,20 @@
 //!    view (no scan), the `link` view (the clock not gone back since the last fence check, [`Armed`]: a restart
 //!    clears the fence and reverts the test's low power), and last the `core` view (idle, the fence as the plan has
 //!    it, the power still the lowest, the plan's mode, TX frequency and place: `place_now`). Any of those wrong: no PTT, the cleanup below, exit 10. Then PTT down with
-//!    `max_ms` = hold + 300, polling the `core` view and the interrupt flag, until the hold ends.
+//!    `max_ms` = hold + 300, polling the `core` view and the interrupt flag, until the hold ends. With the 1750 Hz
+//!    burst ([`Audio::Burst`]), RADIO op 23 on (`max_ms` = the hold) goes at the first poll whose `core` view shows
+//!    `state=tx`, never before (op 23 keys the radio itself when it is not transmitting); a refusal stops the test
+//!    (the cleanup below); each later poll reads the `features` view for `tone_burst=1`.
 //!    Ctrl-C (or SIGTERM / SIGHUP, the ctrlc crate's `termination`) after the word but before step 5 refuses with
 //!    nothing lifted.
 //! 6. **Cleanup, on every path out of step 5** (an error, a transport failure, Ctrl-C / SIGTERM / SIGHUP, a panic
 //!    in the body; a panic anywhere else in step 5 or in this cleanup is caught around the whole step, PTT up and
 //!    the fence blocked again (`emergency`), the fence confirmed, then the panic goes on): PTT
-//!    released first (one retry), then the fence re-blocked (one retry), then the test tone off, then the fence
-//!    confirmed blocking in the `core` view ([`ControlSession::ensure_fence`], which sets it again if it is not).
+//!    released first (one retry), then the fence re-blocked (one retry), then the test tone off, then the 1750 Hz
+//!    burst off when it was sent (on the panic path, whenever the plan uses it; PTT up already ends the burst in the
+//!    firmware, radio_sm.c `ptt_release`, so a failed off is reported, never exit 10 as the DMR test tone's is),
+//!    then the fence confirmed blocking in the `core` view ([`ControlSession::ensure_fence`], which sets it again if
+//!    it is not).
 //!    Re-blocking is never relied on to cut RF: the firmware checks the fence when it keys, not while it transmits
 //!    (below), so a keying it already armed runs on until PTT is released (and then its tail, up to ~1.74 s in DMR).
 //!    What could not be done is reported; the radio's own PTT time-out (`max_ms`) is the net under a release that
@@ -225,6 +232,10 @@ pub enum Audio {
     None,
     /// The microphone, as the test was asked (`test key` without `--tone`).
     MicChosen,
+    /// RADIO op 23 (`test key --burst`): the firmware's steady 1750 Hz tone (`RADIO_BURST_HZ`) in place of the
+    /// microphone, FM only. Sent by [`key_up`] only once the hold has seen `state=tx` (op 23 keys the radio itself
+    /// when it is not transmitting), with `max_ms` = the hold; off after PTT up and the re-block.
+    Burst,
 }
 
 /// Where the radio must be for the test, checked before and after the operator's answer.
@@ -371,6 +382,10 @@ impl fmt::Display for TxPlan {
                 f,
                 "  audio:       the microphone: what the mic hears goes on air"
             )?,
+            Audio::Burst => writeln!(
+                f,
+                "  audio:       a steady 1750 Hz tone (RADIO op 23), not the microphone"
+            )?,
         }
         writeln!(
             f,
@@ -426,6 +441,9 @@ pub struct Cleanup {
     pub reblocked: Option<Result<(), String>>,
     /// The test tone off, when it had been turned on.
     pub tone_off: Option<Result<(), String>>,
+    /// RADIO op 23 off, when the 1750 Hz burst had been sent on (after the re-block). PTT up already ends the burst
+    /// in the firmware, so a failure here is reported, never [`TONE_LEFT_ON`].
+    pub burst_off: Option<Result<(), String>>,
     /// The `core` view read back blocking (set again when it was not).
     pub fence: Option<Result<(), String>>,
     /// Why the fence had to be set again at that check, each time.
@@ -445,6 +463,7 @@ impl fmt::Display for Cleanup {
         outcome(f, "PTT released", &self.released)?;
         outcome(f, "TX fence re-blocked", &self.reblocked)?;
         outcome(f, "test tone off", &self.tone_off)?;
+        outcome(f, "1750 Hz tone burst off", &self.burst_off)?;
         outcome(
             f,
             "TX fence confirmed blocking in the radio's view",
@@ -480,6 +499,11 @@ pub struct Evidence {
     /// The first and the last hold poll whose `core` view showed `state=tx` (host time), and how many did.
     pub tx_seen: Option<(Instant, Instant)>,
     pub tx_polls: u32,
+    /// RADIO op 23 on was sent (set before sending: it may have reached the radio even when its answer did not come
+    /// back), so the cleanup sends it off.
+    pub burst_sent: bool,
+    /// A hold poll after the burst was sent read the `features` view showing `tone_burst=1`.
+    pub burst_seen: bool,
 }
 
 /// What the output says when the test tone could not be turned off.
@@ -637,7 +661,7 @@ pub fn run_onair<T: Transport>(
             Ok(done) => Ok(done),
             // A panic in the frame's own steps (the fence, the tone) or in its cleanup: PTT up and the fence blocked
             // again here, each attempt itself guarded, before the panic goes on.
-            Err(p) => Err((p, Box::new(emergency(tx)))),
+            Err(p) => Err((p, Box::new(emergency(tx, shown.audio == Audio::Burst)))),
         }
     });
     let (why, mut ev) = match r {
@@ -714,8 +738,9 @@ fn transmit<T: Transport>(
             Err(p) => Err(OnAirError::aborted(
                 format!("the test panicked: {}", panic_text(&*p)),
                 Evidence {
-                    // a panic says nothing of how far it got: assume PTT went down
+                    // a panic says nothing of how far it got: assume PTT went down, and the burst on
                     keyed: true,
+                    burst_sent: plan.audio == Audio::Burst,
                     ..Evidence::default()
                 },
             )),
@@ -730,6 +755,7 @@ fn transmit<T: Transport>(
             Some(e.to_string()),
             Evidence {
                 keyed: true,
+                burst_sent: plan.audio == Audio::Burst,
                 ..Evidence::default()
             },
         ),
@@ -738,9 +764,10 @@ fn transmit<T: Transport>(
     (why, ev)
 }
 
-/// After a panic in the transmit step: PTT up, then the fence blocked, then the tone off, each tried twice where
-/// the cleanup does, each guarded against a panic of its own.
-fn emergency<T: Transport>(tx: &mut TxGuard<T>) -> Cleanup {
+/// After a panic in the transmit step: PTT up, then the fence blocked, then the tone off, then (`burst`: the plan's
+/// audio is the 1750 Hz burst, which may have been sent) op 23 off, each tried twice where the cleanup does, each
+/// guarded against a panic of its own.
+fn emergency<T: Transport>(tx: &mut TxGuard<T>, burst: bool) -> Cleanup {
     fn guarded(f: impl FnOnce() -> Result<(), LiveError>) -> Result<(), String> {
         catch_unwind(AssertUnwindSafe(f))
             .map_err(|p| format!("panicked: {}", panic_text(&*p)))
@@ -749,16 +776,19 @@ fn emergency<T: Transport>(tx: &mut TxGuard<T>) -> Cleanup {
     let released = guarded(|| tx.release()).or_else(|_| guarded(|| tx.release()));
     let reblocked = guarded(|| tx.block_fence()).or_else(|_| guarded(|| tx.block_fence()));
     let tone_off = guarded(|| tx.test_tone(false));
+    let burst_off = burst.then(|| guarded(|| tx.tone_burst(false, 0)));
     Cleanup {
         released: Some(released),
         reblocked: Some(reblocked),
         tone_off: Some(tone_off),
+        burst_off,
         ..Cleanup::default()
     }
 }
 
 /// Step 6 (module docs), up to the view confirmation, which [`run_onair`] does with the session: PTT up first, then
-/// the fence blocked, then the tone off. Each tried even when the one before failed.
+/// the fence blocked, then the tone off, then the 1750 Hz burst off when it was sent (`ev.burst_sent`). Each tried
+/// even when the one before failed.
 fn cleanup<T: Transport>(tx: &mut TxGuard<T>, tone_sent: bool, ev: &mut Evidence) {
     let at = Instant::now();
     let released = tx.release().or_else(|_| tx.release());
@@ -771,6 +801,9 @@ fn cleanup<T: Transport>(tx: &mut TxGuard<T>, tone_sent: bool, ev: &mut Evidence
     ev.cleanup.reblocked = Some(reblocked.map_err(|e| e.to_string()));
     if tone_sent {
         ev.cleanup.tone_off = Some(tx.test_tone(false).map_err(|e| e.to_string()));
+    }
+    if ev.burst_sent {
+        ev.cleanup.burst_off = Some(tx.tone_burst(false, 0).map_err(|e| e.to_string()));
     }
 }
 
@@ -810,7 +843,10 @@ fn expect_fence(
 /// no PTT, nothing keyed. Then PTT down with the plan's `max_ms`, held `hold_ms` while the `core` view is read about
 /// every 250 ms (the fence must stay as the plan has it: a restart clears it) and the `link` view about every second
 /// (the clock must not go back; each read moves the anchor PTT up is timed from); `stop` (Ctrl-C) is looked at
-/// every 20 ms. It does not release: [`run_onair`] does, right after it returns, on every path.
+/// every 20 ms. With [`Audio::Burst`]: RADIO op 23 on (`max_ms` = the hold) at the first poll that shows `state=tx`
+/// (`burst_sent` set before it is sent; a failure stops the test), then each later poll reads the `features` view and
+/// sets `burst_seen` on `tone_burst=1`. It does not release or turn the burst off: [`run_onair`] does, right after it
+/// returns, on every path.
 pub fn key_up<T: Transport>(
     tx: &mut TxGuard<T>,
     armed: &Armed,
@@ -829,6 +865,13 @@ pub fn key_up<T: Transport>(
     let want = match plan.fence {
         PlanFence::OneFrequency => Fence::List(1),
         PlanFence::StaysBlocking => Fence::BlockAll,
+    };
+    let burst_ms = match plan.audio {
+        Audio::Burst => match burst_max_ms(plan) {
+            Ok(ms) => Some(ms),
+            Err(e) => return Err(OnAirError::aborted(format!("{e}: PTT not sent"), ev)),
+        },
+        _ => None,
     };
     if let Err(e) = scan_off(tx, timeout) {
         return Err(OnAirError::aborted(format!("{e}: PTT not sent"), ev));
@@ -939,9 +982,11 @@ pub fn key_up<T: Transport>(
         }
         last_read = now;
         polls += 1;
+        let tx_now;
         match view::read_core(tx, timeout) {
             Ok(c) => {
-                if c.state == "tx" {
+                tx_now = c.state == "tx";
+                if tx_now {
                     let at = Instant::now();
                     ev.tx_seen = Some((ev.tx_seen.map_or(at, |(first, _)| first), at));
                     ev.tx_polls += 1;
@@ -965,6 +1010,35 @@ pub fn key_up<T: Transport>(
                     format!("reading the core view during key-up: {e}"),
                     ev,
                 ));
+            }
+        }
+        // the 1750 Hz burst: on at the first poll that shows the radio transmitting (never before: op 23 keys the
+        // radio itself when it is not), then each later poll looks for it in the features view
+        if let Some(ms) = burst_ms {
+            if !ev.burst_sent {
+                if tx_now {
+                    ev.burst_sent = true;
+                    if let Err(e) = tx.tone_burst(true, ms) {
+                        return Err(OnAirError::aborted(
+                            format!("turning the 1750 Hz tone burst on: {e}"),
+                            ev,
+                        ));
+                    }
+                }
+            } else if end.saturating_duration_since(Instant::now()) > READ_ROOM {
+                match view::read_section(tx, timeout, view::SECTION_FEATURES, "features") {
+                    Ok(f) => {
+                        if f.get("tone_burst") == Some("1") {
+                            ev.burst_seen = true;
+                        }
+                    }
+                    Err(e) => {
+                        return Err(OnAirError::aborted(
+                            format!("reading the features view during key-up: {e}"),
+                            ev,
+                        ));
+                    }
+                }
             }
         }
         if polls.is_multiple_of(4) && end.saturating_duration_since(Instant::now()) > READ_ROOM {
@@ -1205,7 +1279,48 @@ fn pre_checks<T: Transport>(s: &mut ControlSession<T>, plan: &TxPlan) -> Result<
             ));
         }
     }
+    if plan.audio == Audio::Burst {
+        // RADIO op 23 is the FM transmitter's tone: on a DMR channel the firmware refuses it with the error beep
+        if plan.mode != "fm" {
+            return Err(refused(format!(
+                "the plan uses the 1750 Hz tone burst, and the radio is in {}: the burst is FM only",
+                plan.mode
+            )));
+        }
+        let ms = burst_max_ms(plan).map_err(refused)?;
+        if let Err(e) = debug_frame(
+            CMD_RADIO,
+            &TxOp::ToneBurst {
+                on: true,
+                max_ms: ms,
+            }
+            .payload(),
+            0,
+        ) {
+            return Err(refused(format!("the tone burst with max_ms {ms}: {e}")));
+        }
+        let timeout = s.timeout();
+        let f = view::read_features(s.port(), timeout).map_err(view_err)?;
+        if !f.tone_burst {
+            return Err(refused(
+                "the plan uses the 1750 Hz tone burst, which this build does not have",
+            ));
+        }
+    }
     nothing_pending(s, plan)
+}
+
+/// The burst's `max_ms`: the hold, within the firmware's 1-10 000 ms (`INPUT_INJECT_MAX_MS`).
+fn burst_max_ms(plan: &TxPlan) -> Result<u16, String> {
+    u16::try_from(plan.hold_ms)
+        .ok()
+        .filter(|ms| (1..=10_000).contains(ms))
+        .ok_or_else(|| {
+            format!(
+                "a tone burst of {} ms: the radio takes 1-10000 ms",
+                plan.hold_ms
+            )
+        })
 }
 
 /// Step 4 (module docs): the same checks again, the power at the lowest level, no timer due.

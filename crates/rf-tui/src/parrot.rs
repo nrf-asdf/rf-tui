@@ -453,6 +453,7 @@ fn print_evidence(
             Audio::Mic => "the microphone (no test tone in this build)",
             Audio::None => "none (nothing keys)",
             Audio::MicChosen => "the microphone",
+            Audio::Burst => "a steady 1750 Hz tone (RADIO op 23)",
         }
     );
     let refused = after

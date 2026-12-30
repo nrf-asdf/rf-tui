@@ -89,11 +89,22 @@ fn is_fence_one(f: &(u8, Vec<u8>)) -> bool {
 fn is_tone(f: &(u8, Vec<u8>), on: u8) -> bool {
     f.0 == RADIO && f.1 == [33, on]
 }
+/// RADIO op 23 on, `[23, 1, max_ms lo, max_ms hi]`.
+fn is_burst_on(f: &(u8, Vec<u8>)) -> bool {
+    f.0 == RADIO && f.1.len() == 4 && f.1[..2] == [23, 1]
+}
+fn is_burst_off(f: &(u8, Vec<u8>)) -> bool {
+    f.0 == RADIO && f.1 == [23, 0]
+}
+fn is_op_23(f: &(u8, Vec<u8>)) -> bool {
+    f.0 == RADIO && f.1.first() == Some(&23)
+}
 fn is_tx_class(f: &(u8, Vec<u8>)) -> bool {
     f.0 == PTT
         || is_fence_one(f)
         || (f.0 == RADIO && f.1 == [35, 0, 0])
         || (f.0 == RADIO && f.1.first() == Some(&33))
+        || is_op_23(f)
 }
 /// Any control request at all (KEY, PTT, RADIO): a refusal "with nothing sent" sends none.
 fn is_control(f: &(u8, Vec<u8>)) -> bool {
@@ -665,6 +676,166 @@ fn own_id_target_is_refused_in_key_words() {
     assert!(!o.err.contains("echo"), "{}", o.err);
 }
 
+// ---- `--burst`: the 1750 Hz tone (RADIO op 23) in place of the microphone ----
+
+/// After the hold: PTT up, then the fence blocked, then op 23 off, each once, in that order, after the burst on.
+fn assert_burst_cleanup_order(h: &SimHandle) {
+    let f = frames(h);
+    let on = f.iter().position(is_burst_on).expect("the burst went on");
+    let rel = on + f[on..].iter().position(is_release).expect("then PTT up");
+    let blk = rel
+        + f[rel..]
+            .iter()
+            .position(is_block)
+            .expect("then the fence blocked");
+    let off = blk
+        + f[blk..]
+            .iter()
+            .position(is_burst_off)
+            .expect("then the burst off");
+    assert!(
+        !f[on + 1..off].iter().any(is_burst_off),
+        "the burst off only after the release and the re-block: {f:?}"
+    );
+    assert!(!h.ptt_down(), "PTT is up");
+    assert!(h.fence().block, "the fence is blocking: {:?}", h.fence());
+}
+
+#[test]
+fn burst_cleanup_order() {
+    let (mut r, h) = fm_radio();
+    let o = key(Line::new(&mut r), &["--seconds", "2", "--burst"]);
+    assert_eq!(o.code, 0, "{}", o.text());
+    assert_burst_cleanup_order(&h);
+    assert!(o.out.contains("1750 Hz tone burst off: done"), "{}", o.out);
+    assert_released_then_reblocked(&h);
+}
+
+#[test]
+fn burst_refused_in_dmr() {
+    let (mut r, h) = radio_at(&["zone", "2"]);
+    let before = frames(&h).len();
+    let o = key(Line::new(&mut r), &["--burst"]);
+    assert_eq!(o.code, 3, "{}", o.text());
+    assert!(
+        o.err.contains(
+            "--burst (the 1750 Hz tone, RADIO op 23) is FM only, and the radio is in DMR: run without --burst"
+        ),
+        "{}",
+        o.err
+    );
+    assert!(
+        !frames(&h)[before..].iter().any(is_control),
+        "{:?}",
+        frames(&h)
+    );
+    assert!(h.tx_log().is_empty());
+}
+
+#[test]
+fn burst_refused_unbuilt() {
+    let (mut r, h) = fm_radio();
+    h.set_tone_burst_built(false);
+    let o = key(Line::new(&mut r), &["--burst"]);
+    assert_eq!(o.code, 3, "{}", o.text());
+    assert!(
+        o.err.contains(
+            "--burst: this build has no tone burst (no tone_burst_max_ms in its version): run without --burst"
+        ),
+        "{}",
+        o.err
+    );
+    assert!(!frames(&h).iter().any(is_control), "{:?}", frames(&h));
+    assert!(h.tx_log().is_empty());
+}
+
+#[test]
+fn burst_and_tone_conflict() {
+    let e = TestCli::try_parse_from(["test", "key", "--port", "sim", "--burst", "--tone"])
+        .err()
+        .expect("--burst with --tone is a usage error");
+    assert_eq!(e.kind(), clap::error::ErrorKind::ArgumentConflict, "{e}");
+    // each alone parses
+    for one in ["--burst", "--tone"] {
+        assert!(TestCli::try_parse_from(["test", "key", "--port", "sim", one]).is_ok());
+    }
+}
+
+/// The fence refuses the keying (changed after the lift): the radio never shows `state=tx`, so op 23 (which keys the
+/// radio itself when it is not transmitting) is never sent; fail 9, saying the burst was not seen.
+#[test]
+fn burst_never_sent_when_tx_never_seen() {
+    let (mut r, h) = fm_radio();
+    let o = key(
+        Line::with(&mut r, |f, h| {
+            if is_fence_one(f) {
+                h.set_fence(Fence {
+                    block: false,
+                    hz: vec![146_000_000],
+                });
+            }
+        }),
+        &["--seconds", "2", "--burst"],
+    );
+    assert_eq!(o.code, 9, "{}", o.text());
+    assert!(!frames(&h).iter().any(is_op_23), "{:?}", frames(&h));
+    assert!(
+        o.out
+            .contains("the radio's features view never showed the tone burst on during the hold"),
+        "{}",
+        o.out
+    );
+    assert!(h.tx_log().is_empty());
+    assert_released_then_reblocked(&h);
+}
+
+/// Op 23 on refused by the radio after PTT down: the run stops (exit 10), PTT up, the fence blocked, op 23 off tried.
+#[test]
+fn burst_on_refused_aborts() {
+    let (mut r, h) = fm_radio();
+    h.set_tone_burst_refuse(true, false);
+    let o = key(Line::new(&mut r), &["--seconds", "2", "--burst"]);
+    assert_eq!(o.code, 10, "{}", o.text());
+    assert!(o.err.contains("the 1750 Hz tone burst on"), "{}", o.err);
+    assert_burst_cleanup_order(&h);
+    assert_released_then_reblocked(&h);
+}
+
+/// Op 23 off refused: printed, never exit 10 (that is the DMR test tone's: PTT up already ended the burst).
+#[test]
+fn burst_off_failure_is_not_exit_10() {
+    let (mut r, h) = fm_radio();
+    h.set_tone_burst_refuse(false, true);
+    let o = key(Line::new(&mut r), &["--seconds", "2", "--burst"]);
+    assert_ne!(o.code, 10, "{}", o.text());
+    assert_eq!(o.code, 0, "{}", o.text());
+    assert!(
+        o.out.contains("1750 Hz tone burst off: FAILED"),
+        "{}",
+        o.out
+    );
+    assert!(o.err.contains("tone burst off failed"), "{}", o.err);
+    assert!(
+        !o.err.contains("DMR test tone could not be turned off"),
+        "{}",
+        o.err
+    );
+    assert_burst_cleanup_order(&h);
+}
+
+#[test]
+fn tone_never_sends_op_23() {
+    let (mut r, h) = radio_at(&["zone", "2"]);
+    let o = key(Line::new(&mut r), &["--seconds", "1", "--tone"]);
+    assert_eq!(o.code, 0, "{}", o.text());
+    assert!(!frames(&h).iter().any(is_op_23), "{:?}", frames(&h));
+    // and the microphone run neither
+    let (mut r, h) = fm_radio();
+    let o = key(Line::new(&mut r), &["--seconds", "1"]);
+    assert_eq!(o.code, 0, "{}", o.text());
+    assert!(!frames(&h).iter().any(is_op_23), "{:?}", frames(&h));
+}
+
 /// The frame itself: a plan with the DMR test tone in FM is refused before anything is lifted (parrot is always
 /// DMR, so this only strengthens it).
 #[cfg(feature = "test-util")]
@@ -840,6 +1011,7 @@ mod transmit_flag {
         assert_eq!(v["seconds"], 1);
         assert!(v["power"].as_str().unwrap().starts_with("L-"), "{v}");
         assert!(v["tx_seen_ms"].is_u64(), "{v}");
+        assert_eq!(v["audio"], "mic", "{v}");
         let t = v["time_utc"].as_str().unwrap();
         assert!(t.ends_with('Z') && t.len() >= 20, "{t}");
     }
@@ -1140,6 +1312,88 @@ mod transmit_flag {
         assert_eq!(l.len(), 1, "{l:?}");
         assert_eq!(l[0]["exit_code"], "panic");
         assert_eq!(l[0]["confirmed_by"], "flag");
+    }
+
+    /// `--burst`: PTT down, the core view showing `state=tx`, and only then op 23 on with max_ms = the hold; a pass,
+    /// the plan saying the audio, the log saying `"burst 1750 Hz"`.
+    #[test]
+    fn burst_keys_then_tones() {
+        let d = tmp();
+        let (mut r, h) = fm_radio();
+        let o = key_logged(
+            Line::new(&mut r),
+            &["--seconds", "2", "--burst", "--transmit"],
+            "",
+            (false, false),
+            TransmitLog::At(d.path().to_path_buf()),
+            &|| false,
+        );
+        assert_eq!(o.run.code, 0, "{}", o.run.text());
+        assert!(
+            o.run
+                .out
+                .contains("audio:       a steady 1750 Hz tone (RADIO op 23), not the microphone"),
+            "{}",
+            o.run.out
+        );
+        assert!(o.run.out.contains("key: PASS"), "{}", o.run.out);
+        assert!(o.run.out.contains("tone burst seen: yes"), "{}", o.run.out);
+        let f = frames(&h);
+        let down = f.iter().position(is_ptt_down).expect("PTT down");
+        let on = f.iter().position(is_burst_on).expect("the burst on");
+        assert!(down < on, "PTT down before op 23: {f:?}");
+        assert!(
+            f[down..on]
+                .iter()
+                .any(|x| x.0 == 0x09 && x.1 == [view::SECTION_CORE]),
+            "a core read between PTT down and op 23: {f:?}"
+        );
+        // max_ms = 2 s x 1000 = 0x07D0
+        assert_eq!(f[on].1, [23, 1, 0xD0, 0x07]);
+        assert_eq!(f.iter().filter(|x| is_burst_on(x)).count(), 1, "{f:?}");
+        let l = lines(d.path());
+        assert_eq!(l.len(), 1, "{l:?}");
+        assert_eq!(l[0]["audio"], "burst 1750 Hz");
+        assert_eq!(l[0]["exit_code"], 0);
+    }
+
+    /// Ctrl-C (or SIGTERM) after the burst went on: PTT up, the fence blocked, then op 23 off.
+    #[test]
+    fn burst_interrupt_cleans_up() {
+        let d = tmp();
+        let (mut r, h) = fm_radio();
+        let h2 = h.clone();
+        let stop = move || frames(&h2).iter().any(is_burst_on);
+        let o = key_logged(
+            Line::new(&mut r),
+            &["--seconds", "3", "--burst", "--transmit"],
+            "",
+            (false, false),
+            TransmitLog::At(d.path().to_path_buf()),
+            &stop,
+        );
+        assert_eq!(o.run.code, 10, "{}", o.run.text());
+        assert!(o.run.err.contains("interrupted"), "{}", o.run.err);
+        assert_burst_cleanup_order(&h);
+        assert_released_then_reblocked(&h);
+        assert_eq!(lines(d.path())[0]["audio"], "burst 1750 Hz");
+    }
+
+    /// `--tone`: logged as `"test tone"`.
+    #[test]
+    fn a_tone_run_is_logged_as_test_tone() {
+        let d = tmp();
+        let (mut r, _h) = radio_at(&["zone", "2"]);
+        let o = key_logged(
+            Line::new(&mut r),
+            &["--seconds", "1", "--tone", "--transmit"],
+            "",
+            (false, false),
+            TransmitLog::At(d.path().to_path_buf()),
+            &|| false,
+        );
+        assert_eq!(o.run.code, 0, "{}", o.run.text());
+        assert_eq!(lines(d.path())[0]["audio"], "test tone");
     }
 }
 
