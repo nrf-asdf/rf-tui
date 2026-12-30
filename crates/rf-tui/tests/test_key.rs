@@ -761,6 +761,16 @@ fn burst_and_tone_conflict() {
     }
 }
 
+/// A 1 s hold still sees the burst: the poll that sends op 23 also reads the features view.
+#[test]
+fn burst_seen_on_a_one_second_hold() {
+    let (mut r, h) = fm_radio();
+    let o = key(Line::new(&mut r), &["--seconds", "1", "--burst"]);
+    assert_eq!(o.code, 0, "{}", o.text());
+    assert_burst_cleanup_order(&h);
+    assert_released_then_reblocked(&h);
+}
+
 /// The fence refuses the keying (changed after the lift): the radio never shows `state=tx`, so op 23 (which keys the
 /// radio itself when it is not transmitting) is never sent; fail 9, saying the burst was not seen.
 #[test]

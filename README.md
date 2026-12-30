@@ -906,7 +906,7 @@ Every test runs the same frame:
    as a closed terminal or a dropped SSH session, a panic in the test): PTT released first, then the fence
    re-blocked, then the test tone off (or, for `key --burst`, the 1750 Hz tone off), then the fence confirmed blocking in the radio's view. Each step is reported
    (after a panic, on stderr before the panic goes on). Re-blocking does not cut a DMR keying the radio already
-   armed: releasing PTT does. A failed tone-off never exits 0 (10: the radio is left on the test tone).
+   armed: releasing PTT does. A failed DMR test-tone off never exits 0 (10: the radio is left on the test tone).
    **What it cannot cover:** if the process is killed outright (SIGKILL, the computer losing power, on Windows
    closing the console window) or the cable is pulled, nothing more is sent: the radio's own PTT time-out (the hold
    + 300 ms) ends the keying, the fence stays open on the test frequency until the radio is power-cycled or a later

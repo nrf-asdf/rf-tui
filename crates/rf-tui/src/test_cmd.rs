@@ -79,13 +79,13 @@ const KEY_ABOUT: &str = "\
 Key up where the radio is now (its channel or the VFO, FM or DMR; it is not moved) for a bench test into a dummy
 load: the TX fence opened to the one TX frequency the radio keys on (the plan shows it and the RX frequency), the
 lowest power, PTT held --seconds, then released and the fence blocked again. Passes when the radio's own view
-showed it transmitting during the hold and the TX fence refused nothing.
+showed it transmitting during the hold and the TX fence refused nothing. On the VFO the lowest power is the VFO's own
+setting and stays after the test.
 
 --burst keys FM with a steady 1750 Hz tone (RADIO op 23) in place of the microphone, for a clean carrier to measure:
 the tone is turned on only after the radio's view shows it transmitting, for at most the hold, and turned off after
 PTT up and the fence re-blocked. The pass then also needs the radio's features view to show the tone on during the
-hold. FM only, and only on a build that has it; not with --tone. On the VFO the lowest power is the VFO's
-own setting and stays after the test.
+hold. FM only, and only on a build that has it; not with --tone.
 
 --transmit takes the flag as your confirmation, for a bench script keying into a dummy load: no terminal, no prompt.
 It removes the operator-at-a-terminal guard: whatever runs the command transmits, and you, the licensed operator,

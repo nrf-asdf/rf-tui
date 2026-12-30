@@ -1015,17 +1015,17 @@ pub fn key_up<T: Transport>(
         // the 1750 Hz burst: on at the first poll that shows the radio transmitting (never before: op 23 keys the
         // radio itself when it is not), then each later poll looks for it in the features view
         if let Some(ms) = burst_ms {
-            if !ev.burst_sent {
-                if tx_now {
-                    ev.burst_sent = true;
-                    if let Err(e) = tx.tone_burst(true, ms) {
-                        return Err(OnAirError::aborted(
-                            format!("turning the 1750 Hz tone burst on: {e}"),
-                            ev,
-                        ));
-                    }
+            if !ev.burst_sent && tx_now {
+                ev.burst_sent = true;
+                if let Err(e) = tx.tone_burst(true, ms) {
+                    return Err(OnAirError::aborted(
+                        format!("turning the 1750 Hz tone burst on: {e}"),
+                        ev,
+                    ));
                 }
-            } else if end.saturating_duration_since(Instant::now()) > READ_ROOM {
+            }
+            // the same poll that sent op 23 reads too, so a short hold still sees the burst
+            if ev.burst_sent && end.saturating_duration_since(Instant::now()) > READ_ROOM {
                 match view::read_section(tx, timeout, view::SECTION_FEATURES, "features") {
                     Ok(f) => {
                         if f.get("tone_burst") == Some("1") {

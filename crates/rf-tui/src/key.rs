@@ -444,8 +444,12 @@ fn run<T: Transport>(
     if let Some(Err(e)) = &ev.cleanup.burst_off {
         let _ = writeln!(
             err,
-            "warning: the 1750 Hz tone burst off failed ({e}); PTT up had already ended the burst, and the radio \
-             ends it by itself at its max_ms ({} ms)",
+            "warning: the 1750 Hz tone burst off failed ({e}); {} ({} ms)",
+            if matches!(ev.cleanup.released, Some(Ok(()))) {
+                "PTT up ended the burst, and the radio ends it by itself at its max_ms"
+            } else {
+                "the PTT release failed too, so the radio ends the burst by itself at its max_ms"
+            },
             plan.hold_ms
         );
     }
@@ -483,7 +487,7 @@ pub fn verdict(ev: &Evidence, refused_after: u32, burst: bool) -> Vec<String> {
         no.push(format!(
             "the radio's features view never showed the tone burst on during the hold ({})",
             if ev.burst_sent {
-                "RADIO op 23 on was sent"
+                "RADIO op 23 on was sent; a short hold may be too short to see it, try --seconds 2 or more"
             } else {
                 "RADIO op 23 was never sent: the radio was not seen transmitting"
             }
