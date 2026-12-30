@@ -725,6 +725,52 @@ fn own_id_target_is_refused_in_key_words() {
 
 // ---- `--burst`: the 1750 Hz tone (RADIO op 23) in place of the microphone ----
 
+/// A line that tapes every frame written and every byte read, in order.
+enum Tape {
+    Frame((u8, Vec<u8>)),
+    Read(Vec<u8>),
+}
+
+struct Tap<'a> {
+    line: Line<'a>,
+    tape: std::rc::Rc<std::cell::RefCell<Vec<Tape>>>,
+}
+
+impl Transport for Tap<'_> {
+    fn write_all(&mut self, b: &[u8]) -> std::io::Result<()> {
+        if let Some(f) = decode(b) {
+            self.tape.borrow_mut().push(Tape::Frame(f));
+        }
+        self.line.write_all(b)
+    }
+    fn read(&mut self, buf: &mut [u8], timeout: Duration) -> std::io::Result<usize> {
+        let n = self.line.read(buf, timeout)?;
+        self.tape.borrow_mut().push(Tape::Read(buf[..n].to_vec()));
+        Ok(n)
+    }
+}
+
+/// The bytes read after the first frame `from` matches and before the first later frame `to` matches.
+fn tape_between(
+    tape: &[Tape],
+    from: fn(&(u8, Vec<u8>)) -> bool,
+    to: fn(&(u8, Vec<u8>)) -> bool,
+) -> Vec<u8> {
+    let a = tape
+        .iter()
+        .position(|t| matches!(t, Tape::Frame(f) if from(f)))
+        .expect("the first frame");
+    let mut bytes = Vec::new();
+    for t in &tape[a..] {
+        match t {
+            Tape::Frame(f) if to(f) => return bytes,
+            Tape::Read(b) => bytes.extend_from_slice(b),
+            Tape::Frame(_) => {}
+        }
+    }
+    panic!("the second frame never came");
+}
+
 /// After the hold: PTT up, then the fence blocked, then op 23 off, each once, in that order, after the burst on.
 fn assert_burst_cleanup_order(h: &SimHandle) {
     let f = frames(h);
@@ -1035,7 +1081,14 @@ fn power_not_restored_after_fence_unknown() {
         "{}",
         o.out
     );
-    assert!(o.out.contains("rf-tui live power next"), "{}", o.out);
+    // the power may never have been lowered: no claim that it is, only how to look
+    assert!(
+        o.out
+            .contains("the power level is unknown; check it with rf-tui live status"),
+        "{}",
+        o.out
+    );
+    assert!(!o.out.contains("perhaps still the lowest"), "{}", o.out);
 }
 
 /// A panic in the test body (at PTT down): the frame releases and re-blocks (exit 10), and the radio is left alone.
@@ -1063,6 +1116,77 @@ fn power_not_restored_after_a_panic_in_the_test() {
         "{}",
         o.out
     );
+    assert!(
+        o.out
+            .contains("the power level is unknown; check it with rf-tui live status"),
+        "{}",
+        o.out
+    );
+}
+
+/// A panic after the burst went on (op 23 on reached the radio): PTT up, the fence blocked, then op 23 off, as
+/// for the tone; the radio's power is left alone.
+#[test]
+fn a_panic_after_the_burst_started_still_sends_op_23_off() {
+    let (mut r, h) = fm_radio();
+    let o = key(
+        Line::faulty(&mut r, |f| {
+            if is_burst_on(f) {
+                Fault::PanicAfter
+            } else {
+                Fault::Pass
+            }
+        }),
+        &["--seconds", "1", "--burst"],
+    );
+    assert_eq!(o.code, 10, "{}", o.text());
+    assert!(o.err.contains("panicked"), "{}", o.err);
+    assert_burst_cleanup_order(&h);
+    assert_released_then_reblocked(&h);
+    assert!(!frames(&h).iter().any(is_power_up), "{:?}", frames(&h));
+}
+
+/// A raised level is stepped down the short way: found M (level 3 of 5), something raises the radio to H after the
+/// re-block, and the restore sends two op 7 steps down, never four up through the wrap.
+#[test]
+fn power_above_the_found_level_is_stepped_down() {
+    let (mut r, h) = fm_radio();
+    h.set_power(2);
+    let (mut released, mut raised) = (false, false);
+    let o = key(
+        Line::with(&mut r, |f, h| {
+            if is_release(f) {
+                released = true;
+            } else if released && !raised && is_block(f) {
+                raised = true;
+                h.set_power(4);
+            }
+        }),
+        &["--seconds", "1"],
+    );
+    assert_eq!(o.code, 0, "{}", o.text());
+    let f = frames(&h);
+    let at = reblock_at(&h);
+    let downs = (at..f.len())
+        .filter(|&i| f[i].0 == RADIO && f[i].1 == [7, 0xFF])
+        .count();
+    assert_eq!(downs, 2, "{f:?}");
+    assert_eq!(power_ups_after(&h, at), 0, "{f:?}");
+    assert_eq!(core_key(&mut r, "power"), "2");
+    assert!(
+        o.out
+            .contains("power: put back to M (level 3 of 5), as found"),
+        "{}",
+        o.out
+    );
+}
+
+#[test]
+fn the_power_step_direction_is_the_short_way() {
+    use rf_tui::key::power_step;
+    assert_eq!(power_step(4, 2), -1); // now, found
+    assert_eq!(power_step(0, 3), 1);
+    assert_eq!(power_step(2, 2), 1);
 }
 
 /// The frame itself: a plan with the DMR test tone in FM is refused before anything is lifted (parrot is always
@@ -1073,11 +1197,10 @@ mod frame {
     use rf_tui::control::ControlSession;
     use rf_tui::onair::{Audio, OperatorOk, Place, PlanFence, TxPlan, key_up, run_onair};
 
-    #[test]
-    fn the_test_tone_needs_dmr() {
-        let (mut r, h) = fm_radio();
+    /// `run_onair` on `r` with a one-second plan using `audio`, the error it refuses with; nothing was lifted or keyed.
+    fn refused_plan(r: &mut SimRadio, h: &SimHandle, audio: Audio) -> rf_tui::onair::OnAirError {
         let mut s = ControlSession::open(
-            ReadOnlyGuard::new(Line::new(&mut r)),
+            ReadOnlyGuard::new(Line::new(r)),
             &Timing::default(),
             &rf_tui::compat::embedded_list(),
             T,
@@ -1089,13 +1212,13 @@ mod frame {
             hz: st.tx_hz,
             power: "the lowest level".into(),
             mode: st.mode.clone(),
-            cc: None,
-            ts: None,
+            cc: st.cc,
+            ts: st.ts,
             target: None,
             hold_ms: 1000,
             max_ms: 1300,
             keyups: 1,
-            audio: Audio::TestTone,
+            audio,
             fence: PlanFence::OneFrequency,
             place: Place::Channel,
         };
@@ -1107,10 +1230,37 @@ mod frame {
             |tx, armed| key_up(tx, armed, &plan, T, &|| false),
         )
         .unwrap_err();
+        drop(s);
+        assert!(
+            !frames(h).iter().any(is_tx_class),
+            "nothing keyed or lifted"
+        );
+        e
+    }
+
+    #[test]
+    fn the_test_tone_needs_dmr() {
+        let (mut r, h) = fm_radio();
+        let e = refused_plan(&mut r, &h, Audio::TestTone);
         assert_eq!(e.exit_code(), 3, "{e}");
         assert!(e.to_string().contains("DMR"), "{e}");
-        drop(s);
-        assert!(!frames(&h).iter().any(is_tx_class));
+    }
+
+    #[test]
+    fn the_burst_needs_fm() {
+        let (mut r, h) = radio_at(&["zone", "2"]);
+        let e = refused_plan(&mut r, &h, Audio::Burst);
+        assert_eq!(e.exit_code(), 3, "{e}");
+        assert!(e.to_string().contains("FM only"), "{e}");
+    }
+
+    #[test]
+    fn the_burst_needs_a_build_with_it() {
+        let (mut r, h) = fm_radio();
+        h.set_tone_burst_built(false);
+        let e = refused_plan(&mut r, &h, Audio::Burst);
+        assert_eq!(e.exit_code(), 3, "{e}");
+        assert!(e.to_string().contains("does not have"), "{e}");
     }
 }
 
@@ -1582,8 +1732,12 @@ mod transmit_flag {
     fn burst_keys_then_tones() {
         let d = tmp();
         let (mut r, h) = fm_radio();
+        let tape = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let o = key_logged(
-            Line::new(&mut r),
+            Tap {
+                line: Line::new(&mut r),
+                tape: tape.clone(),
+            },
             &["--seconds", "2", "--burst", "--transmit"],
             "",
             (false, false),
@@ -1609,6 +1763,12 @@ mod transmit_flag {
                 .iter()
                 .any(|x| x.0 == 0x09 && x.1 == [view::SECTION_CORE]),
             "a core read between PTT down and op 23: {f:?}"
+        );
+        assert!(
+            tape_between(&tape.borrow(), is_ptt_down, is_burst_on)
+                .windows(8)
+                .any(|w| w == b"state=tx"),
+            "a core reply showing state=tx between PTT down and op 23"
         );
         // max_ms = 2 s x 1000 = 0x07D0
         assert_eq!(f[on].1, [23, 1, 0xD0, 0x07]);

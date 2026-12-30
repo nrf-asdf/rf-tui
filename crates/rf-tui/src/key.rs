@@ -440,7 +440,15 @@ fn run<T: Transport>(
     let back = match left_alone {
         Some(why) => {
             if st.power != 0 {
-                not_put_back(&why, "unknown (perhaps still the lowest)", out, err);
+                // the power may never have been lowered (the fence can be lost first): no claim either way
+                let _ = writeln!(
+                    out,
+                    "power: NOT put back ({why}): the power level is unknown; check it with rf-tui live status"
+                );
+                let _ = writeln!(
+                    err,
+                    "warning: the power level was not put back ({why}): it is unknown; check it with rf-tui live status"
+                );
             }
             PowerBack::default()
         }
@@ -483,11 +491,7 @@ fn run<T: Transport>(
         let _ = writeln!(
             err,
             "warning: the 1750 Hz tone burst off failed ({e}); {} ({} ms)",
-            if matches!(ev.cleanup.released, Some(Ok(()))) {
-                "PTT up ended the burst, and the radio ends it by itself at its max_ms"
-            } else {
-                "the PTT release failed too, so the radio ends the burst by itself at its max_ms"
-            },
+            burst_off_reason(&ev.cleanup.released),
             plan.hold_ms
         );
     }
@@ -495,6 +499,33 @@ fn run<T: Transport>(
         EXIT_PASS
     } else {
         EXIT_FAIL
+    }
+}
+
+/// Why a burst whose op 23 off failed still ends, by what happened to the PTT release.
+fn burst_off_reason(released: &Option<Result<(), String>>) -> &'static str {
+    match released {
+        Some(Ok(())) => "PTT up ended the burst, and the radio ends it by itself at its max_ms",
+        Some(Err(_)) => {
+            "the PTT release failed too, so the radio ends the burst by itself at its max_ms"
+        }
+        None => {
+            "the PTT release was never attempted, so the radio ends the burst by itself at its max_ms"
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::burst_off_reason;
+
+    #[test]
+    fn the_burst_off_reason_follows_the_release() {
+        assert!(burst_off_reason(&Some(Ok(()))).starts_with("PTT up ended"));
+        assert!(burst_off_reason(&Some(Err("x".into()))).contains("failed too"));
+        let none = burst_off_reason(&None);
+        assert!(none.contains("never attempted"), "{none}");
+        assert!(!none.contains("failed too"), "{none}");
     }
 }
 
@@ -509,9 +540,10 @@ struct PowerBack {
     after: Option<String>,
 }
 
-/// The power level back to `found`'s, called only after [`run_onair`] has returned: RADIO op 7 `+1` through the
-/// control session (the fence confirmed blocking before each, [`ControlSession::command`]), one step at a time, each
-/// seen in the view; op 7 wraps at `power_count`, so from the lowest to level k takes k steps. Nothing is sent when
+/// The power level back to `found`'s, called only after [`run_onair`] has returned: RADIO op 7 through the control
+/// session (the fence confirmed blocking before each, [`ControlSession::command`]), one step at a time, each seen in
+/// the view: `+1` from below (op 7 wraps at `power_count`, so from the lowest to level k takes k steps), `-1` from
+/// above ([`power_step`]). Nothing is sent when
 /// the radio is already at it. A failure is [`not_put_back`], never a change to the result.
 fn put_power_back<T: Transport>(
     s: &mut ControlSession<T>,
@@ -547,11 +579,17 @@ fn put_power_back<T: Transport>(
             if st.power == found.power {
                 return Ok(());
             }
-            let want = (st.power + 1) % count;
-            s.command(|g| g.radio(RadioOp::Power(1)))
+            let step = power_step(st.power, found.power);
+            let want = if step < 0 {
+                st.power - 1
+            } else {
+                (st.power + 1) % count
+            };
+            let dir = if step < 0 { "down" } else { "up" };
+            s.command(|g| g.radio(RadioOp::Power(step)))
                 .map_err(|e| match e {
                     SessionError::FenceLost(_) => format!("{e}: RADIO op 7 not sent"),
-                    e => format!("RADIO op 7 step up: {e}"),
+                    e => format!("RADIO op 7 step {dir}: {e}"),
                 })?;
             let mut seen = false;
             for _ in 0..TRIES {
@@ -565,7 +603,7 @@ fn put_power_back<T: Transport>(
             }
             if !seen {
                 return Err(format!(
-                    "the radio's view does not show the next level up (it shows `{}`)",
+                    "the radio's view does not show the next level {dir} (it shows `{}`)",
                     st.power_name
                 ));
             }
@@ -574,7 +612,7 @@ fn put_power_back<T: Transport>(
             Ok(())
         } else {
             Err(format!(
-                "{count} steps up did not reach `{}` (the view shows `{}`)",
+                "{count} steps did not reach `{}` (the view shows `{}`)",
                 found.power_name, st.power_name
             ))
         }
@@ -599,6 +637,12 @@ fn put_power_back<T: Transport>(
         keyed,
         after: Some(st.power_name),
     }
+}
+
+/// Which way one RADIO op 7 step goes from level `now` to the one `found`: down (`-1`) when the radio is above it,
+/// up (`+1`) when below (op 7 wraps at `power_count`, so up from above would pass through every higher level).
+pub fn power_step(now: u32, found: u32) -> i8 {
+    if now > found { -1 } else { 1 }
 }
 
 /// The power level not put back: a line on `out` and a warning on `err`, both naming the command that sets it.
