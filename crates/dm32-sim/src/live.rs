@@ -695,6 +695,9 @@ impl Live {
         fresh.voice_capture = self.voice_capture;
         fresh.tones = self.tones;
         fresh.modes = self.modes;
+        fresh.tone_burst_built = self.tone_burst_built;
+        fresh.burst_refuse_on = self.burst_refuse_on;
+        fresh.burst_refuse_off = self.burst_refuse_off;
         fresh.power = fresh.channel_power();
         *self = fresh;
     }

@@ -1159,3 +1159,19 @@ fn op_23_writes_are_in_the_written_log_in_order() {
     assert!(at(RADIO, &[23, 1, 0x88, 0x13]) < at(RADIO, &[23, 0]));
     assert!(at(RADIO, &[23, 0]) < at(PTT, &[0, 0x10, 0x27]));
 }
+
+#[test]
+fn the_tone_burst_build_and_refuse_switches_survive_a_restart() {
+    let (mut r, h) = radio();
+    h.set_tone_burst_built(false);
+    h.restart();
+    assert!(!version_text(&mut r).contains("tone_burst_max_ms"));
+    assert_eq!(op(&mut r, &h, &[23, 1, 0x88, 0x13]), UNAVAILABLE);
+
+    h.set_tone_burst_built(true);
+    h.set_tone_burst_refuse(true, true);
+    h.restart();
+    assert!(version_text(&mut r).contains("tone_burst_max_ms="));
+    assert_eq!(op(&mut r, &h, &[23, 1, 0x88, 0x13]), UNAVAILABLE, "on");
+    assert_eq!(op(&mut r, &h, &[23, 0]), UNAVAILABLE, "off");
+}
