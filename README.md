@@ -856,15 +856,17 @@ turned off after PTT up and the fence re-blocked. The pass then also needs the r
 PTT up already ends it in the firmware. Refused with nothing sent (exit 3): `--burst` in DMR, or on a build without
 the tone burst (its VERSION has no `tone_burst_max_ms`); `--burst` with `--tone` is a usage error.
 
-**The power level is put back after the test.** The test reads the power level before it lowers it to the lowest
-(on the VFO that is the VFO's own setting), and once PTT is up and the fence is blocked again (or was never lifted:
-a refusal after the lowering, a declined confirmation) it steps it back, one RADIO op 7 step at a time, each seen
-in the radio's view (down from a higher level, up from a lower), and says `power: put back to <name> (level k of n),
-as found`. On a channel the test's lowest power is temporary anyway: a channel change or a restart reverts it. Nothing
-is sent when the radio is already at the level found. When the fence state is unknown at the end (exit 8) or the test itself panicked, the
-radio is left alone and the output says its level is unknown (check it with `rf-tui live status`). A level that cannot be put back is reported (`power: NOT put back
-(...)`, and a warning on stderr) with the command that sets it, `rf-tui live power next`; it never changes the exit
-code.
+**The power level is put back after the test.** The test reads the power level before it lowers it to the lowest (on
+the VFO that is the VFO's own setting), and once PTT is up and the fence is blocked again (or was never lifted: a
+refusal after the lowering, a declined confirmation) it waits for the radio's view to show it idle (PTT up is not
+the end of the over: a DMR tail or an FM end tone keeps it on air; it waits up to 4 s), then steps the level back,
+one RADIO op 7 step at a time, each seen in the radio's view (down from a higher level, up from a lower), and says
+`power: put back to <name> (level k of n), as found`. On a channel the test's lowest power is temporary anyway: a
+channel change or a restart reverts it. Nothing is sent when the radio is already at the level found. When the fence
+state is unknown at the end (exit 8), PTT up could not be confirmed, or the test itself panicked, the radio is left
+alone and the output says so (check it with `rf-tui live status`). A level that cannot be put back (the radio still
+on air after 4 s, a step refused) is reported (`power: NOT put back (...)`, and a warning on stderr) with the
+command that sets it, `rf-tui live power next`; it never changes the exit code.
 
 **`key --transmit` removes the operator-at-a-terminal guard.** It puts the confirmation on the command line, so a
 bench script can key the radio into a dummy load: no terminal is needed, nothing is asked, and whatever runs the

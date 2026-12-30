@@ -35,12 +35,15 @@
 //!
 //! **The power level put back**: the level the radio was at before the test lowered it (the first `status` read of
 //! the session) is put back once [`run_onair`] has returned (PTT up, the fence re-blocked and confirmed, or never
-//! lifted): RADIO op 7 `+1` through the control session, one step at a time, each seen in the view (op 7 wraps at
-//! `power_count`), until the level found shows ([`put_power_back`]). Nothing is sent when the radio is already at
-//! it (a refusal before the power was lowered, a level found at the lowest). After a pass, exit 9, exit 10 with the
-//! fence confirmed, a refusal after the lowering, or a declined confirmation; not when the fence state is unknown
-//! (exit 8) or the test body panicked, where the radio is left alone and the output says so. A restore that fails is
-//! a line on stdout and a warning on stderr naming `rf-tui live power next`, never a change to the exit code. The
+//! lifted) and the `core` view shows the radio idle (PTT up is not the end of the over: a DMR tail or an FM end tone
+//! keeps it on air; waited for up to [`IDLE_WAIT_MS`]): RADIO op 7 through the control session, one step at a time
+//! the short way, each seen in the view, until the level found shows ([`put_power_back`]). Nothing is sent when the
+//! radio is already at it (a refusal before the power was lowered, a level found at the lowest). After a pass, exit
+//! 9, exit 10 with the fence confirmed, a refusal after the lowering, or a declined confirmation; not when the fence
+//! state is unknown (exit 8), PTT went down and PTT up was not confirmed, or the test body panicked, where the radio
+//! is left alone and the output says so. A restore that fails (the radio still on air after the wait, a step
+//! refused) is a line on stdout and a warning on stderr naming `rf-tui live power next`, never a change to the
+//! exit code. The
 //! transmit log's `power_after` is the level name read back after it (null when not read).
 //!
 //! **Pass** (exit 0): the `core` view showed `state=tx` during the hold, and `txlim.refused` was the same before PTT
@@ -49,6 +52,7 @@
 
 use std::io::Write;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::time::{Duration, Instant};
 
 use dm32_proto::guard::ReadOnlyGuard;
 use dm32_proto::live::RadioOp;
@@ -59,9 +63,9 @@ use crate::confirm::ConfirmError;
 use crate::control::{ControlSession, Identified, LiveStatus, SessionError, read_status};
 use crate::live_cmd::{LiveEnv, fence_text, where_text};
 use crate::onair::{
-    Audio, EXIT_ABORTED, EXIT_FAIL, EXIT_FENCE, EXIT_PASS, EXIT_REFUSED, Evidence, OnAirError,
-    OperatorOk, Place, PlanFence, TONE_LEFT_ON, TxPlan, key_up, mhz, parrot_max_ms, run_onair,
-    split_refusal,
+    Audio, DMR_TAIL_MS, EXIT_ABORTED, EXIT_FAIL, EXIT_FENCE, EXIT_PASS, EXIT_REFUSED, Evidence,
+    OnAirError, OperatorOk, Place, PlanFence, TONE_LEFT_ON, TxPlan, key_up, mhz, parrot_max_ms,
+    run_onair, split_refusal,
 };
 use crate::test_cmd::{KeyArgs, TransmitLog, ask, finish, open_session, report_error};
 
@@ -435,6 +439,12 @@ fn run<T: Transport>(
         Err(OnAirError::Aborted { evidence, .. }) if evidence.panicked => {
             Some("the test panicked: the radio is left alone".to_string())
         }
+        // PTT went down and PTT up was not confirmed: it may still be held, keyed through the fence (checked only at
+        // key-up), so no control op until the radio's own time-out has let it go and the operator has looked
+        Ok(ev) if ptt_not_up(ev) => Some(PTT_NOT_UP.to_string()),
+        Err(OnAirError::Aborted { evidence, .. }) if ptt_not_up(evidence) => {
+            Some(PTT_NOT_UP.to_string())
+        }
         _ => None,
     };
     let back = match left_alone {
@@ -452,7 +462,7 @@ fn run<T: Transport>(
             }
             PowerBack::default()
         }
-        None => put_power_back(s, &st, out, err),
+        None => put_power_back(s, &st, env.poll, out, err),
     };
     if let Some(e) = entry.as_mut() {
         e.tx_seen_ms = seen;
@@ -517,7 +527,13 @@ fn burst_off_reason(released: &Option<Result<(), String>>) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::burst_off_reason;
+    use super::{burst_off_reason, power_step};
+
+    #[test]
+    fn the_power_step_direction_is_the_short_way() {
+        assert_eq!(power_step(4, 2), -1); // now, found
+        assert_eq!(power_step(0, 3), 1);
+    }
 
     #[test]
     fn the_burst_off_reason_follows_the_release() {
@@ -532,6 +548,48 @@ mod tests {
 /// How often the view is read for a power step to show.
 const TRIES: u32 = 6;
 
+/// How long [`put_power_back`] waits for the `core` view to show `state=idle` before each power step. PTT up does
+/// not end the over: a DMR over stays on air up to [`DMR_TAIL_MS`] (1.8 s: three end-tone tail holds, the
+/// superframe and the queued bursts), and an FM over keeps its roger beep (2 x 100 ms) or end tone (the firmware cuts
+/// a tone sequence at 900 ms, `SIG_MAX_MS`) and then a DCS tail (300 ms), about 1.2 s at most. 4 s is more than
+/// twice either; a radio still on air after it is kept on air by something else, and the power is left alone.
+const IDLE_WAIT_MS: u32 = 4000;
+const _: () = assert!(IDLE_WAIT_MS >= 2 * DMR_TAIL_MS);
+
+/// Why the power is left alone after a run that keyed and could not confirm PTT up.
+const PTT_NOT_UP: &str =
+    "PTT up was not confirmed, so PTT may still be held: the radio is left alone";
+
+/// PTT down was sent and PTT up not confirmed.
+fn ptt_not_up(ev: &Evidence) -> bool {
+    ev.keyed && !matches!(ev.cleanup.released, Some(Ok(())))
+}
+
+/// The `core` view read until it shows `state=idle`, every `poll`, for at most [`IDLE_WAIT_MS`]: the view, or why not.
+fn wait_idle<T: Transport>(
+    s: &mut ControlSession<T>,
+    poll: Duration,
+) -> Result<LiveStatus, String> {
+    let bound = Duration::from_millis(u64::from(IDLE_WAIT_MS));
+    let t0 = Instant::now();
+    loop {
+        let st = s
+            .status()
+            .map_err(|e| format!("reading the radio's view: {e}"))?;
+        if st.state == "idle" {
+            return Ok(st);
+        }
+        let gone = t0.elapsed();
+        if gone >= bound {
+            return Err(format!(
+                "the radio was still on air after {} s",
+                IDLE_WAIT_MS / 1000
+            ));
+        }
+        std::thread::sleep(poll.max(Duration::from_millis(20)).min(bound - gone));
+    }
+}
+
 /// What [`put_power_back`] saw: the level the radio was at after the test, before any step (after a key-up, the
 /// level it keyed at), and the level read back at the end. `None`: not read.
 #[derive(Debug, Default)]
@@ -543,11 +601,12 @@ struct PowerBack {
 /// The power level back to `found`'s, called only after [`run_onair`] has returned: RADIO op 7 through the control
 /// session (the fence confirmed blocking before each, [`ControlSession::command`]), one step at a time, each seen in
 /// the view: `+1` from below (op 7 wraps at `power_count`, so from the lowest to level k takes k steps), `-1` from
-/// above ([`power_step`]). Nothing is sent when
+/// above ([`power_step`]). Before each step the view must show the radio idle ([`wait_idle`]). Nothing is sent when
 /// the radio is already at it. A failure is [`not_put_back`], never a change to the result.
 fn put_power_back<T: Transport>(
     s: &mut ControlSession<T>,
     found: &LiveStatus,
+    poll: Duration,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> PowerBack {
@@ -576,6 +635,11 @@ fn put_power_back<T: Transport>(
     let count = st.power_count.max(1);
     let why = (|| -> Result<(), String> {
         for _ in 0..count {
+            if st.power == found.power {
+                return Ok(());
+            }
+            // never while the radio is on air: PTT up is not the end of the over (a DMR tail, an FM end tone)
+            st = wait_idle(s, poll)?;
             if st.power == found.power {
                 return Ok(());
             }
@@ -641,7 +705,7 @@ fn put_power_back<T: Transport>(
 
 /// Which way one RADIO op 7 step goes from level `now` to the one `found`: down (`-1`) when the radio is above it,
 /// up (`+1`) when below (op 7 wraps at `power_count`, so up from above would pass through every higher level).
-pub fn power_step(now: u32, found: u32) -> i8 {
+fn power_step(now: u32, found: u32) -> i8 {
     if now > found { -1 } else { 1 }
 }
 

@@ -15,7 +15,7 @@ use dm32_proto::guard::ReadOnlyGuard;
 use dm32_proto::identify::Timing;
 use dm32_proto::transport::Transport;
 use dm32_proto::view;
-use dm32_sim::{Fence, LiveVfo, SimConfig, SimHandle, SimRadio};
+use dm32_sim::{Fence, LiveVfo, SimConfig, SimHandle, SimRadio, TxTones};
 use rf_tui::confirm::Tty;
 use rf_tui::live_cmd::{LiveCmd, LiveEnv, run_live_with};
 use rf_tui::test_cmd::{TestCmd, run_test_with};
@@ -1181,12 +1181,134 @@ fn power_above_the_found_level_is_stepped_down() {
     );
 }
 
+/// A DMR over stays on air after PTT up while its end tone plays (up to three superframe holds): the power is put
+/// back only once the radio's view shows it idle, never during the tail.
 #[test]
-fn the_power_step_direction_is_the_short_way() {
-    use rf_tui::key::power_step;
-    assert_eq!(power_step(4, 2), -1); // now, found
-    assert_eq!(power_step(0, 3), 1);
-    assert_eq!(power_step(2, 2), 1);
+fn power_put_back_only_after_the_dmr_tail() {
+    let (mut r, h) = radio_at(&["zone", "2"]);
+    h.set_power(2);
+    h.set_tx_tones(TxTones {
+        dmr_end_tone_ms: Some(1500),
+        ..TxTones::default()
+    });
+    // the transmission's time on air when each op 7 reached the radio: still growing means still on air
+    let at_op7 = std::cell::RefCell::new(Vec::new());
+    let o = key(
+        Line::with(&mut r, |f, h| {
+            if f.0 == RADIO && f.1.first() == Some(&7) && !h.tx_log().is_empty() {
+                at_op7.borrow_mut().push(h.tx_log().last().unwrap().ms);
+            }
+        }),
+        &["--seconds", "1"],
+    );
+    assert_eq!(o.code, 0, "{}", o.text());
+    let end = h.tx_log().last().unwrap().ms;
+    let seen = at_op7.borrow().clone();
+    assert_eq!(seen.len(), 2, "two steps up after the over: {seen:?}");
+    assert!(
+        seen.iter().all(|&ms| ms == end),
+        "op 7 sent while on air: at {seen:?}, the over ended at {end} ms"
+    );
+    assert_eq!(core_key(&mut r, "power"), "2");
+    assert!(o.out.contains("power: put back to M"), "{}", o.out);
+}
+
+/// Both PTT-up attempts lost on the line: PTT may still be held, so the radio is left alone, no op 7 after PTT down.
+#[test]
+fn power_left_alone_when_ptt_up_failed() {
+    let (mut r, h) = fm_radio();
+    h.set_power(2);
+    let o = key(
+        Line::faulty(&mut r, |f| {
+            if is_release(f) {
+                Fault::Lose
+            } else {
+                Fault::Pass
+            }
+        }),
+        &["--seconds", "1"],
+    );
+    let f = frames(&h);
+    let down = f.iter().position(is_ptt_down).expect("PTT went down");
+    assert!(
+        !f[down..]
+            .iter()
+            .any(|x| x.0 == RADIO && x.1.first() == Some(&7)),
+        "no op 7 after PTT down: {f:?}\n{}",
+        o.text()
+    );
+    assert!(o.out.contains("power: NOT put back (PTT up"), "{}", o.out);
+    assert!(
+        o.err.contains("warning: the power level was not put back"),
+        "{}",
+        o.err
+    );
+    // the radio's own time-out lets PTT go; the power stays as the test left it
+    h.advance(2000);
+    assert_eq!(core_key(&mut r, "power"), "0");
+}
+
+/// An FM end tone longer than the wait: the radio never shows idle in time, so the power is not put back, the exit
+/// code is the test's own, and the output says so with the command that sets it.
+#[test]
+fn power_not_put_back_when_the_radio_stays_on_air() {
+    let (mut r, h) = fm_radio();
+    h.set_power(2);
+    h.set_tx_tones(TxTones {
+        fm_end_tone_ms: Some(8000),
+        ..TxTones::default()
+    });
+    let o = key(Line::new(&mut r), &["--seconds", "1"]);
+    assert_eq!(o.code, 0, "{}", o.text());
+    assert!(
+        o.out
+            .contains("power: NOT put back (the radio was still on air after 4 s): it is L-;"),
+        "{}",
+        o.out
+    );
+    assert!(o.out.contains("rf-tui live power next"), "{}", o.out);
+    assert!(
+        o.err.contains("warning: the power level was not put back"),
+        "{}",
+        o.err
+    );
+    assert!(!frames(&h).iter().any(is_power_up), "{:?}", frames(&h));
+}
+
+/// Refused after the power was lowered (the VFO retuned at the last step down, so the recheck fails): exit 3 and
+/// the power put back.
+#[test]
+fn power_put_back_after_a_refusal_after_lowering() {
+    let (mut r, h) = fm_radio();
+    h.set_live_vfo(Some(LiveVfo {
+        rx_hz: 145_500_000,
+        tx_hz: 145_500_000,
+        ..LiveVfo::default()
+    }));
+    h.set_power(2);
+    // the second step down (M to L to L-) is the last before the plan is shown
+    let mut downs = 0;
+    let o = key(
+        Line::with(&mut r, move |f, h| {
+            if f.0 == RADIO && f.1 == [7, 0xFF] {
+                downs += 1;
+            }
+            if f.0 == RADIO && f.1 == [7, 0xFF] && downs == 2 {
+                h.set_live_vfo(Some(LiveVfo {
+                    rx_hz: 145_550_000,
+                    tx_hz: 145_550_000,
+                    ..LiveVfo::default()
+                }));
+                h.set_power(0);
+            }
+        }),
+        &[],
+    );
+    assert_eq!(o.code, 3, "{}", o.text());
+    assert!(o.err.contains("the plan says 145.500000 MHz"), "{}", o.err);
+    assert!(!frames(&h).iter().any(is_tx_class));
+    assert!(o.out.contains("power: put back to M"), "{}", o.out);
+    assert_eq!(core_key(&mut r, "power"), "2");
 }
 
 /// The frame itself: a plan with the DMR test tone in FM is refused before anything is lifted (parrot is always
