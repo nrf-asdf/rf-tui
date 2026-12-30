@@ -373,8 +373,9 @@ pub fn control_allowed(frame: &[u8]) -> bool {
     frame_ok(frame, control_payload_ok)
 }
 
-/// The transmit allowlist, on a whole frame: PTT (time-out 1-10 000 ms), RADIO op 33, RADIO op 23 (burst on with a time-out of 1-10 000 ms, or off), RADIO op 35 with exactly one
-/// frequency or lifting the fence (`[35, 0, 0]`), a valid frame, no stream hazard. Nothing else (the control ops go through the [`ControlGuard`]).
+/// The transmit allowlist, on a whole frame: PTT (time-out 1-10 000 ms), RADIO op 33, RADIO op 23 (burst on with a
+/// time-out of 1-10 000 ms, or off), RADIO op 35 with exactly one frequency or lifting the fence (`[35, 0, 0]`), a
+/// valid frame, no stream hazard. Nothing else (the control ops go through the [`ControlGuard`]).
 pub fn tx_allowed(frame: &[u8]) -> bool {
     frame_ok(frame, tx_payload_ok)
 }

@@ -1926,6 +1926,8 @@ impl Live {
                 self.burst_on = true;
                 self.burst_end = Some(now.wrapping_add(max));
             }
+            // Already on the air in a way a burst cannot join: a DMR transmission, one the radio keyed by itself, or
+            // a PTT whose line is no longer held. The firmware's refusal beep (radio_sm.c:9859-9873), the request OK.
             Some(_) => self.deny_beeps += 1,
             None => {
                 if let Some(hz) = self.chan().map(|c| c.tx_hz)

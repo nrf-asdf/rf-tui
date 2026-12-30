@@ -282,7 +282,7 @@ fn tx_allowlist_admits_only_ptt_tone_and_one_fence() {
     assert!(tx_allowed(&radio(&[23, 1, 0x88, 0x13])));
     assert!(tx_allowed(&radio(&[23, 0])));
 
-    let refused: [(&str, Vec<u8>); 18] = [
+    let refused: [(&str, Vec<u8>); 19] = [
         (
             "op 35 n=2",
             radio(&[35, 0, 2, 0x58, 0x9F, 0xCB, 0x19, 0x58, 0x9F, 0xCB, 0x19]),
@@ -303,6 +303,7 @@ fn tx_allowlist_admits_only_ptt_tone_and_one_fence() {
         ("op 23 burst", radio(&[23, 1])),
         ("op 23 on 0 ms", radio(&[23, 1, 0, 0])),
         ("op 23 on 10001 ms", radio(&[23, 1, 0x11, 0x27])),
+        ("op 23 off with one trailing byte", radio(&[23, 0, 0])),
         ("op 23 off with trailing bytes", radio(&[23, 0, 0, 0])),
         ("op 23 off with a max_ms", radio(&[23, 0, 0x88, 0x13])),
         ("op 23 on byte not 0/1", radio(&[23, 2, 0x88, 0x13])),

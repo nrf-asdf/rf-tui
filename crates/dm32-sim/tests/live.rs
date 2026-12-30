@@ -1105,6 +1105,56 @@ fn a_self_keyed_tone_burst_still_keys_and_off_unkeys() {
 }
 
 #[test]
+fn a_restart_during_a_tone_burst_ends_it() {
+    let (mut r, h) = radio();
+    assert_eq!(ptt(&mut r, true, 10000).0, OK);
+    h.advance(300);
+    assert_eq!(op(&mut r, &h, &[23, 1, 0x88, 0x13]), OK);
+    assert_eq!(burst_view(&mut r), "1");
+    h.restart();
+    assert_eq!(burst_view(&mut r), "0", "the burst is gone after a restart");
+    assert_ne!(core(&mut r).state, "tx");
+    h.advance(6000);
+    assert_eq!(burst_view(&mut r), "0");
+}
+
+/// Firmware `tone_burst(on)` returns at once when a burst is already sounding (radio_sm.c:9851): the first
+/// `max_ms` stands, a second on neither extends nor shortens it.
+#[test]
+fn a_second_tone_burst_on_during_a_burst_is_ok_and_does_not_extend_max_ms() {
+    let (mut r, h) = radio();
+    assert_eq!(ptt(&mut r, true, 10000).0, OK);
+    h.advance(300);
+    assert_eq!(op(&mut r, &h, &[23, 1, 0xE8, 0x03]), OK); // 1000 ms
+    h.advance(600);
+    let beeps = h.deny_beeps();
+    assert_eq!(op(&mut r, &h, &[23, 1, 0x88, 0x13]), OK); // asks for 5000 ms
+    assert_eq!(h.deny_beeps(), beeps, "no beep: it is ignored");
+    h.advance(300);
+    assert_eq!(burst_view(&mut r), "1", "900 ms in: still sounding");
+    h.advance(200);
+    assert_eq!(burst_view(&mut r), "0", "ended at the first 1000 ms");
+    assert_eq!(core(&mut r).state, "tx");
+    assert_eq!(ptt(&mut r, false, 10000).0, OK);
+}
+
+#[test]
+fn a_self_keyed_tone_burst_ends_and_unkeys_at_max_ms() {
+    let (mut r, h) = radio();
+    assert_eq!(op(&mut r, &h, &[23, 1, 0xE8, 0x03]), OK); // 1000 ms
+    assert_eq!(burst_view(&mut r), "1");
+    h.advance(800);
+    assert_eq!(burst_view(&mut r), "1");
+    h.advance(400);
+    assert_eq!(burst_view(&mut r), "0");
+    assert_ne!(
+        core(&mut r).state,
+        "tx",
+        "the burst's own key ended with it"
+    );
+}
+
+#[test]
 fn a_build_without_the_tone_burst_has_no_version_key_and_answers_unavailable() {
     let (mut r, h) = radio();
     assert!(version_text(&mut r).contains("tone_burst_max_ms="));
