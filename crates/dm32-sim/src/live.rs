@@ -489,6 +489,15 @@ pub(crate) struct Live {
     pub(crate) voice_capture: bool,
     /// Test hook: `scan.built=0` (a build without the scanner) while dual watch can still be active.
     pub(crate) scan_unbuilt: bool,
+    /// Test hooks: a build without the tone burst (op 23 UNAVAILABLE), or one whose op 23 on / off is refused.
+    pub(crate) tone_burst_built: bool,
+    pub(crate) burst_refuse_on: bool,
+    pub(crate) burst_refuse_off: bool,
+    /// The 1750 Hz tone is sounding (`view.tone_burst`), from op 23 on until off, `burst_end`, PTT up or the end of
+    /// the transmission.
+    burst_on: bool,
+    /// When a burst under a held PTT ends by itself (`burst_end_ms`); a self-keyed burst ends with its `end_at`.
+    burst_end: Option<u32>,
     /// The modes the build runs, by `radio_mode_t` (0 FM, 1 DMR, 2 P25, 3 NXDN, 4 YSF, 5 M17), from VERSION's
     /// `features=` (`build_modes_now` lists a mode only where the board runs it, build_info.c:239-268).
     pub(crate) modes: [bool; 6],
@@ -627,6 +636,11 @@ impl Live {
             test_tone: true,
             voice_capture: false,
             scan_unbuilt: false,
+            tone_burst_built: true,
+            burst_refuse_on: false,
+            burst_refuse_off: false,
+            burst_on: false,
+            burst_end: None,
             modes: [true, true, false, false, false, false],
             voice_test: false,
             vcap_want: 0,
@@ -805,6 +819,7 @@ impl Live {
             ts.extend(tx.permit_until);
             ts.extend(tx.end_at);
         }
+        ts.extend(self.burst_end);
         for c in &self.air {
             match c.state {
                 AirState::Waiting => ts.push(c.start),
@@ -855,6 +870,12 @@ impl Live {
             && due(at, t)
         {
             self.permit_done(at);
+        }
+        if let Some(end) = self.burst_end
+            && due(end, t)
+        {
+            self.burst_on = false; // radio_sm.c:11510: its "off" never came; the key stays
+            self.burst_end = None;
         }
         if let Some(end) = self.tx.as_ref().and_then(|x| x.end_at)
             && due(end, t)
@@ -1033,6 +1054,9 @@ impl Live {
         if tx.why != TxWhy::Ptt || tx.end_at.is_some() {
             return;
         }
+        // PTT up ends the tone with the transmission it was in (radio_sm.c `ptt_release`)
+        self.burst_on = false;
+        self.burst_end = None;
         if tx.permit_until.is_some() {
             self.tx = None;
             return;
@@ -1185,6 +1209,8 @@ impl Live {
         let len = t.wrapping_sub(tx.start);
         self.tx_log[tx.log].ms = len;
         self.tx_end = Some(t);
+        self.burst_on = false;
+        self.burst_end = None;
         if tx.dmr && tx.why == TxWhy::Ptt {
             // call.ms back to 0, src / dst kept (radio_sm.c:2686-2703 copies them only while not idle)
             self.call.active = false;
@@ -1864,18 +1890,42 @@ impl Live {
         } else {
             max
         };
+        if !self.tone_burst_built
+            || (on == 0 && self.burst_refuse_off)
+            || (on != 0 && self.burst_refuse_on)
+        {
+            return ST_UNAVAILABLE;
+        }
         if on == 0 {
-            if self.tx.as_ref().is_some_and(|t| t.why == TxWhy::Auto) {
+            // radio_sm.c `tone_burst` off: the tone stops; the key is let go only when the burst itself keyed
+            let was = std::mem::take(&mut self.burst_on);
+            self.burst_end = None;
+            if was && self.tx.as_ref().is_some_and(|t| t.why == TxWhy::Auto) {
                 self.tx_finish(now);
             }
             return ST_OK;
         }
-        if self.is_dmr() || self.transmitting() {
+        if self.burst_on {
+            return ST_OK;
+        }
+        if self.is_dmr() {
             self.deny_beeps += 1;
             return ST_OK;
         }
-        if let Some(hz) = self.chan().map(|c| c.tx_hz) {
-            self.auto_tx(now, hz, max);
+        match self.tx.as_ref().map(|t| (t.why, t.dmr)) {
+            // PTT held in FM: the burst plays in the transmission, until off, `max`, or its end
+            Some((TxWhy::Ptt, false)) if self.ptt_line_now(now) => {
+                self.burst_on = true;
+                self.burst_end = Some(now.wrapping_add(max));
+            }
+            Some(_) => self.deny_beeps += 1,
+            None => {
+                if let Some(hz) = self.chan().map(|c| c.tx_hz)
+                    && self.auto_tx(now, hz, max)
+                {
+                    self.burst_on = true;
+                }
+            }
         }
         ST_OK
     }
@@ -2251,6 +2301,7 @@ impl Live {
         line(t, "scan.built", u8::from(!self.scan_unbuilt));
         line(t, "scan", self.scan);
         line(t, "scan_phase", "listen");
+        line(t, "tone_burst", u8::from(self.burst_on));
         // dual watch (op 20 command 3) shows its two channels: the current one and the VFO
         if self.scan == "dual" {
             line(t, "dual.a", format!("{}:{}", self.zone, self.pos));

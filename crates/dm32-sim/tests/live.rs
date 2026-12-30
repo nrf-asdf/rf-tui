@@ -1018,3 +1018,144 @@ fn the_vfo_keeps_its_power_and_a_channel_leaves_it() {
     assert_eq!(core_key(&mut r, "vfo"), "0");
     assert_eq!(h.channel(), 1);
 }
+
+// ---- RADIO op 23, the 1750 Hz tone burst ----
+
+const UNAVAILABLE: u8 = 4;
+
+fn burst_view(r: &mut SimRadio) -> String {
+    read_section(r, T, view::SECTION_FEATURES, "features")
+        .unwrap()
+        .get("tone_burst")
+        .expect("the features view has tone_burst")
+        .to_string()
+}
+
+fn version_text(r: &mut SimRadio) -> String {
+    let (_, rest) = req(r, dm32_proto::debuglink::CMD_VERSION, &[]);
+    String::from_utf8_lossy(&rest).into_owned()
+}
+
+#[test]
+fn a_tone_burst_plays_in_a_held_fm_transmission_and_off_leaves_the_key_down() {
+    let (mut r, h) = radio();
+    assert_eq!(burst_view(&mut r), "0");
+    assert_eq!(ptt(&mut r, true, 10000).0, OK);
+    h.advance(300);
+    assert_eq!(core(&mut r).state, "tx");
+    assert_eq!(op(&mut r, &h, &[23, 1, 0x88, 0x13]), OK);
+    assert_eq!(burst_view(&mut r), "1");
+    assert_eq!(h.deny_beeps(), 0);
+    assert_eq!(h.tx_log().len(), 1, "no second keying");
+    assert_eq!(op(&mut r, &h, &[23, 0]), OK);
+    assert_eq!(burst_view(&mut r), "0");
+    assert_eq!(core(&mut r).state, "tx", "the burst did not key: PTT stays");
+    assert_eq!(ptt(&mut r, false, 10000).0, OK);
+}
+
+#[test]
+fn releasing_ptt_ends_the_tone_burst() {
+    let (mut r, h) = radio();
+    assert_eq!(ptt(&mut r, true, 10000).0, OK);
+    h.advance(300);
+    assert_eq!(op(&mut r, &h, &[23, 1, 0x88, 0x13]), OK);
+    assert_eq!(burst_view(&mut r), "1");
+    assert_eq!(ptt(&mut r, false, 10000).0, OK);
+    assert_eq!(burst_view(&mut r), "0");
+    h.advance(1000);
+    assert_eq!(burst_view(&mut r), "0");
+}
+
+#[test]
+fn the_tone_burst_ends_at_max_ms_on_the_sim_clock_and_the_key_stays() {
+    let (mut r, h) = radio();
+    assert_eq!(ptt(&mut r, true, 10000).0, OK);
+    h.advance(300);
+    assert_eq!(op(&mut r, &h, &[23, 1, 0xE8, 0x03]), OK); // 1000 ms
+    h.advance(800);
+    assert_eq!(burst_view(&mut r), "1");
+    h.advance(400);
+    assert_eq!(burst_view(&mut r), "0");
+    assert_eq!(core(&mut r).state, "tx");
+    assert_eq!(ptt(&mut r, false, 10000).0, OK);
+}
+
+#[test]
+fn a_tone_burst_in_a_dmr_transmission_is_refused_with_the_error_beep() {
+    let (mut r, h) = radio();
+    to_dmr(&mut r, &h);
+    assert_eq!(ptt(&mut r, true, 10000).0, OK);
+    h.advance(600);
+    let beeps = h.deny_beeps();
+    assert_eq!(op(&mut r, &h, &[23, 1, 0x88, 0x13]), OK);
+    assert_eq!(burst_view(&mut r), "0");
+    assert_eq!(h.deny_beeps(), beeps + 1);
+    assert_eq!(ptt(&mut r, false, 10000).0, OK);
+}
+
+#[test]
+fn a_self_keyed_tone_burst_still_keys_and_off_unkeys() {
+    let (mut r, h) = radio();
+    assert_eq!(op(&mut r, &h, &[23, 1, 0x88, 0x13]), OK);
+    assert_eq!(burst_view(&mut r), "1");
+    assert_eq!(core(&mut r).state, "tx");
+    assert_eq!(op(&mut r, &h, &[23, 0]), OK);
+    assert_eq!(burst_view(&mut r), "0");
+    assert_ne!(core(&mut r).state, "tx");
+}
+
+#[test]
+fn a_build_without_the_tone_burst_has_no_version_key_and_answers_unavailable() {
+    let (mut r, h) = radio();
+    assert!(version_text(&mut r).contains("tone_burst_max_ms="));
+    h.set_tone_burst_built(false);
+    assert!(!version_text(&mut r).contains("tone_burst_max_ms"));
+    assert_eq!(op(&mut r, &h, &[23, 1, 0x88, 0x13]), UNAVAILABLE);
+    assert_eq!(op(&mut r, &h, &[23, 0]), UNAVAILABLE);
+    assert!(h.tx_log().is_empty());
+    h.set_tone_burst_built(true);
+    assert!(version_text(&mut r).contains("tone_burst_max_ms="));
+}
+
+#[test]
+fn the_tone_burst_refusal_hook_refuses_on_and_off_separately_with_version_unchanged() {
+    let (mut r, h) = radio();
+    assert_eq!(ptt(&mut r, true, 10000).0, OK);
+    h.advance(300);
+    h.set_tone_burst_refuse(true, false);
+    assert_eq!(op(&mut r, &h, &[23, 1, 0x88, 0x13]), UNAVAILABLE);
+    assert_eq!(burst_view(&mut r), "0");
+    assert!(version_text(&mut r).contains("tone_burst_max_ms="));
+    h.set_tone_burst_refuse(false, true);
+    assert_eq!(op(&mut r, &h, &[23, 1, 0x88, 0x13]), OK);
+    assert_eq!(burst_view(&mut r), "1");
+    assert_eq!(op(&mut r, &h, &[23, 0]), UNAVAILABLE);
+    assert_eq!(burst_view(&mut r), "1", "the refused off changed nothing");
+    h.set_tone_burst_refuse(false, false);
+    assert_eq!(op(&mut r, &h, &[23, 0]), OK);
+    assert_eq!(burst_view(&mut r), "0");
+    assert_eq!(ptt(&mut r, false, 10000).0, OK);
+}
+
+#[test]
+fn op_23_writes_are_in_the_written_log_in_order() {
+    let (mut r, h) = radio();
+    assert_eq!(ptt(&mut r, true, 10000).0, OK);
+    h.advance(300);
+    assert_eq!(op(&mut r, &h, &[23, 1, 0x88, 0x13]), OK);
+    assert_eq!(op(&mut r, &h, &[23, 0]), OK);
+    assert_eq!(ptt(&mut r, false, 10000).0, OK);
+    let mut d = Decoder::new();
+    let mut frames = Vec::new();
+    for w in h.written() {
+        d.feed(&w);
+        while let Some(f) = d.next_frame() {
+            let f = f.unwrap();
+            frames.push((f.cmd, f.payload));
+        }
+    }
+    let at = |cmd: u8, p: &[u8]| frames.iter().position(|f| f.0 == cmd && f.1 == p).unwrap();
+    assert!(at(PTT, &[1, 0x10, 0x27]) < at(RADIO, &[23, 1, 0x88, 0x13]));
+    assert!(at(RADIO, &[23, 1, 0x88, 0x13]) < at(RADIO, &[23, 0]));
+    assert!(at(RADIO, &[23, 0]) < at(PTT, &[0, 0x10, 0x27]));
+}

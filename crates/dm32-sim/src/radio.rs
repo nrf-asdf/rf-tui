@@ -856,16 +856,21 @@ impl Sim {
     /// VERSION's text: without the DMR test tone (`set_features`), `features=` without `DMR`.
     fn version_text(&self) -> String {
         let text = self.cfg.version_text.clone();
-        if self.live.as_ref().is_none_or(|l| l.test_tone) {
+        let (test_tone, burst) = self
+            .live
+            .as_ref()
+            .map_or((true, true), |l| (l.test_tone, l.tone_burst_built));
+        if test_tone && burst {
             return text;
         }
         text.lines()
+            .filter(|l| burst || !l.starts_with("tone_burst_max_ms="))
             .map(|l| match l.strip_prefix("features=") {
-                Some(f) => {
+                Some(f) if !test_tone => {
                     let kept: Vec<&str> = f.split(',').filter(|x| *x != "DMR").collect();
                     format!("features={}\n", kept.join(","))
                 }
-                None => format!("{l}\n"),
+                _ => format!("{l}\n"),
             })
             .collect()
     }
@@ -1653,6 +1658,21 @@ impl SimHandle {
         l.test_tone = test_tone;
         l.modes[1] = test_tone;
         l.voice_capture = voice_capture;
+    }
+
+    /// Test hook: the build has the 1750 Hz tone burst (default). Off: VERSION drops `tone_burst_max_ms=` and RADIO op
+    /// 23 answers UNAVAILABLE.
+    pub fn set_tone_burst_built(&self, on: bool) {
+        self.sim().live().tone_burst_built = on;
+    }
+
+    /// Test hook: RADIO op 23 on (`on`) and / or off (`off`) answers UNAVAILABLE while VERSION still carries
+    /// `tone_burst_max_ms`; both default false. Lets a host see a burst fail mid-key, or its off fail.
+    pub fn set_tone_burst_refuse(&self, on: bool, off: bool) {
+        let mut s = self.sim();
+        let l = s.live();
+        l.burst_refuse_on = on;
+        l.burst_refuse_off = off;
     }
 
     /// Test hook: the features view says `scan.built=0` (dual watch is reported regardless, as the firmware does).
