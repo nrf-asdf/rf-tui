@@ -504,6 +504,9 @@ pub struct Evidence {
     pub burst_sent: bool,
     /// A hold poll after the burst was sent read the `features` view showing `tone_burst=1`.
     pub burst_seen: bool,
+    /// The test body panicked: the frame caught it, released PTT and re-blocked (an `Aborted`). A caller leaves the
+    /// radio alone after it (`test key` does not put the power back).
+    pub panicked: bool,
 }
 
 /// What the output says when the test tone could not be turned off.
@@ -741,6 +744,7 @@ fn transmit<T: Transport>(
                     // a panic says nothing of how far it got: assume PTT went down, and the burst on
                     keyed: true,
                     burst_sent: plan.audio == Audio::Burst,
+                    panicked: true,
                     ..Evidence::default()
                 },
             )),

@@ -856,8 +856,14 @@ turned off after PTT up and the fence re-blocked. The pass then also needs the r
 PTT up already ends it in the firmware. Refused with nothing sent (exit 3): `--burst` in DMR, or on a build without
 the tone burst (its VERSION has no `tone_burst_max_ms`); `--burst` with `--tone` is a usage error.
 
-**On the VFO** the power level is the VFO's own setting: the test sets it to the lowest before it asks you, and
-the VFO keeps that after the test, even if you answer anything but `transmit` (set it again with `live power`). On a channel the lowest power is temporary, as after `parrot`.
+**The power level is put back after the test.** The test reads the power level before it lowers it to the lowest
+(on the VFO that is the VFO's own setting), and once PTT is up and the fence is blocked again (or was never lifted:
+a refusal after the lowering, a declined confirmation) it steps it back up, one RADIO op 7 step at a time, each seen
+in the radio's view, and says `power: put back to <name> (level k of n), as found`. Nothing is sent when the radio
+is already at the level found. When the fence state is unknown at the end (exit 8) or the test itself panicked, the
+radio is left alone and the output says so. A level that cannot be put back is reported (`power: NOT put back
+(...)`, and a warning on stderr) with the command that sets it, `rf-tui live power next`; it never changes the exit
+code.
 
 **`key --transmit` removes the operator-at-a-terminal guard.** It puts the confirmation on the command line, so a
 bench script can key the radio into a dummy load: no terminal is needed, nothing is asked, and whatever runs the
@@ -871,8 +877,8 @@ probe always ask at a terminal.
 
 **The transmit log.** Every `key` run that reaches the plan (typed, `--transmit`, or declined) appends one JSON line
 to `transmit-log.jsonl` in the data dir: `time_utc`, `port`, `tx_hz`, `rx_hz`, `mode`, `power`, `seconds`,
-`confirmed_by` (`typed`, `flag` or `declined`), `exit_code`, `audio` (`mic`, `test tone` or `burst 1750 Hz`) and
-`tx_seen_ms` (null when transmitting was never seen; `exit_code` is `"panic"` for a run that panicked after the plan, logged before the panic goes on). A run
+`confirmed_by` (`typed`, `flag` or `declined`), `exit_code`, `audio` (`mic`, `test tone` or `burst 1750 Hz`),
+`power_after` (the power level's name read back after it was put back, null when not read) and `tx_seen_ms` (null when transmitting was never seen; `exit_code` is `"panic"` for a run that panicked after the plan, logged before the panic goes on). A run
 refused before the plan is not logged. The log is written only to a regular file (or a new one): anything else in
 its place, a FIFO for one, is skipped with a warning, never waited on. A log that cannot be written gives a warning on stderr and never
 changes the run or its exit code.

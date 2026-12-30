@@ -34,12 +34,30 @@ struct Line<'a> {
     r: &'a mut SimRadio,
     h: SimHandle,
     after: Option<Rule<'a>>,
+    fault: Option<FaultRule<'a>>,
 }
+
+/// What a faulty line does with a frame.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Fault {
+    Pass,
+    /// The bytes never reach the radio; the write fails.
+    Lose,
+    /// The radio gets them, then the host panics.
+    PanicAfter,
+}
+
+type FaultRule<'a> = Box<dyn FnMut(&(u8, Vec<u8>)) -> Fault + 'a>;
 
 impl<'a> Line<'a> {
     fn new(r: &'a mut SimRadio) -> Self {
         let h = r.handle();
-        Self { r, h, after: None }
+        Self {
+            r,
+            h,
+            after: None,
+            fault: None,
+        }
     }
     fn with(r: &'a mut SimRadio, f: impl FnMut(&(u8, Vec<u8>), &SimHandle) + 'a) -> Self {
         let h = r.handle();
@@ -47,6 +65,17 @@ impl<'a> Line<'a> {
             r,
             h,
             after: Some(Box::new(f)),
+            fault: None,
+        }
+    }
+    /// A line that loses a frame, or panics after one, as `f` says.
+    fn faulty(r: &'a mut SimRadio, f: impl FnMut(&(u8, Vec<u8>)) -> Fault + 'a) -> Self {
+        let h = r.handle();
+        Self {
+            r,
+            h,
+            after: None,
+            fault: Some(Box::new(f)),
         }
     }
 }
@@ -60,7 +89,20 @@ fn decode(w: &[u8]) -> Option<(u8, Vec<u8>)> {
 
 impl Transport for Line<'_> {
     fn write_all(&mut self, b: &[u8]) -> std::io::Result<()> {
+        let fault = match (decode(b), &mut self.fault) {
+            (Some(f), Some(rule)) => rule(&f),
+            _ => Fault::Pass,
+        };
+        if fault == Fault::Lose {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "simulated line fault",
+            ));
+        }
         self.r.write_all(b)?;
+        if fault == Fault::PanicAfter {
+            panic!("injected panic after a frame was sent");
+        }
         if let (Some(f), Some(after)) = (decode(b), &mut self.after) {
             after(&f, &self.h);
         }
@@ -352,8 +394,9 @@ fn the_vfo_keys_on_its_tx_frequency_and_stays_on_the_vfo() {
     assert!(o.out.contains("the VFO"), "{}", o.out);
     assert!(o.out.contains("144.900000 MHz"), "{}", o.out);
     assert!(o.out.contains("145.500000 MHz"), "{}", o.out);
-    // the VFO keeps its power: said so
-    assert!(o.out.contains("the VFO keeps"), "{}", o.out);
+    // the VFO's own power is lowered and put back: said so, and done
+    assert!(o.out.contains("puts it back after the test"), "{}", o.out);
+    assert!(o.out.contains("power: put back to"), "{}", o.out);
     assert_eq!(fenced_hz(&h), [144_900_000]);
     assert_eq!(h.tx_log()[0].hz, 144_900_000);
     assert_eq!(core_key(&mut r, "vfo"), "1", "still on the VFO");
@@ -650,15 +693,19 @@ fn a_switch_to_fm_before_the_plan_refuses_tone() {
     assert!(h.tx_log().is_empty());
 }
 
-/// On the VFO the power is stepped down before the question: the note says it stays even when the run is declined.
+/// On the VFO the power is stepped down before the question: the note says it is put back after the test, even when
+/// the run is declined, and it is.
 #[test]
-fn the_vfo_note_says_the_power_stays_even_if_declined() {
+fn the_vfo_note_says_the_power_is_put_back_even_if_declined() {
     let (mut r, h) = fm_radio();
     h.set_live_vfo(Some(LiveVfo::default()));
+    let before = core_key(&mut r, "power");
+    assert_ne!(before, "0");
     let o = key_with(Line::new(&mut r), &[], "no\n", (true, true));
     assert_eq!(o.code, 5, "{}", o.text());
+    assert!(o.out.contains("puts it back after the test"), "{}", o.out);
     assert!(o.out.contains("even if you do not go on"), "{}", o.out);
-    assert_eq!(core_key(&mut r, "power"), "0");
+    assert_eq!(core_key(&mut r, "power"), before);
 }
 
 /// A talk target that is the radio's own ID: refused in words that fit the key test (no echo is involved).
@@ -844,6 +891,178 @@ fn tone_never_sends_op_23() {
     let o = key(Line::new(&mut r), &["--seconds", "1"]);
     assert_eq!(o.code, 0, "{}", o.text());
     assert!(!frames(&h).iter().any(is_op_23), "{:?}", frames(&h));
+}
+
+// ---- the power level put back after the test ----
+
+/// RADIO op 7 one step up.
+fn is_power_up(f: &(u8, Vec<u8>)) -> bool {
+    f.0 == RADIO && f.1 == [7, 1]
+}
+
+/// The index of the fence block after the last PTT up (the frame's re-block).
+fn reblock_at(h: &SimHandle) -> usize {
+    let f = frames(h);
+    let rel = f.iter().rposition(is_release).expect("PTT up");
+    rel + f[rel..]
+        .iter()
+        .position(is_block)
+        .expect("then the fence blocked")
+}
+
+/// Every op 7 step up comes after `at`; how many there were.
+fn power_ups_after(h: &SimHandle, at: usize) -> usize {
+    let f = frames(h);
+    let ups: Vec<usize> = (0..f.len()).filter(|&i| is_power_up(&f[i])).collect();
+    assert!(
+        ups.iter().all(|&i| i > at),
+        "op 7 up at {ups:?}, before {at}"
+    );
+    ups.len()
+}
+
+#[test]
+fn power_put_back_after_a_declined_confirmation() {
+    let (mut r, h) = fm_radio();
+    h.set_power(2);
+    let o = key_with(Line::new(&mut r), &[], "yes\n", (true, true));
+    assert_eq!(o.code, 5, "{}", o.text());
+    assert!(!frames(&h).iter().any(is_tx_class), "nothing keyed");
+    assert!(h.tx_log().is_empty());
+    assert_eq!(core_key(&mut r, "power"), "2");
+    // L- (0) to M (2): two steps up, each after the two steps down
+    let f = frames(&h);
+    let last_down = f
+        .iter()
+        .rposition(|x| x.0 == RADIO && x.1 == [7, 0xFF])
+        .unwrap();
+    assert_eq!(power_ups_after(&h, last_down), 2);
+    assert!(
+        o.out
+            .contains("power: put back to M (level 3 of 5), as found"),
+        "{}",
+        o.out
+    );
+}
+
+/// An exit-10 path with the fence confirmed blocked (op 23 on refused after PTT down): the power put back after
+/// the re-block.
+#[test]
+fn power_put_back_after_an_abort() {
+    let (mut r, h) = fm_radio();
+    h.set_power(2);
+    h.set_tone_burst_refuse(true, false);
+    let o = key(Line::new(&mut r), &["--seconds", "2", "--burst"]);
+    assert_eq!(o.code, 10, "{}", o.text());
+    assert_released_then_reblocked(&h);
+    assert_eq!(power_ups_after(&h, reblock_at(&h)), 2);
+    assert_eq!(core_key(&mut r, "power"), "2");
+    assert!(o.out.contains("power: put back to M"), "{}", o.out);
+}
+
+/// The level found was the lowest: nothing to put back, no op 7 up at all.
+#[test]
+fn power_not_touched_when_already_lowest() {
+    let (mut r, h) = fm_radio();
+    h.set_power(0);
+    let o = key(Line::new(&mut r), &["--seconds", "1"]);
+    assert_eq!(o.code, 0, "{}", o.text());
+    assert_eq!(power_ups_after(&h, reblock_at(&h)), 0);
+    assert!(
+        !frames(&h)
+            .iter()
+            .any(|f| f.0 == RADIO && f.1.first() == Some(&7)),
+        "no op 7 at all: {:?}",
+        frames(&h)
+    );
+    assert!(!o.out.contains("put back"), "{}", o.out);
+    assert_eq!(core_key(&mut r, "power"), "0");
+}
+
+/// The radio refuses the step up: the exit code is the one the test earned, the output says it was not put back
+/// and names the command that sets it.
+#[test]
+fn power_restore_failure_keeps_the_exit_code() {
+    let (mut r, h) = fm_radio();
+    h.set_power(2);
+    h.set_power_step_refused(true);
+    let o = key(Line::new(&mut r), &["--seconds", "1"]);
+    assert_eq!(o.code, 0, "{}", o.text());
+    assert!(o.out.contains("key: PASS"), "{}", o.out);
+    assert!(o.out.contains("power: NOT put back ("), "{}", o.out);
+    assert!(o.out.contains("it is L-;"), "{}", o.out);
+    assert!(o.out.contains("rf-tui live power next"), "{}", o.out);
+    assert!(
+        o.err.contains("warning: the power level was not put back"),
+        "{}",
+        o.err
+    );
+    assert_eq!(core_key(&mut r, "power"), "0");
+}
+
+/// The fence could not be confirmed blocking at the end (two writes lost right after the re-block; the line then
+/// works again): exit 8, and the radio is left alone, no op 7 after it, the output saying so.
+#[test]
+fn power_not_restored_after_fence_unknown() {
+    let (mut r, h) = fm_radio();
+    h.set_power(2);
+    let (mut released, mut blocked, mut lost) = (false, false, 0);
+    let o = key(
+        Line::faulty(&mut r, |f| {
+            if blocked && lost < 2 {
+                lost += 1;
+                return Fault::Lose;
+            }
+            if is_release(f) {
+                released = true;
+            } else if released && is_block(f) {
+                blocked = true;
+            }
+            Fault::Pass
+        }),
+        &["--seconds", "1"],
+    );
+    assert_eq!(o.code, 8, "{}", o.text());
+    assert!(o.err.contains("TX fence state unknown"), "{}", o.err);
+    assert!(
+        !frames(&h).iter().any(is_power_up),
+        "no op 7 up: {:?}",
+        frames(&h)
+    );
+    assert_eq!(core_key(&mut r, "power"), "0");
+    assert!(
+        o.out.contains("power: NOT put back (the TX fence"),
+        "{}",
+        o.out
+    );
+    assert!(o.out.contains("rf-tui live power next"), "{}", o.out);
+}
+
+/// A panic in the test body (at PTT down): the frame releases and re-blocks (exit 10), and the radio is left alone.
+#[test]
+fn power_not_restored_after_a_panic_in_the_test() {
+    let (mut r, h) = fm_radio();
+    h.set_power(2);
+    let o = key(
+        Line::faulty(&mut r, |f| {
+            if is_ptt_down(f) {
+                Fault::PanicAfter
+            } else {
+                Fault::Pass
+            }
+        }),
+        &["--seconds", "1"],
+    );
+    assert_eq!(o.code, 10, "{}", o.text());
+    assert!(o.err.contains("panicked"), "{}", o.err);
+    assert_released_then_reblocked(&h);
+    assert!(!frames(&h).iter().any(is_power_up), "{:?}", frames(&h));
+    assert_eq!(core_key(&mut r, "power"), "0");
+    assert!(
+        o.out.contains("power: NOT put back (the test panicked"),
+        "{}",
+        o.out
+    );
 }
 
 /// The frame itself: a plan with the DMR test tone in FM is refused before anything is lifted (parrot is always
@@ -1063,6 +1282,39 @@ mod transmit_flag {
         assert_eq!(l.len(), 1);
         assert_eq!(l[0]["confirmed_by"], "typed");
         assert_eq!(l[0]["exit_code"], 0);
+    }
+
+    /// A pass from level 3 of 5: the power stepped back up after the re-block, one op 7 up per level, and the log
+    /// says the level read back.
+    #[test]
+    fn power_put_back_after_a_pass() {
+        let d = tmp();
+        let (mut r, h) = fm_radio();
+        h.set_power(2);
+        let o = key_logged(
+            Line::new(&mut r),
+            &["--seconds", "1"],
+            "transmit\n",
+            (true, true),
+            TransmitLog::At(d.path().to_path_buf()),
+            &|| false,
+        );
+        assert_eq!(o.run.code, 0, "{}", o.run.text());
+        assert_released_then_reblocked(&h);
+        assert_eq!(power_ups_after(&h, reblock_at(&h)), 2);
+        assert_eq!(core_key(&mut r, "power"), "2");
+        assert!(
+            o.run
+                .out
+                .contains("power: put back to M (level 3 of 5), as found"),
+            "{}",
+            o.run.out
+        );
+        // the evidence still says the level it keyed at
+        assert!(o.run.out.contains(", power L-,"), "{}", o.run.out);
+        let l = lines(d.path());
+        assert_eq!(l.len(), 1);
+        assert_eq!(l[0]["power_after"], "M");
     }
 
     #[test]

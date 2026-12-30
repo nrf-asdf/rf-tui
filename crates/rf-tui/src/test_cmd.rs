@@ -79,8 +79,9 @@ const KEY_ABOUT: &str = "\
 Key up where the radio is now (its channel or the VFO, FM or DMR; it is not moved) for a bench test into a dummy
 load: the TX fence opened to the one TX frequency the radio keys on (the plan shows it and the RX frequency), the
 lowest power, PTT held --seconds, then released and the fence blocked again. Passes when the radio's own view
-showed it transmitting during the hold and the TX fence refused nothing. On the VFO the lowest power is the VFO's own
-setting and stays after the test.
+showed it transmitting during the hold and the TX fence refused nothing. The power level found (on the VFO, the
+VFO's own setting) is put back after the test, once PTT is up and the fence blocked again, or after a decline; not
+when the fence state is unknown at the end. If it cannot be, the output says so: set it with `rf-tui live power next`.
 
 --burst keys FM with a steady 1750 Hz tone (RADIO op 23) in place of the microphone, for a clean carrier to measure:
 the tone is turned on only after the radio's view shows it transmitting, for at most the hold, and turned off after

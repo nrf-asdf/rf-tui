@@ -27,10 +27,21 @@
 //! **The transmit log**: every run that reaches the plan (it is shown, typed or by the flag) appends one JSON line to
 //! `<data dir>/transmit-log.jsonl` ([`TransmitLog`]) once the run has its exit code: `time_utc`, `port`, `tx_hz`,
 //! `rx_hz`, `mode`, `power`, `seconds`, `confirmed_by` (`typed`, `flag`, `declined`), `exit_code`, `tx_seen_ms`
-//! (null when transmitting was never seen), `audio` (`mic`, `test tone`, `burst 1750 Hz`). A run that panics after the plan is logged with `exit_code` `"panic"`
-//! before the panic goes on. Under `--transmit`, `confirmed_by` is `flag` even when the run then stops (the
-//! interrupt handler not installed). A log that cannot be written (not a regular file, a FIFO included, is never
-//! opened for a blocking write) is a warning on stderr, never a change to the result.
+//! (null when transmitting was never seen), `audio` (`mic`, `test tone`, `burst 1750 Hz`), `power_after` (the level
+//! name read back after the power was put back, or null). A run that panics after the plan is logged with
+//! `exit_code` `"panic"` before the panic goes on. Under `--transmit`, `confirmed_by` is `flag` even when the run
+//! then stops (the interrupt handler not installed). A log that cannot be written (not a regular file, a FIFO
+//! included, is never opened for a blocking write) is a warning on stderr, never a change to the result.
+//!
+//! **The power level put back**: the level the radio was at before the test lowered it (the first `status` read of
+//! the session) is put back once [`run_onair`] has returned (PTT up, the fence re-blocked and confirmed, or never
+//! lifted): RADIO op 7 `+1` through the control session, one step at a time, each seen in the view (op 7 wraps at
+//! `power_count`), until the level found shows ([`put_power_back`]). Nothing is sent when the radio is already at
+//! it (a refusal before the power was lowered, a level found at the lowest). After a pass, exit 9, exit 10 with the
+//! fence confirmed, a refusal after the lowering, or a declined confirmation; not when the fence state is unknown
+//! (exit 8) or the test body panicked, where the radio is left alone and the output says so. A restore that fails is
+//! a line on stdout and a warning on stderr naming `rf-tui live power next`, never a change to the exit code. The
+//! transmit log's `power_after` is the level name read back after it (null when not read).
 //!
 //! **Pass** (exit 0): the `core` view showed `state=tx` during the hold, and `txlim.refused` was the same before PTT
 //! down and after the fence was blocked again; with `--burst`, also the `features` view showed `tone_burst=1` during
@@ -40,15 +51,17 @@ use std::io::Write;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
 use dm32_proto::guard::ReadOnlyGuard;
+use dm32_proto::live::RadioOp;
 use dm32_proto::transport::Transport;
 use dm32_proto::view;
 
 use crate::confirm::ConfirmError;
-use crate::control::{ControlSession, Identified, LiveStatus, read_status};
+use crate::control::{ControlSession, Identified, LiveStatus, SessionError, read_status};
 use crate::live_cmd::{LiveEnv, fence_text, where_text};
 use crate::onair::{
-    Audio, EXIT_ABORTED, EXIT_FAIL, EXIT_PASS, EXIT_REFUSED, Evidence, OnAirError, OperatorOk,
-    Place, PlanFence, TONE_LEFT_ON, TxPlan, key_up, mhz, parrot_max_ms, run_onair, split_refusal,
+    Audio, EXIT_ABORTED, EXIT_FAIL, EXIT_FENCE, EXIT_PASS, EXIT_REFUSED, Evidence, OnAirError,
+    OperatorOk, Place, PlanFence, TONE_LEFT_ON, TxPlan, key_up, mhz, parrot_max_ms, run_onair,
+    split_refusal,
 };
 use crate::test_cmd::{KeyArgs, TransmitLog, ask, finish, open_session, report_error};
 
@@ -64,6 +77,8 @@ struct Entry {
     tx_seen_ms: Option<u64>,
     /// `mic`, `test tone` or `burst 1750 Hz`.
     audio: &'static str,
+    /// The power level's name read back after it was put back (or found already there); `None`: not read.
+    power_after: Option<String>,
 }
 
 /// The file in the data dir.
@@ -90,6 +105,7 @@ fn write_log(
         "exit_code": code,
         "tx_seen_ms": e.tx_seen_ms,
         "audio": e.audio,
+        "power_after": e.power_after,
     });
     let dir = match log {
         TransmitLog::Off => return,
@@ -363,8 +379,8 @@ fn run<T: Transport>(
         let _ = writeln!(
             out,
             "note: on the VFO the power level is the VFO's own setting: the test sets it to the lowest before it \
-             asks you, and the VFO keeps that after the test, even if you do not go on (set it again with \
-             `rf-tui live power`)"
+             asks you, and puts it back after the test, even if you do not go on (if it cannot, it says so: set it \
+             with `rf-tui live power next`)"
         );
     }
     let stop = env.stop;
@@ -397,6 +413,7 @@ fn run<T: Transport>(
                     Audio::Burst => "burst 1750 Hz",
                     _ => "mic",
                 },
+                power_after: None,
             });
             r
         },
@@ -409,8 +426,29 @@ fn run<T: Transport>(
         }
         Err(_) => None,
     };
+    // the power back to the level found, now that run_onair has returned: PTT up and the fence confirmed blocking,
+    // or never lifted. Not when the fence state is unknown (exit 8) or the test body panicked: the radio left alone.
+    let left_alone = match &r {
+        Err(e) if e.exit_code() == EXIT_FENCE => Some(
+            "the TX fence state is unknown after the test: the radio is left alone".to_string(),
+        ),
+        Err(OnAirError::Aborted { evidence, .. }) if evidence.panicked => {
+            Some("the test panicked: the radio is left alone".to_string())
+        }
+        _ => None,
+    };
+    let back = match left_alone {
+        Some(why) => {
+            if st.power != 0 {
+                not_put_back(&why, "unknown (perhaps still the lowest)", out, err);
+            }
+            PowerBack::default()
+        }
+        None => put_power_back(s, &st, out, err),
+    };
     if let Some(e) = entry.as_mut() {
         e.tx_seen_ms = seen;
+        e.power_after = back.after.clone();
     }
     let ev = match r {
         Ok(ev) => ev,
@@ -432,7 +470,7 @@ fn run<T: Transport>(
         &plan,
         &ev,
         core.refused,
-        power.as_deref().unwrap_or("?"),
+        back.keyed.as_deref().or(power.as_deref()).unwrap_or("?"),
         &fence_text(core.fence, core.refused),
         &pass,
     );
@@ -458,6 +496,121 @@ fn run<T: Transport>(
     } else {
         EXIT_FAIL
     }
+}
+
+/// How often the view is read for a power step to show.
+const TRIES: u32 = 6;
+
+/// What [`put_power_back`] saw: the level the radio was at after the test, before any step (after a key-up, the
+/// level it keyed at), and the level read back at the end. `None`: not read.
+#[derive(Debug, Default)]
+struct PowerBack {
+    keyed: Option<String>,
+    after: Option<String>,
+}
+
+/// The power level back to `found`'s, called only after [`run_onair`] has returned: RADIO op 7 `+1` through the
+/// control session (the fence confirmed blocking before each, [`ControlSession::command`]), one step at a time, each
+/// seen in the view; op 7 wraps at `power_count`, so from the lowest to level k takes k steps. Nothing is sent when
+/// the radio is already at it. A failure is [`not_put_back`], never a change to the result.
+fn put_power_back<T: Transport>(
+    s: &mut ControlSession<T>,
+    found: &LiveStatus,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> PowerBack {
+    let mut st = match s.status() {
+        Ok(st) => st,
+        Err(e) => {
+            // found at the lowest: nothing to put back, whatever the view says now
+            if found.power != 0 {
+                not_put_back(
+                    &format!("reading the radio's view: {e}"),
+                    "unknown",
+                    out,
+                    err,
+                );
+            }
+            return PowerBack::default();
+        }
+    };
+    let keyed = Some(st.power_name.clone());
+    if st.power == found.power {
+        return PowerBack {
+            keyed,
+            after: Some(st.power_name),
+        };
+    }
+    let count = st.power_count.max(1);
+    let why = (|| -> Result<(), String> {
+        for _ in 0..count {
+            if st.power == found.power {
+                return Ok(());
+            }
+            let want = (st.power + 1) % count;
+            s.command(|g| g.radio(RadioOp::Power(1)))
+                .map_err(|e| match e {
+                    SessionError::FenceLost(_) => format!("{e}: RADIO op 7 not sent"),
+                    e => format!("RADIO op 7 step up: {e}"),
+                })?;
+            let mut seen = false;
+            for _ in 0..TRIES {
+                st = s
+                    .status()
+                    .map_err(|e| format!("reading the radio's view: {e}"))?;
+                if st.power == want {
+                    seen = true;
+                    break;
+                }
+            }
+            if !seen {
+                return Err(format!(
+                    "the radio's view does not show the next level up (it shows `{}`)",
+                    st.power_name
+                ));
+            }
+        }
+        if st.power == found.power {
+            Ok(())
+        } else {
+            Err(format!(
+                "{count} steps up did not reach `{}` (the view shows `{}`)",
+                found.power_name, st.power_name
+            ))
+        }
+    })();
+    match why {
+        Ok(()) => {
+            let _ = writeln!(
+                out,
+                "power: put back to {} (level {} of {count}), as found",
+                st.power_name,
+                st.power + 1
+            );
+        }
+        Err(why) => {
+            // the level now, read once more (`unknown` when it cannot be read)
+            let now = s.status().map(|x| x.power_name).ok();
+            not_put_back(&why, now.as_deref().unwrap_or("unknown"), out, err);
+            return PowerBack { keyed, after: now };
+        }
+    }
+    PowerBack {
+        keyed,
+        after: Some(st.power_name),
+    }
+}
+
+/// The power level not put back: a line on `out` and a warning on `err`, both naming the command that sets it.
+fn not_put_back(why: &str, now: &str, out: &mut dyn Write, err: &mut dyn Write) {
+    let _ = writeln!(
+        out,
+        "power: NOT put back ({why}): it is {now}; set it with rf-tui live power next"
+    );
+    let _ = writeln!(
+        err,
+        "warning: the power level was not put back ({why}): it is {now}; set it with rf-tui live power next"
+    );
 }
 
 /// Why the test is not a pass (empty: a pass): the radio seen transmitting during the hold, and the fence's

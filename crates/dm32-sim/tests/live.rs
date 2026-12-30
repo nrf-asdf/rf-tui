@@ -1175,3 +1175,25 @@ fn the_tone_burst_build_and_refuse_switches_survive_a_restart() {
     assert_eq!(op(&mut r, &h, &[23, 1, 0x88, 0x13]), UNAVAILABLE, "on");
     assert_eq!(op(&mut r, &h, &[23, 0]), UNAVAILABLE, "off");
 }
+
+/// Test hook: RADIO op 7 steps up answer UNAVAILABLE and change nothing; steps down still go. It survives a restart.
+#[test]
+fn the_power_step_refusal_hook_refuses_steps_up_only() {
+    let (mut r, h) = radio();
+    h.set_power(2);
+    h.set_power_step_refused(true);
+    assert_eq!(op(&mut r, &h, &[7, 1]), UNAVAILABLE);
+    assert_eq!(
+        core_key(&mut r, "power"),
+        "2",
+        "the refused step changed nothing"
+    );
+    assert_eq!(op(&mut r, &h, &[7, 0xFF]), OK);
+    assert_eq!(core_key(&mut r, "power"), "1");
+    h.restart();
+    assert_eq!(op(&mut r, &h, &[7, 1]), UNAVAILABLE, "after a restart");
+    h.set_power_step_refused(false);
+    let before: u32 = core_key(&mut r, "power").parse().unwrap();
+    assert_eq!(op(&mut r, &h, &[7, 1]), OK);
+    assert_eq!(core_key(&mut r, "power"), ((before + 1) % 5).to_string());
+}

@@ -493,6 +493,8 @@ pub(crate) struct Live {
     pub(crate) tone_burst_built: bool,
     pub(crate) burst_refuse_on: bool,
     pub(crate) burst_refuse_off: bool,
+    /// Test hook: RADIO op 7 steps up answer UNAVAILABLE (steps down still go).
+    pub(crate) power_up_refuse: bool,
     /// The 1750 Hz tone is sounding (`view.tone_burst`), from op 23 on until off, `burst_end`, PTT up or the end of
     /// the transmission.
     burst_on: bool,
@@ -639,6 +641,7 @@ impl Live {
             tone_burst_built: true,
             burst_refuse_on: false,
             burst_refuse_off: false,
+            power_up_refuse: false,
             burst_on: false,
             burst_end: None,
             modes: [true, true, false, false, false, false],
@@ -698,6 +701,7 @@ impl Live {
         fresh.tone_burst_built = self.tone_burst_built;
         fresh.burst_refuse_on = self.burst_refuse_on;
         fresh.burst_refuse_off = self.burst_refuse_off;
+        fresh.power_up_refuse = self.power_up_refuse;
         fresh.power = fresh.channel_power();
         *self = fresh;
     }
@@ -1647,6 +1651,7 @@ impl Live {
                     self.set_pos(z, 0);
                 }
             }
+            7 if self.power_up_refuse && (a[0] as i8) > 0 => return ST_UNAVAILABLE,
             7 => {
                 // radio_sm.c:10693-10707: wraps
                 let n = POWER_NAMES.len() as i32;

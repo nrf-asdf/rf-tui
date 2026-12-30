@@ -1675,6 +1675,12 @@ impl SimHandle {
         l.burst_refuse_off = off;
     }
 
+    /// Test hook: RADIO op 7 steps up (a positive step) answer UNAVAILABLE and change nothing; steps down still go.
+    /// Default false. Lets a host see a power level it cannot step back up.
+    pub fn set_power_step_refused(&self, on: bool) {
+        self.sim().live().power_up_refuse = on;
+    }
+
     /// Test hook: the features view says `scan.built=0` (dual watch is reported regardless, as the firmware does).
     pub fn set_scan_unbuilt(&self, on: bool) {
         self.sim().live().scan_unbuilt = on;
