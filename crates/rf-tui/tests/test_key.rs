@@ -1630,11 +1630,43 @@ mod transmit_flag {
             .unwrap_or_else(|e| panic!("{k} not a UTC time ({e}): {v}"))
     }
 
-    /// The key times in the log: PTT down sent, first and last poll that saw `state=tx`, PTT up sent, in that
+    /// PTT down and up are logged when the radio had them, not when rf-tui began sending them (the guard's write gap
+    /// comes first): neither logged time is before the radio received the frame.
+    #[test]
+    fn the_logged_ptt_times_are_not_before_the_radio_had_them() {
+        let d = tmp();
+        let (mut r, _h) = fm_radio();
+        let got = std::rc::Rc::new(std::cell::RefCell::new((None, None)));
+        let g = got.clone();
+        let o = key_logged(
+            Line::with(&mut r, move |f, _| {
+                if is_ptt_down(f) {
+                    g.borrow_mut().0.get_or_insert(jiff::Timestamp::now());
+                } else if f.0 == PTT && f.1 == RELEASE {
+                    g.borrow_mut().1.get_or_insert(jiff::Timestamp::now());
+                }
+            }),
+            &["--seconds", "1", "--transmit"],
+            "",
+            (false, false),
+            TransmitLog::At(d.path().to_path_buf()),
+            &|| false,
+        );
+        assert_eq!(o.run.code, 0, "{}", o.run.text());
+        let v = &lines(d.path())[0];
+        let (rx_down, rx_up) = *got.borrow();
+        let ms = jiff::SignedDuration::from_millis(1);
+        // the log truncates to the millisecond
+        assert!(utc(v, "ptt_down_utc") + ms >= rx_down.unwrap(), "{v}");
+        assert!(utc(v, "ptt_up_utc") + ms >= rx_up.unwrap(), "{v}");
+    }
+
+    /// The key times in the log: PTT down answered, first and last poll that saw `state=tx`, PTT up answered, in that
     /// order, all before the line was written; the seen window agrees with `tx_seen_ms`.
     #[test]
     fn the_log_records_the_key_times_in_order() {
         let d = tmp();
+        let start = jiff::Timestamp::now();
         let (mut r, _h) = fm_radio();
         let o = key_logged(
             Line::new(&mut r),
@@ -1652,12 +1684,14 @@ mod transmit_flag {
         let last = utc(v, "tx_last_seen_utc");
         let up = utc(v, "ptt_up_utc");
         let written = utc(v, "time_utc");
+        assert!(start <= down, "{v}");
         assert!(
             down <= first && first <= last && last <= up && up <= written,
             "{v}"
         );
-        // the hold is 2 s: PTT up comes no earlier than that after PTT down
-        assert!(up.duration_since(down).as_millis() >= 2000, "{v}");
+        // the hold is 2 s from PTT down sent; both times are answers, PTT down's up to a write gap and a round-trip
+        // after it was sent
+        assert!(up.duration_since(down).as_millis() >= 1500, "{v}");
         let seen = i128::from(v["tx_seen_ms"].as_u64().unwrap());
         let span = last.duration_since(first).as_millis();
         assert!(
@@ -1704,6 +1738,11 @@ mod transmit_flag {
         assert_eq!(l[0]["confirmed_by"], "flag");
         assert_eq!(l[0]["exit_code"], 3);
         assert_eq!(l[0]["tx_hz"], 145_500_000, "the plan's frequency");
+        assert!(
+            l[0]["ptt_down_utc"].is_null() && l[0]["ptt_up_utc"].is_null(),
+            "{}",
+            l[0]
+        );
     }
 
     /// Refused before any plan (`--tone` in FM): nothing to log.
@@ -1818,7 +1857,11 @@ mod transmit_flag {
         );
         assert_eq!(o.run.code, 10, "{}", o.run.text());
         assert_released_then_reblocked(&h);
-        assert_eq!(lines(d.path())[0]["exit_code"], 10);
+        let v = &lines(d.path())[0];
+        assert_eq!(v["exit_code"], 10);
+        // keyed and released: both answered times logged, in order
+        let (down, up) = (utc(v, "ptt_down_utc"), utc(v, "ptt_up_utc"));
+        assert!(down <= up && up <= utc(v, "time_utc"), "{v}");
     }
 
     /// `--transmit` when the interrupt handler cannot be installed: refused (nothing lifted), logged as confirmed by

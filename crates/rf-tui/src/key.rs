@@ -89,15 +89,16 @@ struct Entry {
 }
 
 /// When a keyed run's moments happened, as UTC (RFC 3339, truncated to the millisecond), from the host's monotonic
-/// clock anchored to its wall clock once, when the run is over. `None`: that moment did not happen.
+/// clock anchored to its wall clock once, when the run is over. `None`: that moment did not happen, or a panic lost
+/// the run's evidence.
 #[derive(Debug, Clone, Default)]
 struct KeyTimes {
-    /// PTT down was sent.
+    /// The radio answered PTT down (it keyed before answering: up to one serial round-trip before this).
     ptt_down: Option<String>,
     /// The first and the last hold poll whose `core` view showed `state=tx` (when the answer came back).
     tx_first_seen: Option<String>,
     tx_last_seen: Option<String>,
-    /// PTT up was sent (the cleanup's first step).
+    /// The radio answered PTT up (the cleanup's first step), PTT having gone down.
     ptt_up: Option<String>,
     /// The radio's own clock (`link` `uptime_ms`) at its last reading during the hold, and when that was.
     radio_uptime_ms: Option<u64>,
@@ -115,10 +116,10 @@ fn key_times(ev: &Evidence) -> KeyTimes {
         t.round(ms).ok().map(|t| t.to_string())
     };
     KeyTimes {
-        ptt_down: ev.ptt_down_at.and_then(utc),
+        ptt_down: ev.ptt_down_answered.and_then(utc),
         tx_first_seen: ev.tx_seen.and_then(|(a, _)| utc(a)),
         tx_last_seen: ev.tx_seen.and_then(|(_, b)| utc(b)),
-        ptt_up: ev.released_at.and_then(utc),
+        ptt_up: ev.ptt_up_answered.and_then(utc),
         radio_uptime_ms: ev.clock.map(|(_, up)| up),
         radio_uptime_at: ev.clock.and_then(|(at, _)| utc(at)),
     }

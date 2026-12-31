@@ -486,6 +486,10 @@ pub struct Evidence {
     /// The time-out the radio said it applied.
     pub ptt_applied_ms: Option<u16>,
     pub ptt_down_at: Option<Instant>,
+    /// When the radio's answer to PTT down came back (it keyed before answering); `None`: no answer.
+    pub ptt_down_answered: Option<Instant>,
+    /// When the radio's answer to PTT up came back, PTT having gone down; `None`: not keyed, or no answer.
+    pub ptt_up_answered: Option<Instant>,
     /// The radio's clock (`link` `uptime_ms`) and when it was read, during the hold.
     pub clock: Option<(Instant, u64)>,
     /// When PTT up was sent, and the radio's clock then (from `clock` and the host's elapsed time).
@@ -798,6 +802,9 @@ fn emergency<T: Transport>(tx: &mut TxGuard<T>, burst: bool) -> Cleanup {
 fn cleanup<T: Transport>(tx: &mut TxGuard<T>, tone_sent: bool, ev: &mut Evidence) {
     let at = Instant::now();
     let released = tx.release().or_else(|_| tx.release());
+    if ev.keyed && released.is_ok() {
+        ev.ptt_up_answered = Some(Instant::now());
+    }
     ev.released_at = Some(at);
     ev.released_uptime_ms = ev.clock.map(|(when, up)| {
         up + u64::try_from(at.saturating_duration_since(when).as_millis()).unwrap_or(u64::MAX / 2)
@@ -955,7 +962,10 @@ pub fn key_up<T: Transport>(
     let down = Instant::now();
     ev.ptt_down_at = Some(down);
     match tx.ptt(true, plan.max_ms) {
-        Ok(ms) => ev.ptt_applied_ms = Some(ms),
+        Ok(ms) => {
+            ev.ptt_applied_ms = Some(ms);
+            ev.ptt_down_answered = Some(Instant::now());
+        }
         Err(e) => return Err(OnAirError::aborted(format!("PTT down: {e}"), ev)),
     }
     match view::read_link(tx, timeout) {
