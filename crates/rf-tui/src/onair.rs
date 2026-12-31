@@ -108,7 +108,9 @@ pub const PTT_MAX_MS: u32 = 10_000;
 /// A timed transmission of the radio's own due within the test's window plus this refuses the test.
 pub const TIMER_MARGIN_MS: u32 = 10_000;
 /// How often the hold reads the `core` view.
-const HOLD_POLL: Duration = Duration::from_millis(250);
+/// How often the hold reads the radio's views (the transmit log's `poll_ms`).
+pub const HOLD_POLL_MS: u64 = 250;
+const HOLD_POLL: Duration = Duration::from_millis(HOLD_POLL_MS);
 /// The hold reads no view when less than this is left of it (a read takes the guard's 120 ms gap and the answer).
 const READ_ROOM: Duration = Duration::from_millis(150);
 /// The longest the hold loop sleeps before it looks at the interrupt flag again.

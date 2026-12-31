@@ -1609,6 +1609,65 @@ mod transmit_flag {
         assert_eq!(l[0]["exit_code"], 5);
         assert!(l[0]["tx_seen_ms"].is_null());
         assert_eq!(l[0]["seconds"], 3);
+        // nothing keyed: no key times, no radio clock
+        for k in [
+            "ptt_down_utc",
+            "tx_first_seen_utc",
+            "tx_last_seen_utc",
+            "ptt_up_utc",
+            "radio_uptime_ms",
+            "radio_uptime_at_utc",
+        ] {
+            assert!(l[0].get(k).is_some_and(|x| x.is_null()), "{k}: {}", l[0]);
+        }
+        assert_eq!(l[0]["poll_ms"], 250);
+    }
+
+    fn utc(v: &serde_json::Value, k: &str) -> jiff::Timestamp {
+        v[k].as_str()
+            .unwrap_or_else(|| panic!("{k} not a string: {v}"))
+            .parse()
+            .unwrap_or_else(|e| panic!("{k} not a UTC time ({e}): {v}"))
+    }
+
+    /// The key times in the log: PTT down sent, first and last poll that saw `state=tx`, PTT up sent, in that
+    /// order, all before the line was written; the seen window agrees with `tx_seen_ms`.
+    #[test]
+    fn the_log_records_the_key_times_in_order() {
+        let d = tmp();
+        let (mut r, _h) = fm_radio();
+        let o = key_logged(
+            Line::new(&mut r),
+            &["--seconds", "2", "--transmit"],
+            "",
+            (false, false),
+            TransmitLog::At(d.path().to_path_buf()),
+            &|| false,
+        );
+        assert_eq!(o.run.code, 0, "{}", o.run.text());
+        let l = lines(d.path());
+        let v = &l[0];
+        let down = utc(v, "ptt_down_utc");
+        let first = utc(v, "tx_first_seen_utc");
+        let last = utc(v, "tx_last_seen_utc");
+        let up = utc(v, "ptt_up_utc");
+        let written = utc(v, "time_utc");
+        assert!(
+            down <= first && first <= last && last <= up && up <= written,
+            "{v}"
+        );
+        // the hold is 2 s: PTT up comes no earlier than that after PTT down
+        assert!(up.duration_since(down).as_millis() >= 2000, "{v}");
+        let seen = i128::from(v["tx_seen_ms"].as_u64().unwrap());
+        let span = last.duration_since(first).as_millis();
+        assert!(
+            (span - seen).abs() <= 1,
+            "span {span} vs tx_seen_ms {seen}: {v}"
+        );
+        assert!(v["radio_uptime_ms"].is_u64(), "{v}");
+        let at = utc(v, "radio_uptime_at_utc");
+        assert!(down <= at && at <= up, "{v}");
+        assert_eq!(v["poll_ms"], 250);
     }
 
     /// Refused after the plan was shown (the VFO retuned while it was read): logged with exit 3.

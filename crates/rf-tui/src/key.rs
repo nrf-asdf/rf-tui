@@ -28,7 +28,9 @@
 //! `<data dir>/transmit-log.jsonl` ([`TransmitLog`]) once the run has its exit code: `time_utc`, `port`, `tx_hz`,
 //! `rx_hz`, `mode`, `power`, `seconds`, `confirmed_by` (`typed`, `flag`, `declined`), `exit_code`, `tx_seen_ms`
 //! (null when transmitting was never seen), `audio` (`mic`, `test tone`, `burst 1750 Hz`), `power_after` (the level
-//! name read back after the power was put back, or null). A run that panics after the plan is logged with
+//! name read back after the power was put back, or null), and when it keyed, in UTC to the millisecond ([`KeyTimes`],
+//! null for a moment that did not happen): `ptt_down_utc`, `tx_first_seen_utc`, `tx_last_seen_utc`, `ptt_up_utc`,
+//! `radio_uptime_ms` with `radio_uptime_at_utc`, and `poll_ms` (the hold's poll period). A run that panics after the plan is logged with
 //! `exit_code` `"panic"` before the panic goes on. Under `--transmit`, `confirmed_by` is `flag` even when the run
 //! then stops (the interrupt handler not installed). A log that cannot be written (not a regular file, a FIFO
 //! included, is never opened for a blocking write) is a warning on stderr, never a change to the result.
@@ -64,8 +66,8 @@ use crate::control::{ControlSession, Identified, LiveStatus, SessionError, read_
 use crate::live_cmd::{LiveEnv, fence_text, where_text};
 use crate::onair::{
     Audio, DMR_TAIL_MS, EXIT_ABORTED, EXIT_FAIL, EXIT_FENCE, EXIT_PASS, EXIT_REFUSED, Evidence,
-    OnAirError, OperatorOk, Place, PlanFence, TONE_LEFT_ON, TxPlan, key_up, mhz, parrot_max_ms,
-    run_onair, split_refusal,
+    HOLD_POLL_MS, OnAirError, OperatorOk, Place, PlanFence, TONE_LEFT_ON, TxPlan, key_up, mhz,
+    parrot_max_ms, run_onair, split_refusal,
 };
 use crate::test_cmd::{KeyArgs, TransmitLog, ask, finish, open_session, report_error};
 
@@ -83,6 +85,43 @@ struct Entry {
     audio: &'static str,
     /// The power level's name read back after it was put back (or found already there); `None`: not read.
     power_after: Option<String>,
+    times: KeyTimes,
+}
+
+/// When a keyed run's moments happened, as UTC (RFC 3339, truncated to the millisecond), from the host's monotonic
+/// clock anchored to its wall clock once, when the run is over. `None`: that moment did not happen.
+#[derive(Debug, Clone, Default)]
+struct KeyTimes {
+    /// PTT down was sent.
+    ptt_down: Option<String>,
+    /// The first and the last hold poll whose `core` view showed `state=tx` (when the answer came back).
+    tx_first_seen: Option<String>,
+    tx_last_seen: Option<String>,
+    /// PTT up was sent (the cleanup's first step).
+    ptt_up: Option<String>,
+    /// The radio's own clock (`link` `uptime_ms`) at its last reading during the hold, and when that was.
+    radio_uptime_ms: Option<u64>,
+    radio_uptime_at: Option<String>,
+}
+
+fn key_times(ev: &Evidence) -> KeyTimes {
+    let (now_i, now_t) = (Instant::now(), jiff::Timestamp::now());
+    let utc = |i: Instant| {
+        let back = jiff::SignedDuration::try_from(now_i.saturating_duration_since(i)).ok()?;
+        let t = now_t.checked_sub(back).ok()?;
+        let ms = jiff::TimestampRound::new()
+            .smallest(jiff::Unit::Millisecond)
+            .mode(jiff::RoundMode::Trunc);
+        t.round(ms).ok().map(|t| t.to_string())
+    };
+    KeyTimes {
+        ptt_down: ev.ptt_down_at.and_then(utc),
+        tx_first_seen: ev.tx_seen.and_then(|(a, _)| utc(a)),
+        tx_last_seen: ev.tx_seen.and_then(|(_, b)| utc(b)),
+        ptt_up: ev.released_at.and_then(utc),
+        radio_uptime_ms: ev.clock.map(|(_, up)| up),
+        radio_uptime_at: ev.clock.and_then(|(at, _)| utc(at)),
+    }
 }
 
 /// The file in the data dir.
@@ -110,6 +149,13 @@ fn write_log(
         "tx_seen_ms": e.tx_seen_ms,
         "audio": e.audio,
         "power_after": e.power_after,
+        "ptt_down_utc": e.times.ptt_down,
+        "tx_first_seen_utc": e.times.tx_first_seen,
+        "tx_last_seen_utc": e.times.tx_last_seen,
+        "ptt_up_utc": e.times.ptt_up,
+        "radio_uptime_ms": e.times.radio_uptime_ms,
+        "radio_uptime_at_utc": e.times.radio_uptime_at,
+        "poll_ms": HOLD_POLL_MS,
     });
     let dir = match log {
         TransmitLog::Off => return,
@@ -418,17 +464,18 @@ fn run<T: Transport>(
                     _ => "mic",
                 },
                 power_after: None,
+                times: KeyTimes::default(),
             });
             r
         },
         |tx, armed| key_up(tx, armed, &plan, timeout, stop),
     );
-    let seen = match &r {
-        Ok(ev) => ev.tx_seen_ms(),
+    let (seen, times) = match &r {
+        Ok(ev) => (ev.tx_seen_ms(), key_times(ev)),
         Err(OnAirError::Aborted { evidence, .. } | OnAirError::FenceUnknown { evidence, .. }) => {
-            evidence.tx_seen_ms()
+            (evidence.tx_seen_ms(), key_times(evidence))
         }
-        Err(_) => None,
+        Err(_) => (None, KeyTimes::default()),
     };
     // the power back to the level found, now that run_onair has returned: PTT up and the fence confirmed blocking,
     // or never lifted. Not when the fence state is unknown (exit 8) or the test body panicked: the radio left alone.
@@ -467,6 +514,7 @@ fn run<T: Transport>(
     if let Some(e) = entry.as_mut() {
         e.tx_seen_ms = seen;
         e.power_after = back.after.clone();
+        e.times = times;
     }
     let ev = match r {
         Ok(ev) => ev,
