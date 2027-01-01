@@ -30,10 +30,18 @@
 //! (null when transmitting was never seen), `audio` (`mic`, `test tone`, `burst 1750 Hz`), `power_after` (the level
 //! name read back after the power was put back, or null), and when it keyed, in UTC to the millisecond ([`KeyTimes`],
 //! null for a moment that did not happen): `ptt_down_utc`, `tx_first_seen_utc`, `tx_last_seen_utc`, `ptt_up_utc`,
-//! `radio_uptime_ms` with `radio_uptime_at_utc`, and `poll_ms` (the hold's poll period). A run that panics after the plan is logged with
+//! `radio_uptime_ms` with `radio_uptime_at_utc`, and `poll_ms` (the hold's poll period). Every time in the line,
+//! `time_utc` included, is fixed width ([`utc_ms`]: `YYYY-MM-DDTHH:MM:SS.mmmZ`, truncated). Then the checks given, null
+//! when not: `tag`, `expect_hz`, `expect_mode`, `not_after_utc`. A run that panics after the plan is logged with
 //! `exit_code` `"panic"` before the panic goes on. Under `--transmit`, `confirmed_by` is `flag` even when the run
 //! then stops (the interrupt handler not installed). A log that cannot be written (not a regular file, a FIFO
 //! included, is never opened for a blocking write) is a warning on stderr, never a change to the result.
+//!
+//! **Checks for a bench script**: `--expect-hz` / `--expect-mode` ([`expect_refusal`]) are checked on the first read
+//! and again on the read the plan is made from, refused with nothing sent; the frame then refuses to key anywhere but
+//! the plan's place, mode and TX frequency, so they hold at PTT down. `--not-after` ([`past_not_after`]) is checked at
+//! the start and before the plan (refused, nothing sent), after the confirmation ([`run_onair`]: refused, exit 3, the
+//! fence not lifted) and right before PTT down ([`key_up`]: no PTT, exit 10). `--tag` is only logged.
 //!
 //! **The power level put back**: the level the radio was at before the test lowered it (the first `status` read of
 //! the session) is put back once [`run_onair`] has returned (PTT up, the fence re-blocked and confirmed, or never
@@ -67,7 +75,7 @@ use crate::live_cmd::{LiveEnv, fence_text, where_text};
 use crate::onair::{
     Audio, DMR_TAIL_MS, EXIT_ABORTED, EXIT_FAIL, EXIT_FENCE, EXIT_PASS, EXIT_REFUSED, Evidence,
     HOLD_POLL_MS, OnAirError, OperatorOk, Place, PlanFence, TONE_LEFT_ON, TxPlan, key_up, mhz,
-    parrot_max_ms, run_onair, split_refusal,
+    parrot_max_ms, past_not_after, run_onair, split_refusal, utc_ms,
 };
 use crate::test_cmd::{KeyArgs, TransmitLog, ask, finish, open_session, report_error};
 
@@ -86,6 +94,11 @@ struct Entry {
     /// The power level's name read back after it was put back (or found already there); `None`: not read.
     power_after: Option<String>,
     times: KeyTimes,
+    /// The flags the run was checked against (`--tag`, `--expect-hz`, `--expect-mode`, `--not-after`).
+    tag: Option<String>,
+    expect_hz: Option<u32>,
+    expect_mode: Option<&'static str>,
+    not_after: Option<String>,
 }
 
 /// When a keyed run's moments happened, as UTC (RFC 3339, truncated to the millisecond), from the host's monotonic
@@ -110,10 +123,7 @@ fn key_times(ev: &Evidence) -> KeyTimes {
     let utc = |i: Instant| {
         let back = jiff::SignedDuration::try_from(now_i.saturating_duration_since(i)).ok()?;
         let t = now_t.checked_sub(back).ok()?;
-        let ms = jiff::TimestampRound::new()
-            .smallest(jiff::Unit::Millisecond)
-            .mode(jiff::RoundMode::Trunc);
-        t.round(ms).ok().map(|t| t.to_string())
+        Some(utc_ms(t))
     };
     KeyTimes {
         ptt_down: ev.ptt_down_answered.and_then(utc),
@@ -138,7 +148,7 @@ fn write_log(
     err: &mut dyn Write,
 ) {
     let line = serde_json::json!({
-        "time_utc": jiff::Timestamp::now().to_string(),
+        "time_utc": utc_ms(jiff::Timestamp::now()),
         "port": port,
         "tx_hz": e.tx_hz,
         "rx_hz": e.rx_hz,
@@ -157,6 +167,10 @@ fn write_log(
         "radio_uptime_ms": e.times.radio_uptime_ms,
         "radio_uptime_at_utc": e.times.radio_uptime_at,
         "poll_ms": HOLD_POLL_MS,
+        "tag": e.tag,
+        "expect_hz": e.expect_hz,
+        "expect_mode": e.expect_mode,
+        "not_after_utc": e.not_after,
     });
     let dir = match log {
         TransmitLog::Off => return,
@@ -222,6 +236,27 @@ fn confirmed_by_flag(
     Ok(OperatorOk::from_transmit_flag())
 }
 
+/// The line naming what the run was checked against, printed before the plan; `None` when no such flag was given.
+fn checks_text(a: &KeyArgs) -> Option<String> {
+    let mut v = Vec::new();
+    if let Some(t) = &a.tag {
+        v.push(format!("tag {t}"));
+    }
+    if let Some(hz) = a.expect_hz {
+        v.push(format!("TX frequency {} MHz as expected", mhz(hz)));
+    }
+    if let Some(m) = a.expect_mode {
+        v.push(format!("mode {} as expected", m.as_str()));
+    }
+    if let Some(t) = a.not_after {
+        v.push(format!(
+            "not after {} (no fence lift or PTT down later)",
+            utc_ms(t)
+        ));
+    }
+    (!v.is_empty()).then(|| format!("checks: {}", v.join("; ")))
+}
+
 fn refuse(err: &mut dyn Write, why: impl std::fmt::Display) -> i32 {
     let _ = writeln!(err, "refused: {why}; nothing was sent");
     EXIT_REFUSED
@@ -275,6 +310,30 @@ pub fn place_refusal(
     None
 }
 
+/// Why the radio is not where `--expect-hz` / `--expect-mode` say (`None`: it is, or they were not given).
+pub fn expect_refusal(st: &LiveStatus, a: &KeyArgs) -> Option<String> {
+    if let Some(m) = a.expect_mode
+        && st.mode != m.as_str()
+    {
+        return Some(format!(
+            "--expect-mode {}: the radio is in {}",
+            m.as_str(),
+            st.mode
+        ));
+    }
+    if let Some(hz) = a.expect_hz
+        && st.tx_hz != hz
+    {
+        return Some(format!(
+            "--expect-hz {hz} ({} MHz): the radio's TX frequency is {} ({} MHz)",
+            mhz(hz),
+            st.tx_hz,
+            mhz(st.tx_hz)
+        ));
+    }
+    None
+}
+
 /// `test key` (module docs).
 pub(crate) fn key<T: Transport>(
     mut port: ReadOnlyGuard<T>,
@@ -285,6 +344,9 @@ pub(crate) fn key<T: Transport>(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> i32 {
+    if let Some(why) = past_not_after(a.not_after) {
+        return refuse(err, why);
+    }
     let feats = match view::read_features(&mut port, env.timeout) {
         Ok(f) => f,
         Err(e) => return refuse(err, format!("reading the build's features: {e}")),
@@ -305,6 +367,9 @@ pub(crate) fn key<T: Transport>(
         a.burst,
         feats.tone_burst,
     ) {
+        return refuse(err, why);
+    }
+    if let Some(why) = expect_refusal(&st, a) {
         return refuse(err, why);
     }
     let mut s = match open_session(port, id, env, err) {
@@ -381,6 +446,10 @@ fn run<T: Transport>(
         let _ = writeln!(err, "refused: {why}; nothing was transmitted");
         return EXIT_REFUSED;
     }
+    if let Some(why) = expect_refusal(&st, a).or_else(|| past_not_after(a.not_after)) {
+        let _ = writeln!(err, "refused: {why}; nothing was transmitted");
+        return EXIT_REFUSED;
+    }
     let target = if st.mode == "dmr" {
         match view::read_dmr(s.port(), timeout) {
             Ok(d) => Some((d.target_id, d.target_private)),
@@ -425,6 +494,7 @@ fn run<T: Transport>(
             zone_pos: st.zone_pos,
             channel_number: st.channel_number,
         },
+        not_after: a.not_after,
     };
     if st.vfo {
         let _ = writeln!(
@@ -433,6 +503,9 @@ fn run<T: Transport>(
              asks you, and puts it back after the test, even if you do not go on (if it cannot, it says so: set it \
              with `rf-tui live power next`)"
         );
+    }
+    if let Some(line) = checks_text(a) {
+        let _ = writeln!(out, "{line}");
     }
     let stop = env.stop;
     let r = run_onair(
@@ -466,6 +539,10 @@ fn run<T: Transport>(
                 },
                 power_after: None,
                 times: KeyTimes::default(),
+                tag: a.tag.clone(),
+                expect_hz: a.expect_hz,
+                expect_mode: a.expect_mode.map(|m| m.as_str()),
+                not_after: a.not_after.map(utc_ms),
             });
             r
         },

@@ -883,7 +883,8 @@ to `transmit-log.jsonl` in the data dir: `time_utc`, `port`, `tx_hz`, `rx_hz`, `
 `confirmed_by` (`typed`, `flag` or `declined`), `exit_code`, `audio` (`mic`, `test tone` or `burst 1750 Hz`),
 `power_after` (the power level's name read back after it was put back, null when not read) and `tx_seen_ms` (null when transmitting was never seen; `exit_code` is `"panic"` for a run that panicked after the plan, logged before the panic goes on).
 
-When it keyed, the line also says when, in UTC (RFC 3339, to the millisecond; null for a moment that did not happen,
+When it keyed, the line also says when, in UTC (RFC 3339, truncated to the millisecond, always the same width,
+`2027-01-01T10:00:00.120Z`, as `time_utc` is; null for a moment that did not happen,
 and all null for a run that panicked, whose evidence is lost). Each is when the radio's answer came back, so the
 radio acted up to one serial round-trip earlier: `ptt_down_utc` (the radio answered PTT down), `tx_first_seen_utc`
 and `tx_last_seen_utc` (the first and the last read of the radio's own status that showed it transmitting;
@@ -892,8 +893,20 @@ and `tx_last_seen_utc` (the first and the last read of the radio's own status th
 last reading, and when that was). `poll_ms` is how often the hold reads the radio's status (250): the first seen time
 can be up to that after the radio started sending and the last up to that before it stopped, so the radio was on air
 a little longer than the seen window, and an FM or DMR tail after PTT up is not in it. The times come from the
-computer's clock, so they are as good as its clock sync. A run
-refused before the plan is not logged. The log is written only to a regular file (or a new one): anything else in
+computer's clock, so they are as good as its clock sync. The line also carries the four checks below, each null
+when not given: `tag`, `expect_hz`, `expect_mode` and `not_after_utc`. A run
+refused before the plan is not logged.
+
+**Checks for a bench script.** Four optional flags, each refusing rather than keying somewhere it should not:
+`--tag ID` puts a label (1-64 letters, digits, `.` `_` `-` `:`) in the run's log line, so a script can find its own
+line. `--expect-hz 432450000` and `--expect-mode fm|dmr` refuse, with nothing sent, unless the radio's TX frequency
+(exactly, in Hz) and mode are those; they are checked on the read the plan is made from, and the test already refuses
+to key if the radio has moved from the plan by PTT down, so a retune between the script's own read and the run
+cannot key. `--not-after 2027-01-01T10:00:00Z` (RFC 3339 with its offset) is the last moment the fence may be lifted
+or PTT go down: refused with nothing sent when already past, refused after the confirmation with the fence not lifted
+(exit 3), and stopped right before PTT down with no PTT (exit 10); a key already under way runs its `--seconds`. The
+time is this computer's clock, so the limit is as good as its clock sync. The
+plan is preceded by a `checks:` line naming the ones given. The log is written only to a regular file (or a new one): anything else in
 its place, a FIFO for one, is skipped with a warning, never waited on. A log that cannot be written gives a warning on stderr and never
 changes the run or its exit code.
 

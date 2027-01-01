@@ -65,8 +65,9 @@ every other test keep the typed word.
 
 Every `test key` run that reaches the plan, typed or --transmit, appends one JSON line to
 <data dir>/transmit-log.jsonl: UTC time, port, TX and RX Hz, mode, power, seconds, how it was confirmed (typed,
-flag, declined), the exit code, how long transmitting was seen and the audio (mic, test tone, burst 1750 Hz). A log
-that cannot be written is a warning, never a change to the result.";
+flag, declined), the exit code, how long transmitting was seen, the audio (mic, test tone, burst 1750 Hz), when PTT
+went down and up, and the --tag / --expect-hz / --expect-mode / --not-after given. Times are UTC, fixed width to the
+millisecond. A log that cannot be written is a warning, never a change to the result.";
 
 const TEST_ABOUT: &str = "\
 Named on-air tests, operator-confirmed: each one sets the lowest power, shows you the plan (frequency, power, mode,
@@ -91,7 +92,11 @@ hold. FM only, and only on a build that has it; not with --tone.
 --transmit takes the flag as your confirmation, for a bench script keying into a dummy load: no terminal, no prompt.
 It removes the operator-at-a-terminal guard: whatever runs the command transmits, and you, the licensed operator,
 stay responsible for every transmission it makes. Use it only on a bench into a dummy load. Everything else is the
-same. Each run that reaches the plan is logged to <data dir>/transmit-log.jsonl.";
+same. Each run that reaches the plan is logged to <data dir>/transmit-log.jsonl.
+
+For a bench script: --tag puts a label in the run's log line; --expect-hz and --expect-mode refuse, with nothing
+sent, unless the radio's TX frequency and mode are those; --not-after refuses to lift the fence or put PTT down after
+that time (by this computer's clock). A `checks:` line before the plan names the ones given.";
 
 #[derive(Subcommand, Debug, Clone)]
 #[command(about = TEST_ABOUT)]
@@ -129,6 +134,50 @@ pub struct KeyArgs {
     /// same as without it.
     #[arg(long)]
     pub transmit: bool,
+    /// A label written into the transmit log's line for this run (`tag`), for a script to find its own line: 1-64
+    /// characters, letters, digits and `.` `_` `-` `:`.
+    #[arg(long, value_parser = parse_tag)]
+    pub tag: Option<String>,
+    /// Refused, with nothing sent, unless the radio's TX frequency is exactly this (Hz, e.g. 432450000). Checked on
+    /// the read the plan is made from; the radio is checked to be still there right before PTT down.
+    #[arg(long)]
+    pub expect_hz: Option<u32>,
+    /// Refused, with nothing sent, unless the radio is in this mode. Checked as --expect-hz is.
+    #[arg(long, value_enum)]
+    pub expect_mode: Option<ExpectMode>,
+    /// No fence lift and no PTT down after this time: RFC 3339 with its offset (e.g. 2027-01-01T10:00:00Z). Refused
+    /// with nothing sent when already past; checked again after the confirmation (refused, the fence not lifted) and
+    /// right before PTT down (stopped, no PTT, exit 10). It does not shorten a key already under way.
+    #[arg(long)]
+    pub not_after: Option<jiff::Timestamp>,
+}
+
+/// `test key --expect-mode`.
+#[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExpectMode {
+    Fm,
+    Dmr,
+}
+
+impl ExpectMode {
+    /// As the `core` view's `mode` has it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ExpectMode::Fm => "fm",
+            ExpectMode::Dmr => "dmr",
+        }
+    }
+}
+
+fn parse_tag(s: &str) -> Result<String, String> {
+    let ok = (1..=64).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':'));
+    if ok {
+        Ok(s.to_string())
+    } else {
+        Err("1-64 characters: letters, digits and . _ - : only".into())
+    }
 }
 
 #[derive(Args, Debug, Clone)]
@@ -388,6 +437,7 @@ fn probe<T: Transport>(
         audio: Audio::None,
         fence: PlanFence::StaysBlocking,
         place: Place::Channel,
+        not_after: None,
     };
     let stop = env.stop;
     let r = run_onair(

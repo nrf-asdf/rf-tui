@@ -1378,6 +1378,7 @@ mod frame {
             audio: Audio::TestTone,
             fence: PlanFence::OneFrequency,
             place: Place::Channel,
+            not_after: None,
         }
     }
 
@@ -1694,6 +1695,7 @@ mod judgement {
             audio: Audio::TestTone,
             fence: PlanFence::OneFrequency,
             place: Place::Channel,
+            not_after: None,
         }
     }
 

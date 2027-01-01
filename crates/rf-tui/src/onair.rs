@@ -288,6 +288,27 @@ pub struct TxPlan {
     pub audio: Audio,
     pub fence: PlanFence,
     pub place: Place,
+    /// `test key --not-after`: no fence lift and no PTT down after this time ([`run_onair`] checks it after the
+    /// confirmation, before the fence is lifted; [`key_up`] right before PTT down). `None`: no limit.
+    pub not_after: Option<jiff::Timestamp>,
+}
+
+/// Why `not_after` stops the test now, `None` while it is still before it.
+pub fn past_not_after(not_after: Option<jiff::Timestamp>) -> Option<String> {
+    let t = not_after?;
+    let now = jiff::Timestamp::now();
+    (now > t).then(|| {
+        format!(
+            "it is past --not-after ({}; now {})",
+            utc_ms(t),
+            utc_ms(now)
+        )
+    })
+}
+
+/// `t` in UTC to the millisecond (truncated), fixed width: `YYYY-MM-DDTHH:MM:SS.mmmZ`.
+pub fn utc_ms(t: jiff::Timestamp) -> String {
+    t.strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
 }
 
 /// The parrot's PTT time-out: `seconds` x 1000 + 300, refused above the firmware's 10 000.
@@ -657,6 +678,11 @@ pub fn run_onair<T: Transport>(
             "interrupted (Ctrl-C) after the confirmation, before the TX fence was lifted: nothing was lifted or keyed",
         ));
     }
+    if let Some(why) = past_not_after(shown.not_after) {
+        return Err(refused(format!(
+            "{why}, after the confirmation: the TX fence was not lifted and nothing was keyed"
+        )));
+    }
 
     let armed = Armed {
         uptime_ms: session.checked_uptime_ms(),
@@ -946,6 +972,12 @@ pub fn key_up<T: Transport>(
                          PTT not sent",
                         power.as_deref().unwrap_or("?")
                     ),
+                    ev,
+                ));
+            }
+            if let Some(why) = past_not_after(plan.not_after) {
+                return Err(OnAirError::aborted(
+                    format!("{why} right before key-up: PTT not sent"),
                     ev,
                 ));
             }

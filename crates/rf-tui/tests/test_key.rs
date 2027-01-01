@@ -1343,6 +1343,7 @@ mod frame {
             audio,
             fence: PlanFence::OneFrequency,
             place: Place::Channel,
+            not_after: None,
         };
         let e = run_onair(
             &mut s,
@@ -1358,6 +1359,107 @@ mod frame {
             "nothing keyed or lifted"
         );
         e
+    }
+
+    /// The `--not-after` time passed between the fence lift and PTT down: `key_up` sends no PTT, exit 10, and the
+    /// frame blocks the fence again.
+    #[test]
+    fn key_up_sends_no_ptt_past_the_not_after_time() {
+        let (mut r, h) = fm_radio();
+        let mut s = ControlSession::open(
+            ReadOnlyGuard::new(Line::new(&mut r)),
+            &Timing::default(),
+            &rf_tui::compat::embedded_list(),
+            T,
+        )
+        .unwrap();
+        let st = s.status().unwrap();
+        let plan = TxPlan {
+            test: "frame".into(),
+            hz: st.tx_hz,
+            power: "the lowest level".into(),
+            mode: st.mode.clone(),
+            cc: st.cc,
+            ts: st.ts,
+            target: None,
+            hold_ms: 1000,
+            max_ms: 1300,
+            keyups: 1,
+            audio: Audio::MicChosen,
+            fence: PlanFence::OneFrequency,
+            place: Place::Channel,
+            not_after: None,
+        };
+        let late = TxPlan {
+            not_after: Some(jiff::Timestamp::now() - jiff::SignedDuration::from_secs(1)),
+            ..plan.clone()
+        };
+        let e = run_onair(
+            &mut s,
+            &plan,
+            &|| false,
+            |_| Ok(OperatorOk::for_test()),
+            |tx, armed| key_up(tx, armed, &late, T, &|| false),
+        )
+        .unwrap_err();
+        drop(s);
+        assert_eq!(e.exit_code(), 10, "{e}");
+        assert!(e.to_string().contains("--not-after"), "{e}");
+        assert!(!frames(&h).iter().any(is_ptt_down), "no PTT");
+        assert!(frames(&h).iter().any(is_fence_one), "the fence was lifted");
+        assert!(h.fence().block, "and blocked again: {:?}", h.fence());
+    }
+
+    /// The `--not-after` time passes while the operator answers: refused after the confirmation, before the fence is
+    /// lifted (exit 3), nothing lifted or keyed.
+    #[test]
+    fn a_not_after_passed_at_the_confirmation_lifts_nothing() {
+        let (mut r, h) = fm_radio();
+        let mut s = ControlSession::open(
+            ReadOnlyGuard::new(Line::new(&mut r)),
+            &Timing::default(),
+            &rf_tui::compat::embedded_list(),
+            T,
+        )
+        .unwrap();
+        let st = s.status().unwrap();
+        let plan = TxPlan {
+            test: "frame".into(),
+            hz: st.tx_hz,
+            power: "the lowest level".into(),
+            mode: st.mode.clone(),
+            cc: st.cc,
+            ts: st.ts,
+            target: None,
+            hold_ms: 1000,
+            max_ms: 1300,
+            keyups: 1,
+            audio: Audio::MicChosen,
+            fence: PlanFence::OneFrequency,
+            place: Place::Channel,
+            not_after: Some(jiff::Timestamp::now() + jiff::SignedDuration::from_secs(2)),
+        };
+        let e = run_onair(
+            &mut s,
+            &plan,
+            &|| false,
+            |p| {
+                // the operator answers once the time has passed
+                while rf_tui::onair::past_not_after(p.not_after).is_none() {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Ok(OperatorOk::for_test())
+            },
+            |tx, armed| key_up(tx, armed, &plan, T, &|| false),
+        )
+        .unwrap_err();
+        drop(s);
+        assert_eq!(e.exit_code(), 3, "{e}");
+        assert!(e.to_string().contains("--not-after"), "{e}");
+        assert!(
+            !frames(&h).iter().any(is_tx_class),
+            "nothing keyed or lifted"
+        );
     }
 
     #[test]
@@ -1514,7 +1616,7 @@ mod transmit_flag {
         assert!(v["tx_seen_ms"].is_u64(), "{v}");
         assert_eq!(v["audio"], "mic", "{v}");
         let t = v["time_utc"].as_str().unwrap();
-        assert!(t.ends_with('Z') && t.len() >= 20, "{t}");
+        assert!(t.ends_with('Z') && t.len() == 24, "{t}");
     }
 
     #[test]
@@ -2040,6 +2142,208 @@ mod transmit_flag {
         );
         assert_eq!(o.run.code, 0, "{}", o.run.text());
         assert_eq!(lines(d.path())[0]["audio"], "test tone");
+    }
+
+    // ---- --tag, --expect-hz, --expect-mode, --not-after; fixed-width times ----
+
+    /// `t` as the log writes a time: `YYYY-MM-DDTHH:MM:SS.mmmZ`, always 24 characters.
+    fn fixed_width(t: &str) -> bool {
+        let b = t.as_bytes();
+        b.len() == 24
+            && b.iter().enumerate().all(|(i, c)| match i {
+                4 | 7 => *c == b'-',
+                10 => *c == b'T',
+                13 | 16 => *c == b':',
+                19 => *c == b'.',
+                23 => *c == b'Z',
+                _ => c.is_ascii_digit(),
+            })
+    }
+
+    /// An hour from now, to the second, as `--not-after` takes it.
+    fn in_an_hour() -> String {
+        let t = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1);
+        jiff::Timestamp::from_second(t.as_second())
+            .unwrap()
+            .to_string()
+    }
+
+    #[test]
+    fn the_tag_and_the_checks_are_logged() {
+        let d = tmp();
+        let (mut r, h) = fm_radio();
+        let not_after = in_an_hour();
+        let o = key_logged(
+            Line::new(&mut r),
+            &[
+                "--seconds",
+                "1",
+                "--transmit",
+                "--tag",
+                "bench-2027.01-01:a_7",
+                "--expect-hz",
+                "146520000",
+                "--expect-mode",
+                "fm",
+                "--not-after",
+                &not_after,
+            ],
+            "",
+            (false, false),
+            TransmitLog::At(d.path().to_path_buf()),
+            &|| false,
+        );
+        assert_eq!(o.run.code, 0, "{}", o.run.text());
+        assert_eq!(h.tx_log().len(), 1);
+        let v = &lines(d.path())[0];
+        assert_eq!(v["tag"], "bench-2027.01-01:a_7", "{v}");
+        assert_eq!(v["expect_hz"], 146_520_000, "{v}");
+        assert_eq!(v["expect_mode"], "fm", "{v}");
+        let na = v["not_after_utc"].as_str().unwrap();
+        assert!(fixed_width(na), "{na}");
+        let want: jiff::Timestamp = not_after.parse().unwrap();
+        assert_eq!(na.parse::<jiff::Timestamp>().unwrap(), want, "{v}");
+        // the plan says what it was checked against
+        assert!(o.run.out.contains("bench-2027.01-01:a_7"), "{}", o.run.out);
+        assert!(o.run.out.contains("not after"), "{}", o.run.out);
+    }
+
+    #[test]
+    fn without_the_flags_they_are_logged_null() {
+        let d = tmp();
+        let (mut r, _h) = fm_radio();
+        let o = key_logged(
+            Line::new(&mut r),
+            &["--seconds", "1", "--transmit"],
+            "",
+            (false, false),
+            TransmitLog::At(d.path().to_path_buf()),
+            &|| false,
+        );
+        assert_eq!(o.run.code, 0, "{}", o.run.text());
+        let v = &lines(d.path())[0];
+        for k in ["tag", "expect_hz", "expect_mode", "not_after_utc"] {
+            assert!(v[k].is_null(), "{k}: {v}");
+        }
+    }
+
+    #[test]
+    fn every_logged_time_is_fixed_width_to_the_millisecond() {
+        let d = tmp();
+        let (mut r, _h) = fm_radio();
+        let o = key_logged(
+            Line::new(&mut r),
+            &["--seconds", "1", "--transmit", "--not-after", &in_an_hour()],
+            "",
+            (false, false),
+            TransmitLog::At(d.path().to_path_buf()),
+            &|| false,
+        );
+        assert_eq!(o.run.code, 0, "{}", o.run.text());
+        let v = &lines(d.path())[0];
+        for k in [
+            "time_utc",
+            "ptt_down_utc",
+            "tx_first_seen_utc",
+            "tx_last_seen_utc",
+            "ptt_up_utc",
+            "radio_uptime_at_utc",
+            "not_after_utc",
+        ] {
+            let t = v[k].as_str().unwrap_or_else(|| panic!("{k}: {v}"));
+            assert!(fixed_width(t), "{k} = {t}");
+        }
+    }
+
+    /// `args` refused before the plan: exit 3, nothing lifted or keyed, nothing logged, `err` names `flag`.
+    fn refused_before_the_plan(r: &mut SimRadio, h: &SimHandle, args: &[&str], flag: &str) {
+        let d = tmp();
+        let mut v = vec!["--seconds", "1", "--transmit"];
+        v.extend_from_slice(args);
+        let o = key_logged(
+            Line::new(r),
+            &v,
+            "",
+            (false, false),
+            TransmitLog::At(d.path().to_path_buf()),
+            &|| false,
+        );
+        assert_eq!(o.run.code, 3, "{}", o.run.text());
+        assert!(o.run.err.contains(flag), "{}", o.run.text());
+        assert!(o.run.err.contains("nothing was"), "{}", o.run.text());
+        assert!(
+            !frames(h).iter().any(is_tx_class),
+            "nothing keyed or lifted"
+        );
+        assert!(lines(d.path()).is_empty(), "not logged");
+    }
+
+    #[test]
+    fn another_tx_frequency_than_expected_is_refused_with_nothing_sent() {
+        let (mut r, h) = fm_radio();
+        refused_before_the_plan(&mut r, &h, &["--expect-hz", "146521000"], "--expect-hz");
+    }
+
+    #[test]
+    fn another_mode_than_expected_is_refused_with_nothing_sent() {
+        let (mut r, h) = fm_radio();
+        refused_before_the_plan(&mut r, &h, &["--expect-mode", "dmr"], "--expect-mode");
+        let (mut r, h) = radio_at(&["zone", "2"]);
+        refused_before_the_plan(&mut r, &h, &["--expect-mode", "fm"], "--expect-mode");
+    }
+
+    #[test]
+    fn the_expected_mode_dmr_keys_in_dmr() {
+        let d = tmp();
+        let (mut r, h) = radio_at(&["zone", "2"]);
+        let hz = core_key(&mut r, "tx_hz");
+        let o = key_logged(
+            Line::new(&mut r),
+            &[
+                "--seconds",
+                "1",
+                "--transmit",
+                "--expect-mode",
+                "dmr",
+                "--expect-hz",
+                &hz,
+            ],
+            "",
+            (false, false),
+            TransmitLog::At(d.path().to_path_buf()),
+            &|| false,
+        );
+        assert_eq!(o.run.code, 0, "{}", o.run.text());
+        assert_eq!(h.tx_log().len(), 1);
+        assert_eq!(lines(d.path())[0]["expect_mode"], "dmr");
+    }
+
+    #[test]
+    fn a_not_after_already_past_is_refused_with_nothing_sent() {
+        let (mut r, h) = fm_radio();
+        let past = (jiff::Timestamp::now() - jiff::SignedDuration::from_secs(1)).to_string();
+        refused_before_the_plan(&mut r, &h, &["--not-after", &past], "--not-after");
+    }
+
+    #[test]
+    fn a_bad_tag_or_not_after_is_a_usage_error() {
+        let long = "x".repeat(65);
+        for bad in [
+            vec!["--tag", ""],
+            vec!["--tag", "a b"],
+            vec!["--tag", "a\"b"],
+            vec!["--tag", &long],
+            vec!["--expect-hz", "432.450"],
+            vec!["--expect-mode", "am"],
+            vec!["--not-after", "2027-01-01"],
+            vec!["--not-after", "2027-01-01T10:00:00"],
+        ] {
+            let mut v = vec!["test", "key", "--port", "sim"];
+            v.extend_from_slice(&bad);
+            assert!(TestCli::try_parse_from(&v).is_err(), "{bad:?} parses");
+        }
+        let ok = "x".repeat(64);
+        assert!(TestCli::try_parse_from(["test", "key", "--port", "sim", "--tag", &ok]).is_ok());
     }
 }
 

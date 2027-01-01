@@ -600,6 +600,7 @@ fn run<T: Transport>(
         audio,
         fence: PlanFence::OneFrequency,
         place: Place::Channel,
+        not_after: None,
     };
     if a.compare
         && let Err(e) = s.command(|g| g.radio(RadioOp::VoiceCapture(CAPTURE_FRAMES)))
