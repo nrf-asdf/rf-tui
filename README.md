@@ -885,7 +885,8 @@ to `transmit-log.jsonl` in the data dir: `time_utc`, `port`, `tx_hz`, `rx_hz`, `
 
 When it keyed, the line also says when, in UTC (RFC 3339, truncated to the millisecond, always the same width,
 `2027-01-01T10:00:00.120Z`, as `time_utc` is; null for a moment that did not happen,
-and all null for a run that panicked, whose evidence is lost). Each is when the radio's answer came back, so the
+and all null for a run that panicked during the test, whose evidence is lost; a panic after it, in the power
+restore, keeps them). Each is when the radio's answer came back, so the
 radio acted up to one serial round-trip earlier: `ptt_down_utc` (the radio answered PTT down), `tx_first_seen_utc`
 and `tx_last_seen_utc` (the first and the last read of the radio's own status that showed it transmitting;
 `tx_seen_ms` is the time between them), `ptt_up_utc` (the radio answered PTT up; null when the release failed), and

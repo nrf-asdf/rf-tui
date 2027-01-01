@@ -2057,6 +2057,39 @@ mod transmit_flag {
         assert!(l[0]["ptt_sent"].is_null(), "not known: {}", l[0]);
     }
 
+    /// A panic in the power restore, after the test: the line (exit `"panic"`) still has what the test saw: PTT down
+    /// sent, its time, and how long transmitting was seen.
+    #[test]
+    fn a_panic_in_the_power_restore_keeps_the_test_evidence() {
+        let d = tmp();
+        let dir = d.path().to_path_buf();
+        let (mut r, h) = fm_radio();
+        h.set_power(2);
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            key_logged(
+                Line::with(&mut r, |f, _| {
+                    if is_power_up(f) {
+                        panic!("injected panic in the power restore");
+                    }
+                }),
+                &["--seconds", "1", "--transmit"],
+                "",
+                (false, false),
+                TransmitLog::At(dir),
+                &|| false,
+            )
+        }));
+        assert!(caught.is_err(), "the panic goes on");
+        let l = lines(d.path());
+        assert_eq!(l.len(), 1, "{l:?}");
+        let v = &l[0];
+        assert_eq!(v["exit_code"], "panic", "{v}");
+        assert_eq!(v["ptt_sent"], true, "{v}");
+        assert!(v["ptt_down_utc"].is_string(), "{v}");
+        assert!(v["ptt_up_utc"].is_string(), "{v}");
+        assert!(v["tx_seen_ms"].is_u64(), "{v}");
+    }
+
     /// Stopped after the fence lift and before PTT down (Ctrl-C seen by the key-up): exit 10, and the log says PTT
     /// down was not sent.
     #[test]

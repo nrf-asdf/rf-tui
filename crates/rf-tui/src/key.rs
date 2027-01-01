@@ -546,7 +546,7 @@ fn run<T: Transport>(
                 },
                 power_after: None,
                 times: KeyTimes::default(),
-                // set once the frame has returned; a panic before that leaves it unknown
+                // set once the frame has returned, before the power restore; a panic before that leaves it unknown
                 ptt_sent: None,
                 tag: a.tag.clone(),
                 expect_hz: a.expect_hz,
@@ -585,6 +585,12 @@ fn run<T: Transport>(
         }
         _ => None,
     };
+    // what the test saw, in the entry before the power restore: a panic there still logs it
+    if let Some(e) = entry.as_mut() {
+        e.tx_seen_ms = seen;
+        e.times = times;
+        e.ptt_sent = ptt_sent;
+    }
     let back = match left_alone {
         Some(why) => {
             if st.power != 0 {
@@ -603,10 +609,7 @@ fn run<T: Transport>(
         None => put_power_back(s, &st, env.poll, out, err),
     };
     if let Some(e) = entry.as_mut() {
-        e.tx_seen_ms = seen;
         e.power_after = back.after.clone();
-        e.times = times;
-        e.ptt_sent = ptt_sent;
     }
     let ev = match r {
         Ok(ev) => ev,
