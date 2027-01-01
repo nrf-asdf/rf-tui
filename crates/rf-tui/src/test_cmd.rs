@@ -65,8 +65,8 @@ every other test keep the typed word.
 
 Every `test key` run that reaches the plan, typed or --transmit, appends one JSON line to
 <data dir>/transmit-log.jsonl: UTC time, port, TX and RX Hz, mode, power, seconds, how it was confirmed (typed,
-flag, declined), the exit code, how long transmitting was seen, the audio (mic, test tone, burst 1750 Hz), when PTT
-went down and up, and the --tag / --expect-hz / --expect-mode / --not-after given. Times are UTC, fixed width to the
+flag, declined), the exit code, how long transmitting was seen, the audio (mic, test tone, burst 1750 Hz), whether PTT
+down was sent and when it went down and up, and the --tag / --expect-hz / --expect-mode / --not-after given. Times are UTC, fixed width to the
 millisecond. A log that cannot be written is a warning, never a change to the result.";
 
 const TEST_ABOUT: &str = "\

@@ -893,7 +893,10 @@ and `tx_last_seen_utc` (the first and the last read of the radio's own status th
 last reading, and when that was). `poll_ms` is how often the hold reads the radio's status (250): the first seen time
 can be up to that after the radio started sending and the last up to that before it stopped, so the radio was on air
 a little longer than the seen window, and an FM or DMR tail after PTT up is not in it. The times come from the
-computer's clock, so they are as good as its clock sync. The line also carries the four checks below, each null
+computer's clock, so they are as good as its clock sync. `ptt_sent` says whether PTT down was sent: true even when the
+radio's answer never came back (no `ptt_down_utc`, yet it may have keyed: a link lost mid-key), false when it was not
+(refused, declined, or stopped before PTT down, exit 10 included), null when that is not known (a run that
+panicked before the test had ended; a panic after it, in the power restore, still says true or false). The line also carries the four checks below, each null
 when not given: `tag`, `expect_hz`, `expect_mode` and `not_after_utc`. A run
 refused before the plan is not logged.
 

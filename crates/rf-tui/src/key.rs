@@ -30,7 +30,10 @@
 //! (null when transmitting was never seen), `audio` (`mic`, `test tone`, `burst 1750 Hz`), `power_after` (the level
 //! name read back after the power was put back, or null), and when it keyed, in UTC to the millisecond ([`KeyTimes`],
 //! null for a moment that did not happen): `ptt_down_utc`, `tx_first_seen_utc`, `tx_last_seen_utc`, `ptt_up_utc`,
-//! `radio_uptime_ms` with `radio_uptime_at_utc`, and `poll_ms` (the hold's poll period). Every time in the line,
+//! `radio_uptime_ms` with `radio_uptime_at_utc`, and `poll_ms` (the hold's poll period). `ptt_sent`: PTT down was sent
+//! (true even when its answer never came back, so no `ptt_down_utc`: it may have reached the radio), false when it
+//! was not (refused, declined, stopped before PTT down), null when not known (a panic that lost how far the run got: in the
+//! frame or the test; a panic later, in the power restore, still logs true or false). Every time in the line,
 //! `time_utc` included, is fixed width ([`utc_ms`]: `YYYY-MM-DDTHH:MM:SS.mmmZ`, truncated). Then the checks given, null
 //! when not: `tag`, `expect_hz`, `expect_mode`, `not_after_utc`. A run that panics after the plan is logged with
 //! `exit_code` `"panic"` before the panic goes on. Under `--transmit`, `confirmed_by` is `flag` even when the run
@@ -94,6 +97,9 @@ struct Entry {
     /// The power level's name read back after it was put back (or found already there); `None`: not read.
     power_after: Option<String>,
     times: KeyTimes,
+    /// PTT down was sent (it may have reached the radio even when its answer did not come back): `Some(false)`
+    /// when it was not, `None` when that is not known (a panic lost how far the run got).
+    ptt_sent: Option<bool>,
     /// The flags the run was checked against (`--tag`, `--expect-hz`, `--expect-mode`, `--not-after`).
     tag: Option<String>,
     expect_hz: Option<u32>,
@@ -167,6 +173,7 @@ fn write_log(
         "radio_uptime_ms": e.times.radio_uptime_ms,
         "radio_uptime_at_utc": e.times.radio_uptime_at,
         "poll_ms": HOLD_POLL_MS,
+        "ptt_sent": e.ptt_sent,
         "tag": e.tag,
         "expect_hz": e.expect_hz,
         "expect_mode": e.expect_mode,
@@ -539,6 +546,8 @@ fn run<T: Transport>(
                 },
                 power_after: None,
                 times: KeyTimes::default(),
+                // set once the frame has returned; a panic before that leaves it unknown
+                ptt_sent: None,
                 tag: a.tag.clone(),
                 expect_hz: a.expect_hz,
                 expect_mode: a.expect_mode.map(|m| m.as_str()),
@@ -548,12 +557,16 @@ fn run<T: Transport>(
         },
         |tx, armed| key_up(tx, armed, &plan, timeout, stop),
     );
-    let (seen, times) = match &r {
-        Ok(ev) => (ev.tx_seen_ms(), key_times(ev)),
-        Err(OnAirError::Aborted { evidence, .. } | OnAirError::FenceUnknown { evidence, .. }) => {
-            (evidence.tx_seen_ms(), key_times(evidence))
-        }
-        Err(_) => (None, KeyTimes::default()),
+    let (seen, times, ptt_sent) = match &r {
+        Ok(ev) => (ev.tx_seen_ms(), key_times(ev), Some(ev.keyed)),
+        Err(OnAirError::Aborted { evidence, .. } | OnAirError::FenceUnknown { evidence, .. }) => (
+            evidence.tx_seen_ms(),
+            key_times(evidence),
+            // a panic in the test says nothing of how far it got (its evidence assumes PTT went down)
+            (!evidence.panicked).then_some(evidence.keyed),
+        ),
+        // refused, not confirmed, or the session before the transmit step: PTT down never sent
+        Err(_) => (None, KeyTimes::default(), Some(false)),
     };
     // the power back to the level found, now that run_onair has returned: PTT up and the fence confirmed blocking,
     // or never lifted. Not when the fence state is unknown (exit 8) or the test body panicked: the radio left alone.
@@ -593,6 +606,7 @@ fn run<T: Transport>(
         e.tx_seen_ms = seen;
         e.power_after = back.after.clone();
         e.times = times;
+        e.ptt_sent = ptt_sent;
     }
     let ev = match r {
         Ok(ev) => ev,

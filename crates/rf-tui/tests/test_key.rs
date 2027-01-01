@@ -1615,6 +1615,7 @@ mod transmit_flag {
         assert!(v["power"].as_str().unwrap().starts_with("L-"), "{v}");
         assert!(v["tx_seen_ms"].is_u64(), "{v}");
         assert_eq!(v["audio"], "mic", "{v}");
+        assert_eq!(v["ptt_sent"], true, "{v}");
         let t = v["time_utc"].as_str().unwrap();
         assert!(t.ends_with('Z') && t.len() == 24, "{t}");
     }
@@ -1709,6 +1710,7 @@ mod transmit_flag {
         assert_eq!(l.len(), 1);
         assert_eq!(l[0]["confirmed_by"], "declined");
         assert_eq!(l[0]["exit_code"], 5);
+        assert_eq!(l[0]["ptt_sent"], false, "{}", l[0]);
         assert!(l[0]["tx_seen_ms"].is_null());
         assert_eq!(l[0]["seconds"], 3);
         // nothing keyed: no key times, no radio clock
@@ -1840,6 +1842,7 @@ mod transmit_flag {
         assert_eq!(l[0]["confirmed_by"], "flag");
         assert_eq!(l[0]["exit_code"], 3);
         assert_eq!(l[0]["tx_hz"], 145_500_000, "the plan's frequency");
+        assert_eq!(l[0]["ptt_sent"], false, "{}", l[0]);
         assert!(
             l[0]["ptt_down_utc"].is_null() && l[0]["ptt_up_utc"].is_null(),
             "{}",
@@ -1961,6 +1964,7 @@ mod transmit_flag {
         assert_released_then_reblocked(&h);
         let v = &lines(d.path())[0];
         assert_eq!(v["exit_code"], 10);
+        assert_eq!(v["ptt_sent"], true, "{v}");
         // keyed and released: both answered times logged, in order
         let (down, up) = (utc(v, "ptt_down_utc"), utc(v, "ptt_up_utc"));
         assert!(down <= up && up <= utc(v, "time_utc"), "{v}");
@@ -2050,6 +2054,87 @@ mod transmit_flag {
         assert_eq!(l.len(), 1, "{l:?}");
         assert_eq!(l[0]["exit_code"], "panic");
         assert_eq!(l[0]["confirmed_by"], "flag");
+        assert!(l[0]["ptt_sent"].is_null(), "not known: {}", l[0]);
+    }
+
+    /// Stopped after the fence lift and before PTT down (Ctrl-C seen by the key-up): exit 10, and the log says PTT
+    /// down was not sent.
+    #[test]
+    fn a_stop_before_ptt_down_logs_ptt_not_sent() {
+        let d = tmp();
+        let (mut r, h) = fm_radio();
+        let lifted = std::rc::Rc::new(std::cell::Cell::new(false));
+        let l2 = lifted.clone();
+        let stop = move || lifted.get();
+        let o = key_logged(
+            Line::with(&mut r, move |f, _| {
+                if is_fence_one(f) {
+                    l2.set(true);
+                }
+            }),
+            &["--seconds", "1", "--transmit"],
+            "",
+            (false, false),
+            TransmitLog::At(d.path().to_path_buf()),
+            &stop,
+        );
+        assert_eq!(o.run.code, 10, "{}", o.run.text());
+        assert!(!frames(&h).iter().any(is_ptt_down), "no PTT down");
+        assert!(h.fence().block);
+        let v = &lines(d.path())[0];
+        assert_eq!(v["exit_code"], 10);
+        assert_eq!(v["ptt_sent"], false, "{v}");
+        assert!(v["ptt_down_utc"].is_null(), "{v}");
+    }
+
+    /// PTT down attempted and its write failed (the sim drops it; on a real link the bytes may still have got
+    /// there): exit 10, no PTT down time, and the log says it was sent, since `ptt_sent` is set before the send.
+    #[test]
+    fn a_failed_ptt_down_logs_ptt_sent() {
+        let d = tmp();
+        let (mut r, _h) = fm_radio();
+        let o = key_logged(
+            Line::faulty(&mut r, |f| {
+                if is_ptt_down(f) {
+                    Fault::Lose
+                } else {
+                    Fault::Pass
+                }
+            }),
+            &["--seconds", "1", "--transmit"],
+            "",
+            (false, false),
+            TransmitLog::At(d.path().to_path_buf()),
+            &|| false,
+        );
+        assert_eq!(o.run.code, 10, "{}", o.run.text());
+        let v = &lines(d.path())[0];
+        assert_eq!(v["ptt_sent"], true, "{v}");
+        assert!(v["ptt_down_utc"].is_null(), "{v}");
+    }
+
+    /// A panic in the test after PTT down: how far it got is not known, so `ptt_sent` is null.
+    #[test]
+    fn a_panic_in_the_test_logs_ptt_sent_unknown() {
+        let d = tmp();
+        let (mut r, _h) = fm_radio();
+        let o = key_logged(
+            Line::faulty(&mut r, |f| {
+                if is_ptt_down(f) {
+                    Fault::PanicAfter
+                } else {
+                    Fault::Pass
+                }
+            }),
+            &["--seconds", "1", "--transmit"],
+            "",
+            (false, false),
+            TransmitLog::At(d.path().to_path_buf()),
+            &|| false,
+        );
+        assert_eq!(o.run.code, 10, "{}", o.run.text());
+        let v = &lines(d.path())[0];
+        assert!(v["ptt_sent"].is_null(), "{v}");
     }
 
     /// `--burst`: PTT down, the core view showing `state=tx`, and only then op 23 on with max_ms = the hold; a pass,
